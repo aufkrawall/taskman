@@ -476,7 +476,9 @@ remain follow-up rather than being simulated in headless tests:
   file but not the parent directory (Unix) and does not use `ReplaceFileW`
   (Windows), so a power loss immediately after a save can lose that one save
   (the previous file remains) and the replacement inherits the directory ACL.
-  Stale temp files are now swept on the next save.
+  Stale temp files are swept once per process per destination — the first save
+  of each — so a temp file another instance left behind *after* this process's
+  first save waits for the next start.
 - **A persistently `WS_EX_TOPMOST` game still outranks a restored window.**
   `raise_above_topmost` briefly applies topmost and demotes unless strict
   topmost is enabled, so it wins against a fullscreen game that only *looks*

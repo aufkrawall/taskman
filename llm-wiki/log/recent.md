@@ -1,3 +1,32 @@
+## 2026-11-28 - Persistence write volume: app history, settings, temp sweeps
+
+- Question: can the GUI and the elevation service cut disk reads/writes without
+  changing behaviour? Measured on the live install: `app-history.json` was
+  343 184 B and its mtime advanced every 30 s; two generations 31 s apart
+  differed in 13 of 701 entries while `names`/`icon_paths` were byte-identical.
+  That is ~41 MB/h and ~120 forced flushes/h from a 30 s timer. The service
+  turned out to be I/O-free at runtime (manifest read plus two binary hashes at
+  start, rate-limited log lines, real-time-only ETW), so nothing changed there.
+- Change (`tm-core`): `history_writer_loop` encodes the `DbFile` once with
+  `serde_json::to_vec` and skips the save when the bytes equal the last ones
+  that reached the disk (`last_written` advances only on `Ok`); the serializer
+  drops an `icon_paths` value that repeats its key modulo ASCII case, which the
+  loader re-seeds from absolute keys. 54 % of the old file was the same identity
+  string carried in three maps. `SettingsWriter` compares the rendered
+  `config.ini` text with the last text it wrote; `persist::replace_file` sweeps
+  stale temps once per `(destination, tmp_ext)` per process, not per save.
+- Rejected: dropping `sync_all` (a power loss would leave a zero-length file and
+  the loader would start fresh, losing the whole history), a record-array
+  payload (−45 % but a migration), slowing the 30 s cadence (a product trade
+  that widens the crash-loss window), and de-duplicating `window-state.ini`
+  (an 86 B read to save an 86 B write).
+- Known cost: after a reload an App History row uses the lowercased key as its
+  icon key while Processes/Details use `row_icon_key(exe_path)`, so on Windows
+  each app whose path has an uppercase letter costs one extra shell extraction
+  per session (off-thread, prefetch-budgeted). Linux resolves through
+  `icon_name_for`, which never opens the path, so only a themeless mixed-case
+  glyph is at risk.
+
 ## 2026-11-27 - I/O page: Last I/O column and Hide closed toggle
 
 - Question: the per-file list keeps every file a process ever read or wrote,

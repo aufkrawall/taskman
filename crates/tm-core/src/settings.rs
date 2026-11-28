@@ -27,9 +27,10 @@
 //! * Persistence goes through [`SettingsWriter`] (a coalescing thread); UI
 //!   code must never write synchronously. The `save_config` gate
 //!   (**enabled by default**) is applied at the CALL SITE
-//!   (`TaskManApp::save_settings`); `save_to`/`save_forced` always write —
-//!   toggling the autosave switch itself persists immediately so the choice
-//!   survives restart (implement.md §17.2).
+//!   (`TaskManApp::save_settings`); `save_to`/`save_forced` always write, and
+//!   the writer thread additionally skips a snapshot whose text is already
+//!   what it wrote last — toggling the autosave switch itself persists
+//!   immediately so the choice survives restart (implement.md §17.2).
 //! * A legacy `settings.json` from older builds is migrated once when no
 //!   usable config.ini exists yet.
 //! * Column preferences are keyed by **stable column id** (`[columns.<table>]`
@@ -1258,9 +1259,11 @@ impl Settings {
         Some(taskman_config_dir().join("config.ini"))
     }
 
-    /// Unconditional save that bypasses the autosave gate. Used when the
-    /// user turns autosave OFF (so that choice itself persists), presses
-    /// Reset, or explicitly closes the settings dialog.
+    /// Direct save that bypasses the autosave gate. Nothing in the GUI calls
+    /// it any more — [`SettingsWriter`] owns `config.ini`, and it is the
+    /// writer that remembers what it last wrote — so this is the escape hatch
+    /// for tests and explicit exports, plus the answer to "write these
+    /// settings now, no matter what".
     pub fn save_forced(&self) {
         if let Some(p) = Self::default_path()
             && let Err(e) = self.save_to(&p)
@@ -1350,6 +1353,9 @@ impl SettingsWriter {
 
     /// Queue an unconditional write (bypasses the autosave gate) — used when
     /// the user turns autosave off, presses Reset, or closes the dialog.
+    ///
+    /// "Unconditional" is about the GATE, not about the disk: the writer still
+    /// skips a snapshot whose text is byte-identical to what it wrote last.
     pub fn force(&self, settings: &Settings) {
         let _ = self
             .tx
@@ -1380,20 +1386,20 @@ impl Drop for SettingsWriter {
 /// The comparison is against the text this process last wrote, not against the
 /// file: reading `config.ini` back at startup would cost more than the write it
 /// saves. A skipped write is worth having because the alternative is a rename
-/// plus an fsync — the shutdown flush would otherwise rewrite ~2.5 KB of
-/// unchanged settings on every exit.
+/// plus an fsync — a session that has already saved once would otherwise pay
+/// that again for ~2.5 KB of unchanged settings every time it flushes.
 fn write_text_if_changed(
     path: &Path,
     text: &str,
-    last: &mut Option<String>,
+    last_written: &mut Option<String>,
 ) -> std::io::Result<bool> {
-    if last.as_deref() == Some(text) {
+    if last_written.as_deref() == Some(text) {
         return Ok(false);
     }
     crate::persist::replace_file(path, "ini.tmp", |out| {
         std::io::Write::write_all(out, text.as_bytes())
     })?;
-    *last = Some(text.to_string());
+    *last_written = Some(text.to_string());
     Ok(true)
 }
 
@@ -2088,6 +2094,49 @@ rule.1=["c:\\\\ok.exe",{"priority":"High","affinity_mask":3}]
         let changed = format!("{text}# edited\n");
         assert!(write_text_if_changed(&path, &changed, &mut last).unwrap());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), changed);
+    }
+
+    /// The writer THREAD must skip an identical snapshot, not just the helper:
+    /// this test fails if the loop is reverted to `save_forced`, and it hangs
+    /// on the 3 s flush timeout if a skipped write stops answering `Flush`.
+    #[test]
+    fn the_writer_skips_an_identical_snapshot_and_still_answers_flush() {
+        let _serial = TEST_OVERRIDE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.ini");
+        set_default_path_override_for_tests(Some(dir.path().to_path_buf()));
+        let writer = SettingsWriter::start();
+
+        let first = Settings::default();
+        writer.enqueue(&first);
+        writer.flush();
+        let written = std::fs::read_to_string(&path).expect("the first save reaches the disk");
+        assert_eq!(written, first.to_ini_text());
+
+        // Only a skipped write can leave this scribble in place.
+        std::fs::write(&path, b"scribbled over").unwrap();
+        writer.enqueue(&first);
+        writer.flush();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "scribbled over",
+            "an identical snapshot must not be written again"
+        );
+
+        // A snapshot that really differs still goes through, `force` included.
+        let changed = Settings {
+            show_kernel_times: !first.show_kernel_times,
+            ..Settings::default()
+        };
+        writer.force(&changed);
+        writer.flush();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            changed.to_ini_text()
+        );
+
+        drop(writer);
+        set_default_path_override_for_tests(None);
     }
 
     #[test]

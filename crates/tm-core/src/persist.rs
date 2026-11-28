@@ -87,10 +87,11 @@ fn sweep_stale_temps(path: &Path, tmp_ext: &str) {
 
 /// Destinations whose stale temp files this process has already looked for.
 ///
-/// Keyed by destination rather than by directory because the sweep below
-/// filters on the destination's file name.
+/// Keyed by destination AND temp extension, because the sweep below filters on
+/// both the destination's file name and its `.<tmp_ext>` suffix: a second
+/// extension on the same destination names a different set of temp files.
 static SWEPT_TEMPS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>,
+    std::sync::Mutex<std::collections::HashSet<(PathBuf, String)>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
 
 /// Sweep `path`'s stale temp files, but only the first time this process saves
@@ -98,18 +99,20 @@ static SWEPT_TEMPS: std::sync::LazyLock<
 ///
 /// One scan per destination per process is enough. A live writer keeps its
 /// temp file for milliseconds, so a leftover that is already older than
-/// [`STALE_TEMP_AGE`] can only be the remains of a crash or a killed process —
-/// and that process's own next start sweeps what it left behind, because the
-/// first save of a process covers every destination that process writes.
-/// Rescanning on every save would cost real time for nothing: the GUI rewrites
-/// `app-history.json` every 30 s, which is 120 directory enumerations an hour
-/// that could never find anything to remove.
+/// [`STALE_TEMP_AGE`] can only be the remains of a crash or a killed process,
+/// and the first save of a process covers every destination that process
+/// writes. A leftover that appears AFTER that first save — another instance
+/// crashing while this one keeps running for days — waits for the next process
+/// start instead. That is the one file this trade can leave behind, and it buys
+/// back the 120 directory enumerations an hour the GUI's 30 s `app-history.json`
+/// saves would otherwise pay for nothing.
 ///
 /// The destination is recorded as swept before the scan runs, so a directory
 /// that cannot be read right now is not retried on every later save.
 fn sweep_stale_temps_once(path: &Path, tmp_ext: &str) {
-    let first_save_here = crate::sync::lock(&SWEPT_TEMPS).insert(path.to_path_buf());
-    if !first_save_here {
+    let key = (path.to_path_buf(), tmp_ext.to_string());
+    let inserted = crate::sync::lock(&SWEPT_TEMPS).insert(key);
+    if !inserted {
         return;
     }
     sweep_stale_temps(path, tmp_ext);

@@ -101,7 +101,10 @@ struct DbFile {
     /// narrowed: a value that merely repeats its key in another ASCII case is
     /// left out, because the store is rewritten every 30 s and a key-length
     /// payload carried in three maps plus a case variant of the key is pure
-    /// write amplification.
+    /// write amplification. [`entry_key`] lowercases the executable path, so
+    /// for every entry this build creates the written map is empty; the loader
+    /// rebuilds the value from the key. A stored value that says something
+    /// else (an older key scheme, a hand-edited file) is kept as it is.
     #[serde(default)]
     #[serde(serialize_with = "serialize_icon_paths")]
     icon_paths: BTreeMap<String, String>,
@@ -112,6 +115,11 @@ struct DbFile {
 /// Dropping a value that only repeats its key in another ASCII case loses
 /// nothing: `apply_loaded_file` re-creates the icon path from every absolute
 /// entry key, so a dropped value comes back from its key on the next start.
+/// On Windows that key resolves to the same file, since the filesystem ignores
+/// case. On Linux the resolver never opens the path: it takes the basename for
+/// a case-insensitive `.desktop` index and only a themeless fallback keeps the
+/// basename's case, so a lowercased key costs at most a themed glyph for an app
+/// that ships no desktop entry.
 fn serialize_icon_paths<S>(map: &BTreeMap<String, String>, serializer: S) -> Result<S::Ok, S::Error>
 where
     S: serde::Serializer,
@@ -951,9 +959,8 @@ mod tests {
     /// identical snapshot must cost neither a temp file nor an fsync.
     #[test]
     fn an_unchanged_snapshot_is_not_written_twice() {
-        let dir = std::env::temp_dir().join(format!("tm-app-history-{}", std::process::id()));
-        let path = dir.join("history.json");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.json");
         let mut file = DbFile {
             since_epoch_s: 100,
             entries: BTreeMap::from([(
@@ -987,7 +994,43 @@ mod tests {
             serde_json::to_string(&file).unwrap(),
             "the destination carries the last snapshot that was written"
         );
-        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A failed write must not leave the memo claiming the snapshot is on disk:
+    /// the retry after the obstacle is gone is the only thing that persists it.
+    #[test]
+    fn a_failed_write_does_not_claim_the_snapshot_reached_the_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        // A regular file where the parent directory has to be, so every save
+        // fails while it exists.
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        let path = blocker.join("history.json");
+        let file = DbFile {
+            since_epoch_s: 100,
+            entries: BTreeMap::from([("app.exe".into(), AppUsage::default())]),
+            ..Default::default()
+        };
+        let mut last = None;
+
+        assert!(
+            !write_if_changed(&path, &file, &mut last),
+            "a save that cannot create its directory reports nothing written"
+        );
+        assert!(
+            last.is_none(),
+            "a failed save must not seed the memo the next save is compared against"
+        );
+
+        std::fs::remove_file(&blocker).unwrap();
+        assert!(
+            write_if_changed(&path, &file, &mut last),
+            "the retry writes the snapshot the failure left behind"
+        );
+        assert_eq!(
+            read_db_text(&path).unwrap(),
+            serde_json::to_string(&file).unwrap()
+        );
     }
 
     #[test]
@@ -1054,8 +1097,9 @@ mod tests {
     }
 
     /// Only what is written shrinks: a stored value that repeats its key in
-    /// another ASCII case is left out of the file, and the load path seeds it
-    /// back from the key.
+    /// another ASCII case is left out of the file, the load path seeds it back
+    /// from the key, and a value that says something the key does not say is
+    /// kept untouched.
     #[test]
     fn an_icon_path_that_only_repeats_its_key_is_not_stored_but_comes_back() {
         // `is_absolute` is the platform's rule, so the fixture key has to be
@@ -1066,19 +1110,33 @@ mod tests {
         } else {
             ("/opt/apps/demo.exe", "/OPT/apps/Demo.EXE")
         };
+        // A bare-name key with a real icon source behind it: the value is not a
+        // case variant of its key, so the serializer must keep it. Without this
+        // half, a serializer that dropped every icon path would pass.
+        let (named_key, named_icon): (&str, &str) = if cfg!(windows) {
+            ("notepad", r"C:\Windows\notepad.exe")
+        } else {
+            ("notepad", "/usr/bin/notepad")
+        };
         let file = DbFile {
             since_epoch_s: 100,
-            entries: BTreeMap::from([(key.to_string(), AppUsage::default())]),
-            icon_paths: BTreeMap::from([(key.to_string(), stored.to_string())]),
+            entries: BTreeMap::from([
+                (key.to_string(), AppUsage::default()),
+                (named_key.to_string(), AppUsage::default()),
+            ]),
+            icon_paths: BTreeMap::from([
+                (key.to_string(), stored.to_string()),
+                (named_key.to_string(), named_icon.to_string()),
+            ]),
             ..Default::default()
         };
 
         let text = serde_json::to_string(&file).unwrap();
         let written: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let expected = serde_json::to_value(BTreeMap::from([(named_key, named_icon)])).unwrap();
         assert_eq!(
-            written["icon_paths"],
-            serde_json::json!({}),
-            "a path that only repeats the key in another case is not stored"
+            written["icon_paths"], expected,
+            "only the path that repeats its key in another case is left out"
         );
         assert!(
             written["entries"].get(key).is_some(),
@@ -1090,8 +1148,13 @@ mod tests {
         assert_eq!(
             db.icon_path(key),
             Some(key),
-            "the dropped path comes back from the key, which the shell resolves \
-             case-insensitively"
+            "the dropped path comes back from the key, which resolves to the \
+             same executable"
+        );
+        assert_eq!(
+            db.icon_path(named_key),
+            Some(named_icon),
+            "a value the key cannot stand in for survives the round trip"
         );
     }
 
