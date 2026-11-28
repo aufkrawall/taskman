@@ -97,9 +97,29 @@ struct DbFile {
     /// Friendliest display name seen for each key.
     #[serde(default)]
     names: BTreeMap<String, String>,
-    /// Executable/icon path for each key when known.
+    /// Executable/icon path for each key when known. Only what is written is
+    /// narrowed: a value that merely repeats its key in another ASCII case is
+    /// left out, because the store is rewritten every 30 s and a key-length
+    /// payload carried in three maps plus a case variant of the key is pure
+    /// write amplification.
     #[serde(default)]
+    #[serde(serialize_with = "serialize_icon_paths")]
     icon_paths: BTreeMap<String, String>,
+}
+
+/// Writes the icon paths that say something their key does not already say.
+///
+/// Dropping a value that only repeats its key in another ASCII case loses
+/// nothing: `apply_loaded_file` re-creates the icon path from every absolute
+/// entry key, so a dropped value comes back from its key on the next start.
+fn serialize_icon_paths<S>(map: &BTreeMap<String, String>, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    serializer.collect_map(
+        map.iter()
+            .filter(|(key, value)| !value.as_str().eq_ignore_ascii_case(key.as_str())),
+    )
 }
 
 /// Previous tick's counters keyed by pid, guarded by process identity.
@@ -199,13 +219,16 @@ fn history_writer_loop(path: PathBuf, rx: Receiver<WriteCmd>) {
     // The pending slot is always replaced by higher generations before the
     // next write completes, because there is exactly one consumer.
     let mut pending: Option<(u64, std::sync::Arc<DbFile>)> = None;
+    // Bytes that reached the disk last, so an unchanged snapshot costs no temp
+    // file and no fsync. Only this thread touches it.
+    let mut last_written: Option<Vec<u8>> = None;
     loop {
         let msg = match pending.as_ref() {
             Some(_) => match rx.recv_timeout(std::time::Duration::from_millis(200)) {
                 Ok(m) => m,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                     if let Some((_, file)) = pending.take() {
-                        write_atomic(&path, &file);
+                        write_if_changed(&path, &file, &mut last_written);
                     }
                     continue;
                 }
@@ -228,7 +251,7 @@ fn history_writer_loop(path: PathBuf, rx: Receiver<WriteCmd>) {
             }
             WriteCmd::Flush(reply) => {
                 if let Some((_, file)) = pending.take() {
-                    write_atomic(&path, &file);
+                    write_if_changed(&path, &file, &mut last_written);
                 }
                 let _ = reply.send(());
             }
@@ -237,15 +260,40 @@ fn history_writer_loop(path: PathBuf, rx: Receiver<WriteCmd>) {
     }
     // Final best-effort flush on shutdown.
     if let Some((_, file)) = pending.take() {
-        write_atomic(&path, &file);
+        write_if_changed(&path, &file, &mut last_written);
     }
 }
 
-fn write_atomic(path: &std::path::Path, file: &DbFile) {
-    if let Err(e) = crate::persist::replace_file(path, "json.tmp", |out| {
-        serde_json::to_writer(out, file).map_err(std::io::Error::from)
+/// Encode `file` once and put it on disk only when the bytes differ from the
+/// last snapshot that got there. Returns whether bytes were written.
+///
+/// The GUI saves every 30 s while only a handful of entries move between saves
+/// and `names`/`icon_paths` are usually byte-identical, so rewriting the whole
+/// file (temp file + `sync_all` + rename) was almost all write amplification.
+fn write_if_changed(path: &std::path::Path, file: &DbFile, last: &mut Option<Vec<u8>>) -> bool {
+    let bytes = match serde_json::to_vec(file) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            tracing::warn!(%error, "failed to encode app-history db");
+            return false;
+        }
+    };
+    if last.as_deref() == Some(bytes.as_slice()) {
+        return false;
+    }
+    match crate::persist::replace_file(path, "json.tmp", |out| {
+        std::io::Write::write_all(out, &bytes)
     }) {
-        tracing::warn!(error = %e, "failed to write app-history db");
+        Ok(()) => {
+            *last = Some(bytes);
+            true
+        }
+        Err(error) => {
+            // `last` keeps what is actually on disk, so the next save retries
+            // this snapshot instead of believing it is already there.
+            tracing::warn!(error = %error, "failed to write app-history db");
+            false
+        }
     }
 }
 
@@ -699,7 +747,7 @@ mod tests {
             )]),
             ..Default::default()
         };
-        write_atomic(&path, &old);
+        write_if_changed(&path, &old, &mut None);
         let (tx, rx) = std::sync::mpsc::channel();
         let mut db = AppHistoryDb::in_memory();
         db.path = Some(path.clone());
@@ -898,15 +946,69 @@ mod tests {
         assert_eq!(e.network_bytes, 512);
     }
 
+    /// The 30 s autosave rewrites the whole file although only a handful of
+    /// entries move and the name/icon maps usually did not change at all: an
+    /// identical snapshot must cost neither a temp file nor an fsync.
+    #[test]
+    fn an_unchanged_snapshot_is_not_written_twice() {
+        let dir = std::env::temp_dir().join(format!("tm-app-history-{}", std::process::id()));
+        let path = dir.join("history.json");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut file = DbFile {
+            since_epoch_s: 100,
+            entries: BTreeMap::from([(
+                "app.exe".into(),
+                AppUsage {
+                    cpu_seconds: 10.0,
+                    network_bytes: 100,
+                    network_available: true,
+                },
+            )]),
+            ..Default::default()
+        };
+        let mut last = None;
+
+        assert!(
+            write_if_changed(&path, &file, &mut last),
+            "the first save reaches the disk"
+        );
+        assert!(
+            !write_if_changed(&path, &file, &mut last),
+            "an identical snapshot is not written again"
+        );
+
+        file.entries.get_mut("app.exe").unwrap().cpu_seconds = 11.0;
+        assert!(
+            write_if_changed(&path, &file, &mut last),
+            "a moved counter is written"
+        );
+        assert_eq!(
+            read_db_text(&path).unwrap(),
+            serde_json::to_string(&file).unwrap(),
+            "the destination carries the last snapshot that was written"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn app_history_preserves_and_roundtrips_icon_paths() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("history.json");
         let mut db = AppHistoryDb::open(path.clone());
 
+        // A key is a lowercased path, so this observed icon path only repeats
+        // it in another ASCII case — exactly what the serializer leaves out.
+        // `is_absolute` is the platform's rule, so the fixture path has to be
+        // one the host agrees is absolute.
+        let exe: &str = if cfg!(windows) {
+            r"C:\Tools\app.exe"
+        } else {
+            "/opt/Tools/app.exe"
+        };
+        let key = exe.to_ascii_lowercase();
         let mut p = ProcessEntry::new(10, "app.exe");
         p.category = ProcCategory::App;
-        p.exe_path = Some(std::path::PathBuf::from(r"C:\Tools\app.exe"));
+        p.exe_path = Some(std::path::PathBuf::from(exe));
         p.cpu_time_s = Some(1.0);
         let snap = Snapshot {
             timestamp_ms: 1000,
@@ -914,17 +1016,15 @@ mod tests {
             ..Default::default()
         };
         db.observe(&snap, 1.0);
-        let key = r"c:\tools\app.exe";
-        assert_eq!(db.icon_path(key), Some(r"C:\Tools\app.exe"));
+        // In a session the exact path is kept: only what is written shrinks.
+        assert_eq!(db.icon_path(&key), Some(exe));
         db.save();
 
-        // Roundtrip reload
+        // Roundtrip reload: the case variant was not stored, so the key stands
+        // in for it, and the shell resolves that case-insensitively.
         let db2 = AppHistoryDb::open(path.clone());
-        assert_eq!(db2.icon_path(key), Some(r"C:\Tools\app.exe"));
-        assert_eq!(
-            db2.icon_path_map().get(key),
-            Some(&r"C:\Tools\app.exe".to_string())
-        );
+        assert_eq!(db2.icon_path(&key), Some(key.as_str()));
+        assert_eq!(db2.icon_path_map().get(&key), Some(&key));
 
         // Also verify legacy DB without `icon_paths` field seeds from absolute path key.
         // `is_absolute` is the platform's rule, so the fixture key has to be
@@ -951,6 +1051,48 @@ mod tests {
         std::fs::write(&path, legacy_json.to_string()).unwrap();
         let db3 = AppHistoryDb::open(path);
         assert_eq!(db3.icon_path(legacy_key), Some(legacy_key));
+    }
+
+    /// Only what is written shrinks: a stored value that repeats its key in
+    /// another ASCII case is left out of the file, and the load path seeds it
+    /// back from the key.
+    #[test]
+    fn an_icon_path_that_only_repeats_its_key_is_not_stored_but_comes_back() {
+        // `is_absolute` is the platform's rule, so the fixture key has to be
+        // one the host agrees is absolute: a `c:\...` key is a relative name
+        // on Unix, and the loader would not seed an icon from it there.
+        let (key, stored): (&str, &str) = if cfg!(windows) {
+            (r"c:\apps\demo.exe", r"C:\Apps\Demo.EXE")
+        } else {
+            ("/opt/apps/demo.exe", "/OPT/apps/Demo.EXE")
+        };
+        let file = DbFile {
+            since_epoch_s: 100,
+            entries: BTreeMap::from([(key.to_string(), AppUsage::default())]),
+            icon_paths: BTreeMap::from([(key.to_string(), stored.to_string())]),
+            ..Default::default()
+        };
+
+        let text = serde_json::to_string(&file).unwrap();
+        let written: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            written["icon_paths"],
+            serde_json::json!({}),
+            "a path that only repeats the key in another case is not stored"
+        );
+        assert!(
+            written["entries"].get(key).is_some(),
+            "the entry itself stays"
+        );
+
+        let mut db = AppHistoryDb::in_memory();
+        db.apply_loaded_file(&text, std::path::Path::new("history.json"));
+        assert_eq!(
+            db.icon_path(key),
+            Some(key),
+            "the dropped path comes back from the key, which the shell resolves \
+             case-insensitively"
+        );
     }
 
     /// A blank executable path is no icon source: stored as-is it made the page
