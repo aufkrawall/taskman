@@ -85,6 +85,36 @@ fn sweep_stale_temps(path: &Path, tmp_ext: &str) {
     }
 }
 
+/// Destinations whose stale temp files this process has already looked for.
+///
+/// Keyed by destination rather than by directory because the sweep below
+/// filters on the destination's file name.
+static SWEPT_TEMPS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+/// Sweep `path`'s stale temp files, but only the first time this process saves
+/// that destination.
+///
+/// One scan per destination per process is enough. A live writer keeps its
+/// temp file for milliseconds, so a leftover that is already older than
+/// [`STALE_TEMP_AGE`] can only be the remains of a crash or a killed process —
+/// and that process's own next start sweeps what it left behind, because the
+/// first save of a process covers every destination that process writes.
+/// Rescanning on every save would cost real time for nothing: the GUI rewrites
+/// `app-history.json` every 30 s, which is 120 directory enumerations an hour
+/// that could never find anything to remove.
+///
+/// The destination is recorded as swept before the scan runs, so a directory
+/// that cannot be read right now is not retried on every later save.
+fn sweep_stale_temps_once(path: &Path, tmp_ext: &str) {
+    let first_save_here = crate::sync::lock(&SWEPT_TEMPS).insert(path.to_path_buf());
+    if !first_save_here {
+        return;
+    }
+    sweep_stale_temps(path, tmp_ext);
+}
+
 /// Replace `path` with whatever `write` produces via an exclusive temp file.
 pub(crate) fn replace_file(
     path: &Path,
@@ -96,7 +126,7 @@ pub(crate) fn replace_file(
     {
         std::fs::create_dir_all(parent)?;
     }
-    sweep_stale_temps(path, tmp_ext);
+    sweep_stale_temps_once(path, tmp_ext);
     let (tmp, file) = create_unique_temp(path, tmp_ext)?;
     let write_result = (|| {
         let mut out = std::io::BufWriter::new(file);
@@ -344,6 +374,61 @@ mod tests {
             "a recent temp may still belong to a live save"
         );
         assert_eq!(std::fs::read_to_string(&dest).unwrap(), "fresh");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The sweep is memoized per destination: a second save of the same file
+    /// re-scans nothing, while another destination in the same directory still
+    /// gets the one scan it is owed.
+    #[test]
+    fn the_sweep_runs_once_per_destination() {
+        let dir = std::env::temp_dir().join(format!(
+            "tm-persist-sweep-once-{}-{}",
+            std::process::id(),
+            NEXT_TMP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = dir.join("history.json");
+        let second = dir.join("startup.json");
+        let make_stale = |path: &Path| {
+            std::fs::write(path, b"leftover").unwrap();
+            let old = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 60 * 60);
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        };
+
+        // The first save of `first` is the one scan this destination gets.
+        replace_file(&first, "json.tmp", |out| out.write_all(b"one")).unwrap();
+        // A temp that shows up after that scan must stay: a second save of the
+        // same destination must not enumerate the directory again.
+        let late = dir.join("history.json.99999-0.json.tmp");
+        make_stale(&late);
+        replace_file(&first, "json.tmp", |out| out.write_all(b"two")).unwrap();
+        assert!(
+            late.exists(),
+            "a second save of one destination must not sweep again"
+        );
+
+        // A different destination has its own entry in the memo, so its first
+        // save still sweeps — and the name filter keeps it from touching the
+        // other destination's temp.
+        let stale_other = dir.join("startup.json.99999-0.json.tmp");
+        make_stale(&stale_other);
+        replace_file(&second, "json.tmp", |out| out.write_all(b"three")).unwrap();
+        assert!(
+            !stale_other.exists(),
+            "the first save of a new destination must sweep its leftovers"
+        );
+        assert!(
+            late.exists(),
+            "a sweep may only remove its own destination's temps"
+        );
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "two");
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), "three");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

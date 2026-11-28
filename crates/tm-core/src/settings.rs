@@ -1152,12 +1152,9 @@ impl Settings {
 
     // --------------------------------------------------------------- saving
 
-    /// Write settings to `path` as INI. Always writes, regardless of the
-    /// `save_config` switch (used by tests and explicit exports).
-    ///
-    /// Durable atomic write (implement.md §17.3): same-dir temp file synced
-    /// to disk, then renamed over the destination (`crate::persist`).
-    pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
+    /// The whole `config.ini` text for these settings: the `[general]` block,
+    /// then the column, sort and rule sections rendered by [`render_ini`].
+    fn to_ini_text(&self) -> String {
         let g = &[
             ("save_config", self.save_config.to_string()),
             ("language", self.language.as_cfg().to_string()),
@@ -1228,14 +1225,23 @@ impl Settings {
         for (k, v) in g {
             body.push_str(&format!("{k}={}\n", escape_ini(v)));
         }
-        let text = render_ini(
+        render_ini(
             body,
             &self.col_widths,
             &self.col_visible,
             &self.col_order,
             &self.table_sort,
             &self.process_rules,
-        );
+        )
+    }
+
+    /// Write settings to `path` as INI. Always writes, regardless of the
+    /// `save_config` switch (used by tests and explicit exports).
+    ///
+    /// Durable atomic write (implement.md §17.3): same-dir temp file synced
+    /// to disk, then renamed over the destination (`crate::persist`).
+    pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
+        let text = self.to_ini_text();
         crate::persist::replace_file(path, "ini.tmp", |out| {
             std::io::Write::write_all(out, text.as_bytes())
         })?;
@@ -1368,14 +1374,55 @@ impl Drop for SettingsWriter {
     }
 }
 
+/// Write `text` to `path` unless it is exactly what this writer last put
+/// there, and report whether the disk was touched.
+///
+/// The comparison is against the text this process last wrote, not against the
+/// file: reading `config.ini` back at startup would cost more than the write it
+/// saves. A skipped write is worth having because the alternative is a rename
+/// plus an fsync — the shutdown flush would otherwise rewrite ~2.5 KB of
+/// unchanged settings on every exit.
+fn write_text_if_changed(
+    path: &Path,
+    text: &str,
+    last: &mut Option<String>,
+) -> std::io::Result<bool> {
+    if last.as_deref() == Some(text) {
+        return Ok(false);
+    }
+    crate::persist::replace_file(path, "ini.tmp", |out| {
+        std::io::Write::write_all(out, text.as_bytes())
+    })?;
+    *last = Some(text.to_string());
+    Ok(true)
+}
+
+/// Save one snapshot to the default config path, skipping the filesystem when
+/// its text is what this writer already wrote. Failures are logged, never
+/// fatal: a lost save is bad, a dead writer thread is worse.
+fn write_settings_if_changed(settings: &Settings, last_written: &mut Option<String>) {
+    let Some(path) = Settings::default_path() else {
+        return;
+    };
+    let text = settings.to_ini_text();
+    if let Err(e) = write_text_if_changed(&path, &text, last_written) {
+        tracing::warn!(error = %e, "failed to save settings (forced)");
+    }
+}
+
 fn settings_writer_loop(rx: std::sync::mpsc::Receiver<WriteMsg>) {
-    // Newest queued snapshot. Both message kinds drain through `save_forced`
-    // on purpose: the autosave gate is applied at the CALL SITE
+    // Newest queued snapshot. Both message kinds drain through the same save
+    // path on purpose: the autosave gate is applied at the CALL SITE
     // (`TaskManApp::save_settings`), so a snapshot that reached this queue has
     // already been approved for writing. Re-checking `save_config` here would
     // additionally break the one case that must always persist — the write
     // that records the user turning autosave OFF.
+    //
+    // `last_written` starts empty on purpose: the first save of a session
+    // always writes, so startup never pays for a read of the file just to seed
+    // the comparison.
     let mut pending: Option<std::sync::Arc<Settings>> = None;
+    let mut last_written: Option<String> = None;
     loop {
         let msg = if pending.is_some() {
             // Coalesce everything arriving within the window.
@@ -1383,7 +1430,7 @@ fn settings_writer_loop(rx: std::sync::mpsc::Receiver<WriteMsg>) {
                 Ok(m) => m,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                     if let Some(s) = pending.take() {
-                        s.save_forced();
+                        write_settings_if_changed(&s, &mut last_written);
                     }
                     continue;
                 }
@@ -1398,14 +1445,17 @@ fn settings_writer_loop(rx: std::sync::mpsc::Receiver<WriteMsg>) {
         match msg {
             WriteMsg::Write(s) | WriteMsg::Force(s) => pending = Some(s),
             WriteMsg::Flush(reply) => {
+                // The reply goes out even when nothing was written: `flush()`
+                // blocks on it, and an identical snapshot must not turn into
+                // its 3 s timeout.
                 if let Some(s) = pending.take() {
-                    s.save_forced();
+                    write_settings_if_changed(&s, &mut last_written);
                 }
                 let _ = reply.send(());
             }
             WriteMsg::Shutdown => {
                 if let Some(s) = pending.take() {
-                    s.save_forced();
+                    write_settings_if_changed(&s, &mut last_written);
                 }
                 break;
             }
@@ -2008,6 +2058,36 @@ rule.1=["c:\\\\ok.exe",{"priority":"High","affinity_mask":3}]
         let path2 = dir.path().join("auto.ini");
         on.save_to(&path2).unwrap();
         assert_eq!(Settings::load_from(&path2), on);
+    }
+
+    /// The writer thread skips a save whose text it already wrote, so the
+    /// shutdown flush costs no rename and no fsync when nothing changed. The
+    /// skip has to be observable: the file is scribbled over between the two
+    /// identical calls, and only a skipped write can leave the scribble there.
+    #[test]
+    fn identical_settings_text_is_written_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dedupe.ini");
+        let mut last = None;
+
+        let text = Settings::default().to_ini_text();
+        assert!(write_text_if_changed(&path, &text, &mut last).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+
+        std::fs::write(&path, b"scribbled over").unwrap();
+        assert!(
+            !write_text_if_changed(&path, &text, &mut last).unwrap(),
+            "identical text must not be written again"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "scribbled over",
+            "a skipped write must leave the file untouched"
+        );
+
+        let changed = format!("{text}# edited\n");
+        assert!(write_text_if_changed(&path, &changed, &mut last).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), changed);
     }
 
     #[test]
