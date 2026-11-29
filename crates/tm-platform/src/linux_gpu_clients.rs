@@ -218,8 +218,8 @@ pub fn engine_type(driver_engine: &str) -> String {
         // its raster and tiling stages, v3d its binning and shading passes, and
         // panthor's only documented key is the driver name for the CSF queue
         // that runs that whole job stream.
-        "render" | "rcs" | "gfx" | "gr" | "graphics" | "gpu" | "fragment" | "vertex-tiler" | "tiler"
-        | "bin" | "csf" | "panthor" => "3D".into(),
+        "render" | "rcs" | "gfx" | "gr" | "graphics" | "gpu" | "fragment" | "vertex-tiler"
+        | "tiler" | "bin" | "csf" | "panthor" => "3D".into(),
         // Compute-only queues: xe `ccs`, amdgpu's KFD compute rings and v3d's
         // compute shader dispatch, which cannot run graphics work at all.
         "compute" | "ccs" | "csb" | "csd" => "Compute".into(),
@@ -568,7 +568,11 @@ drm-engine-gfx:\t1000000000 ns\ndrm-engine-dec:\t5000 ns\n";
             ("msppp", "VideoProcessing"),
         ];
         for (driver_engine, windows_engine) in cases {
-            assert_eq!(engine_type(driver_engine), *windows_engine, "{driver_engine}");
+            assert_eq!(
+                engine_type(driver_engine),
+                *windows_engine,
+                "{driver_engine}"
+            );
         }
     }
 
@@ -604,7 +608,11 @@ drm-engine-gfx:\t1000000000 ns\ndrm-engine-dec:\t5000 ns\n";
             assert!(first_shares.is_empty(), "a first read has no window");
             let next = drm_client("i915", &[("video", busy(*now, *capacity))]);
             let shares = accountant.window(&[(7, next)], *interval_s);
-            assert_eq!(shares[&chart_key(7, "VideoDecode")], *share, "{before} -> {now}");
+            assert_eq!(
+                shares[&chart_key(7, "VideoDecode")],
+                *share,
+                "{before} -> {now}"
+            );
         }
     }
 
@@ -645,7 +653,10 @@ drm-engine-gfx:\t1000000000 ns\ndrm-engine-dec:\t5000 ns\n";
         let first = drm_client("i915", &[("render", busy(0, 1)), ("enc", busy(0, 1))]);
         let first_shares = accountant.window(&[(9, first)], 1.0);
         assert!(first_shares.is_empty(), "a first read has no window");
-        let next = drm_client("i915", &[("render", busy(250_000_000, 1)), ("enc", busy(0, 1))]);
+        let next = drm_client(
+            "i915",
+            &[("render", busy(250_000_000, 1)), ("enc", busy(0, 1))],
+        );
         let shares = accountant.window(&[(9, next)], 1.0);
         assert_eq!(shares[&chart_key(9, "3D")], 25.0);
         assert_eq!(shares[&chart_key(9, "VideoEncode")], 0.0);
@@ -693,7 +704,10 @@ drm-engine-gfx:\t1000000000 ns\ndrm-engine-dec:\t5000 ns\n";
         // Each copy queue is 75 % busy, and both belong to the same chart.
         let next = drm_client(
             "amdgpu",
-            &[("dma", busy(750_000_000, 1)), ("sdma", busy(750_000_000, 1))],
+            &[
+                ("dma", busy(750_000_000, 1)),
+                ("sdma", busy(750_000_000, 1)),
+            ],
         );
         let shares = accountant.window(&[(13, next)], 1.0);
         assert_eq!(shares[&chart_key(13, "Copy")], 100.0);
