@@ -1525,6 +1525,22 @@ fn merge_idle_ms(row_idle_ms: &mut Option<u64>, entry_idle_ms: Option<u64>) {
     *row_idle_ms = Some((*row_idle_ms).map_or(entry_ms, |known| known.min(entry_ms)));
 }
 
+/// Fold one traced `(process, device, inode)` entry into the row that names it.
+fn add_entry_to_row(row: &mut ProcessFileIo, val: &IoVal, idle_ms: Option<u64>) {
+    row.read_bytes = Some(row.read_bytes.unwrap_or(0).saturating_add(val.read_bytes));
+    row.write_bytes = Some(row.write_bytes.unwrap_or(0).saturating_add(val.write_bytes));
+    row.read_ops = Some(row.read_ops.unwrap_or(0).saturating_add(val.read_ops));
+    row.write_ops = Some(row.write_ops.unwrap_or(0).saturating_add(val.write_ops));
+    merge_idle_ms(&mut row.idle_ms, idle_ms);
+}
+
+/// Bytes a row carries in both directions, the rank the per-process cap keeps by.
+fn row_bytes(row: &ProcessFileIo) -> u64 {
+    row.read_bytes
+        .unwrap_or(0)
+        .saturating_add(row.write_bytes.unwrap_or(0))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_measured_snapshot(
     open_rows: Vec<OpenHandleRow>,
@@ -1574,6 +1590,14 @@ fn build_measured_snapshot(
     let mut unnamed_creates = 0u64;
     let mut dropped_paths = stats.dropped_updates;
 
+    // Closed files aggregate by path here and are cut to the per-process cap
+    // only once every entry is in: the cap bounds the answer, not what it
+    // measures. Cutting while iterating kept whichever paths the kernel map
+    // happened to yield first, so a process that reads thousands of small
+    // files (every /proc file of every process it ever sampled) lost its
+    // biggest writers to the remainder and the table summed to a fraction of
+    // the written total above it.
+    let mut closed_rows: Vec<ProcessFileIo> = Vec::new();
     let mut closed_by_path: HashMap<String, usize> = HashMap::new();
 
     for (key, val) in ebpf_entries {
@@ -1609,28 +1633,16 @@ fn build_measured_snapshot(
         });
 
         if let Some(idx) = matched_open {
-            let row = &mut rows[idx];
-            row.read_bytes = Some(row.read_bytes.unwrap_or(0).saturating_add(val.read_bytes));
-            row.write_bytes = Some(row.write_bytes.unwrap_or(0).saturating_add(val.write_bytes));
-            row.read_ops = Some(row.read_ops.unwrap_or(0).saturating_add(val.read_ops));
-            row.write_ops = Some(row.write_ops.unwrap_or(0).saturating_add(val.write_ops));
-            merge_idle_ms(&mut row.idle_ms, idle_ms);
+            add_entry_to_row(&mut rows[idx], val, idle_ms);
             continue;
         }
 
         if let Some(path) = closed_paths.get(key) {
             if let Some(&idx) = closed_by_path.get(path) {
-                let row = &mut rows[idx];
-                row.read_bytes = Some(row.read_bytes.unwrap_or(0).saturating_add(val.read_bytes));
-                row.write_bytes =
-                    Some(row.write_bytes.unwrap_or(0).saturating_add(val.write_bytes));
-                row.read_ops = Some(row.read_ops.unwrap_or(0).saturating_add(val.read_ops));
-                row.write_ops = Some(row.write_ops.unwrap_or(0).saturating_add(val.write_ops));
-                merge_idle_ms(&mut row.idle_ms, idle_ms);
-            } else if rows.len() < MAX_TRACKED_FILES_PER_PID {
-                let idx = rows.len();
-                closed_by_path.insert(path.clone(), idx);
-                rows.push(ProcessFileIo {
+                add_entry_to_row(&mut closed_rows[idx], val, idle_ms);
+            } else {
+                closed_by_path.insert(path.clone(), closed_rows.len());
+                closed_rows.push(ProcessFileIo {
                     path: path.clone(),
                     read_bytes: Some(val.read_bytes),
                     write_bytes: Some(val.write_bytes),
@@ -1644,11 +1656,6 @@ fn build_measured_snapshot(
                     open_handles: 0,
                     idle_ms,
                 });
-            } else {
-                omitted_read_bytes = omitted_read_bytes.saturating_add(val.read_bytes);
-                omitted_write_bytes = omitted_write_bytes.saturating_add(val.write_bytes);
-                dropped_paths = dropped_paths.saturating_add(1);
-                handles_complete = false;
             }
         } else {
             unnamed_read_bytes = unnamed_read_bytes.saturating_add(val.read_bytes);
@@ -1656,6 +1663,26 @@ fn build_measured_snapshot(
             unnamed_creates = unnamed_creates.saturating_add(1);
         }
     }
+
+    // Open handles always stay (they are the handle list); closed rows fill the
+    // room left, largest first, so what falls off is the long tail of the
+    // smallest files and the remainder the page states stays small.
+    let closed_room = MAX_TRACKED_FILES_PER_PID.saturating_sub(rows.len());
+    if closed_rows.len() > closed_room {
+        closed_rows.sort_unstable_by(|a, b| {
+            row_bytes(b)
+                .cmp(&row_bytes(a))
+                .then_with(|| a.path.cmp(&b.path))
+        });
+        for dropped in closed_rows.drain(closed_room..) {
+            omitted_read_bytes = omitted_read_bytes.saturating_add(dropped.read_bytes.unwrap_or(0));
+            omitted_write_bytes =
+                omitted_write_bytes.saturating_add(dropped.write_bytes.unwrap_or(0));
+            dropped_paths = dropped_paths.saturating_add(1);
+        }
+        handles_complete = false;
+    }
+    rows.extend(closed_rows);
 
     rows.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     let traced_since_process_start = process_started_boottime_ns >= trace_started_boottime_ns;
@@ -2163,6 +2190,100 @@ mod tests {
             .find(|f| f.path == "/var/log/app.log")
             .unwrap();
         assert_eq!(app.idle_ms, Some(250));
+    }
+
+    /// A process past the per-process row cap: thousands of tiny closed files
+    /// the kernel map yields BEFORE the one big writer. The cap used to keep
+    /// whichever paths came first, so the big writer's bytes landed in the
+    /// remainder and the table summed to a sliver of the written total.
+    #[test]
+    fn row_cap_keeps_the_largest_closed_files_and_accounts_the_rest() {
+        let key_for = |ino: u64| IoKey {
+            start_boottime: 5_000_000_000,
+            tgid: 123,
+            s_dev: (259 << 20) | 5,
+            i_ino: ino,
+        };
+        let small = MAX_TRACKED_FILES_PER_PID as u64 + 10;
+        let mut entries = Vec::new();
+        let mut closed_paths = HashMap::new();
+        // Inodes clear of the open row's 42, so every one of them is closed.
+        for ino in 1..=small {
+            let key = key_for(10_000 + ino);
+            entries.push((
+                key,
+                IoVal {
+                    read_bytes: 100,
+                    write_bytes: 15,
+                    read_ops: 1,
+                    write_ops: 1,
+                    last_ns: 0,
+                },
+            ));
+            closed_paths.insert(key, format!("/proc/{ino}/stat"));
+        }
+        let big = key_for(1_000_000);
+        entries.push((
+            big,
+            IoVal {
+                read_bytes: 0,
+                write_bytes: 1_100_000,
+                read_ops: 0,
+                write_ops: 10,
+                last_ns: 0,
+            },
+        ));
+        closed_paths.insert(big, "/home/user/.local/share/app/history.json.tmp".into());
+
+        let snap = build_measured_snapshot(
+            vec![app_log_open_row()],
+            ProcessIoCounters::default(),
+            true,
+            &entries,
+            &closed_paths,
+            TraceStats {
+                total_transfers: 1,
+                dropped_updates: 0,
+                refused_path_events: 0,
+            },
+            1500,
+            1_000_000_000,
+            5_000_000_000,
+            20_000_000_000,
+            true,
+        );
+
+        assert_eq!(snap.files.len(), MAX_TRACKED_FILES_PER_PID);
+        let writer = snap
+            .files
+            .iter()
+            .find(|f| f.path.ends_with("history.json.tmp"))
+            .expect("the largest closed file must survive the cap");
+        assert_eq!(writer.write_bytes, Some(1_100_000));
+        assert!(
+            snap.files.iter().any(|f| f.path == "/var/log/app.log"),
+            "an open handle is never cut for a closed row"
+        );
+
+        // One open row and the big writer leave room for cap - 2 small rows.
+        let cut = small - (MAX_TRACKED_FILES_PER_PID as u64 - 2);
+        let acc = &snap.accounting;
+        assert_eq!(acc.dropped_paths, cut);
+        assert_eq!(acc.omitted_read_bytes, cut * 100);
+        assert_eq!(acc.omitted_write_bytes, cut * 15);
+        assert!(!acc.handles_complete);
+
+        // Rows plus what the answer says it could not show are the whole total.
+        let rows_read: u64 = snap.files.iter().filter_map(|f| f.read_bytes).sum();
+        let rows_written: u64 = snap.files.iter().filter_map(|f| f.write_bytes).sum();
+        assert_eq!(
+            rows_read + acc.unnamed_read_bytes + acc.omitted_read_bytes,
+            acc.read_bytes
+        );
+        assert_eq!(
+            rows_written + acc.unnamed_write_bytes + acc.omitted_write_bytes,
+            acc.write_bytes
+        );
     }
 
     #[test]

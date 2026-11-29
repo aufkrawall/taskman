@@ -954,7 +954,14 @@ Found by the 2026-10-21 row-vs-total audit and deliberately not changed:
   `dentry`/`vfsmount` chain inline on first map insert to emit `PathEvent`
   records (avoiding Linux 6.14+/7.x `filp_close_sync` bypass of `filp_close`). Open limits: requires Linux 5.5+ with
   `/sys/kernel/btf/vmlinux` (5.10+ for `filp_close` `bpf_d_path`); `io_uring`
-  and memory-mapped I/O are not traced; without `taskman-core.service` active,
+  and memory-mapped I/O are not traced; the map key `(start_boottime, tgid,
+  s_dev, i_ino)` is not a file identity on filesystems that recycle inode
+  numbers (ext4 hands the two inodes of an atomic temp-file-and-rename save
+  back and forth), so a new file that reuses a freed inode number inherits the
+  earlier entry and is charged to the earlier file's name (e.g.
+  `app-history.json` showing writes the app only ever makes to its temp file);
+  the fix is `inode.i_generation` in the key, which needs a live verifier run;
+  without `taskman-core.service` active,
   per-file byte counts remain `Unavailable` (`—`). The I/O page's "Last I/O"
   age comes from a `bpf_ktime_get_boot_ns` stamp in `IoVal::last_ns`, so it
   needs Linux 5.8+; on 5.5-5.7 the four programs are reattached without the

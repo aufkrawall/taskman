@@ -1338,7 +1338,14 @@ rebase runbook.
   `MAX_UNRESOLVED_OBJECTS` (bytes waiting for a name; past it they are unnamed)
   and the per-process/session path budgets (past them bytes go to the omitted
   remainder, counted). Rows plus the unnamed and omitted remainders are the
-  process total. Limits: a handle duplicated into another process keeps that
+  process total. Past the per-process cap the Linux snapshot keeps open rows
+  and then the LARGEST closed rows (ranked after aggregating every entry, not
+  in kernel-map order), and the page's `MAX_RETAINED_IO_ROWS` trim keeps the
+  largest closed rows too. The share note's "no name" figure is the file total
+  minus the title's row sums (`State::table_sums`), not the answer's own
+  unnamed + omitted counts: the page keeps rows across answers, so those
+  counts double-counted retained rows and missed rows the page trimmed.
+  Limits: a handle duplicated into another process keeps that
   process's bytes unnamed; an object closed before it could be named stays
   unnamed; `events_lost` makes every count a lower bound; totals restart when
   a session is restarted (service restart, an external stop); the payloads

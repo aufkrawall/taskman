@@ -1,3 +1,28 @@
+## 2026-11-29 - Linux I/O page: file rows no longer sum short of the written total
+
+- Symptom: on `taskman` itself the title read "Written: 1,9 MB" over a share
+  line saying 3,0 MB went to files, 1,1 MB of it "without a name", with
+  "File information unavailable" above a populated table.
+- Root cause: `build_measured_snapshot` capped rows at
+  `MAX_TRACKED_FILES_PER_PID` (2048) WHILE iterating the kernel map, so the
+  rows kept were whichever paths the map yielded first. The GUI reads several
+  /proc files of every process it ever sampled, so it passes the cap within
+  minutes and its biggest writers (`app-history.json` temp saves) fell into the
+  omitted remainder. The page's `MAX_RETAINED_IO_ROWS` trim had the same
+  arrival-order bias, and the note's remainder (the answer's unnamed + omitted)
+  did not describe the page's retained rows, so title + remainder never met.
+- Fix: aggregate every closed entry first, then keep open rows plus the largest
+  closed rows; the page trim keeps the largest closed rows; the note's remainder
+  is the file total minus the title's row sums. Regression tests in
+  `linux/file_trace.rs` and `tabs/process_io.rs` fail on the old code.
+- Found, not fixed: ext4 recycles inode numbers (verified: an atomic save
+  alternates two inode numbers), and the tracer names a key only on its first
+  insert, so a reused inode inherits the earlier name (`known-debt.md`).
+  Needs `i_generation` in the eBPF key and a live verifier run as root.
+- Diagnosis note: the agent sandbox has its own PID namespace, so `ps`/`/proc`
+  show neither the GUI nor the service; the service log is
+  `/var/log/taskman/taskman-service.log.*`.
+
 ## 2026-11-29 - Linux per-file path capture, parity suite & ELF64 core dumps (protocol 7)
 
 - Fixed Linux 6.14+/7.x `unnamed_creates` gap (`filp_close` -> `filp_close_sync`)
