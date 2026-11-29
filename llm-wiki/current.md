@@ -79,6 +79,23 @@ gating/detection faults, not missing hardware support.
   measured idle tick stays `0`. `unreported_engine_is_idle()` is
   `cfg!(target_os = "windows")` because PDH's engine *types* are a fixed
   enumeration while the Linux backends name whatever the driver exposes.
+- **The file-trace path ring is sized in RECORDS, not bytes.**
+  `PathEvent` is 544 bytes (552 in the ring), and the close hook names a file
+  only through that ring. At 256 KiB the buffer held 475 records while one
+  drain was sized for 4096, so on a box where every `/proc` read is an
+  open/read/close the kernel refused most reserves and those bytes stayed
+  unnamed for the trace's lifetime — the case a reader sees as a written total
+  with no file to show for it. It is 4 MiB (about 7 600 records) with the drain
+  sized to empty it, and `const _: () = assert!(...)` ties the two constants so
+  a future buffer growth cannot quietly reintroduce the loss. Refused events
+  are still not counted anywhere: if unnamed bytes stay large, that counter is
+  the missing diagnostic.
+- **A share line must compare against the numbers it is printed under.** The
+  I/O tab's file-share note used the trace's own copy of the process counter,
+  one sampling tick older than the Disk I/O block above it ("of 66,6 MB" under
+  "Read bytes 67,2 MB"). A trace that covered the process's whole life now uses
+  that block's lifetime totals; a trace that started later compares against its
+  own window, which its scope prefix names.
 
 Same round, per-process parity (each verified against the Windows source):
 
