@@ -3688,7 +3688,14 @@ fn selectable_text_context_menu(resp: &egui::Response, fallback_text: &str) {
     });
 }
 
-fn property_row(ui: &mut egui::Ui, label: &str, value: impl Into<String>, monospace: bool) {
+/// One "label: value" row of the properties grid. The returned response is the
+/// value label, so a caller can explain a value the platform could not measure.
+fn property_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: impl Into<String>,
+    monospace: bool,
+) -> egui::Response {
     let lbl_resp = ui.weak(format!("{label}:"));
     selectable_text_context_menu(&lbl_resp, label);
     let value = value.into();
@@ -3700,6 +3707,7 @@ fn property_row(ui: &mut egui::Ui, label: &str, value: impl Into<String>, monosp
     let val_resp = ui.add(egui::Label::new(text).wrap());
     selectable_text_context_menu(&val_resp, &value);
     ui.end_row();
+    val_resp
 }
 
 fn option_bytes(value: Option<u64>) -> String {
@@ -4466,18 +4474,27 @@ fn process_properties_statistics(ui: &mut egui::Ui, process: &ProcessEntry) {
                 format::format_bytes_loc(process.disk_write_total),
                 false,
             );
-            property_row(
+            // No kernel counts per-process control operations or the bytes
+            // they move on Linux or macOS, so an unknown value says why
+            // instead of reading as a bug.
+            let other_bytes_row = property_row(
                 ui,
                 i18n::tr(K::PropIoOtherBytes),
                 option_bytes(process.io_other_total),
                 false,
             );
-            property_row(
+            if process.io_other_total.is_none() {
+                other_bytes_row.on_hover_text(i18n::tr(K::PropIoOtherUnavailable));
+            }
+            let other_ops_row = property_row(
                 ui,
                 i18n::tr(K::PropIoOther),
                 option_count_u64(process.io_other_ops),
                 false,
             );
+            if process.io_other_ops.is_none() {
+                other_ops_row.on_hover_text(i18n::tr(K::PropIoOtherUnavailable));
+            }
             // What the process actually costs the DISKS, next to the byte
             // counters above that count cache hits too.
             property_row(
