@@ -32,6 +32,27 @@ const BTF_KIND_DECL_TAG: u32 = 17;
 const BTF_KIND_TYPE_TAG: u32 = 18;
 const BTF_KIND_ENUM64: u32 = 19;
 
+/// File-close functions the tracer can attach its path hook to, in preference
+/// order.
+///
+/// `filp_close` is the documented close path, but it is also small enough for
+/// an LTO kernel to inline into every caller: the BTF entry survives, the
+/// `fentry` attaches, and it never fires — which shows up only as "every closed
+/// file is unnamed" on a page whose totals still add up. `__fput` and `fput`
+/// are the actual release paths and are far less likely to be inlined, and the
+/// hook program reads the same first argument (`struct file *`) from either.
+pub(super) const FILE_CLOSE_HOOKS: [&str; 3] = ["filp_close", "__fput", "fput"];
+
+/// Pick the file-close hook this kernel offers, preferring the earliest entry of
+/// [`FILE_CLOSE_HOOKS`].
+fn pick_file_close(
+    funcs: &std::collections::HashMap<&'static str, u32>,
+) -> Option<(&'static str, u32)> {
+    FILE_CLOSE_HOOKS
+        .iter()
+        .find_map(|hook| funcs.get(hook).copied().map(|id| (*hook, id)))
+}
+
 /// Kernel BTF IDs and struct field byte offsets needed by the VFS eBPF tracer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct KernelLayout {
@@ -39,7 +60,14 @@ pub(super) struct KernelLayout {
     pub vfs_write_id: u32,
     pub vfs_readv_id: u32,
     pub vfs_writev_id: u32,
-    pub filp_close_id: Option<u32>,
+    /// The file-close hook the tracer attaches, in preference order: the first
+    /// of [`FILE_CLOSE_HOOKS`] this kernel's BTF declares. `filp_close` alone
+    /// is not enough - an LTO kernel inlines it at every call site while the
+    /// BTF entry stays, so the hook attaches and never fires, and every closed
+    /// file stays unnamed while the page reports traffic it cannot attribute.
+    pub file_close_id: Option<u32>,
+    /// The name of the hook `file_close_id` belongs to, for the attach log.
+    pub file_close_symbol: Option<&'static str>,
     pub off_file_f_inode: u16,
     pub off_file_f_path: u16,
     pub off_inode_i_mode: u16,
@@ -159,7 +187,13 @@ pub(super) fn parse_btf_layout(bytes: &[u8]) -> Result<KernelLayout, String> {
                 if let Some(name) = btf_name(strings, name_off)
                     && matches!(
                         name,
-                        "vfs_read" | "vfs_write" | "vfs_readv" | "vfs_writev" | "filp_close"
+                        "vfs_read"
+                            | "vfs_write"
+                            | "vfs_readv"
+                            | "vfs_writev"
+                            | "filp_close"
+                            | "__fput"
+                            | "fput"
                     )
                 {
                     wanted_funcs.entry(static_func_key(name)).or_insert(tid);
@@ -220,7 +254,8 @@ pub(super) fn parse_btf_layout(bytes: &[u8]) -> Result<KernelLayout, String> {
         vfs_write_id: req_func("vfs_write")?,
         vfs_readv_id: req_func("vfs_readv")?,
         vfs_writev_id: req_func("vfs_writev")?,
-        filp_close_id: wanted_funcs.get("filp_close").copied(),
+        file_close_id: pick_file_close(&wanted_funcs).map(|(_, id)| id),
+        file_close_symbol: pick_file_close(&wanted_funcs).map(|(name, _)| name),
         off_file_f_inode: req_field("file", "f_inode")?,
         off_file_f_path: req_field("file", "f_path")?,
         off_inode_i_mode: req_field("inode", "i_mode")?,
@@ -289,6 +324,8 @@ fn static_func_key(name: &str) -> &'static str {
         "vfs_readv" => "vfs_readv",
         "vfs_writev" => "vfs_writev",
         "filp_close" => "filp_close",
+        "__fput" => "__fput",
+        "fput" => "fput",
         _ => unreachable!(),
     }
 }
@@ -453,7 +490,8 @@ mod tests {
         assert_eq!(layout.vfs_write_id, 8);
         assert_eq!(layout.vfs_readv_id, 9);
         assert_eq!(layout.vfs_writev_id, 10);
-        assert_eq!(layout.filp_close_id, Some(11));
+        assert_eq!(layout.file_close_id, Some(11));
+        assert_eq!(layout.file_close_symbol, Some("filp_close"));
         assert_eq!(layout.off_file_f_inode, 32);
         assert_eq!(layout.off_file_f_path, 64);
         assert_eq!(layout.off_inode_i_mode, 0);
@@ -462,6 +500,21 @@ mod tests {
         assert_eq!(layout.off_sb_s_dev, 16);
         assert_eq!(layout.off_task_group_leader, 3000);
         assert_eq!(layout.off_task_start_boottime, 3288);
+    }
+
+    /// A kernel that inlines `filp_close` still declares it in BTF, so an
+    /// attached hook on it never fires and every closed file loses its name.
+    /// The release paths are the fallback, in the order the list declares.
+    #[test]
+    fn the_close_hook_prefers_filp_close_and_falls_back_to_the_release_path() {
+        let mut funcs = std::collections::HashMap::new();
+        assert_eq!(pick_file_close(&funcs), None);
+        funcs.insert("fput", 30u32);
+        assert_eq!(pick_file_close(&funcs), Some(("fput", 30)));
+        funcs.insert("__fput", 20);
+        assert_eq!(pick_file_close(&funcs), Some(("__fput", 20)));
+        funcs.insert("filp_close", 10);
+        assert_eq!(pick_file_close(&funcs), Some(("filp_close", 10)));
     }
 
     #[test]
@@ -481,7 +534,8 @@ mod tests {
         assert!(layout.vfs_write_id > 0);
         assert!(layout.vfs_readv_id > 0);
         assert!(layout.vfs_writev_id > 0);
-        assert!(layout.filp_close_id.is_some());
+        assert!(layout.file_close_id.is_some());
+        assert!(layout.file_close_symbol.is_some());
         assert!(layout.off_file_f_inode > 0);
         assert!(layout.off_file_f_path > 0);
         assert!(layout.off_inode_i_ino > 0);

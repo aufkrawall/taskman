@@ -1093,23 +1093,37 @@ impl LinuxFileTrace {
             }
         };
 
-        if let Some(filp_close_id) = layout.filp_close_id {
-            let close_insns =
-                emit_filp_close_fentry_program(&layout, self_pid, io_fd, rb_fd, state_fd);
-            match load_and_attach_tracing(
-                "tm_filp_close",
-                filp_close_id,
-                BPF_TRACE_FENTRY,
-                &close_insns,
-            ) {
-                Ok(pair) => progs_and_links.push(pair),
-                Err(error) => {
-                    tracing::warn!(
-                        %error,
-                        "optional filp_close path tracker disabled; closed files will aggregate under unnamed"
-                    );
+        match (layout.file_close_id, layout.file_close_symbol) {
+            (Some(close_id), Some(symbol)) => {
+                let close_insns =
+                    emit_filp_close_fentry_program(&layout, self_pid, io_fd, rb_fd, state_fd);
+                match load_and_attach_tracing(
+                    "tm_file_close",
+                    close_id,
+                    BPF_TRACE_FENTRY,
+                    &close_insns,
+                ) {
+                    Ok(pair) => {
+                        // Name the hook that took: a kernel where this is a
+                        // fallback is one where `filp_close` is inlined, and
+                        // knowing which program owns the names is the first
+                        // thing a "closed files have no name" report needs.
+                        tracing::debug!(symbol, "file-close path hook attached");
+                        progs_and_links.push(pair);
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            symbol,
+                            "optional file-close path tracker disabled; closed files will aggregate under unnamed"
+                        );
+                    }
                 }
             }
+            _ => tracing::warn!(
+                hooks = ?btf::FILE_CLOSE_HOOKS,
+                "no file-close function in this kernel's BTF; closed files will aggregate under unnamed"
+            ),
         }
 
         // SAFETY: `sysconf(_SC_CLK_TCK)` has no preconditions.
@@ -1622,7 +1636,8 @@ mod tests {
             vfs_write_id: 11,
             vfs_readv_id: 12,
             vfs_writev_id: 13,
-            filp_close_id: Some(14),
+            file_close_id: Some(14),
+            file_close_symbol: Some("filp_close"),
             off_file_f_inode: 32,
             off_file_f_path: 64,
             off_inode_i_mode: 0,
