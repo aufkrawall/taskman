@@ -34,10 +34,10 @@ pub struct Capabilities {
     pub process_connections: bool,
     pub process_file_io: bool,
     /// A sampled-code surface exists at all, so a Modules page's Code samples
-    /// can be measured. Only Windows carries one (system-profile ETW); it is
-    /// a platform fact, not a privilege — the elevated service cannot add it,
-    /// and a Windows backend keeps this true when sampling is merely
-    /// unavailable right now.
+    /// can be measured: system-profile ETW on Windows, the perf clock on
+    /// Linux. It is a platform fact, not a privilege — no elevation adds one —
+    /// and a backend keeps it true while sampling is merely unavailable right
+    /// now (a stopped broker, a raised `kernel.perf_event_paranoid`).
     pub code_samples: bool,
     pub unload_module: bool,
     /// A backend can register/unregister TaskMan's own login-start entry.
