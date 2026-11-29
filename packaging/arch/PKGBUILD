@@ -66,6 +66,14 @@ build() {
   # never bootstrap. A developer who already built here pays nothing.
   # A private target dir keeps the developer's own target/ untouched and makes
   # the build independent of whatever incremental state is lying there.
+  #
+  # The release profile keeps panic locations, so without these remaps the
+  # shipped binaries carry the builder's home directory, the checkout layout and
+  # `$srcdir` (`build.py` remaps the same prefixes for every other release
+  # artifact, and makepkg warns "Paket enthält einen Verweis auf $srcdir" when a
+  # build does not). rustc applies the longest matching prefix, so the checkout
+  # wins over any home-directory prefix it happens to sit under.
+  export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$srcdir=/build --remap-path-prefix=$_repo_root=taskman --remap-path-prefix=$HOME="
   cargo build \
     --manifest-path "$_repo_root/Cargo.toml" \
     --release --locked \
