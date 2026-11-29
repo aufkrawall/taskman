@@ -76,7 +76,13 @@ const IO_MAP_MAX_ENTRIES: u32 = 65_536;
 const RINGBUF_BYTES: u32 = 16 * 1024 * 1024;
 const PATH_CAP: usize = 512;
 const MAX_TRACKED_FILES_PER_PID: usize = 2_048;
-const MAX_CACHED_CLOSED_PATHS: usize = 16_384;
+/// Closed-file names the tracer keeps: one entry per (process instance, device,
+/// inode) whose close it saw. It is a LIFETIME cache - a closed file never closes
+/// again, so an evicted or refused entry is a name lost for good - and it was
+/// 16 384, which a desktop session reaches and then silently stops learning new
+/// names. 65 536 matches the transfer map it describes; refusing is still
+/// counted and logged so a saturated cache is never silent again.
+const MAX_CACHED_CLOSED_PATHS: usize = 65_536;
 /// How many records one drain may take. Must cover the whole ring: a drain runs
 /// once per maintenance tick, so a cap below the buffer's capacity leaves events
 /// queued (and later refused) instead of in the closed-path cache.
@@ -1022,6 +1028,16 @@ struct ActiveTracer {
     /// Refused path events already reported, so a full ring is one log line per
     /// change instead of one per maintenance tick.
     reported_refused: u64,
+    /// Names the closed-path cache refused because it was full. `closed_paths`
+    /// is a lifetime cache - a closed file never closes again - so a refusal is
+    /// a name lost for good.
+    refused_names: u64,
+    /// The same count at the last log line, so the service log records each
+    /// growth once instead of once per drain.
+    refused_names_since_report: u64,
+    /// Whether the full cache was already reported, so the one line that
+    /// answers "why is this unnamed" is written once per session.
+    cache_full_reported: bool,
 }
 
 /// Running root-side eBPF per-file tracer.
@@ -1120,6 +1136,9 @@ impl LinuxFileTrace {
                 closed_paths: HashMap::new(),
                 last_prune: now,
                 reported_refused: 0,
+                refused_names: 0,
+                refused_names_since_report: 0,
+                cache_full_reported: false,
             })),
         })
     }
@@ -1158,6 +1177,29 @@ impl LinuxFileTrace {
                 "path ring full; these files stay unnamed"
             );
             tracer.reported_refused = refused.refused_path_events;
+        }
+        // The closed-path cache is the other way a name is lost for good, and it
+        // used to refuse new keys without a word. Report the transition once at
+        // info, then each growth at debug: the service log is the only place
+        // that can say whether the page's "no name" bytes are a full cache or a
+        // file that has no path at all.
+        if tracer.refused_names_since_report > 0 {
+            let full = tracer.closed_paths.len() >= MAX_CACHED_CLOSED_PATHS;
+            if full && !tracer.cache_full_reported {
+                tracing::info!(
+                    cached = tracer.closed_paths.len(),
+                    refused = tracer.refused_names,
+                    "closed-path name cache is full; later closed files stay unnamed"
+                );
+                tracer.cache_full_reported = true;
+            } else {
+                tracing::debug!(
+                    refused = tracer.refused_names,
+                    cached = tracer.closed_paths.len(),
+                    "closed-path name cache refused names"
+                );
+            }
+            tracer.refused_names_since_report = 0;
         }
     }
 
@@ -1232,15 +1274,27 @@ fn clock_boottime_ns() -> u64 {
 }
 
 fn drain_closed_paths(tracer: &mut ActiveTracer) {
-    let closed_paths = &mut tracer.closed_paths;
-    tracer.ringbuf.drain(MAX_RINGBUF_DRAIN_PER_CALL, |payload| {
-        if let Some((key, path)) = parse_path_event(payload) {
-            if closed_paths.len() >= MAX_CACHED_CLOSED_PATHS && !closed_paths.contains_key(&key) {
-                return;
+    let mut refused_names = 0u64;
+    {
+        let closed_paths = &mut tracer.closed_paths;
+        tracer.ringbuf.drain(MAX_RINGBUF_DRAIN_PER_CALL, |payload| {
+            if let Some((key, path)) = parse_path_event(payload) {
+                if closed_paths.len() >= MAX_CACHED_CLOSED_PATHS && !closed_paths.contains_key(&key)
+                {
+                    // A name this session can never learn again: count it
+                    // instead of dropping it silently, because the page can
+                    // only say "no name" for those bytes.
+                    refused_names = refused_names.saturating_add(1);
+                    return;
+                }
+                closed_paths.insert(key, path);
             }
-            closed_paths.insert(key, path);
-        }
-    });
+        });
+    }
+    tracer.refused_names = tracer.refused_names.saturating_add(refused_names);
+    tracer.refused_names_since_report = tracer
+        .refused_names_since_report
+        .saturating_add(refused_names);
 }
 
 fn parse_path_event(payload: &[u8]) -> Option<(IoKey, String)> {
