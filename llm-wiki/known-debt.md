@@ -925,7 +925,12 @@ Found by the 2026-10-21 row-vs-total audit and deliberately not changed:
   `CAP_PERFMON` + `bpf` syscall). Open limits: requires Linux 5.5+ with
   `/sys/kernel/btf/vmlinux` (5.10+ for `filp_close` `bpf_d_path`); `io_uring`
   and memory-mapped I/O are not traced; without `taskman-core.service` active,
-  per-file byte counts remain `Unavailable` (`—`). The eBPF map carries no
-  per-entry timestamp, so the I/O page's "Last I/O" column is "—" on Linux;
-  filling it needs a `bpf_ktime_get_boot_ns` store in the `fexit` programs
-  (an `IoVal` layout change) that could not be tested from the Windows host.
+  per-file byte counts remain `Unavailable` (`—`). The I/O page's "Last I/O"
+  age comes from a `bpf_ktime_get_boot_ns` stamp in `IoVal::last_ns`, so it
+  needs Linux 5.8+; on 5.5-5.7 the four programs are reattached without the
+  stamp and only that column stays `—`. The programs are emitted as raw
+  instruction arrays, so the widened 40-byte `IoVal`, the stamp stores and the
+  fallback are pinned by instruction-shape unit tests and by reading the
+  builder — not by a verifier run on a live kernel, which this project has no
+  way to automate. Watch the first run on an older kernel for a
+  `bpf_ktime_get_boot_ns unusable` warning, which is the fallback speaking.

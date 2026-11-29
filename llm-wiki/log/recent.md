@@ -1,3 +1,35 @@
+## 2026-11-29 - Per-file "Last I/O" reaches Linux (core-service protocol 6)
+
+- Symptom: the I/O page's per-file "Last I/O" column read "—" on every Linux
+  row with `taskman-core.service` running and the file table fully populated.
+- Root cause: the eBPF tracer's `IoVal` carried byte and operation counters and
+  nothing else, so `linux/process_io.rs`, `linux/file_trace.rs` and the bridge
+  all set `ProcessFileIo::idle_ms: None` — the column had no source at all, and
+  `WireFileIoEntry` had no field to carry one even if it had.
+- Fix: `IoVal` grew a fifth `u64`, `last_ns` (offset 32; the scratch value moved
+  from `r10-64` to `r10-72` so the key at `-32..-8` stays put). The four
+  `vfs_*` `fexit` programs call `bpf_ktime_get_boot_ns` once after the key is
+  populated, keep it in `r9` (callee-saved across the map helpers) and store it
+  on the hit, insert and concurrent-retry paths; `build_measured_snapshot` turns
+  it into `idle_ms` against one CLOCK_BOOTTIME read per answer, keeps the
+  smallest idle when entries aggregate, and leaves `None` for a zero stamp.
+  `start` attaches the stamped set first and, on refusal, warns once and
+  reattaches without the stamp (Linux < 5.8), so the fallback costs the column
+  and not per-file accounting. `WireFileIoEntry::idle_ms` carries it over
+  protocol v6 (`packaging/linux/install-linux.sh` follows).
+- Rejected: deriving idle time from `/proc/<pid>/fdinfo` or `stat` mtime (neither
+  reports per-process transfers), and stamping at consumption time as Windows
+  does (a userspace reader would have to age every entry, and the kernel already
+  has an exact clock).
+- Also: the "Other (IPC)" cells now explain that the counter does not exist on
+  every kernel instead of just reading "—" (`i18n::PropIoOtherUnavailable`),
+  and the "Last I/O" header explains what its age is measured from.
+- Not verified by execution: the emitted instruction arrays and the widened map
+  value are pinned by unit tests that read the builder's output and by the
+  snapshot tests, but no live verifier or elevated tracer run was possible here.
+  The first run on an older kernel should show the fallback warning if the
+  helper is missing.
+
 ## 2026-11-27 - I/O page: Last I/O column and Hide closed toggle
 
 - Question: the per-file list keeps every file a process ever read or wrote,

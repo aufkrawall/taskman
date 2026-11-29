@@ -1,6 +1,6 @@
 # llm-wiki Index
 
-Last cross-checked: 2026-11-24 (hidden WGPU lifecycle, resident-memory tuning, and GPU probe)
+Last cross-checked: 2026-11-29 (Linux per-file last-transfer stamps, core-service protocol 6)
 
 Primary sources:
 

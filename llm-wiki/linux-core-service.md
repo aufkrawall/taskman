@@ -68,14 +68,16 @@ authorization decisions are unit-tested there.
 - Frame: big-endian `u32` body length + JSON body. Requests are capped at
   64 KiB, responses at 2 MiB. `RequestEnvelope { protocol, request }` and
   `ResponseEnvelope { protocol, response }` make a version mismatch an explicit
-  error instead of a misread field (`PROTOCOL_VERSION = 5`).
+  error instead of a misread field (`PROTOCOL_VERSION = 6`).
 - One request per connection: the server drops the stream after writing the
   response, and `client.rs` opens a fresh local socket per exchange rather than
   reusing a closed descriptor.
 - Requests (`Request`): `Status`, `Sensors`, `ProcessModules`,
   `ProcessThreads`, `ProcessConnections`, `ProcessFileIo` (combines `/proc/<pid>/fd`
   open handles with the root eBPF VFS tracer in `linux/file_trace.rs` using
-  `CAP_BPF` + `CAP_PERFMON` + `bpf` syscall), `ProcessCodeSamples`,
+  `CAP_BPF` + `CAP_PERFMON` + `bpf` syscall; v6 adds each row's
+  `WireFileIoEntry::idle_ms`, the time since the process last transferred on
+  that file, `None` when nothing was measured), `ProcessCodeSamples`,
   `ProcessEvidence`, `ProcessTelemetry` (batched `/proc/<pid>/io` and
   `/proc/<pid>/fd` socket-inode ownership for root and `PR_SET_DUMPABLE=0`
   processes), `Action`.

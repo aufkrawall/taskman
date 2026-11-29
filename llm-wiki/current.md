@@ -1,6 +1,6 @@
 # Current State
 
-Last cross-checked: 2026-11-29 (Linux code-sample axis, core-service protocol 5)
+Last cross-checked: 2026-11-29 (Linux per-file last-transfer stamps, core-service protocol 6)
 
 ## Summary
 
@@ -1203,7 +1203,19 @@ rebase runbook.
   snapshot's arrival (`TrackedFileIo::last_io_at`, never moved backwards by a
   merge) and shows a "Last I/O" age column (sortable, most recent first) plus
   a "Hide closed" view filter that leaves the totals counting closed rows.
-  Linux rows carry `idle_ms: None` ("—").
+  Linux gets the same fact from its own clock: the four `vfs_*` `fexit`
+  programs store `bpf_ktime_get_boot_ns` into `IoVal::last_ns` (map offset 32,
+  `0` = never stamped) on the hit, insert and concurrent-retry paths, and
+  `build_measured_snapshot` subtracts that from one CLOCK_BOOTTIME reading
+  taken at snapshot time, so every row of an answer shares one instant and the
+  page anchors the age to that snapshot's arrival exactly as it does for the
+  Windows consumption stamp. Entries that aggregate onto one row keep the
+  SMALLEST idle, i.e. the most recent transfer. A stamp of `0` and a trace
+  without stamping both stay `None` ("—"), never "just now". Stamping needs
+  `bpf_ktime_get_boot_ns` (Linux 5.8+): `start` attaches the stamped set first
+  and, when a load is refused, warns once and reattaches the same four
+  programs unstamped, which keeps per-file byte accounting and leaves only the
+  age unavailable (`ActiveTracer::stamps_transfers`).
   States: `Undelivered` until the session has decoded one completed transfer
   anywhere; from then on the session is proven, and a process with no transfer
   is `Measured` at zero. Rows the trace knows to be open read "0 B"; rows it
