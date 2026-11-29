@@ -13,6 +13,7 @@
 
 use tm_core::format;
 use tm_core::i18n::{self, K};
+use tm_core::model::ProcessEntry;
 
 use crate::widgets::tablekit::TmColumn;
 
@@ -23,6 +24,10 @@ pub const VALUE_COLS: usize = 6;
 /// Index of the CPU column inside `values` — unknown for a row the backend
 /// could not attribute CPU time to in the sampled window.
 pub const CPU: usize = 0;
+/// Index of the Memory column inside `values` — the private working set, or
+/// the process' total resident memory where Linux had to fall back to RSS
+/// (see [`mem_is_rss`]).
+pub const MEM: usize = 1;
 /// Index of the Network column inside `values` — one of the columns whose value
 /// can be genuinely unknown per row.
 pub const NET: usize = 3;
@@ -54,8 +59,13 @@ pub const VALUE_COLUMNS: [ValueColumn; VALUE_COLS] = [
     ValueColumn {
         id: "mem",
         label: || i18n::tr(K::ColMemory),
+        // Linux reads the private working set from smaps_rollup and falls back
+        // to RSS where it cannot, so the same column is two measurements; the
+        // header has to say so or the number reads as one thing either way.
         tooltip: Some(|| {
-            if cfg!(any(target_os = "windows", target_os = "linux")) {
+            if cfg!(target_os = "linux") {
+                i18n::tr(K::TipMemoryLinuxFallback)
+            } else if cfg!(target_os = "windows") {
                 i18n::tr(K::TipProcessesMemory)
             } else {
                 i18n::tr(K::TipProcessesMemoryRss)
@@ -79,7 +89,8 @@ pub const VALUE_COLUMNS: [ValueColumn; VALUE_COLS] = [
     },
     // Which process is actually keeping the disks busy. The Disk I/O column
     // counts I/O BYTES the process asked for, cache hits included; this one
-    // is its share of the time the disks really spent.
+    // is its share of the time the disks really spent. Linux has no
+    // per-process service time and derives the share instead.
     ValueColumn {
         id: "diskact",
         label: || i18n::tr(K::ColDiskActivity),
@@ -95,6 +106,22 @@ pub const VALUE_COLUMNS: [ValueColumn; VALUE_COLS] = [
         width: 110.0,
     },
 ];
+
+/// The note a Linux header has to carry for `li`, because the same cells mean
+/// something else on this platform: the network columns count TCP only, and
+/// the disk active share is derived from block bytes rather than measured.
+/// `None` where Linux measures what the header names, and on every other
+/// platform, so Windows never reads a disclaimer for its own measurement.
+fn linux_header_note(li: usize) -> Option<&'static str> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    match li {
+        NET => Some(i18n::tr(K::TipNetLinuxTcpOnly)),
+        DISK_ACT => Some(i18n::tr(K::TipDiskActiveLinuxEstimate)),
+        _ => None,
+    }
+}
 
 /// Stable ids of a page's columns in LOGICAL order, for sort persistence.
 /// `fixed` are the page's own two leading columns.
@@ -113,6 +140,8 @@ pub fn columns(fixed: Vec<TmColumn>, order: &[usize]) -> Vec<TmColumn> {
         let mut col = TmColumn::num(c.id, (c.label)(), c.width);
         if let Some(tip_fn) = c.tooltip {
             col.tooltip = Some(tip_fn());
+        } else {
+            col.tooltip = linux_header_note(li);
         }
         cols.push(col);
     }
@@ -206,12 +235,25 @@ pub fn value_text(li: usize, value: f64, known: bool) -> String {
     match li {
         _ if !known => "\u{2014}".to_string(),
         CPU => format::format_pct_cell(value.min(100.0) as f32),
-        1 => format::format_mb(value as u64),
+        MEM => format::format_mb(value as u64),
         2 => format::format_rate_mb(value),
         NET => format::format_process_net_rate(value),
         DISK_ACT | GPU => format::format_pct_cell(value.min(100.0) as f32),
         _ => "\u{2014}".to_string(),
     }
+}
+
+/// Whether the Memory number behind `p` is the RSS fallback rather than the
+/// private working set.
+///
+/// Linux reads the private working set from `smaps_rollup`, a PTE walk the
+/// service can be denied or drop against the tick budget. The backend then
+/// publishes RSS in `mem_bytes` and leaves `private_working_set_bytes` unset,
+/// so that missing field is the whole test — and only on the platform that has
+/// the fallback: on Windows the column is always the measured private working
+/// set, and macOS labels the column RSS in the first place.
+pub fn mem_is_rss(p: &ProcessEntry) -> bool {
+    cfg!(target_os = "linux") && p.private_working_set_bytes.is_none()
 }
 
 /// Why a column can read "—", for the hover explanation. `None` where the
@@ -259,5 +301,38 @@ mod tests {
         assert_eq!(value_text(NET, 0.0, false), "\u{2014}");
         assert_eq!(value_text(GPU, 0.0, false), "\u{2014}");
         assert_ne!(value_text(GPU, 0.0, true), "\u{2014}");
+    }
+
+    /// A platform note is only true where the platform is: on Windows the same
+    /// words would disclaim measurements Windows actually takes.
+    #[test]
+    fn linux_measurement_notes_are_attached_only_where_they_hold() {
+        for li in 0..VALUE_COLS {
+            let expected = cfg!(target_os = "linux") && (li == NET || li == DISK_ACT);
+            assert_eq!(
+                linux_header_note(li).is_some(),
+                expected,
+                "column {li} carries the wrong platform note"
+            );
+        }
+    }
+
+    /// The fallback is exactly the private working set nobody measured, so a
+    /// measured one can never be labelled RSS — the cell's note would then
+    /// contradict its own number, and off Linux the label is a lie outright.
+    #[test]
+    fn the_memory_fallback_is_the_missing_private_working_set() {
+        let mut measured = ProcessEntry::new(7, "reader");
+        measured.mem_bytes = 4_096;
+        measured.private_working_set_bytes = Some(4_096);
+        measured.working_set_bytes = Some(4_096);
+        assert!(!mem_is_rss(&measured), "a measured working set is not RSS");
+
+        // The backend could not read smaps_rollup and published RSS instead.
+        let mut fallback = ProcessEntry::new(8, "denied");
+        fallback.mem_bytes = 8_192;
+        fallback.working_set_bytes = Some(8_192);
+        let on_linux = cfg!(target_os = "linux");
+        assert_eq!(mem_is_rss(&fallback), on_linux, "the fallback is Linux's");
     }
 }

@@ -18,6 +18,7 @@ use tm_core::model::{
 use crate::app::TaskManApp;
 use crate::icons::Icon;
 use crate::search;
+use crate::tabs::value_columns;
 use crate::theme;
 use crate::widgets::menu;
 use crate::widgets::tablekit::{self, TmColumn};
@@ -350,6 +351,17 @@ impl ColSpec {
     }
 }
 
+/// Attach a measurement note the platform alone can justify: the Linux data
+/// behind a column means something else than the Windows data, so the header
+/// says so only there and a Windows user reads no disclaimer.
+fn with_linux_note(col: TmColumn, note: K) -> TmColumn {
+    if cfg!(target_os = "linux") {
+        col.with_tooltip(i18n::tr(note))
+    } else {
+        col
+    }
+}
+
 const COLUMNS: &[ColSpec] = &[
     ColSpec {
         cid: ColumnId::Name,
@@ -387,7 +399,11 @@ const COLUMNS: &[ColSpec] = &[
     ColSpec {
         cid: ColumnId::Memory,
         col: || {
-            let (label, tip) = if cfg!(any(target_os = "windows", target_os = "linux")) {
+            // Linux reads the private working set from smaps_rollup and falls
+            // back to RSS where it cannot, so the header names both.
+            let (label, tip) = if cfg!(target_os = "linux") {
+                (K::ColMemoryPrivateWs, K::TipMemoryLinuxFallback)
+            } else if cfg!(target_os = "windows") {
                 (K::ColMemoryPrivateWs, K::TipMemoryWsPrivate)
             } else {
                 (K::ColMemoryRss, K::TipMemoryRss)
@@ -398,17 +414,32 @@ const COLUMNS: &[ColSpec] = &[
     },
     ColSpec {
         cid: ColumnId::Network,
-        col: || TmColumn::num("net", i18n::tr(K::ColNetwork), 115.0),
+        col: || {
+            with_linux_note(
+                TmColumn::num("net", i18n::tr(K::ColNetwork), 115.0),
+                K::TipNetLinuxTcpOnly,
+            )
+        },
         default_visible: false,
     },
     ColSpec {
         cid: ColumnId::NetworkReceive,
-        col: || TmColumn::num("netrecv", i18n::tr(K::PropNetworkReceive), 140.0),
+        col: || {
+            with_linux_note(
+                TmColumn::num("netrecv", i18n::tr(K::PropNetworkReceive), 140.0),
+                K::TipNetLinuxTcpOnly,
+            )
+        },
         default_visible: false,
     },
     ColSpec {
         cid: ColumnId::NetworkSend,
-        col: || TmColumn::num("netsend", i18n::tr(K::PropNetworkSend), 130.0),
+        col: || {
+            with_linux_note(
+                TmColumn::num("netsend", i18n::tr(K::PropNetworkSend), 130.0),
+                K::TipNetLinuxTcpOnly,
+            )
+        },
         default_visible: false,
     },
     ColSpec {
@@ -450,7 +481,14 @@ const COLUMNS: &[ColSpec] = &[
     },
     ColSpec {
         cid: ColumnId::Handles,
-        col: || TmColumn::num("handles", i18n::tr(K::StatHandles), 90.0),
+        // Linux counts open file descriptors here, not the kernel handles the
+        // column is named after; the id and label stay shared.
+        col: || {
+            with_linux_note(
+                TmColumn::num("handles", i18n::tr(K::StatHandles), 90.0),
+                K::TipHandlesLinuxFds,
+            )
+        },
         default_visible: false,
     },
     ColSpec {
@@ -547,7 +585,12 @@ const COLUMNS: &[ColSpec] = &[
     },
     ColSpec {
         cid: ColumnId::DiskActivity,
-        col: || TmColumn::num("diskactivity", i18n::tr(K::ColDiskActivity), 150.0),
+        col: || {
+            with_linux_note(
+                TmColumn::num("diskactivity", i18n::tr(K::ColDiskActivity), 150.0),
+                K::TipDiskActiveLinuxEstimate,
+            )
+        },
         default_visible: false,
     },
     ColSpec {
@@ -941,6 +984,10 @@ pub struct Row {
     pub disk_activity_unknown: bool,
     /// Same for the GPU utilization/memory sources.
     pub gpu_unknown: bool,
+    /// True when the Memory cell is the RSS fallback rather than the private
+    /// working set, so the cell can say which of the two it is showing (see
+    /// [`value_columns::mem_is_rss`]).
+    pub mem_rss_fallback: bool,
 }
 
 impl Row {
@@ -1356,11 +1403,12 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
                     }
                 }
 
-                // A cell whose "—" comes from a stopped source explains itself
-                // under the pointer; then a clipped cell shows its full value.
+                // A cell whose "—" comes from a stopped source — and one whose
+                // Memory number is the RSS fallback — explains itself under the
+                // pointer; then a clipped cell shows its full value.
                 // on_hover_text consumes the response, so both attach before
                 // the context menu does.
-                let unknown_tip = unknown_cell_tip(ui, table, rect, &visible_cols, row);
+                let unknown_tip = cell_note_tip(ui, table, rect, &visible_cols, row);
                 let hovering_cmd_target = pointer.is_some_and(|pt| {
                     visible_cols.iter().enumerate().any(|(pos, col)| {
                         matches!(col.cid, ColumnId::Name | ColumnId::CommandLine)
@@ -2243,6 +2291,7 @@ fn row_from_process(p: &ProcessEntry, depth: usize, children: bool) -> Row {
             && process_network_rate(p).is_none(),
         disk_activity_unknown: p.disk_active_pct.is_none(),
         gpu_unknown: p.gpu_util_pct.is_none(),
+        mem_rss_fallback: value_columns::mem_is_rss(p),
     }
 }
 
@@ -3710,6 +3759,15 @@ fn property_row(
     val_resp
 }
 
+/// Attach a platform note to a property row: Linux publishes a different kind
+/// of number for this field, so the row is the only place that can say so. A
+/// no-op elsewhere, where the plain value is the whole truth.
+fn linux_hover(resp: egui::Response, note: K) {
+    if cfg!(target_os = "linux") {
+        resp.on_hover_text(i18n::tr(note));
+    }
+}
+
 fn option_bytes(value: Option<u64>) -> String {
     value
         .map(format::format_bytes_loc)
@@ -3750,11 +3808,22 @@ fn column_value_unknown(row: &Row, cid: ColumnId) -> bool {
     }
 }
 
-/// The hover tip for the cell under the pointer, if it is one whose "—" has
-/// an explanation. Cells are painted, not widgets, so the row response is the
-/// only handle: the pointer is tested against each column's rect, exactly
-/// like the Processes page does.
-fn unknown_cell_tip(
+/// Why this row's cell for `cid` needs explaining: a "—" from a source that is
+/// down, or a Memory number that is the RSS fallback instead of the private
+/// working set its header names. `None` where the cell is exactly what the
+/// header promises.
+fn cell_note(row: &Row, cid: ColumnId) -> Option<&'static str> {
+    if cid == ColumnId::Memory {
+        return row.mem_rss_fallback.then_some(i18n::tr(K::TipMemoryRssFallback));
+    }
+    unavailable_column_tip(cid).filter(|_| column_value_unknown(row, cid))
+}
+
+/// The hover tip for the cell under the pointer, if it is one that needs
+/// explaining. Cells are painted, not widgets, so the row response is the only
+/// handle: the pointer is tested against each column's rect, exactly like the
+/// Processes page does.
+fn cell_note_tip(
     ui: &egui::Ui,
     table: &tablekit::TmTable,
     rect: egui::Rect,
@@ -3763,9 +3832,8 @@ fn unknown_cell_tip(
 ) -> Option<&'static str> {
     let pointer = ui.ctx().pointer_latest_pos()?;
     visible_cols.iter().enumerate().find_map(|(pos, spec)| {
-        (column_value_unknown(row, spec.cid) && table.col_rect(pos, rect).contains(pointer))
-            .then(|| unavailable_column_tip(spec.cid))
-            .flatten()
+        let note = cell_note(row, spec.cid)?;
+        table.col_rect(pos, rect).contains(pointer).then_some(note)
     })
 }
 
@@ -4497,7 +4565,7 @@ fn process_properties_statistics(ui: &mut egui::Ui, process: &ProcessEntry) {
             }
             // What the process actually costs the DISKS, next to the byte
             // counters above that count cache hits too.
-            property_row(
+            let disk_activity_row = property_row(
                 ui,
                 i18n::tr(K::ColDiskActivity),
                 process
@@ -4506,6 +4574,9 @@ fn process_properties_statistics(ui: &mut egui::Ui, process: &ProcessEntry) {
                     .unwrap_or_else(|| "\u{2014}".into()),
                 false,
             );
+            // Linux derives this share from block bytes instead of measuring
+            // service time; the row says which kind of number it holds.
+            linux_hover(disk_activity_row, K::TipDiskActiveLinuxEstimate);
             property_row(
                 ui,
                 i18n::tr(K::ColIoOps),
@@ -4518,30 +4589,36 @@ fn process_properties_statistics(ui: &mut egui::Ui, process: &ProcessEntry) {
                 opt_per_second(process.hard_faults_per_s),
                 false,
             );
-            property_row(
+            // The Linux accountant reads TCP socket counters only, so both the
+            // rates and the totals below it are TCP-only measurements.
+            let net_recv_row = property_row(
                 ui,
                 i18n::tr(K::PropNetworkReceive),
                 option_rate(process.net_recv_bps),
                 false,
             );
-            property_row(
+            linux_hover(net_recv_row, K::TipNetLinuxTcpOnly);
+            let net_send_row = property_row(
                 ui,
                 i18n::tr(K::PropNetworkSend),
                 option_rate(process.net_sent_bps),
                 false,
             );
-            property_row(
+            linux_hover(net_send_row, K::TipNetLinuxTcpOnly);
+            let net_recv_total_row = property_row(
                 ui,
                 i18n::tr(K::PropNetworkReceivedTotal),
                 option_bytes(process.net_recv_total),
                 false,
             );
-            property_row(
+            linux_hover(net_recv_total_row, K::TipNetLinuxTcpOnly);
+            let net_sent_total_row = property_row(
                 ui,
                 i18n::tr(K::PropNetworkSentTotal),
                 option_bytes(process.net_sent_total),
                 false,
             );
+            linux_hover(net_sent_total_row, K::TipNetLinuxTcpOnly);
             property_row(
                 ui,
                 i18n::tr(K::ColGpu),

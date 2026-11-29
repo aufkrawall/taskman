@@ -46,7 +46,7 @@ use crate::icons::Icon;
 use crate::search;
 use crate::tabs::value_columns::{
     self, CPU as CPU_VALUE, DISK_ACT as DISK_ACT_VALUE, FIXED_COLS, GPU as GPU_VALUE,
-    NET as NET_VALUE, VALUE_COLS,
+    MEM as MEM_VALUE, NET as NET_VALUE, VALUE_COLS,
 };
 use crate::theme;
 use crate::widgets::menu;
@@ -130,6 +130,12 @@ pub struct RowData {
     pub disk_available: bool,
     /// False while the per-process GPU counters are not being collected.
     pub gpu_available: bool,
+    /// True when the Memory number is resident memory (RSS) rather than the
+    /// private working set — the Linux fallback, and only where EVERY process
+    /// behind the row fell back, so a mixed sum stays silent instead of
+    /// claiming one measurement it does not have (see
+    /// [`value_columns::mem_is_rss`]).
+    pub mem_rss: bool,
     pub status: ProcStatus,
     /// True when the OS reports this process as power throttled
     /// (Efficiency mode) — rendered straight from the snapshot, never from
@@ -1231,6 +1237,20 @@ fn row_ui<'a>(
             .then(|| unknown_cell_tip(ui, table, rect, app.processes_state.display_col(2 + li), li))
             .flatten()
     });
+    // The Memory cell is never unknown, but on Linux it holds one of two
+    // measurements; where the row's number is the RSS fallback the cell says
+    // so, and a measured private working set keeps the plain header wording.
+    let mem_tip = if row.mem_rss {
+        cell_tip(
+            ui,
+            table,
+            rect,
+            app.processes_state.display_col(2 + MEM_VALUE),
+            i18n::tr(K::TipMemoryRssFallback),
+        )
+    } else {
+        None
+    };
     // Lowest precedence: only when hovering the name column does the truncated
     // name or command line explain the process under the pointer.
     let name_tip = hovering_name
@@ -1288,6 +1308,7 @@ fn row_ui<'a>(
     // clone the row's tooltip for a pointer that is somewhere else.
     let tip = status_tip
         .or(unknown_tip)
+        .or(mem_tip)
         .or(name_tip.as_deref())
         .or(row.tooltip.as_deref());
     let resp = match tip {
@@ -2286,6 +2307,9 @@ fn emit_flat_with_family_groups(
                 net_available: cells.known[NET_VALUE],
                 disk_available: cells.known[DISK_ACT_VALUE],
                 gpu_available: cells.known[GPU_VALUE],
+                // Only a group whose every member fell back shows a sum that
+                // is entirely RSS.
+                mem_rss: fam.iter().all(|member| value_columns::mem_is_rss(member)),
                 status: if fam
                     .iter()
                     .any(|member| member.status == ProcStatus::NotResponding)
@@ -2692,6 +2716,7 @@ fn make_flat_row(p: &ProcessEntry) -> DisplayRow {
         net_available: cells.known[NET_VALUE],
         disk_available: cells.known[DISK_ACT_VALUE],
         gpu_available: cells.known[GPU_VALUE],
+        mem_rss: value_columns::mem_is_rss(p),
         status: p.status,
         power_throttled: p.power_throttled == Some(true),
         synthetic: p.synthetic,
@@ -2719,6 +2744,7 @@ fn make_own_row(p: &ProcessEntry, depth: usize) -> DisplayRow {
         net_available: cells.known[NET_VALUE],
         disk_available: cells.known[DISK_ACT_VALUE],
         gpu_available: cells.known[GPU_VALUE],
+        mem_rss: value_columns::mem_is_rss(p),
         status: p.status,
         power_throttled: p.power_throttled == Some(true),
         synthetic: p.synthetic,
@@ -2904,6 +2930,9 @@ fn emit_tree<'a>(
             net_available: cells.known[NET_VALUE],
             disk_available: cells.known[DISK_ACT_VALUE],
             gpu_available: cells.known[GPU_VALUE],
+            // A rollup is only RSS when no member contributed a private
+            // working set.
+            mem_rss: members.iter().all(|member| value_columns::mem_is_rss(member)),
             status: subtree.status(root.pid),
             power_throttled: subtree.efficiency(root.pid),
             synthetic: false,
@@ -4384,6 +4413,28 @@ mod tests {
         let d = single_row(snap_of(vec![idle]));
         assert!(d.cpu_available, "a measured idle process is not unknown");
         assert_eq!(value_text(&d, CPU_VALUE), format::format_pct_cell(0.0));
+    }
+
+    /// The Memory cell holds one of two measurements on Linux: the private
+    /// working set, or — where the backend could not read it — the process'
+    /// resident memory. The row has to know which, or the cell's note would
+    /// contradict its own number.
+    #[test]
+    fn the_memory_cell_knows_when_it_shows_the_rss_fallback() {
+        let mut measured = proc(9, None, "reader", ProcCategory::Background);
+        measured.mem_bytes = 4_096;
+        measured.private_working_set_bytes = Some(4_096);
+        measured.working_set_bytes = Some(4_096);
+        let d = single_row(snap_of(vec![measured]));
+        assert!(!d.mem_rss, "a measured private working set is not RSS");
+
+        // The backend could not read smaps_rollup and published RSS instead.
+        let mut fallback = proc(10, None, "denied", ProcCategory::Background);
+        fallback.mem_bytes = 8_192;
+        fallback.working_set_bytes = Some(8_192);
+        let d = single_row(snap_of(vec![fallback]));
+        let on_linux = cfg!(target_os = "linux");
+        assert_eq!(d.mem_rss, on_linux, "the fallback is Linux's");
     }
 
     /// A group row is as measurable as the members that reported: one measured
