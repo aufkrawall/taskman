@@ -11,6 +11,25 @@
 //! The proprietary NVIDIA driver publishes none of this; its processes come
 //! from NVML instead and are normalized to the same engine names here.
 //!
+//! # Engine classes are not engine instances
+//!
+//! fdinfo reports one busy time per engine CLASS. When a driver exports a class
+//! as several identical instances, that time is the SUM over them and
+//! `drm-engine-capacity-<class>` says how many instances there are. Windows'
+//! GPU counters report every instance on its own, and this app charts the
+//! busiest one.
+//!
+//! So the two platforms agree on single-instance classes and deliberately
+//! differ on multi-instance ones: Linux reports
+//! `delta_busy / (interval * capacity)`, the class average, because the kernel
+//! never says which instance the time came from or how many of them were busy.
+//! Measuring the class against the wall clock alone would chart up to
+//! `capacity * 100 %`, and clamping that to 100 % would claim every instance was
+//! saturated whenever one was. This is a known, intentional difference rather
+//! than parity: the average is what the summed counter supports, and inventing
+//! a per-instance split would put a number on the chart that the kernel never
+//! measured.
+//!
 //! Platform-neutral on purpose (text parsing and bookkeeping only) so its
 //! tests run on every host.
 
@@ -179,18 +198,50 @@ fn parse_memory(value: &str) -> Option<u64> {
 
 /// The Windows engine type a driver's engine class corresponds to, so Linux
 /// rows read "GPU 0 - 3D" like Windows and the engine graphs pick them up.
+///
+/// The keys are the drivers' own `drm-engine-<class>` names: i915 publishes its
+/// `enum drm_i915_gem_engine_class` names, xe the short RCS/BCS/… ones, amdgpu
+/// its `AMDGPU_HW_IP_*` aliases, and nouveau, panfrost/panthor, v3d and msm
+/// their pipeline stages. Each name is mapped by the hardware behind it, since
+/// that is what the chart and the "GPU 0 - …" label mean: the graphics pipeline
+/// is `3D`, a decode block `VideoDecode`, an encoder `VideoEncode`, a
+/// blitter/DMA queue `Copy`, a compute-only queue `Compute`, and
+/// scaling/colour conversion `VideoProcessing`.
+///
+/// A class no arm covers keeps the driver's own name. Charting it as another
+/// engine would credit hardware it never ran on, which is worse than an unusual
+/// label the user can still read off the driver.
 pub fn engine_type(driver_engine: &str) -> String {
     match driver_engine {
-        // amdgpu, i915/xe, nouveau, panfrost/v3d, msm
-        "gfx" | "render" | "rcs" | "gr" | "graphics" | "fragment" | "vertex-tiler" | "bin"
-        | "gpu" => "3D".into(),
-        "compute" | "ccs" | "csb" => "Compute".into(),
-        "dec" | "video" | "vcs" | "nvdec" | "msvld" | "msppp" => "VideoDecode".into(),
-        "enc" | "nvenc" | "vcn_enc" => "VideoEncode".into(),
-        "enc_1" => "VideoEncode".into(),
-        "jpeg" | "nvjpg" => "VideoJpeg".into(),
-        "dma" | "copy" | "bcs" | "ce" | "sdma" => "Copy".into(),
-        "video-enhance" | "vecs" | "vic" => "VideoProcessing".into(),
+        // The graphics pipeline, one engine under many names: i915 `render`,
+        // xe `rcs`, amdgpu `gfx`, nouveau `gr`. panfrost and panthor publish
+        // its raster and tiling stages, v3d its binning and shading passes, and
+        // panthor's only documented key is the driver name for the CSF queue
+        // that runs that whole job stream.
+        "render" | "rcs" | "gfx" | "gr" | "graphics" | "gpu" | "fragment" | "vertex-tiler" | "tiler"
+        | "bin" | "csf" | "panthor" => "3D".into(),
+        // Compute-only queues: xe `ccs`, amdgpu's KFD compute rings and v3d's
+        // compute shader dispatch, which cannot run graphics work at all.
+        "compute" | "ccs" | "csb" | "csd" => "Compute".into(),
+        // Decode blocks: i915 `video`/xe `vcs`, amdgpu `dec` and its pre-VCN
+        // UVD name, nouveau `dec`/`mpeg`, msm's video decoder.
+        "video" | "vcs" | "dec" | "uvd" | "mpeg" | "nvdec" | "msvld" => "VideoDecode".into(),
+        // VCN 4 and later decode and encode through one queue and fdinfo does
+        // not split it: charted as the decoder, never guessed into the encoder.
+        "vcn_unified" => "VideoDecode".into(),
+        // Encode blocks: amdgpu `enc`/`enc_1` and its pre-VCN VCE name,
+        // nouveau `enc`. i915 has no encode engine of its own.
+        "enc" | "enc_1" | "vce" | "nvenc" | "vcn_enc" => "VideoEncode".into(),
+        // JPEG rings stay their own type: a JPEG decode must not be added to
+        // the video decoder's chart just because it shares the VCN block.
+        "jpeg" | "vcn_jpeg" | "nvjpg" => "VideoJpeg".into(),
+        // Blitter and DMA queues, and v3d's texture formatting unit, which
+        // does the tiled/linear and format blits.
+        "copy" | "bcs" | "dma" | "sdma" | "ce" | "tfu" => "Copy".into(),
+        // Post-processing and scaling: i915 `video-enhance` (VEBox), amdgpu's
+        // video processing engine, nouveau's video/image compositor, msm's
+        // post-processing pipeline.
+        "video-enhance" | "vecs" | "vic" | "vpe" | "msppp" => "VideoProcessing".into(),
         other => other.to_string(),
     }
 }
@@ -211,6 +262,14 @@ impl EngineAccountant {
     ///
     /// `clients` is every client read this tick with its holder pid. A client
     /// without an id cannot be told apart from its duplicates and is skipped.
+    ///
+    /// Every engine a client publishes is reported once the window can measure
+    /// it, including one whose counter did not move: a published idle engine is
+    /// a measured 0 %, and the adapter list needs the entry to offer that engine
+    /// in its charts. An engine this window cannot measure (a counter that
+    /// restarted, or one republished in another unit) is absent instead of
+    /// showing a fabricated number. Classes that mean the same Windows engine
+    /// type are summed, and the sum is clamped to 100 %.
     pub fn window(
         &mut self,
         clients: &[(u32, DrmClient)],
@@ -251,17 +310,35 @@ impl EngineAccountant {
     }
 }
 
+/// Busy share of one engine class between two reads, or `None` when this window
+/// cannot measure it.
 fn busy_pct(before: EngineCounter, now: EngineCounter, interval_ns: u64) -> Option<f32> {
     match (before, now) {
         (
-            EngineCounter::Nanoseconds { busy_ns: a, .. },
+            EngineCounter::Nanoseconds {
+                busy_ns: a,
+                capacity: ca,
+            },
             EngineCounter::Nanoseconds {
                 busy_ns: b,
-                capacity,
+                capacity: cb,
             },
         ) => {
+            // A smaller reading means the lifetime counter restarted (the
+            // driver hands a new client the id of a closed one), not that the
+            // class slept through the window: the busy time of this window is
+            // unknown, and 0 % would report the class as idle.
             let busy = b.checked_sub(a)?;
-            let available = interval_ns.saturating_mul(u64::from(capacity.max(1)));
+            // The class offered `capacity` engines for the interval, so its
+            // share is measured against that much engine time instead of the
+            // wall clock. The wider of the two readings is used: a capacity
+            // line that went away (i915 prints it only above one) or an instance
+            // that was removed must not read the summed time of the remaining
+            // instances as more than one engine's worth.
+            let capacity = u64::from(cb.max(ca).max(1));
+            let available = interval_ns.saturating_mul(capacity);
+            // `window` floors the interval at a millisecond, so `available` is
+            // never zero.
             Some((busy as f64 / available as f64 * 100.0).clamp(0.0, 100.0) as f32)
         }
         (
@@ -270,11 +347,17 @@ fn busy_pct(before: EngineCounter, now: EngineCounter, interval_ns: u64) -> Opti
         ) => {
             let busy = b.checked_sub(a)?;
             let total = tb.checked_sub(ta)?;
+            // `drm-total-cycles` is a GPU timestamp rather than a per-window
+            // budget: if it did not advance there is no window to divide by, and
+            // 0 % would claim an engine that was never measured.
             if total == 0 {
-                return Some(0.0);
+                return None;
             }
             Some((busy as f64 / total as f64 * 100.0).clamp(0.0, 100.0) as f32)
         }
+        // The class is published in another unit than last time (an fdinfo
+        // format change, or a client id reused by a process on another driver):
+        // the two readings cannot be differenced.
         _ => None,
     }
 }
@@ -287,6 +370,34 @@ mod tests {
 drm-driver:\tamdgpu\ndrm-client-id:\t17\ndrm-pdev:\t0000:03:00.0\n\
 drm-memory-vram:\t102400 KiB\ndrm-memory-gtt:\t2048 KiB\ndrm-memory-cpu:\t0 KiB\n\
 drm-engine-gfx:\t1000000000 ns\ndrm-engine-dec:\t5000 ns\n";
+
+    /// A client of `driver` on one adapter whose engines are exactly these.
+    fn drm_client(driver: &str, engines: &[(&str, EngineCounter)]) -> DrmClient {
+        DrmClient {
+            driver: driver.to_string(),
+            pdev: Some("0000:00:02.0".into()),
+            client_id: Some(5),
+            engines: engines
+                .iter()
+                .map(|(engine, counter)| (engine.to_string(), *counter))
+                .collect(),
+            ..DrmClient::default()
+        }
+    }
+
+    fn busy(busy_ns: u64, capacity: u32) -> EngineCounter {
+        EngineCounter::Nanoseconds { busy_ns, capacity }
+    }
+
+    fn cycles(busy: u64, total: u64) -> EngineCounter {
+        EngineCounter::Cycles { busy, total }
+    }
+
+    /// The [`EngineAccountant::window`] key of `windows_engine` on a client of
+    /// [`drm_client`].
+    fn chart_key(pid: u32, windows_engine: &str) -> (u32, String, String) {
+        (pid, "0000:00:02.0".to_string(), windows_engine.to_string())
+    }
 
     #[test]
     fn amdgpu_fdinfo_yields_engines_and_both_memory_pools() {
@@ -406,5 +517,198 @@ drm-engine-gfx:\t1000000000 ns\ndrm-engine-dec:\t5000 ns\n";
         assert_eq!(shares[&key("3D")], 25.0);
         // 1 s of busy time over two video instances is half their capacity.
         assert_eq!(shares[&key("VideoDecode")], 50.0);
+    }
+
+    /// Every engine class a mainstream driver publishes, mapped to the Windows
+    /// engine type that means the same hardware.
+    #[test]
+    fn driver_engine_classes_carry_their_windows_engine_type() {
+        let cases: &[(&str, &str)] = &[
+            // i915 (`enum drm_i915_gem_engine_class`) and xe's short names.
+            ("render", "3D"),
+            ("rcs", "3D"),
+            ("copy", "Copy"),
+            ("bcs", "Copy"),
+            ("video", "VideoDecode"),
+            ("vcs", "VideoDecode"),
+            ("video-enhance", "VideoProcessing"),
+            ("vecs", "VideoProcessing"),
+            ("compute", "Compute"),
+            ("ccs", "Compute"),
+            // amdgpu's `AMDGPU_HW_IP_*` aliases, plus its pre-VCN IP names.
+            ("gfx", "3D"),
+            ("dec", "VideoDecode"),
+            ("uvd", "VideoDecode"),
+            ("enc", "VideoEncode"),
+            ("enc_1", "VideoEncode"),
+            ("vce", "VideoEncode"),
+            ("vcn_unified", "VideoDecode"),
+            ("jpeg", "VideoJpeg"),
+            ("vcn_jpeg", "VideoJpeg"),
+            ("dma", "Copy"),
+            ("sdma", "Copy"),
+            ("vpe", "VideoProcessing"),
+            // nouveau.
+            ("gr", "3D"),
+            ("mpeg", "VideoDecode"),
+            ("vic", "VideoProcessing"),
+            // panfrost and panthor, whose documented key is the driver name.
+            ("fragment", "3D"),
+            ("vertex-tiler", "3D"),
+            ("tiler", "3D"),
+            ("bin", "3D"),
+            ("csf", "3D"),
+            ("panthor", "3D"),
+            // v3d: the binning and shading passes are graphics, the compute
+            // dispatch is compute, the texture formatting unit does the blits.
+            ("csd", "Compute"),
+            ("tfu", "Copy"),
+            // msm.
+            ("msvld", "VideoDecode"),
+            ("msppp", "VideoProcessing"),
+        ];
+        for (driver_engine, windows_engine) in cases {
+            assert_eq!(engine_type(driver_engine), *windows_engine, "{driver_engine}");
+        }
+    }
+
+    /// A class no arm covers keeps the driver's own name; folding it into
+    /// another engine's chart would credit hardware it never ran on.
+    #[test]
+    fn an_unknown_engine_class_keeps_its_driver_name() {
+        assert_eq!(engine_type("nv_foo"), "nv_foo");
+        assert_eq!(engine_type(""), "");
+    }
+
+    /// `drm-engine-<class>` sums the busy time of the class' instances, so the
+    /// share of a class is measured against `capacity` engines, not the clock.
+    #[test]
+    fn a_class_share_is_measured_against_its_capacity() {
+        // (previous ns, now ns, capacity, interval s, share)
+        let cases: &[(u64, u64, u32, f64, f32)] = &[
+            // One instance busy half a second.
+            (0, 500_000_000, 1, 1.0, 50.0),
+            // Half of one instance of two.
+            (0, 1_000_000_000, 2, 1.0, 50.0),
+            // Both instances saturated: a second of wall clock holds two
+            // seconds of engine time.
+            (0, 2_000_000_000, 2, 1.0, 100.0),
+            // More busy time than the nominal interval allows (a slow tick) is
+            // clamped, never charted above 100 %.
+            (0, 2_000_000_000, 1, 0.5, 100.0),
+        ];
+        for (before, now, capacity, interval_s, share) in cases {
+            let mut accountant = EngineAccountant::default();
+            let first = drm_client("i915", &[("video", busy(*before, *capacity))]);
+            let first_shares = accountant.window(&[(7, first)], *interval_s);
+            assert!(first_shares.is_empty(), "a first read has no window");
+            let next = drm_client("i915", &[("video", busy(*now, *capacity))]);
+            let shares = accountant.window(&[(7, next)], *interval_s);
+            assert_eq!(shares[&chart_key(7, "VideoDecode")], *share, "{before} -> {now}");
+        }
+    }
+
+    /// xe publishes cycles instead of nanoseconds: the share is the busy cycles
+    /// over the GPU timestamp that advanced with them, with no interval at all.
+    #[test]
+    fn xe_cycles_are_busy_cycles_over_the_advanced_timestamp() {
+        // (previous, now, share; `None` when the window cannot be measured)
+        let cases: &[(EngineCounter, EngineCounter, Option<f32>)] = &[
+            (cycles(0, 0), cycles(5, 10), Some(50.0)),
+            (cycles(10, 1_000), cycles(60, 2_000), Some(5.0)),
+            // The timestamp did not advance: there is no window to divide by,
+            // and 0 % would claim an engine that was never measured.
+            (cycles(10, 1_000), cycles(20, 1_000), None),
+            // Busy cycles outran the timestamp (the two are sampled at slightly
+            // different moments): clamped, never charted above 100 %.
+            (cycles(10, 1_000), cycles(1_010, 1_100), Some(100.0)),
+        ];
+        for (before, now, share) in cases {
+            let mut accountant = EngineAccountant::default();
+            let first = drm_client("xe", &[("rcs", *before)]);
+            let first_shares = accountant.window(&[(7, first)], 1.0);
+            assert!(first_shares.is_empty(), "a first read has no window");
+            let next = drm_client("xe", &[("rcs", *now)]);
+            let shares = accountant.window(&[(7, next)], 1.0);
+            // `None` pins "no measurement": the engine stays absent, not 0 %.
+            let measured = shares.get(&chart_key(7, "3D")).copied();
+            assert_eq!(measured, *share, "{before:?} -> {now:?}");
+        }
+    }
+
+    /// An engine the driver publishes but that did not run is a MEASURED 0 %.
+    /// Dropping it would take the engine off the adapter's chart menu, where an
+    /// idle encoder is exactly what the user is about to ask about.
+    #[test]
+    fn an_idle_engine_the_driver_publishes_stays_in_the_window() {
+        let mut accountant = EngineAccountant::default();
+        let first = drm_client("i915", &[("render", busy(0, 1)), ("enc", busy(0, 1))]);
+        let first_shares = accountant.window(&[(9, first)], 1.0);
+        assert!(first_shares.is_empty(), "a first read has no window");
+        let next = drm_client("i915", &[("render", busy(250_000_000, 1)), ("enc", busy(0, 1))]);
+        let shares = accountant.window(&[(9, next)], 1.0);
+        assert_eq!(shares[&chart_key(9, "3D")], 25.0);
+        assert_eq!(shares[&chart_key(9, "VideoEncode")], 0.0);
+    }
+
+    /// What a class means can change between two reads: a capacity line appears
+    /// or goes away, or a client id is handed to a new client. Neither may chart
+    /// above 100 % nor turn into a fabricated 0.
+    #[test]
+    fn a_changed_capacity_or_a_restarted_counter_stays_bounded() {
+        // Two instances collapse into one between the reads (i915 prints the
+        // capacity line only above one). The summed busy time was measured
+        // while both were there, so the class keeps its two-engine average
+        // instead of reading 150 % of the one instance left.
+        let mut accountant = EngineAccountant::default();
+        let wide = drm_client("amdgpu", &[("gfx", busy(0, 2))]);
+        accountant.window(&[(11, wide)], 1.0);
+        let narrow = drm_client("amdgpu", &[("gfx", busy(1_500_000_000, 1))]);
+        let shares = accountant.window(&[(11, narrow)], 1.0);
+        assert_eq!(shares[&chart_key(11, "3D")], 75.0);
+
+        // The same client id now holds a client whose counter restarted: the
+        // window cannot be measured, and the next window learns the new
+        // baseline instead of the reset poisoning it.
+        let mut accountant = EngineAccountant::default();
+        let old = drm_client("amdgpu", &[("gfx", busy(5_000_000_000, 1))]);
+        accountant.window(&[(12, old)], 1.0);
+        let restarted = drm_client("amdgpu", &[("gfx", busy(0, 1))]);
+        let restarted_shares = accountant.window(&[(12, restarted)], 1.0);
+        // A restart is not an idle window: nothing about it was measured.
+        assert!(!restarted_shares.contains_key(&chart_key(12, "3D")));
+        let recovered = drm_client("amdgpu", &[("gfx", busy(250_000_000, 1))]);
+        let shares = accountant.window(&[(12, recovered)], 1.0);
+        assert_eq!(shares[&chart_key(12, "3D")], 25.0);
+    }
+
+    /// Two classes can mean the same Windows engine type (amdgpu names its copy
+    /// queues `dma` and `sdma`): their shares add up, and the sum is clamped
+    /// instead of charting 150 %.
+    #[test]
+    fn engine_classes_of_one_type_sum_and_clamp() {
+        let mut accountant = EngineAccountant::default();
+        let first = drm_client("amdgpu", &[("dma", busy(0, 1)), ("sdma", busy(0, 1))]);
+        assert!(accountant.window(&[(13, first)], 1.0).is_empty());
+        // Each copy queue is 75 % busy, and both belong to the same chart.
+        let next = drm_client(
+            "amdgpu",
+            &[("dma", busy(750_000_000, 1)), ("sdma", busy(750_000_000, 1))],
+        );
+        let shares = accountant.window(&[(13, next)], 1.0);
+        assert_eq!(shares[&chart_key(13, "Copy")], 100.0);
+    }
+
+    /// Key order is the driver's, so a capacity line may precede or follow the
+    /// engine it belongs to.
+    #[test]
+    fn a_capacity_line_applies_whether_it_leads_or_trails_its_engine() {
+        for text in [
+            "drm-driver: i915\ndrm-engine-vecs: 400 ns\ndrm-engine-capacity-vecs: 3\n",
+            "drm-driver: i915\ndrm-engine-capacity-vecs: 3\ndrm-engine-vecs: 400 ns\n",
+        ] {
+            let client = parse_fdinfo(text).expect("a DRM client");
+            assert_eq!(client.engines["vecs"], busy(400, 3), "{text}");
+        }
     }
 }
