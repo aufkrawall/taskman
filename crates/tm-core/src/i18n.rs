@@ -319,20 +319,20 @@ keys! {
         "Code samples: {} process samples in {} s · {} outside known modules"
     ],
     CodeSamplesSummaryLost => [
-        "Code-Stichproben: mindestens {} Prozess-Stichproben in {} s · {} ohne bekannte Modulzuordnung · ETW meldet {} verlorene Ereignisse",
-        "Code samples: at least {} process samples in {} s · {} outside known modules · ETW reported {} lost events"
+        "Code-Stichproben: mindestens {} Prozess-Stichproben in {} s · {} ohne bekannte Modulzuordnung · Erfassung meldet {} verlorene Ereignisse",
+        "Code samples: at least {} process samples in {} s · {} outside known modules · the sampler reported {} lost events"
     ],
     CodeSamplesSummaryLossUnknown => [
-        "Code-Stichproben: mindestens {} Prozess-Stichproben in {} s · {} ohne bekannte Modulzuordnung · ETW-Verluste unbekannt",
-        "Code samples: at least {} process samples in {} s · {} outside known modules · ETW loss unknown"
+        "Code-Stichproben: mindestens {} Prozess-Stichproben in {} s · {} ohne bekannte Modulzuordnung · Erfassungsverluste unbekannt",
+        "Code samples: at least {} process samples in {} s · {} outside known modules · sampler loss unknown"
     ],
     CodeSamplesColumnTip => [
-        "Anzahl der Windows-Ausführungsstichproben, deren Befehlszeiger in diesem Modul lag. Ein Messwert von 0 bedeutet nicht, dass das Modul dauerhaft inaktiv ist",
-        "Number of Windows execution samples whose instruction pointer fell in this module. A measured 0 does not mean the module stays inactive"
+        "Anzahl der Ausführungsstichproben, deren Befehlszeiger in diesem Modul lag. Ein Messwert von 0 bedeutet nicht, dass das Modul dauerhaft inaktiv ist",
+        "Number of execution samples whose instruction pointer fell in this module. A measured 0 does not mean the module stays inactive"
     ],
     CodeSamplesApproximateTip => [
-        "ETW hat Ereignisse verworfen oder die Verlustzahl ist unbekannt. Angezeigte Stichprobenzahlen sind daher Untergrenzen; Anteile sind Näherungswerte",
-        "ETW dropped events or the loss count is unknown, so displayed sample counts are lower bounds and shares are approximate"
+        "Die Erfassung hat Ereignisse verworfen oder die Verlustzahl ist unbekannt. Angezeigte Stichprobenzahlen sind daher Untergrenzen; Anteile sind Näherungswerte",
+        "The sampler dropped events or the loss count is unknown, so displayed sample counts are lower bounds and shares are approximate"
     ],
     CodeSamplesZeroTip => [
         "In diesem Messfenster traf keine Stichprobe dieses Modul. Wegen der Stichprobenfrequenz kann seltener Code zwischen den Messpunkten liegen",
