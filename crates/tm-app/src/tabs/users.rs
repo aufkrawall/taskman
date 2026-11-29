@@ -4,11 +4,13 @@
 //!
 //! Aggregation runs in ONE pass keyed by session id (implement.md §18.3) —
 //! no repeated username string comparisons and no ambiguity between
-//! same-named accounts on different domains.
+//! same-named accounts on different domains. A process the platform could not
+//! place in a session is keyed by its account instead ([`page_sessions`]), so
+//! it still reaches a row.
 
 use eframe::egui;
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 use tm_core::i18n::{self, K};
 use tm_core::model::{DiskGroupLoad, GpuGroupLoad, ProcessEntry, UserSession};
@@ -43,12 +45,8 @@ pub(crate) fn first_search_match_session_id(app: &TaskManApp, q: &search::Query)
     let (sessions_all, _) = guard.as_ref()?;
     let snap = app.latest_snapshot()?;
 
-    let sessions: Vec<&UserSession> = sessions_all
-        .iter()
-        .filter(|s| {
-            s.id != 0 && !s.user.is_empty() && !s.user.to_lowercase().starts_with("session")
-        })
-        .collect();
+    let (owned_sessions, account_ids) = page_sessions(sessions_all, &snap.processes);
+    let sessions: Vec<&UserSession> = owned_sessions.iter().collect();
 
     let mut aggs: HashMap<u32, Agg> = HashMap::with_capacity(sessions.len());
     for s in &sessions {
@@ -61,7 +59,7 @@ pub(crate) fn first_search_match_session_id(app: &TaskManApp, q: &search::Query)
         );
     }
     for p in &snap.processes {
-        let sid = process_session_id(&sessions, p);
+        let sid = process_session_id(&sessions, &account_ids, p);
         let Some(sid) = sid else { continue };
         let Some(a) = aggs.get_mut(&sid) else {
             continue;
@@ -219,10 +217,10 @@ fn accumulate(a: &mut Agg, p: &tm_core::model::ProcessEntry) {
     }
 }
 
-/// Username is only a safe fallback on Windows, where account names are
-/// case-insensitive, and only when exactly one real session has that account.
-/// With two remote/local sessions for the same user,
-/// guessing the first would attribute CPU and I/O to the wrong session.
+/// Username is a safe fallback when exactly one listed session carries the
+/// account: account names identify a user on both hosts. With two
+/// remote/local sessions for the same user, guessing the first would
+/// attribute CPU and I/O to the wrong session.
 fn unique_session_for_user(sessions: &[&UserSession], user: Option<&str>) -> Option<u32> {
     let user = user?;
     let mut matching = sessions
@@ -232,16 +230,85 @@ fn unique_session_for_user(sessions: &[&UserSession], user: Option<&str>) -> Opt
     matching.next().is_none().then_some(session.id)
 }
 
-fn process_session_id(sessions: &[&UserSession], process: &ProcessEntry) -> Option<u32> {
-    if cfg!(target_os = "windows") {
-        process
-            .session_id
-            .or_else(|| unique_session_for_user(sessions, process.user.as_deref()))
-    } else {
-        // Linux uses exact cgroup session scopes; username alone cannot prove
-        // that a daemon belongs to a user's graphical session.
-        process.session_id
+/// Whether a listed session gets a row of its own.
+///
+/// Id 0 is not a session, and logind's scope placeholders arrive with the
+/// session name in the user column instead of an account; neither can carry a
+/// user's numbers.
+fn is_row_session(session: &UserSession) -> bool {
+    session.id != 0
+        && !session.user.is_empty()
+        && !session.user.to_lowercase().starts_with("session")
+}
+
+/// The page's rows, plus the row id of every account that needed one of its
+/// own.
+///
+/// Linux records `session_id` only where logind proves a session, so processes
+/// started by SSH, cron or a daemon carry none, and the page used to drop them
+/// on the floor: the per-session totals summed to less than the machine total
+/// with nothing on screen saying why. Every process still belongs to an
+/// account, so those rows are added under the account name. An account with
+/// exactly one session keeps its processes there ([`unique_session_for_user`]),
+/// so one user is never split across a session row and an account row.
+fn page_sessions(
+    sessions_all: &[UserSession],
+    processes: &[ProcessEntry],
+) -> (Vec<UserSession>, HashMap<String, u32>) {
+    let mut sessions: Vec<UserSession> = sessions_all.to_vec();
+    sessions.retain(is_row_session);
+    let listed: Vec<&UserSession> = sessions.iter().collect();
+    let mut accounts: BTreeSet<&str> = BTreeSet::new();
+    for process in processes {
+        if process.session_id.is_some() {
+            continue;
+        }
+        let Some(user) = process.user.as_deref().filter(|user| !user.is_empty()) else {
+            continue;
+        };
+        if unique_session_for_user(&listed, Some(user)).is_none() {
+            accounts.insert(user);
+        }
     }
+    // These row ids start above every listed session number: they key
+    // expansion state and the scroll anchor only, are never shown, and never
+    // reach the platform.
+    let mut next_id = sessions_all
+        .iter()
+        .map(|session| session.id)
+        .max()
+        .map_or(1, |id| id.saturating_add(1));
+    let mut account_ids = HashMap::with_capacity(accounts.len());
+    for user in accounts {
+        let id = next_id;
+        next_id = next_id.saturating_add(1);
+        account_ids.insert(user.to_string(), id);
+        sessions.push(UserSession {
+            id,
+            user: user.to_string(),
+            ..Default::default()
+        });
+    }
+    (sessions, account_ids)
+}
+
+/// Which row a process' numbers belong to.
+///
+/// The platform's own session id wins where one exists. Otherwise the account
+/// decides: its single session when there is exactly one, and the account's
+/// own row (see [`page_sessions`]) when the account has no session at all. A
+/// process nobody can place returns `None` rather than being guessed into some
+/// session.
+fn process_session_id(
+    sessions: &[&UserSession],
+    account_ids: &HashMap<String, u32>,
+    process: &ProcessEntry,
+) -> Option<u32> {
+    if let Some(id) = process.session_id {
+        return Some(id);
+    }
+    let user = process.user.as_deref().filter(|user| !user.is_empty())?;
+    unique_session_for_user(sessions, Some(user)).or_else(|| account_ids.get(user).copied())
 }
 
 /// Per-column maximum, for the heat band. Unmeasured cells are left out: they
@@ -432,14 +499,10 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
     // Copied out so the cache lock is released before any row UI runs: the
     // row menu's "Sign out" goes through `session_action`, which locks this
     // same cache, and a std Mutex is not re-entrant — holding the guard for
-    // the whole page froze the UI thread on that click.
-    let owned_sessions: Vec<UserSession> = sessions_all
-        .iter()
-        .filter(|s| {
-            s.id != 0 && !s.user.is_empty() && !s.user.to_lowercase().starts_with("session")
-        })
-        .cloned()
-        .collect();
+    // the whole page froze the UI thread on that click. The rows are groups,
+    // not just the listed sessions: an account whose processes carry no
+    // session still gets one (`page_sessions`).
+    let (owned_sessions, account_ids) = page_sessions(sessions_all, &snap.processes);
     drop(guard);
     let sessions: Vec<&UserSession> = owned_sessions.iter().collect();
 
@@ -454,7 +517,7 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
         );
     }
     for p in &snap.processes {
-        let sid = process_session_id(&sessions, p);
+        let sid = process_session_id(&sessions, &account_ids, p);
         let Some(sid) = sid else { continue };
         let Some(a) = aggs.get_mut(&sid) else {
             continue;
@@ -1346,5 +1409,73 @@ mod tests {
 
         let ambiguous = [&alice, &alice_remote, &bob];
         assert_eq!(unique_session_for_user(&ambiguous, Some("alice")), None);
+    }
+
+    /// Regression: Linux records a session id only where logind proves one, so
+    /// a process started by SSH, cron or a daemon carries none, and the page
+    /// dropped it outright. Its CPU never reached a row, so the per-session
+    /// totals summed to less than the machine total with nothing on screen
+    /// saying why. The account is known either way, so such a process gets a
+    /// row under that account.
+    #[test]
+    fn a_process_without_a_session_rolls_up_under_its_account() {
+        let alice = UserSession {
+            id: 4,
+            user: "alice".into(),
+            ..Default::default()
+        };
+        let root = UserSession {
+            id: 7,
+            user: "root".into(),
+            ..Default::default()
+        };
+        let listed = [alice, root];
+
+        // root's cron job has no session of its own, but root has exactly one
+        // listed session, so it belongs there and must not add a second root
+        // row.
+        let mut cron = ProcessEntry::new(11, "cron");
+        cron.user = Some("root".into());
+        cron.cpu_pct = Some(1.5);
+        // bob only reaches this machine over SSH: no session anywhere.
+        let mut ssh = ProcessEntry::new(12, "sshd");
+        ssh.user = Some("bob".into());
+        ssh.cpu_pct = Some(2.5);
+        let mut bob_daemon = ProcessEntry::new(13, "bob-daemon");
+        bob_daemon.user = Some("bob".into());
+        // A kernel thread belongs to no account at all.
+        let kernel = ProcessEntry::new(14, "kthreadd");
+        let processes = [cron, ssh, bob_daemon, kernel];
+
+        let (rows, account_ids) = page_sessions(&listed, &processes);
+        let sessions: Vec<&UserSession> = rows.iter().collect();
+        let row_of = |process: &ProcessEntry| process_session_id(&sessions, &account_ids, process);
+
+        assert_eq!(row_of(&processes[0]), Some(7), "root has one session to join");
+        assert!(!account_ids.contains_key("root"));
+        let bob_id = row_of(&processes[1]).expect("a session-less process still gets a row");
+        assert_eq!(row_of(&processes[2]), Some(bob_id), "one account, one row");
+        assert!(row_of(&processes[3]).is_none(), "no account, no invented row");
+
+        let bob_row = rows.iter().find(|row| row.id == bob_id).expect("bob's row");
+        assert_eq!(bob_row.user, "bob");
+        assert_eq!(bob_row.state, tm_core::model::UserSessionState::Unknown);
+        assert!(
+            !listed.iter().any(|session| session.id == bob_id),
+            "an account row must not borrow a platform session number"
+        );
+
+        // ...and the numbers land in that row instead of nowhere.
+        let mut aggs: HashMap<u32, Agg> = HashMap::new();
+        for session in &sessions {
+            aggs.insert(session.id, empty_agg());
+        }
+        for process in &processes {
+            let Some(id) = row_of(process) else { continue };
+            accumulate(aggs.get_mut(&id).expect("every row is seeded"), process);
+        }
+        assert_eq!(aggs[&bob_id].roll.values[CPU], 2.5);
+        assert_eq!(aggs[&bob_id].roll.count, 2);
+        assert_eq!(aggs[&7].roll.values[CPU], 1.5);
     }
 }
