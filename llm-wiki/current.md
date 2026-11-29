@@ -1,6 +1,6 @@
 # Current State
 
-Last cross-checked: 2026-11-25 (four-week review round; Linux sampling cost and telemetry demand)
+Last cross-checked: 2026-11-29 (Linux code-sample axis, core-service protocol 5)
 
 ## Summary
 
@@ -170,8 +170,8 @@ from the same device set with the same "busiest device" rule:
 
 - **Modules has two independent evidence axes.** “Threads started here” and
   “Started-thread activity” remain origin-thread evidence. The separate
-  **Code samples** and **Sample share** columns use the system-profile ETW
-  provider (`SampledProfile`, MOF event type 46 in
+  **Code samples** and **Sample share** columns use, on Windows, the
+  system-profile ETW provider (`SampledProfile`, MOF event type 46 in
   `EVENT_DESCRIPTOR.Opcode`) and attribute the sampled instruction pointer's
   page to the exact process's current module ranges. This is how injected
   hooks such as `rtsshooks64.dll` can show execution on a game/render thread
@@ -213,6 +213,56 @@ from the same device set with the same "busiest device" rule:
   module owners live in process-static slots, so the GUI and service shutdown
   paths explicitly call `stop_live_etw_sessions`; ETW sessions are kernel
   objects and static destructors do not run at process exit.
+
+## Linux code-sample axis (2026-11-29)
+
+The Modules page's **Code samples** and **Sample share** columns are no longer
+Windows-only: `Capabilities::code_samples` is now true on Linux too, and the
+columns are measured there from the kernel's own sampler instead of ETW.
+`crates/tm-platform/src/linux/code_samples.rs` is the whole backend;
+`crates/tm-platform/src/linux/mod.rs` binds it to
+`PlatformActions::process_module_code_samples`, served by the root broker as
+the protocol-5 `ProcessCodeSamples` request (`linux-core-service.md`).
+
+- **Per-thread perf clock sampling.** One `perf_event_open` software event per
+  thread of the exact process instance (`PERF_COUNT_SW_CPU_CLOCK`, 5 ms
+  period, `exclude_kernel` + `exclude_hv`, `PERF_FLAG_FD_CLOEXEC`), each with
+  its own 8-data-page ring. One event per thread is forced, not chosen: the
+  kernel refuses `mmap` of a ring belonging to an event with `inherit` set
+  (`EINVAL`), so process-wide coverage comes from the thread fan-out. No eBPF
+  program and no tracepoint is involved.
+- **Ring-buffer drain.** A drain resumes at the tail the previous drain stored,
+  walks the records the kernel has fully written, decodes `PERF_RECORD_SAMPLE`
+  (instruction pointer, then `PERF_SAMPLE_TID`), `LOST`/`LOST_SAMPLES` and
+  `THROTTLE`/`UNTHROTTLE`, and stops at the first record that is still being
+  written or whose size is nonsensical rather than reading past it. A sample
+  naming another pid is seen but never counted. One window per Modules refresh
+  and `window_ms` is the time since the previous drain; the events stay open
+  between drains, so consecutive windows cover one continuous measurement.
+- **Attribution to executable spans.** A sample is credited to the module whose
+  `/proc/<pid>/maps` span contains its instruction pointer
+  (`ip - base < size` over the inventory sorted by base), against the inventory
+  read inside the same generation bracket as the drain so a replaced library
+  cannot be credited for an older page. Nothing is symbolized: this is
+  execution evidence for the file a page belongs to, and it can credit a
+  library that has no thread of its own.
+- **Bounds.** 4 sessions, the oldest evicted; 64 threads per session, the
+  lowest thread ids, with `tracked_threads` reporting the coverage actually
+  achieved; 30 s idle timeout; 8 data pages per thread ring. A 5000-thread
+  process must not turn one page refresh into 5000 kernel events.
+- **Honest states.** A window with no record yet is *collecting* ("the first
+  measurement window is not complete yet"), not zero; a throttled event makes
+  `events_lost` `None`, so every count in that window is a lower bound and a
+  zero count under it stays "—" instead of reading as a measured idle; zero
+  tracked threads and zero decoded records are unavailable; a refused
+  `perf_event_open` surfaces as the error text naming
+  `kernel.perf_event_paranoid` (and its current value), which is the only
+  actionable part; `CodeSamples(None)` — a service with no sampler at all — is
+  unavailable without detail; and a platform without any sampling surface
+  (`code_samples: false`: macOS, or any backend keeping the default
+  capabilities) renders `CodeSamplesState::Unsupported`, a platform fact rather
+  than a privilege the user could fix. Under a refused sample, the module list
+  itself still renders.
 
 ## Process identity for protected processes (2026-10-02)
 
