@@ -1034,6 +1034,24 @@ pub fn header_cmd_button(
     label: &str,
     enabled: bool,
 ) -> bool {
+    header_cmd_button_why(ui, pal, icon, label, enabled, None)
+}
+
+/// Header command button whose disabled state names its reason.
+///
+/// The button paints and senses itself rather than going through
+/// `add_enabled_ui`, so egui sees an enabled hover widget and
+/// `on_disabled_hover_text` stays silent here. The reason therefore rides on
+/// `on_hover_text`, which it also owns when the label had to fold into an
+/// icon: "why can I not use this" outranks "what is this".
+pub fn header_cmd_button_why(
+    ui: &mut egui::Ui,
+    pal: &Palette,
+    icon: Icon,
+    label: &str,
+    enabled: bool,
+    why: Option<&str>,
+) -> bool {
     // A button the row cannot pay for is worse than no button at all: the
     // header clips it away, so it is invisible and unclickable, yet it would
     // still hold a stop in the toolbar order and a node in the accesskit tree,
@@ -1077,11 +1095,13 @@ pub fn header_cmd_button(
     let (rect, _) = ui.allocate_exact_size(egui::vec2(w, HEADER_ROW_H), Sense::hover());
     let resp = ui.interact(rect, id, sense);
     // An icon-only button shows nothing but its glyph, so the name it dropped
-    // has to stay reachable with the pointer.
-    let resp = if icon_only {
-        resp.on_hover_text(label)
-    } else {
-        resp
+    // has to stay reachable with the pointer. A disabled command says why it
+    // cannot be used instead: a dimmed glyph does not tell the user whether the
+    // platform or the current selection is to blame.
+    let resp = match why {
+        Some(why) if !enabled => resp.on_hover_text(why),
+        _ if icon_only => resp.on_hover_text(label),
+        _ => resp,
     };
     register_toolbar_item(ui, &resp);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));

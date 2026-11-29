@@ -4,11 +4,14 @@
 //!
 //! Aggregation runs in ONE pass keyed by session id (implement.md §18.3) —
 //! no repeated username string comparisons and no ambiguity between
-//! same-named accounts on different domains.
+//! same-named accounts on different domains. A process the platform could not
+//! place in a session is keyed by its account instead ([`page_sessions`]), so
+//! it still reaches a row.
 
 use eframe::egui;
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tm_core::i18n::{self, K};
 use tm_core::model::{DiskGroupLoad, GpuGroupLoad, ProcessEntry, UserSession};
@@ -43,12 +46,8 @@ pub(crate) fn first_search_match_session_id(app: &TaskManApp, q: &search::Query)
     let (sessions_all, _) = guard.as_ref()?;
     let snap = app.latest_snapshot()?;
 
-    let sessions: Vec<&UserSession> = sessions_all
-        .iter()
-        .filter(|s| {
-            s.id != 0 && !s.user.is_empty() && !s.user.to_lowercase().starts_with("session")
-        })
-        .collect();
+    let page = page_sessions(sessions_all, &snap.processes);
+    let sessions: Vec<&UserSession> = page.refs();
 
     let mut aggs: HashMap<u32, Agg> = HashMap::with_capacity(sessions.len());
     for s in &sessions {
@@ -61,7 +60,7 @@ pub(crate) fn first_search_match_session_id(app: &TaskManApp, q: &search::Query)
         );
     }
     for p in &snap.processes {
-        let sid = process_session_id(&sessions, p);
+        let sid = process_session_id(&sessions, &page.account_ids, p);
         let Some(sid) = sid else { continue };
         let Some(a) = aggs.get_mut(&sid) else {
             continue;
@@ -219,10 +218,10 @@ fn accumulate(a: &mut Agg, p: &tm_core::model::ProcessEntry) {
     }
 }
 
-/// Username is only a safe fallback on Windows, where account names are
-/// case-insensitive, and only when exactly one real session has that account.
-/// With two remote/local sessions for the same user,
-/// guessing the first would attribute CPU and I/O to the wrong session.
+/// Username is a safe fallback when exactly one listed session carries the
+/// account: account names identify a user on both hosts. With two
+/// remote/local sessions for the same user, guessing the first would
+/// attribute CPU and I/O to the wrong session.
 fn unique_session_for_user(sessions: &[&UserSession], user: Option<&str>) -> Option<u32> {
     let user = user?;
     let mut matching = sessions
@@ -232,16 +231,178 @@ fn unique_session_for_user(sessions: &[&UserSession], user: Option<&str>) -> Opt
     matching.next().is_none().then_some(session.id)
 }
 
-fn process_session_id(sessions: &[&UserSession], process: &ProcessEntry) -> Option<u32> {
-    if cfg!(target_os = "windows") {
-        process
-            .session_id
-            .or_else(|| unique_session_for_user(sessions, process.user.as_deref()))
-    } else {
-        // Linux uses exact cgroup session scopes; username alone cannot prove
-        // that a daemon belongs to a user's graphical session.
-        process.session_id
+/// Whether a listed session gets a row of its own.
+///
+/// Id 0 is not a session, and logind's scope placeholders arrive with the
+/// session name in the user column instead of an account; neither can carry a
+/// user's numbers.
+fn is_row_session(session: &UserSession) -> bool {
+    session.id != 0
+        && !session.user.is_empty()
+        && !session.user.to_lowercase().starts_with("session")
+}
+
+/// The page's display rows and which of them stand for a real session.
+struct PageRows {
+    /// Rows in display order: the listed login sessions, then one row per
+    /// account whose processes carry no session of their own.
+    sessions: Vec<UserSession>,
+    /// Row id per account row, keyed by account name.
+    ///
+    /// These ids only key expansion state and the scroll anchor: no session
+    /// exists at that number, which is why every session command checks the id
+    /// against the listed sessions first ([`listed_session`]).
+    account_ids: HashMap<String, u32>,
+}
+
+impl PageRows {
+    /// The rows as references, for the helpers that resolve processes.
+    fn refs(&self) -> Vec<&UserSession> {
+        self.sessions.iter().collect()
     }
+
+    /// Whether a row stands for an account instead of a login session.
+    ///
+    /// Such a row exists so that session-less processes still reach a total;
+    /// there is nothing behind it to disconnect or sign out.
+    fn is_account_row(&self, id: u32) -> bool {
+        self.account_ids.values().any(|&row| row == id)
+    }
+}
+
+/// The page's rows, plus the row id of every account that needed one of its
+/// own.
+///
+/// Linux records `session_id` only where logind proves a session, so processes
+/// started by SSH, cron or a daemon carry none, and the page used to drop them
+/// on the floor: the per-session totals summed to less than the machine total
+/// with nothing on screen saying why. Every process still belongs to an
+/// account, so those rows are added under the account name. An account with
+/// exactly one session keeps its processes there ([`unique_session_for_user`]),
+/// so one user is never split across a session row and an account row.
+fn page_sessions(sessions_all: &[UserSession], processes: &[ProcessEntry]) -> PageRows {
+    let mut sessions: Vec<UserSession> = sessions_all.to_vec();
+    sessions.retain(is_row_session);
+    let listed: Vec<&UserSession> = sessions.iter().collect();
+    let mut accounts: BTreeSet<&str> = BTreeSet::new();
+    for process in processes {
+        if process.session_id.is_some() {
+            continue;
+        }
+        let Some(user) = process.user.as_deref().filter(|user| !user.is_empty()) else {
+            continue;
+        };
+        if unique_session_for_user(&listed, Some(user)).is_none() {
+            accounts.insert(user);
+        }
+    }
+    // These row ids start above every listed session number: expansion state
+    // and the scroll anchor key on them, nothing displays them, and no session
+    // exists at that number — so every session command validates the id
+    // against the listed sessions before it acts ([`listed_session`]).
+    let mut next_id = sessions_all
+        .iter()
+        .map(|session| session.id)
+        .max()
+        .map_or(1, |id| id.saturating_add(1));
+    let mut account_ids = HashMap::with_capacity(accounts.len());
+    for user in accounts {
+        let id = next_id;
+        next_id = next_id.saturating_add(1);
+        account_ids.insert(user.to_string(), id);
+        sessions.push(UserSession {
+            id,
+            user: user.to_string(),
+            ..Default::default()
+        });
+    }
+    PageRows {
+        sessions,
+        account_ids,
+    }
+}
+
+/// Which row a process' numbers belong to.
+///
+/// The platform's own session id wins where one exists. Otherwise the account
+/// decides: its single session when there is exactly one, and the account's
+/// own row (see [`page_sessions`]) when the account has no session at all. A
+/// process nobody can place returns `None` rather than being guessed into some
+/// session.
+fn process_session_id(
+    sessions: &[&UserSession],
+    account_ids: &HashMap<String, u32>,
+    process: &ProcessEntry,
+) -> Option<u32> {
+    if let Some(id) = process.session_id {
+        return Some(id);
+    }
+    let user = process.user.as_deref().filter(|user| !user.is_empty())?;
+    unique_session_for_user(sessions, Some(user)).or_else(|| account_ids.get(user).copied())
+}
+
+/// Whether `id` names a row that is a listed login session.
+fn session_row(sessions: &[UserSession], id: u32) -> bool {
+    sessions
+        .iter()
+        .any(|session| is_row_session(session) && session.id == id)
+}
+
+/// Whether the platform currently lists `id` as a login session.
+///
+/// Every session command ends in `loginctl terminate-session` or a Windows
+/// session API, and the ids on this page are not all session numbers: the
+/// account rows carry expansion keys, and a selection outlives the session it
+/// came from. An unavailable list refuses as well — guessing a number would act
+/// on a session the user never picked.
+fn listed_session(cache: &Mutex<Option<(Vec<UserSession>, Instant)>>, id: u32) -> bool {
+    let guard = tm_core::sync::lock(cache);
+    guard
+        .as_ref()
+        .is_some_and(|(sessions, _)| session_row(sessions, id))
+}
+
+/// Why the header's Disconnect and Sign-out buttons can or cannot act.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SessionCommandState {
+    /// A listed login session is selected: both commands may act on it.
+    Ready,
+    /// Nothing is selected, so there is nothing to act on.
+    NoSelection,
+    /// The selection is not a session the platform lists.
+    NotASession,
+    /// This platform cannot control sessions at all.
+    Unsupported,
+}
+
+/// What the header's Disconnect and Sign-out buttons may do.
+///
+/// The selection is set by a click on any row, so it can name an account row or
+/// a session that has ended since: only a listed login session reaches
+/// [`SessionCommandState::Ready`].
+fn session_state(
+    cache: &Mutex<Option<(Vec<UserSession>, Instant)>>,
+    selected: Option<u32>,
+    can_disconnect: bool,
+) -> SessionCommandState {
+    let Some(id) = selected else {
+        return SessionCommandState::NoSelection;
+    };
+    if !listed_session(cache, id) {
+        return SessionCommandState::NotASession;
+    }
+    if !can_disconnect {
+        return SessionCommandState::Unsupported;
+    }
+    SessionCommandState::Ready
+}
+
+/// Whether a row may dispatch Disconnect or Sign out.
+///
+/// The platform capability alone is not enough: an account row stands for
+/// processes whose account has no login session, so there is nothing to act on.
+fn session_actions_enabled(can_disconnect: bool, account_row: bool) -> bool {
+    can_disconnect && !account_row
 }
 
 /// Per-column maximum, for the heat band. Unmeasured cells are left out: they
@@ -362,14 +523,29 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
         ui,
         &pal,
         |app, ui| {
-            let enabled = app.selected_user.is_some() && caps.user_disconnect;
-            if crate::app_ui::header_cmd_button(
+            // A row can be selected without being a session: an account row
+            // stands for processes with no login session, and a selection
+            // outlives the session it came from. Both commands therefore ask
+            // the platform's own list instead of the selection alone.
+            let selected = app.selected_user;
+            let can_disconnect = caps.user_disconnect;
+            let state = session_state(&app.shared.sessions_cache, selected, can_disconnect);
+            let enabled = matches!(state, SessionCommandState::Ready);
+            // A dimmed command explains itself: neither cause is visible
+            // anywhere else in the header.
+            let why = match state {
+                SessionCommandState::Ready | SessionCommandState::NoSelection => None,
+                SessionCommandState::NotASession => Some(i18n::tr(K::SessionActionNeedsSession)),
+                SessionCommandState::Unsupported => Some(i18n::tr(K::UserControlUnavailable)),
+            };
+            if crate::app_ui::header_cmd_button_why(
                 ui,
                 &pal,
                 Icon::SlashCircle,
                 i18n::tr(K::DisconnectUser),
                 enabled,
-            ) && let Some(id) = app.selected_user
+                why,
+            ) && let Some(id) = selected
             {
                 session_action(
                     app,
@@ -378,13 +554,14 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
                     tm_platform::actions::UserSessionAction::Disconnect,
                 );
             }
-            if crate::app_ui::header_cmd_button(
+            if crate::app_ui::header_cmd_button_why(
                 ui,
                 &pal,
                 Icon::Person,
                 i18n::tr(K::SignOut),
                 enabled,
-            ) && let Some(id) = app.selected_user
+                why,
+            ) && let Some(id) = selected
             {
                 session_action(
                     app,
@@ -432,16 +609,12 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
     // Copied out so the cache lock is released before any row UI runs: the
     // row menu's "Sign out" goes through `session_action`, which locks this
     // same cache, and a std Mutex is not re-entrant — holding the guard for
-    // the whole page froze the UI thread on that click.
-    let owned_sessions: Vec<UserSession> = sessions_all
-        .iter()
-        .filter(|s| {
-            s.id != 0 && !s.user.is_empty() && !s.user.to_lowercase().starts_with("session")
-        })
-        .cloned()
-        .collect();
+    // the whole page froze the UI thread on that click. The rows are groups,
+    // not just the listed sessions: an account whose processes carry no
+    // session still gets one (`page_sessions`).
+    let page = page_sessions(sessions_all, &snap.processes);
     drop(guard);
-    let sessions: Vec<&UserSession> = owned_sessions.iter().collect();
+    let sessions: Vec<&UserSession> = page.refs();
 
     let mut aggs: HashMap<u32, Agg> = HashMap::with_capacity(sessions.len());
     for s in &sessions {
@@ -454,7 +627,7 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
         );
     }
     for p in &snap.processes {
-        let sid = process_session_id(&sessions, p);
+        let sid = process_session_id(&sessions, &page.account_ids, p);
         let Some(sid) = sid else { continue };
         let Some(a) = aggs.get_mut(&sid) else {
             continue;
@@ -645,6 +818,7 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
                             &display,
                             &order,
                             caps.user_disconnect,
+                            page.is_account_row(s.id),
                             ri,
                         );
                     }
@@ -837,6 +1011,7 @@ fn user_row_ui(
     display: &str,
     order: &[usize],
     can_disconnect: bool,
+    account_row: bool,
     index: usize,
 ) {
     let selected = app.selected_user == Some(s.id);
@@ -886,9 +1061,11 @@ fn user_row_ui(
     // The menu is always attached: without the capability its actions show
     // disabled with an explanation instead of right-clicking into silence.
     // Enter while the Users table has focus opens it like the Menu key —
-    // Disconnect/Sign-out are the only actions a session row offers. Both
-    // stand down while a dialog is up: a menu opened over a dialog would
-    // strand there once the dialog contract consumes Escape.
+    // Disconnect/Sign-out are the only actions a session row offers, and an
+    // account row shows them disabled: it has no session to act on, so its id
+    // must never reach one. Both stand down while a dialog is up: a menu
+    // opened over a dialog would strand there once the dialog contract
+    // consumes Escape.
     let ctx = ui.ctx().clone();
     let selected_row = app.selected_user == Some(s.id);
     let enter_open = search::row_action_gate(&ctx, app.modal_open())
@@ -899,10 +1076,16 @@ fn user_row_ui(
         && crate::search::content_has_focus(&ctx)
         && !app.modal_open()
         && selected_row;
+    let can_act = session_actions_enabled(can_disconnect, account_row);
+    let unavailable = if account_row {
+        i18n::tr(K::SessionActionNeedsSession)
+    } else {
+        i18n::tr(K::UserControlUnavailable)
+    };
     menu::context_menu_kb(&resp, keyboard_open, |ui| {
         ui.set_min_width(150.0);
-        if menu::item_enabled(ui, i18n::tr(K::DisconnectUser), can_disconnect)
-            .on_disabled_hover_text(i18n::tr(K::UserControlUnavailable))
+        if menu::item_enabled(ui, i18n::tr(K::DisconnectUser), can_act)
+            .on_disabled_hover_text(unavailable)
             .clicked()
         {
             session_action(
@@ -913,8 +1096,8 @@ fn user_row_ui(
             );
             ui.close();
         }
-        if menu::item_enabled(ui, i18n::tr(K::SignOut), can_disconnect)
-            .on_disabled_hover_text(i18n::tr(K::UserControlUnavailable))
+        if menu::item_enabled(ui, i18n::tr(K::SignOut), can_act)
+            .on_disabled_hover_text(unavailable)
             .clicked()
         {
             session_action(
@@ -988,6 +1171,14 @@ fn session_action(
     id: u32,
     action: tm_platform::actions::UserSessionAction,
 ) {
+    // These ids become `loginctl terminate-session` / Windows session commands,
+    // so nothing that the platform does not list as a login session may get
+    // past this point: an account row carries an expansion key, and a session
+    // can end between the frame that painted the row and the click that lands
+    // on it. Nothing is dispatched and no confirmation is parked for those.
+    if !listed_session(&app.shared.sessions_cache, id) {
+        return;
+    }
     // High blast radius: signing out a session destroys its unsaved work.
     // Native Task Manager also confirms this step — never a one-click wipe
     // (security audit, GUI high-blast-radius safety). Disconnect is
@@ -1017,6 +1208,12 @@ fn dispatch_session_action(
     id: u32,
     action: tm_platform::actions::UserSessionAction,
 ) {
+    // Second gate, because the sign-out dialog dispatches without going through
+    // `session_action`: the confirmation can be older than the session list it
+    // was opened from.
+    if !listed_session(&app.shared.sessions_cache, id) {
+        return;
+    }
     let actions = app.actions.clone();
     app.run_action(
         ctx,
@@ -1346,5 +1543,158 @@ mod tests {
 
         let ambiguous = [&alice, &alice_remote, &bob];
         assert_eq!(unique_session_for_user(&ambiguous, Some("alice")), None);
+    }
+
+    /// Regression: Linux records a session id only where logind proves one, so
+    /// a process started by SSH, cron or a daemon carries none, and the page
+    /// dropped it outright. Its CPU never reached a row, so the per-session
+    /// totals summed to less than the machine total with nothing on screen
+    /// saying why. The account is known either way, so such a process gets a
+    /// row under that account.
+    #[test]
+    fn a_process_without_a_session_rolls_up_under_its_account() {
+        let alice = UserSession {
+            id: 4,
+            user: "alice".into(),
+            ..Default::default()
+        };
+        let root = UserSession {
+            id: 7,
+            user: "root".into(),
+            ..Default::default()
+        };
+        let listed = [alice, root];
+
+        // root's cron job has no session of its own, but root has exactly one
+        // listed session, so it belongs there and must not add a second root
+        // row.
+        let mut cron = ProcessEntry::new(11, "cron");
+        cron.user = Some("root".into());
+        cron.cpu_pct = Some(1.5);
+        // bob only reaches this machine over SSH: no session anywhere.
+        let mut ssh = ProcessEntry::new(12, "sshd");
+        ssh.user = Some("bob".into());
+        ssh.cpu_pct = Some(2.5);
+        let mut bob_daemon = ProcessEntry::new(13, "bob-daemon");
+        bob_daemon.user = Some("bob".into());
+        // A kernel thread belongs to no account at all.
+        let kernel = ProcessEntry::new(14, "kthreadd");
+        let processes = [cron, ssh, bob_daemon, kernel];
+
+        let page = page_sessions(&listed, &processes);
+        let sessions: Vec<&UserSession> = page.refs();
+        let row_of =
+            |process: &ProcessEntry| process_session_id(&sessions, &page.account_ids, process);
+
+        assert_eq!(row_of(&processes[0]), Some(7), "root has one session to join");
+        assert!(!page.account_ids.contains_key("root"));
+        let bob_id = row_of(&processes[1]).expect("a session-less process still gets a row");
+        assert_eq!(row_of(&processes[2]), Some(bob_id), "one account, one row");
+        assert!(row_of(&processes[3]).is_none(), "no account, no invented row");
+
+        let bob_row = page
+            .sessions
+            .iter()
+            .find(|row| row.id == bob_id)
+            .expect("bob's row");
+        assert_eq!(bob_row.user, "bob");
+        assert_eq!(bob_row.state, tm_core::model::UserSessionState::Unknown);
+        assert!(page.is_account_row(bob_id));
+        assert!(!page.is_account_row(7), "a listed session is not an account row");
+        assert!(
+            !listed.iter().any(|session| session.id == bob_id),
+            "an account row must not borrow a platform session number"
+        );
+
+        // ...and the numbers land in that row instead of nowhere.
+        let mut aggs: HashMap<u32, Agg> = HashMap::new();
+        for session in &sessions {
+            aggs.insert(session.id, empty_agg());
+        }
+        for process in &processes {
+            let Some(id) = row_of(process) else { continue };
+            accumulate(aggs.get_mut(&id).expect("every row is seeded"), process);
+        }
+        assert_eq!(aggs[&bob_id].roll.values[CPU], 2.5);
+        assert_eq!(aggs[&bob_id].roll.count, 2);
+        assert_eq!(aggs[&7].roll.values[CPU], 1.5);
+    }
+
+    /// An account row stands for processes whose account has no login session,
+    /// so neither Disconnect nor Sign out may be offered on it: the platform
+    /// capability alone does not decide, because there is no session behind the
+    /// row and its id is an expansion key rather than a session number.
+    #[test]
+    fn an_account_row_offers_no_session_action() {
+        let alice = UserSession {
+            id: 4,
+            user: "alice".into(),
+            ..Default::default()
+        };
+        let mut daemon = ProcessEntry::new(21, "bob-daemon");
+        daemon.user = Some("bob".into());
+        let page = page_sessions(&[alice], &[daemon]);
+        let bob = page
+            .sessions
+            .iter()
+            .find(|session| session.user == "bob")
+            .expect("bob's account row");
+        assert!(page.is_account_row(bob.id));
+
+        assert!(
+            !session_actions_enabled(true, true),
+            "an account row must not offer a session action, capability or not"
+        );
+        assert!(session_actions_enabled(true, false));
+        assert!(!session_actions_enabled(false, false));
+    }
+
+    /// The header enables both commands from `selected_user`, which a click on
+    /// any row sets. An account row's id — and a session that ended after it was
+    /// selected — must leave them disabled, and an unavailable list is not a
+    /// licence to guess a session number.
+    #[test]
+    fn an_unlisted_selection_keeps_the_header_actions_disabled() {
+        let alice = UserSession {
+            id: 4,
+            user: "alice".into(),
+            ..Default::default()
+        };
+        let mut daemon = ProcessEntry::new(22, "bob-daemon");
+        daemon.user = Some("bob".into());
+        let page = page_sessions(&[alice.clone()], &[daemon]);
+        let bob_id = page
+            .sessions
+            .iter()
+            .find(|session| session.user == "bob")
+            .expect("bob's account row")
+            .id;
+        let cache = Mutex::new(Some((vec![alice], Instant::now())));
+
+        assert_eq!(
+            session_state(&cache, Some(4), true),
+            SessionCommandState::Ready,
+            "a listed login session may act"
+        );
+        assert_eq!(
+            session_state(&cache, Some(bob_id), true),
+            SessionCommandState::NotASession,
+            "an account row may not"
+        );
+        assert_eq!(
+            session_state(&cache, Some(99), true),
+            SessionCommandState::NotASession,
+            "a selection that outlived its session may not"
+        );
+        let nothing_selected = session_state(&cache, None, true);
+        assert_eq!(nothing_selected, SessionCommandState::NoSelection);
+        let platform_cannot = session_state(&cache, Some(4), false);
+        assert_eq!(platform_cannot, SessionCommandState::Unsupported);
+        assert_eq!(
+            session_state(&Mutex::new(None), Some(4), true),
+            SessionCommandState::NotASession,
+            "an unavailable list must not be guessed around"
+        );
+        assert!(!listed_session(&cache, bob_id));
     }
 }
