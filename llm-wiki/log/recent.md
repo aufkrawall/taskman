@@ -15,10 +15,16 @@
   closed rows; the page trim keeps the largest closed rows; the note's remainder
   is the file total minus the title's row sums. Regression tests in
   `linux/file_trace.rs` and `tabs/process_io.rs` fail on the old code.
-- Found, not fixed: ext4 recycles inode numbers (verified: an atomic save
+- Follow-up (same day): ext4 recycles inode numbers (verified: an atomic save
   alternates two inode numbers), and the tracer names a key only on its first
-  insert, so a reused inode inherits the earlier name (`known-debt.md`).
-  Needs `i_generation` in the eBPF key and a live verifier run as root.
+  insert, so a reused inode inherited the earlier name (`app-history.json`
+  "written" 740 KB; every temp save on one temp row). `IoKey` now carries
+  `inode.i_generation` (+ explicit pad, 32 bytes, stack moved to
+  `STACK_KEY`/`STACK_VAL` = -40/-80), `PathEvent` carries it too (parts at 40),
+  and `live_generations` picks the incarnation an open handle holds; a dead
+  incarnation named like an open handle joins that row. Not verifier-tested
+  here (no CAP_BPF in the agent sandbox): watch the service log for
+  "stamped attach failed" on the first run.
 - Diagnosis note: the agent sandbox has its own PID namespace, so `ps`/`/proc`
   show neither the GUI nor the service; the service log is
   `/var/log/taskman/taskman-service.log.*`.

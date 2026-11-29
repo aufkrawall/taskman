@@ -5,15 +5,19 @@
 //! counters. When `taskman-service` starts with `CAP_BPF` + `CAP_PERFMON` and
 //! `/sys/kernel/btf/vmlinux` is readable, this module attaches BTF `fexit`
 //! trampolines to `vfs_read`, `vfs_write`, `vfs_readv`, and `vfs_writev`. On
-//! the first traced transfer for each `(start_boottime, tgid, s_dev, i_ino)`,
-//! the `fexit` program walks `file->f_path` (`dentry` + `mount` chain) and
-//! emits the path components into a ring buffer so short-lived files closed
-//! between polls retain their paths.
+//! the first traced transfer for each
+//! `(start_boottime, tgid, s_dev, i_ino, i_generation)`, the `fexit` program
+//! walks `file->f_path` (`dentry` + `mount` chain) and emits the path
+//! components into a ring buffer so short-lived files closed between polls
+//! retain their paths.
 //!
-//! Every entry in the kernel hash map is keyed by
-//! `(start_boottime_ns, tgid, s_dev, i_ino)` so a recycled PID can never
-//! inherit another process's counters, and only regular files (`S_ISREG`) are
-//! tracked.
+//! Every entry in the kernel hash map is keyed by that tuple so a recycled PID
+//! can never inherit another process's counters, and a recycled INODE NUMBER
+//! can never inherit another file's: ext4 hands the two inodes of an atomic
+//! temp-file-and-rename save back and forth, and without `i_generation` (which
+//! ext4, XFS and tmpfs draw at random for every new inode) each save landed on
+//! the entry, and the name, of a file deleted long before. Only regular
+//! files (`S_ISREG`) are tracked.
 
 use std::collections::HashMap;
 use std::ffi::CString;
@@ -65,9 +69,10 @@ const BPF_FUNC_RINGBUF_SUBMIT: i32 = 132;
 const IO_MAP_MAX_ENTRIES: u32 = 65_536;
 /// Ring buffer for the path events emitted on first transfer, sized in RECORDS.
 ///
-/// Each `PathEvent` is 1056 bytes (1064 in the ring), and the buffer holds
-/// newly seen `(process, device, inode)` entries between two drains. 16 MiB
-/// holds ~15 700 records, covering bursts of short-lived file creation.
+/// Each `PathEvent` is 1064 bytes (1072 in the ring), and the buffer holds
+/// newly seen `(process, device, inode, generation)` entries between two
+/// drains. 16 MiB holds ~15 600 records, covering bursts of short-lived file
+/// creation.
 const RINGBUF_BYTES: u32 = 16 * 1024 * 1024;
 const PATH_PARTS: usize = 16;
 const PATH_PART_BYTES: usize = 64;
@@ -103,7 +108,26 @@ struct IoKey {
     tgid: u32,
     s_dev: u32,
     i_ino: u64,
+    /// `inode->i_generation`: tells a new file apart from a deleted one whose
+    /// inode number it reuses. `0` on filesystems that never set it (procfs,
+    /// sysfs), whose inode numbers are not recycled that way.
+    i_generation: u32,
+    /// Explicit tail padding: the kernel hashes all 32 key bytes, so they are
+    /// always written (zero) rather than left to the compiler.
+    pad: u32,
 }
+
+// Where the programs keep things on their 512-byte stack. The key and the value
+// are passed to the map helpers as pointers, so each is one contiguous block,
+// and `r10 - 8` stays free as the probe-read scratch slot.
+/// `IoKey` at `r10 - 40 .. r10 - 8`.
+const STACK_KEY: i16 = -40;
+/// `IoVal` at `r10 - 80 .. r10 - 40`, abutting the key.
+const STACK_VAL: i16 = -80;
+/// Scratch slot for probe reads and the `u32` index of the stats map.
+const STACK_SCRATCH: i16 = -8;
+const _: () = assert!(STACK_KEY as isize + size_of::<IoKey>() as isize == STACK_SCRATCH as isize);
+const _: () = assert!(STACK_VAL as isize + size_of::<IoVal>() as isize == STACK_KEY as isize);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -135,10 +159,20 @@ struct PathEvent {
     tgid: u32,
     s_dev: u32,
     i_ino: u64,
+    i_generation: u32,
+    pad: u32,
     parts_written: u32,
     flags: u32,
     parts: [[u8; PATH_PART_BYTES]; PATH_PARTS],
 }
+
+/// `PathEvent::parts_written`, right after the copied `IoKey`.
+const EV_PARTS_WRITTEN: usize = size_of::<IoKey>();
+/// `PathEvent::flags`.
+const EV_FLAGS: usize = EV_PARTS_WRITTEN + 4;
+/// `PathEvent::parts[0]`.
+const EV_PARTS: usize = EV_FLAGS + 4;
+const _: () = assert!(EV_PARTS + PATH_PARTS * PATH_PART_BYTES == size_of::<PathEvent>());
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -403,7 +437,7 @@ impl BpfBuilder {
 }
 
 /// Emit the common prefix that validates a regular file and populates `IoKey`
-/// at `r10 - 32 .. r10 - 8`.
+/// at [`STACK_KEY`] (`r10 - 40 .. r10 - 8`).
 ///
 /// Expects `r6` = `struct file *file` (already checked non-null) and `r8` = `0`.
 /// Preserves `r6`, `r7`, `r8`. Clobbers `r0..r5`, `r9`.
@@ -419,11 +453,12 @@ fn emit_populate_regular_file_key(
     b.jmp_to(BPF_JMP32 | BPF_JEQ | BPF_K, R0, 0, exit);
     b.jmp_to(BPF_JMP32 | BPF_JEQ | BPF_K, R0, self_pid as i32, exit);
 
-    // Zero IoKey (r10 - 32 .. r10 - 8), then store tgid at r10 - 24.
-    b.stx(BPF_DW, R10, R8, -32);
-    b.stx(BPF_DW, R10, R8, -24);
-    b.stx(BPF_DW, R10, R8, -16);
-    b.stx(BPF_W, R10, R0, -24);
+    // Zero all 32 key bytes (the kernel hashes the padding too), then store
+    // tgid at key + 8.
+    for dword in 0..4 {
+        b.stx(BPF_DW, R10, R8, STACK_KEY + dword * 8);
+    }
+    b.stx(BPF_W, R10, R0, STACK_KEY + 8);
 
     // r9 = inode = *(file + off_f_inode)
     b.stx(BPF_DW, R10, R8, -8);
@@ -444,11 +479,14 @@ fn emit_populate_regular_file_key(
     b.ldx(BPF_DW, R3, R10, -8);
     b.jmp_to(BPF_JMP | BPF_JEQ | BPF_K, R3, 0, exit);
 
-    // key.s_dev = *(u32 *)(sb + off_s_dev) at r10 - 20
-    b.probe_read_kernel_to_stack(-20, 4, R3, layout.off_sb_s_dev);
+    // key.s_dev = *(u32 *)(sb + off_s_dev) at key + 12
+    b.probe_read_kernel_to_stack(STACK_KEY + 12, 4, R3, layout.off_sb_s_dev);
 
-    // key.i_ino = *(u64 *)(inode + off_i_ino) at r10 - 16
-    b.probe_read_kernel_to_stack(-16, 8, R9, layout.off_inode_i_ino);
+    // key.i_ino = *(u64 *)(inode + off_i_ino) at key + 16
+    b.probe_read_kernel_to_stack(STACK_KEY + 16, 8, R9, layout.off_inode_i_ino);
+
+    // key.i_generation = *(u32 *)(inode + off_i_generation) at key + 24
+    b.probe_read_kernel_to_stack(STACK_KEY + 24, 4, R9, layout.off_inode_i_generation);
 
     // task = bpf_get_current_task(); leader = *(task + off_group_leader)
     b.call(BPF_FUNC_GET_CURRENT_TASK);
@@ -458,8 +496,8 @@ fn emit_populate_regular_file_key(
     b.ldx(BPF_DW, R3, R10, -8);
     b.jmp_to(BPF_JMP | BPF_JEQ | BPF_K, R3, 0, exit);
 
-    // key.start_boottime = *(u64 *)(leader + off_start_boottime) at r10 - 32
-    b.probe_read_kernel_to_stack(-32, 8, R3, layout.off_task_start_boottime);
+    // key.start_boottime = *(u64 *)(leader + off_start_boottime) at key + 0
+    b.probe_read_kernel_to_stack(STACK_KEY, 8, R3, layout.off_task_start_boottime);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -503,7 +541,7 @@ fn emit_vfs_fexit_program(
     // val = bpf_map_lookup_elem(&io_map, &key)
     b.ld_map_fd(R1, io_map_fd);
     b.mov64_reg(R2, R10);
-    b.add64_imm(R2, -32);
+    b.add64_imm(R2, i32::from(STACK_KEY));
     b.call(BPF_FUNC_MAP_LOOKUP_ELEM);
     b.jmp_to(BPF_JMP | BPF_JEQ | BPF_K, R0, 0, &mut not_found);
 
@@ -516,26 +554,24 @@ fn emit_vfs_fexit_program(
     }
     b.jmp_to(BPF_JMP | BPF_JA, 0, 0, &mut bump_total);
 
-    // Miss: build the 40-byte IoVal at r10 - 72 .. r10 - 32, abutting the key;
-    // `last_ns` is the slot at r10 - 40.
+    // Miss: build the 40-byte IoVal at STACK_VAL, abutting the key;
+    // `last_ns` is the slot at STACK_VAL + 32.
     b.bind(&mut not_found);
-    b.stx(BPF_DW, R10, R8, -72);
-    b.stx(BPF_DW, R10, R8, -64);
-    b.stx(BPF_DW, R10, R8, -56);
-    b.stx(BPF_DW, R10, R8, -48);
-    b.stx(BPF_DW, R10, R8, -40);
+    for dword in 0..5 {
+        b.stx(BPF_DW, R10, R8, STACK_VAL + dword * 8);
+    }
     b.mov64_imm(R1, 1);
-    b.stx(BPF_DW, R10, R7, -72 + bytes_off);
-    b.stx(BPF_DW, R10, R1, -72 + ops_off);
+    b.stx(BPF_DW, R10, R7, STACK_VAL + bytes_off);
+    b.stx(BPF_DW, R10, R1, STACK_VAL + ops_off);
     if stamp_ns {
-        b.stx(BPF_DW, R10, R9, -40);
+        b.stx(BPF_DW, R10, R9, STACK_VAL + 32);
     }
 
     b.ld_map_fd(R1, io_map_fd);
     b.mov64_reg(R2, R10);
-    b.add64_imm(R2, -32);
+    b.add64_imm(R2, i32::from(STACK_KEY));
     b.mov64_reg(R3, R10);
-    b.add64_imm(R3, -72);
+    b.add64_imm(R3, i32::from(STACK_VAL));
     b.mov64_imm(R4, BPF_NOEXIST as i32);
     b.call(BPF_FUNC_MAP_UPDATE_ELEM);
     b.jmp_to(BPF_JMP | BPF_JEQ | BPF_K, R0, 0, &mut inserted);
@@ -543,7 +579,7 @@ fn emit_vfs_fexit_program(
     // Update failed (likely concurrent first insert -> retry lookup once).
     b.ld_map_fd(R1, io_map_fd);
     b.mov64_reg(R2, R10);
-    b.add64_imm(R2, -32);
+    b.add64_imm(R2, i32::from(STACK_KEY));
     b.call(BPF_FUNC_MAP_LOOKUP_ELEM);
     b.jmp_to(BPF_JMP | BPF_JEQ | BPF_K, R0, 0, &mut record_drop);
     b.mov64_imm(R1, 1);
@@ -580,15 +616,13 @@ fn emit_vfs_fexit_program(
         b.call(BPF_FUNC_RINGBUF_RESERVE);
         b.jmp_to(BPF_JMP | BPF_JEQ | BPF_K, R0, 0, &mut refused_path);
 
-        // R6 = ev (PTR_TO_MEM); copy IoKey (r10 - 32 .. r10 - 8) and zero parts_written/flags.
+        // R6 = ev (PTR_TO_MEM); copy the 32-byte IoKey and zero parts_written/flags.
         b.mov64_reg(R6, R0);
-        b.ldx(BPF_DW, R1, R10, -32);
-        b.stx(BPF_DW, R6, R1, 0);
-        b.ldx(BPF_DW, R1, R10, -24);
-        b.stx(BPF_DW, R6, R1, 8);
-        b.ldx(BPF_DW, R1, R10, -16);
-        b.stx(BPF_DW, R6, R1, 16);
-        b.stx(BPF_DW, R6, R8, 24);
+        for dword in 0..4i16 {
+            b.ldx(BPF_DW, R1, R10, STACK_KEY + dword * 8);
+            b.stx(BPF_DW, R6, R1, dword * 8);
+        }
+        b.stx(BPF_DW, R6, R8, EV_PARTS_WRITTEN as i16);
 
         // Mount state: R8 = struct mount * (0 if vfsmount == 0), R9 = mnt_root.
         b.jmp_to(BPF_JMP | BPF_JEQ | BPF_K, R9, 0, &mut walk_start);
@@ -600,7 +634,7 @@ fn emit_vfs_fexit_program(
 
         b.bind(&mut walk_start);
         for step in 0..PATH_PARTS {
-            let part_off = (32 + step * PATH_PART_BYTES) as i16;
+            let part_off = (EV_PARTS + step * PATH_PART_BYTES) as i16;
             let mut not_mnt_root = Label::new();
             let mut next_step = Label::new();
             let mut stop_here = Label::new();
@@ -615,12 +649,13 @@ fn emit_vfs_fexit_program(
             b.ldx(BPF_DW, R1, R10, -8);
             b.jmp_to(BPF_JMP | BPF_JEQ | BPF_K, R1, 0, &mut stop_here);
             b.jmp_reg_to(BPF_JMP | BPF_JEQ | BPF_X, R1, R8, &mut stop_here);
-            // Save m_parent at r10 - 40 (disjoint from IoKey -32..-8 and scratch -8..0).
-            b.stx(BPF_DW, R10, R1, -40);
+            // Save m_parent in the value slot, which the insert above no longer
+            // needs (disjoint from the key and the scratch slot).
+            b.stx(BPF_DW, R10, R1, STACK_VAL);
             b.probe_read_kernel_to_stack(-8, 8, R8, pw.off_mount_mnt_mountpoint);
             b.ldx(BPF_DW, R7, R10, -8);
             b.jmp_to(BPF_JMP | BPF_JEQ | BPF_K, R7, 0, &mut stop_here);
-            b.ldx(BPF_DW, R8, R10, -40);
+            b.ldx(BPF_DW, R8, R10, STACK_VAL);
             b.probe_read_kernel_to_stack(-8, 8, R8, pw.off_mount_mnt + pw.off_vfsmount_mnt_root);
             b.ldx(BPF_DW, R9, R10, -8);
             b.mov32_imm(R1, 0);
@@ -649,12 +684,12 @@ fn emit_vfs_fexit_program(
 
             b.bind(&mut stop_here);
             b.mov32_imm(R1, step as i32);
-            b.stx(BPF_W, R6, R1, 24);
+            b.stx(BPF_W, R6, R1, EV_PARTS_WRITTEN as i16);
             b.jmp_to(BPF_JMP | BPF_JA, 0, 0, &mut submit);
 
             b.bind(&mut stop_inclusive);
             b.mov32_imm(R1, (step + 1) as i32);
-            b.stx(BPF_W, R6, R1, 24);
+            b.stx(BPF_W, R6, R1, EV_PARTS_WRITTEN as i16);
             b.jmp_to(BPF_JMP | BPF_JA, 0, 0, &mut submit);
 
             b.bind(&mut next_step);
@@ -662,9 +697,9 @@ fn emit_vfs_fexit_program(
 
         // Loop fell through all PATH_PARTS without reaching root: mark truncated.
         b.mov32_imm(R1, PATH_PARTS as i32);
-        b.stx(BPF_W, R6, R1, 24);
+        b.stx(BPF_W, R6, R1, EV_PARTS_WRITTEN as i16);
         b.mov32_imm(R1, PATH_FLAG_TRUNCATED as i32);
-        b.stx(BPF_W, R6, R1, 28);
+        b.stx(BPF_W, R6, R1, EV_FLAGS as i16);
 
         b.bind(&mut submit);
         b.mov64_reg(R1, R6);
@@ -675,10 +710,10 @@ fn emit_vfs_fexit_program(
 
         // Ring was full; increment TraceStats::refused_path_events (offset 16).
         b.bind(&mut refused_path);
-        b.stx(BPF_W, R10, R8, -8);
+        b.stx(BPF_W, R10, R8, STACK_SCRATCH);
         b.ld_map_fd(R1, state_map_fd);
         b.mov64_reg(R2, R10);
-        b.add64_imm(R2, -8);
+        b.add64_imm(R2, i32::from(STACK_SCRATCH));
         b.call(BPF_FUNC_MAP_LOOKUP_ELEM);
         b.jmp_to(BPF_JMP | BPF_JEQ | BPF_K, R0, 0, &mut bump_total);
         b.mov64_imm(R1, 1);
@@ -689,10 +724,10 @@ fn emit_vfs_fexit_program(
     }
 
     b.bind(&mut record_drop);
-    b.stx(BPF_W, R10, R8, -8);
+    b.stx(BPF_W, R10, R8, STACK_SCRATCH);
     b.ld_map_fd(R1, state_map_fd);
     b.mov64_reg(R2, R10);
-    b.add64_imm(R2, -8);
+    b.add64_imm(R2, i32::from(STACK_SCRATCH));
     b.call(BPF_FUNC_MAP_LOOKUP_ELEM);
     b.jmp_to(BPF_JMP | BPF_JEQ | BPF_K, R0, 0, &mut exit);
     b.mov64_imm(R1, 1);
@@ -700,10 +735,10 @@ fn emit_vfs_fexit_program(
     b.jmp_to(BPF_JMP | BPF_JA, 0, 0, &mut exit);
 
     b.bind(&mut bump_total);
-    b.stx(BPF_W, R10, R8, -8);
+    b.stx(BPF_W, R10, R8, STACK_SCRATCH);
     b.ld_map_fd(R1, state_map_fd);
     b.mov64_reg(R2, R10);
-    b.add64_imm(R2, -8);
+    b.add64_imm(R2, i32::from(STACK_SCRATCH));
     b.call(BPF_FUNC_MAP_LOOKUP_ELEM);
     b.jmp_to(BPF_JMP | BPF_JEQ | BPF_K, R0, 0, &mut exit);
     b.mov64_imm(R1, 1);
@@ -1375,15 +1410,20 @@ fn drain_closed_paths(tracer: &mut ActiveTracer) {
 }
 
 fn parse_path_event(payload: &[u8]) -> Option<(IoKey, String)> {
-    if payload.len() < 32 + PATH_PART_BYTES {
+    if payload.len() < EV_PARTS + PATH_PART_BYTES {
         return None;
     }
     let start_boottime = u64::from_ne_bytes(payload[0..8].try_into().ok()?);
     let tgid = u32::from_ne_bytes(payload[8..12].try_into().ok()?);
     let s_dev = u32::from_ne_bytes(payload[12..16].try_into().ok()?);
     let i_ino = u64::from_ne_bytes(payload[16..24].try_into().ok()?);
-    let parts_written = u32::from_ne_bytes(payload[24..28].try_into().ok()?) as usize;
-    let flags = u32::from_ne_bytes(payload[28..32].try_into().ok()?);
+    let i_generation = u32::from_ne_bytes(payload[24..28].try_into().ok()?);
+    let parts_written = u32::from_ne_bytes(
+        payload[EV_PARTS_WRITTEN..EV_PARTS_WRITTEN + 4]
+            .try_into()
+            .ok()?,
+    ) as usize;
+    let flags = u32::from_ne_bytes(payload[EV_FLAGS..EV_FLAGS + 4].try_into().ok()?);
     let count = parts_written.min(PATH_PARTS);
     if count == 0 {
         return None;
@@ -1392,7 +1432,7 @@ fn parse_path_event(payload: &[u8]) -> Option<(IoKey, String)> {
     let mut segments: Vec<&[u8]> = Vec::with_capacity(count);
     let mut saw_root_slash = false;
     for slot in 0..count {
-        let start = 32 + slot * PATH_PART_BYTES;
+        let start = EV_PARTS + slot * PATH_PART_BYTES;
         let Some(slice) = payload.get(start..start + PATH_PART_BYTES) else {
             break;
         };
@@ -1441,6 +1481,8 @@ fn parse_path_event(payload: &[u8]) -> Option<(IoKey, String)> {
             tgid,
             s_dev,
             i_ino,
+            i_generation,
+            pad: 0,
         },
         path,
     ))
@@ -1534,6 +1576,55 @@ fn add_entry_to_row(row: &mut ProcessFileIo, val: &IoVal, idle_ms: Option<u64>) 
     merge_idle_ms(&mut row.idle_ms, idle_ms);
 }
 
+/// For every open row that several generations of one inode number map onto,
+/// the generation the handle holds (`None`: one generation only, or no way to
+/// tell, and every entry stays on the open row as before).
+///
+/// `stat()` on the handle gives the device and inode number but not the
+/// generation, so it is inferred. A reused inode number belongs to a file
+/// created after the earlier one was freed, and the earlier file can see no
+/// transfer after that, so the most recent transfer belongs to the live file.
+/// Without stamps the entry the tracer named with the handle's own path wins;
+/// matching on the name alone is weaker (an atomic save names the live file
+/// after its temp file and the dead one after the real name), so it is only
+/// the fallback.
+fn live_generations(
+    ebpf_entries: &[(IoKey, IoVal)],
+    rows: &[ProcessFileIo],
+    closed_paths: &HashMap<IoKey, String>,
+    open_row_of: &impl Fn(&IoKey) -> Option<usize>,
+) -> HashMap<usize, Option<u32>> {
+    let mut by_row: HashMap<usize, Vec<(&IoKey, &IoVal)>> = HashMap::new();
+    for (key, val) in ebpf_entries {
+        if let Some(idx) = open_row_of(key) {
+            by_row.entry(idx).or_default().push((key, val));
+        }
+    }
+    by_row
+        .into_iter()
+        .map(|(idx, entries)| {
+            let first = entries[0].0.i_generation;
+            if entries.iter().all(|(key, _)| key.i_generation == first) {
+                return (idx, None);
+            }
+            let newest = entries
+                .iter()
+                .filter(|(_, val)| val.last_ns != 0)
+                .max_by_key(|(_, val)| val.last_ns)
+                .map(|(key, _)| key.i_generation);
+            let by_name = || {
+                let mut named = entries
+                    .iter()
+                    .filter(|(key, _)| closed_paths.get(key) == Some(&rows[idx].path))
+                    .map(|(key, _)| key.i_generation);
+                let generation = named.next()?;
+                named.all(|other| other == generation).then_some(generation)
+            };
+            (idx, newest.or_else(by_name))
+        })
+        .collect()
+}
+
 /// Bytes a row carries in both directions, the rank the per-process cap keeps by.
 fn row_bytes(row: &ProcessFileIo) -> u64 {
     row.read_bytes
@@ -1598,6 +1689,32 @@ fn build_measured_snapshot(
     // biggest writers to the remainder and the table summed to a fraction of
     // the written total above it.
     let mut closed_rows: Vec<ProcessFileIo> = Vec::new();
+
+    let open_row_of = |key: &IoKey| -> Option<usize> {
+        let u_dev = kernel_dev_to_userspace_dev(key.s_dev);
+        by_dev_ino.get(&(u_dev, key.i_ino)).copied().or_else(|| {
+            // Anonymous kernel filesystems (major == 0, e.g. Btrfs subvolumes)
+            // report a per-subvolume `st_dev` in `stat()` that differs from
+            // `super_block.s_dev`. Match by inode when it names a unique open
+            // file in this process.
+            if (key.s_dev >> 20) == 0
+                && let Some(cands) = indices_by_ino.get(&key.i_ino)
+                && cands.len() == 1
+            {
+                return Some(cands[0]);
+            }
+            None
+        })
+    };
+    let live_generation = live_generations(ebpf_entries, &rows, closed_paths, &open_row_of);
+    // A closed file whose name an open handle carries (an earlier incarnation
+    // of a file saved by replacing it) shares that row: rows are per path,
+    // exactly as closed incarnations already aggregate by path below, and the
+    // page merges rows by path anyway.
+    let mut open_by_path: HashMap<String, usize> = HashMap::with_capacity(rows.len());
+    for (idx, row) in rows.iter().enumerate() {
+        open_by_path.entry(row.path.clone()).or_insert(idx);
+    }
     let mut closed_by_path: HashMap<String, usize> = HashMap::new();
 
     for (key, val) in ebpf_entries {
@@ -1617,19 +1734,15 @@ fn build_measured_snapshot(
             None
         };
 
-        let u_dev = kernel_dev_to_userspace_dev(key.s_dev);
-        let matched_open = by_dev_ino.get(&(u_dev, key.i_ino)).copied().or_else(|| {
-            // Anonymous kernel filesystems (major == 0, e.g. Btrfs subvolumes)
-            // report a per-subvolume `st_dev` in `stat()` that differs from
-            // `super_block.s_dev`. Match by inode when it names a unique open
-            // file in this process.
-            if (key.s_dev >> 20) == 0
-                && let Some(cands) = indices_by_ino.get(&key.i_ino)
-                && cands.len() == 1
-            {
-                return Some(cands[0]);
-            }
-            None
+        // Only the incarnation the handle actually holds goes to the open
+        // row; an earlier file that had the same inode number is a closed
+        // file of its own.
+        let matched_open = open_row_of(key).filter(|idx| {
+            live_generation
+                .get(idx)
+                .copied()
+                .flatten()
+                .is_none_or(|generation| generation == key.i_generation)
         });
 
         if let Some(idx) = matched_open {
@@ -1638,7 +1751,9 @@ fn build_measured_snapshot(
         }
 
         if let Some(path) = closed_paths.get(key) {
-            if let Some(&idx) = closed_by_path.get(path) {
+            if let Some(&idx) = open_by_path.get(path) {
+                add_entry_to_row(&mut rows[idx], val, idle_ms);
+            } else if let Some(&idx) = closed_by_path.get(path) {
                 add_entry_to_row(&mut closed_rows[idx], val, idle_ms);
             } else {
                 closed_by_path.insert(path.clone(), closed_rows.len());
@@ -1745,8 +1860,8 @@ mod tests {
     /// be able to empty it.
     #[test]
     fn the_path_ring_holds_what_one_drain_can_take() {
-        assert_eq!(std::mem::size_of::<PathEvent>(), 1056);
-        assert_eq!(PATH_EVENT_RECORD_BYTES, 1056);
+        assert_eq!(std::mem::size_of::<PathEvent>(), 1064);
+        assert_eq!(PATH_EVENT_RECORD_BYTES, 1064);
         let records = RINGBUF_BYTES as usize / PATH_EVENT_RECORD_BYTES;
         assert!(records >= 15_000, "only {records} path records fit");
         assert!(
@@ -1779,6 +1894,7 @@ mod tests {
             off_file_f_path: 64,
             off_inode_i_mode: 0,
             off_inode_i_ino: 64,
+            off_inode_i_generation: 80,
             off_inode_i_sb: 40,
             off_sb_s_dev: 16,
             off_task_group_leader: 3000,
@@ -1816,6 +1932,8 @@ mod tests {
             tgid: 123,
             s_dev: (259 << 20) | 5,
             i_ino: 42,
+            i_generation: 0,
+            pad: 0,
         }
     }
 
@@ -1945,7 +2063,7 @@ mod tests {
         // `IoVal::last_ns` on the map-hit and retry paths, the stack slot the
         // fresh insert passes to BPF_MAP_UPDATE_ELEM.
         assert_eq!(r9_stores_at(32), 2);
-        assert_eq!(r9_stores_at(-40), 1);
+        assert_eq!(r9_stores_at(STACK_VAL + 32), 1);
 
         // The insert must point at the whole 40-byte value. Pointing one slot
         // higher is verifier-clean but reads every counter as its neighbour.
@@ -1954,9 +2072,9 @@ mod tests {
             .position(|insn| {
                 insn.code == (BPF_ALU64 | BPF_ADD | BPF_K)
                     && (insn.regs & 0x0f) == R3
-                    && insn.imm == -72
+                    && insn.imm == i32::from(STACK_VAL)
             })
-            .expect("r3 = r10 - 72");
+            .expect("r3 = r10 - 80");
         let update_call = stamped
             .iter()
             .position(|insn| {
@@ -1964,6 +2082,67 @@ mod tests {
             })
             .expect("BPF_MAP_UPDATE_ELEM");
         assert!(value_ptr < update_call);
+    }
+
+    /// The key carries `inode.i_generation` so a recycled inode number is a new
+    /// entry (and a new name) instead of the earlier file's. The programs store
+    /// it by stack offset, so this pins the read and the copy into the event.
+    #[test]
+    fn programs_key_on_the_inode_generation_and_ship_it_in_the_path_event() {
+        let layout = sample_layout();
+        let pw = layout.path_walk.map(|pw| (pw, 7));
+        let insns = emit_vfs_fexit_program(&layout, 32, true, 999, 5, 6, true, pw);
+
+        // r3 = inode + off_i_generation, r1 = r10 + key.i_generation, r2 = 4,
+        // then bpf_probe_read_kernel.
+        let generation_read = insns.windows(6).any(|w| {
+            w[0].code == (BPF_ALU64 | BPF_ADD | BPF_K)
+                && (w[0].regs & 0x0f) == R3
+                && w[0].imm == i32::from(layout.off_inode_i_generation)
+                && w[2].code == (BPF_ALU64 | BPF_ADD | BPF_K)
+                && (w[2].regs & 0x0f) == R1
+                && w[2].imm == i32::from(STACK_KEY + 24)
+                && w[3].imm == 4
+                && w[4].code == (BPF_JMP | BPF_CALL)
+                && w[4].imm == BPF_FUNC_PROBE_READ_KERNEL
+        });
+        assert!(generation_read, "the generation is read into key + 24");
+        assert_eq!(std::mem::offset_of!(IoKey, i_generation), 24);
+        assert_eq!(std::mem::size_of::<IoKey>(), 32);
+
+        // All four key dwords are zeroed before any field is read.
+        for dword in 0..4i16 {
+            assert!(insns.iter().any(|i| i.code == (BPF_STX | BPF_DW | BPF_MEM)
+                && i.off == STACK_KEY + dword * 8
+                && (i.regs & 0x0f) == R10
+                && (i.regs >> 4) == R8));
+        }
+
+        // The event copies all 32 key bytes, so the name it carries is filed
+        // under the same generation the counters are.
+        for dword in 0..4i16 {
+            let load = insns.iter().position(|i| {
+                i.code == (BPF_LDX | BPF_DW | BPF_MEM)
+                    && (i.regs >> 4) == R10
+                    && i.off == STACK_KEY + dword * 8
+            });
+            let store = insns.iter().position(|i| {
+                i.code == (BPF_STX | BPF_DW | BPF_MEM)
+                    && (i.regs & 0x0f) == R6
+                    && i.off == dword * 8
+            });
+            assert!(
+                load.zip(store).is_some_and(|(l, s)| l < s),
+                "key dword {dword} reaches the event"
+            );
+        }
+        assert_eq!(std::mem::offset_of!(PathEvent, i_generation), 24);
+        assert_eq!(
+            std::mem::offset_of!(PathEvent, parts_written),
+            EV_PARTS_WRITTEN
+        );
+        assert_eq!(std::mem::offset_of!(PathEvent, flags), EV_FLAGS);
+        assert_eq!(std::mem::offset_of!(PathEvent, parts), EV_PARTS);
     }
 
     #[test]
@@ -2062,6 +2241,8 @@ mod tests {
             tgid: 123,
             s_dev: (259 << 20) | 5,
             i_ino: 888,
+            i_generation: 0,
+            pad: 0,
         };
         let mut closed_paths = HashMap::new();
         closed_paths.insert(closed_key, "/tmp/short.tmp".to_string());
@@ -2073,6 +2254,8 @@ mod tests {
                     tgid: 123,
                     s_dev: (259 << 20) | 5,
                     i_ino: 42,
+                    i_generation: 0,
+                    pad: 0,
                 },
                 IoVal {
                     read_bytes: 0,
@@ -2088,6 +2271,8 @@ mod tests {
                     tgid: 123,
                     s_dev: 34, // major 0, different minor from stat()'s 38
                     i_ino: 777,
+                    i_generation: 0,
+                    pad: 0,
                 },
                 IoVal {
                     read_bytes: 4096,
@@ -2113,6 +2298,8 @@ mod tests {
                     tgid: 123,
                     s_dev: (259 << 20) | 5,
                     i_ino: 999,
+                    i_generation: 0,
+                    pad: 0,
                 },
                 IoVal {
                     read_bytes: 64,
@@ -2203,6 +2390,8 @@ mod tests {
             tgid: 123,
             s_dev: (259 << 20) | 5,
             i_ino: ino,
+            i_generation: 0,
+            pad: 0,
         };
         let small = MAX_TRACKED_FILES_PER_PID as u64 + 10;
         let mut entries = Vec::new();
@@ -2286,6 +2475,103 @@ mod tests {
         );
     }
 
+    /// An open handle whose inode number an earlier, deleted file of the same
+    /// process also had: ext4 recycles inode numbers, so the two are separate
+    /// entries (different generations) and only the live one is the handle's.
+    /// Regression: the old file's 5 MB was charged to the log the process
+    /// holds open.
+    #[test]
+    fn an_open_handle_takes_only_the_incarnation_it_holds() {
+        let dead = IoKey {
+            i_generation: 1,
+            ..app_log_key()
+        };
+        let live = IoKey {
+            i_generation: 2,
+            ..app_log_key()
+        };
+        let write = |bytes: u64, last_ns: u64| IoVal {
+            read_bytes: 0,
+            write_bytes: bytes,
+            read_ops: 0,
+            write_ops: 1,
+            last_ns,
+        };
+        let entries = [
+            (dead, write(5_000_000, 10_000_000_000)),
+            (live, write(4_096, 19_000_000_000)),
+        ];
+        let named = |live_name: &str| {
+            HashMap::from([
+                (dead, "/tmp/old-cache.bin".to_string()),
+                (live, live_name.to_string()),
+            ])
+        };
+        let snapshot = |closed_paths: &HashMap<IoKey, String>, stamps: bool| {
+            let entries: Vec<_> = entries
+                .iter()
+                .map(|(key, val)| {
+                    let mut val = *val;
+                    if !stamps {
+                        val.last_ns = 0;
+                    }
+                    (*key, val)
+                })
+                .collect();
+            build_measured_snapshot(
+                vec![app_log_open_row()],
+                ProcessIoCounters::default(),
+                true,
+                &entries,
+                closed_paths,
+                TraceStats {
+                    total_transfers: 2,
+                    dropped_updates: 0,
+                    refused_path_events: 0,
+                },
+                1500,
+                1_000_000_000,
+                5_000_000_000,
+                20_000_000_000,
+                stamps,
+            )
+        };
+        let written = |snap: &ProcessFileIoSnapshot, path: &str| {
+            snap.files
+                .iter()
+                .find(|f| f.path == path)
+                .and_then(|f| f.write_bytes)
+        };
+
+        // Stamped: the most recent transfer is the live file, whatever the
+        // tracer named it when it was first written (a temp name, here).
+        let stamped = snapshot(&named("/var/log/app.log.tmp"), true);
+        assert_eq!(written(&stamped, "/var/log/app.log"), Some(4_096));
+        assert_eq!(written(&stamped, "/tmp/old-cache.bin"), Some(5_000_000));
+        assert_eq!(written(&stamped, "/var/log/app.log.tmp"), None);
+
+        // Unstamped: the entry named with the handle's own path is the live one.
+        let unstamped = snapshot(&named("/var/log/app.log"), false);
+        assert_eq!(written(&unstamped, "/var/log/app.log"), Some(4_096));
+        assert_eq!(written(&unstamped, "/tmp/old-cache.bin"), Some(5_000_000));
+
+        // A dead incarnation that carried the handle's own name (a file saved by
+        // replacing it) shares the open row: rows are per path.
+        let replaced = HashMap::from([
+            (dead, "/var/log/app.log".to_string()),
+            (live, "/var/log/app.log.tmp".to_string()),
+        ]);
+        let snap = snapshot(&replaced, true);
+        assert_eq!(written(&snap, "/var/log/app.log"), Some(5_004_096));
+        assert_eq!(
+            snap.files
+                .iter()
+                .filter(|f| f.path == "/var/log/app.log")
+                .count(),
+            1
+        );
+    }
+
     #[test]
     fn unstamped_trace_reports_no_idle_even_with_a_stamped_entry() {
         let snap = snapshot_of_one_traced_file(19_750_000_000, 20_000_000_000, false);
@@ -2361,10 +2647,12 @@ mod tests {
             buf[8..12].copy_from_slice(&42u32.to_ne_bytes());
             buf[12..16].copy_from_slice(&7u32.to_ne_bytes());
             buf[16..24].copy_from_slice(&99u64.to_ne_bytes());
-            buf[24..28].copy_from_slice(&(parts.len() as u32).to_ne_bytes());
-            buf[28..32].copy_from_slice(&flags.to_ne_bytes());
+            buf[24..28].copy_from_slice(&0x5eed_u32.to_ne_bytes());
+            buf[EV_PARTS_WRITTEN..EV_PARTS_WRITTEN + 4]
+                .copy_from_slice(&(parts.len() as u32).to_ne_bytes());
+            buf[EV_FLAGS..EV_FLAGS + 4].copy_from_slice(&flags.to_ne_bytes());
             for (idx, part) in parts.iter().enumerate() {
-                let start = 32 + idx * PATH_PART_BYTES;
+                let start = EV_PARTS + idx * PATH_PART_BYTES;
                 let n = part.len().min(PATH_PART_BYTES - 1);
                 buf[start..start + n].copy_from_slice(&part[..n]);
                 buf[start + n] = 0;
@@ -2376,6 +2664,8 @@ mod tests {
         let buf = build_event(&[b"hello.txt", b"tmp", b"", b"home"], 0);
         let (key, parsed) = parse_path_event(&buf).expect("valid path event");
         assert_eq!(key.tgid, 42);
+        assert_eq!(key.i_ino, 99);
+        assert_eq!(key.i_generation, 0x5eed);
         assert_eq!(parsed, "/home/tmp/hello.txt");
 
         // Pseudo-dentry with leading slash (e.g. memfd) must not produce `//`.

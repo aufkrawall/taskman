@@ -954,14 +954,16 @@ Found by the 2026-10-21 row-vs-total audit and deliberately not changed:
   `dentry`/`vfsmount` chain inline on first map insert to emit `PathEvent`
   records (avoiding Linux 6.14+/7.x `filp_close_sync` bypass of `filp_close`). Open limits: requires Linux 5.5+ with
   `/sys/kernel/btf/vmlinux` (5.10+ for `filp_close` `bpf_d_path`); `io_uring`
-  and memory-mapped I/O are not traced; the map key `(start_boottime, tgid,
-  s_dev, i_ino)` is not a file identity on filesystems that recycle inode
-  numbers (ext4 hands the two inodes of an atomic temp-file-and-rename save
-  back and forth), so a new file that reuses a freed inode number inherits the
-  earlier entry and is charged to the earlier file's name (e.g.
-  `app-history.json` showing writes the app only ever makes to its temp file);
-  the fix is `inode.i_generation` in the key, which needs a live verifier run;
-  without `taskman-core.service` active,
+  and memory-mapped I/O are not traced; the map key is `(start_boottime, tgid,
+  s_dev, i_ino, i_generation)` (32 bytes, `STACK_KEY` = `r10 - 40`) because ext4
+  recycles inode numbers, and a filesystem that leaves `i_generation` at 0
+  while recycling inode numbers would still merge incarnations (procfs/sysfs
+  leave it 0 but do not recycle that way). An open handle's generation is not
+  visible to `stat()`, so when several generations share its inode number the
+  most recent transfer picks the live one (unstamped: the entry named with the
+  handle's path), see `live_generations`. The 32-byte key and the 1064-byte
+  `PathEvent` (parts at `EV_PARTS` = 40) are pinned by instruction-shape tests,
+  not by a verifier run; without `taskman-core.service` active,
   per-file byte counts remain `Unavailable` (`—`). The I/O page's "Last I/O"
   age comes from a `bpf_ktime_get_boot_ns` stamp in `IoVal::last_ns`, so it
   needs Linux 5.8+; on 5.5-5.7 the four programs are reattached without the

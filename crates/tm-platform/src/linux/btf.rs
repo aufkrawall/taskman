@@ -58,6 +58,9 @@ pub(super) struct KernelLayout {
     pub off_file_f_path: u16,
     pub off_inode_i_mode: u16,
     pub off_inode_i_ino: u16,
+    /// `inode.i_generation`, which tells a new file from a deleted one whose
+    /// inode number it reuses.
+    pub off_inode_i_generation: u16,
     pub off_inode_i_sb: u16,
     pub off_sb_s_dev: u16,
     pub off_task_group_leader: u16,
@@ -265,6 +268,7 @@ pub(super) fn parse_btf_layout(bytes: &[u8]) -> Result<KernelLayout, String> {
         off_file_f_path: req_field("file", "f_path")?,
         off_inode_i_mode: req_field("inode", "i_mode")?,
         off_inode_i_ino: req_field("inode", "i_ino")?,
+        off_inode_i_generation: req_field("inode", "i_generation")?,
         off_inode_i_sb: req_field("inode", "i_sb")?,
         off_sb_s_dev: req_field("super_block", "s_dev")?,
         off_task_group_leader: req_field("task_struct", "group_leader")?,
@@ -463,12 +467,13 @@ mod tests {
         btf.push_member("f_inode", 1, 32 * 8);
         btf.push_member("", 2, 64 * 8);
 
-        // tid 4: struct inode (i_mode @ 0, i_sb @ 40, i_ino @ 64)
+        // tid 4: struct inode (i_mode @ 0, i_sb @ 40, i_ino @ 64, i_generation @ 80)
         let n_inode = btf.add_str("inode");
-        btf.push_type(n_inode, BTF_KIND_STRUCT, 3, false, 96);
+        btf.push_type(n_inode, BTF_KIND_STRUCT, 4, false, 96);
         btf.push_member("i_mode", 1, 0);
         btf.push_member("i_sb", 1, 40 * 8);
         btf.push_member("i_ino", 1, 64 * 8);
+        btf.push_member("i_generation", 1, 80 * 8);
 
         // tid 5: struct super_block (s_dev @ 16)
         let n_sb = btf.add_str("super_block");
@@ -497,6 +502,7 @@ mod tests {
         assert_eq!(layout.off_inode_i_mode, 0);
         assert_eq!(layout.off_inode_i_sb, 40);
         assert_eq!(layout.off_inode_i_ino, 64);
+        assert_eq!(layout.off_inode_i_generation, 80);
         assert_eq!(layout.off_sb_s_dev, 16);
         assert_eq!(layout.off_task_group_leader, 3000);
         assert_eq!(layout.off_task_start_boottime, 3288);
@@ -518,10 +524,11 @@ mod tests {
 
         // tid 3: struct inode
         let n_inode = btf.add_str("inode");
-        btf.push_type(n_inode, BTF_KIND_STRUCT, 3, false, 96);
+        btf.push_type(n_inode, BTF_KIND_STRUCT, 4, false, 96);
         btf.push_member("i_mode", 1, 0);
         btf.push_member("i_sb", 1, 40 * 8);
         btf.push_member("i_ino", 1, 64 * 8);
+        btf.push_member("i_generation", 1, 80 * 8);
 
         // tid 4: struct super_block
         let n_sb = btf.add_str("super_block");
@@ -605,6 +612,7 @@ mod tests {
         assert!(layout.off_file_f_inode > 0);
         assert!(layout.off_file_f_path > 0);
         assert!(layout.off_inode_i_ino > 0);
+        assert!(layout.off_inode_i_generation > 0);
         assert!(layout.off_inode_i_sb > 0);
         assert!(layout.off_sb_s_dev > 0);
         assert!(layout.off_task_group_leader > 0);
