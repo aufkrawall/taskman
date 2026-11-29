@@ -272,6 +272,20 @@ pub fn run_service(dev: bool) -> Result<(), String> {
         None
     };
 
+    // Sampler events are kernel resources attached to other people's threads,
+    // so a closed page must release them on its own: `drain` also reaps, but
+    // it only runs when a page asks again.
+    let reaper = {
+        let samples = Arc::clone(&state.code_samples);
+        let stop = Arc::clone(&trace_stop);
+        Some(
+            std::thread::Builder::new()
+                .name("tm-code-sample-reaper".into())
+                .spawn(move || run_code_sample_reaper(&samples, &stop))
+                .map_err(|error| format!("could not start code-sample reaper thread: {error}"))?,
+        )
+    };
+
     let (work_tx, work_rx) = std::sync::mpsc::sync_channel::<ClientWork>(WORK_QUEUE_CAP);
     let work_rx = Arc::new(Mutex::new(work_rx));
     let mut workers = Vec::with_capacity(WORKER_COUNT);
@@ -306,6 +320,13 @@ pub fn run_service(dev: bool) -> Result<(), String> {
         let _ = worker.join();
     }
     if let Some(worker) = trace_worker {
+        *tm_core::sync::lock(&trace_stop.0) = true;
+        trace_stop.1.notify_all();
+        let _ = worker.join();
+    }
+    if let Some(worker) = reaper {
+        // The stop flag may already be set above; setting it again is what
+        // releases a reaper that started without the file tracer.
         *tm_core::sync::lock(&trace_stop.0) = true;
         trace_stop.1.notify_all();
         let _ = worker.join();
@@ -1739,6 +1760,28 @@ fn run_file_trace_maintenance(trace: &LinuxFileTrace, stop: &(Mutex<bool>, Condv
     while !*guard {
         drop(guard);
         trace.maintain();
+        guard = tm_core::sync::lock(&stop.0);
+        if *guard {
+            break;
+        }
+        let (next, _) = stop
+            .1
+            .wait_timeout(guard, Duration::from_secs(2))
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard = next;
+    }
+}
+
+/// Release sampler sessions whose page was closed.
+///
+/// Independent of the file tracer: the sampler can be idle while the eBPF
+/// tracer is unavailable, and a session that outlives its page keeps kernel
+/// events attached to another process's threads.
+fn run_code_sample_reaper(samples: &LinuxCodeSamples, stop: &(Mutex<bool>, Condvar)) {
+    let mut guard = tm_core::sync::lock(&stop.0);
+    while !*guard {
+        drop(guard);
+        samples.reap();
         guard = tm_core::sync::lock(&stop.0);
         if *guard {
             break;

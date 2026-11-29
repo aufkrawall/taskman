@@ -17,9 +17,76 @@ can cross a protected, allowlisted service boundary after one explicit install.
 Linux has the same split since 2026-11-26: `taskman-core.service` runs a root
 broker over a Unix socket (kernel peer credentials + a root-owned manifest,
 client image identified by device/inode), while the GUI stays unelevated and
-asks it only after its own token is denied. Linux also has a StatusNotifierItem
+asks it only after its own token is denied. The exception is per-process code
+samples, which ask the broker first and read locally only when no broker can be
+reached at all — sampling needs `CAP_PERFMON` even for one's own process at the
+default `kernel.perf_event_paranoid`. Linux also has a StatusNotifierItem
 tray, NVML-based NVIDIA telemetry, full hwmon/thermal/RAPL polling, a one-command
 installer and an Arch package — see `linux-core-service.md`.
+
+## Linux code-sample axis (2026-11-29)
+
+The Modules page's **Code samples** and **Sample share** columns are no longer
+Windows-only: `Capabilities::code_samples` is now true on Linux too, and the
+columns are measured there from the kernel's own sampler instead of ETW.
+`crates/tm-platform/src/linux/code_samples.rs` is the whole backend;
+`crates/tm-platform/src/linux/mod.rs` binds it to
+`PlatformActions::process_module_code_samples`, served by the root broker as
+the protocol-5 `ProcessCodeSamples` request (`linux-core-service.md`).
+
+- **Per-thread perf clock sampling.** One `perf_event_open` software event per
+  thread of the exact process instance (`PERF_COUNT_SW_CPU_CLOCK`, 5 ms
+  period, `exclude_kernel` + `exclude_hv`, `PERF_FLAG_FD_CLOEXEC`), each with
+  its own 8-data-page ring. One event per thread is forced, not chosen: the
+  kernel refuses `mmap` of a ring belonging to an event with `inherit` set
+  (`EINVAL`), so process-wide coverage comes from the thread fan-out. No eBPF
+  program and no tracepoint is involved.
+- **Ring-buffer drain.** A drain resumes at the tail the previous drain stored,
+  walks the records the kernel has fully written, decodes `PERF_RECORD_SAMPLE`
+  (instruction pointer, then `PERF_SAMPLE_TID`), `LOST`/`LOST_SAMPLES` and
+  `THROTTLE`/`UNTHROTTLE`, and stops at the first record that is still being
+  written or whose size is nonsensical rather than reading past it. A sample
+  naming another pid is seen but never counted. One window per Modules refresh
+  and `window_ms` is the time since the previous drain; the events stay open
+  between drains, so consecutive windows cover one continuous measurement.
+- **Attribution to executable spans.** A sample is credited to the module whose
+  `/proc/<pid>/maps` span contains its instruction pointer
+  (`ip - base < size` over the inventory sorted by base), against the inventory
+  read inside the same generation bracket as the drain so a replaced library
+  cannot be credited for an older page. Nothing is symbolized: this is
+  execution evidence for the file a page belongs to, and it can credit a
+  library that has no thread of its own.
+- **Bounds.** 4 sessions, the one idle longest evicted; 64 threads per session,
+  the lowest thread ids, with `tracked_threads` reporting the coverage actually
+  achieved; 8 data pages per thread ring. A 5000-thread process must not turn
+  one page refresh into 5000 kernel events.
+- **The thread set is re-read on every drain.** A render thread created after
+  the page opened is covered from the next window, and a thread that exits
+  between the `/proc/<pid>/task` read and `perf_event_open` (`ESRCH`) is simply
+  not covered by that window rather than failing it.
+- **Sessions are released on a timer, not by a request.** The service runs a
+  2 s maintenance tick that drops any session which has gone 30 s without a
+  drain, independent of whether the file tracer is active. Draining also reaps,
+  but a drain only happens when a page asks again, so without the tick a closed
+  dialog would leave root-owned kernel events attached to another process's
+  threads until some unrelated request arrived. A gap longer than the timeout
+  therefore starts a fresh session, and that window's `window_ms` covers only
+  the new gap.
+- **Honest states.** A window with no record yet is *collecting* ("the first
+  measurement window is not complete yet"), not zero; a throttled event makes
+  `events_lost` `None`, so every count in that window is a lower bound and a
+  zero count under it stays "—" instead of reading as a measured idle; zero
+  tracked threads and zero decoded records are unavailable; a refused
+  `perf_event_open` surfaces as the error text, naming
+  `kernel.perf_event_paranoid` (with its current value) when the kernel refused
+  for privilege and saying "this kernel has no perf event support" when it
+  refused with `ENOSYS`, since no knob helps there. This backend never answers
+  `CodeSamples(None)`; the wire keeps it as the "no sampler at all" affordance
+  and Linux always has one. A platform without any sampling surface
+  (`code_samples: false`: macOS, or any backend keeping the default
+  capabilities) renders `CodeSamplesState::Unsupported`, a platform fact rather
+  than a privilege the user could fix. Under a refused sample, the module list
+  itself still renders.
 
 ## Linux parity round (2026-11-26)
 
@@ -213,56 +280,6 @@ from the same device set with the same "busiest device" rule:
   module owners live in process-static slots, so the GUI and service shutdown
   paths explicitly call `stop_live_etw_sessions`; ETW sessions are kernel
   objects and static destructors do not run at process exit.
-
-## Linux code-sample axis (2026-11-29)
-
-The Modules page's **Code samples** and **Sample share** columns are no longer
-Windows-only: `Capabilities::code_samples` is now true on Linux too, and the
-columns are measured there from the kernel's own sampler instead of ETW.
-`crates/tm-platform/src/linux/code_samples.rs` is the whole backend;
-`crates/tm-platform/src/linux/mod.rs` binds it to
-`PlatformActions::process_module_code_samples`, served by the root broker as
-the protocol-5 `ProcessCodeSamples` request (`linux-core-service.md`).
-
-- **Per-thread perf clock sampling.** One `perf_event_open` software event per
-  thread of the exact process instance (`PERF_COUNT_SW_CPU_CLOCK`, 5 ms
-  period, `exclude_kernel` + `exclude_hv`, `PERF_FLAG_FD_CLOEXEC`), each with
-  its own 8-data-page ring. One event per thread is forced, not chosen: the
-  kernel refuses `mmap` of a ring belonging to an event with `inherit` set
-  (`EINVAL`), so process-wide coverage comes from the thread fan-out. No eBPF
-  program and no tracepoint is involved.
-- **Ring-buffer drain.** A drain resumes at the tail the previous drain stored,
-  walks the records the kernel has fully written, decodes `PERF_RECORD_SAMPLE`
-  (instruction pointer, then `PERF_SAMPLE_TID`), `LOST`/`LOST_SAMPLES` and
-  `THROTTLE`/`UNTHROTTLE`, and stops at the first record that is still being
-  written or whose size is nonsensical rather than reading past it. A sample
-  naming another pid is seen but never counted. One window per Modules refresh
-  and `window_ms` is the time since the previous drain; the events stay open
-  between drains, so consecutive windows cover one continuous measurement.
-- **Attribution to executable spans.** A sample is credited to the module whose
-  `/proc/<pid>/maps` span contains its instruction pointer
-  (`ip - base < size` over the inventory sorted by base), against the inventory
-  read inside the same generation bracket as the drain so a replaced library
-  cannot be credited for an older page. Nothing is symbolized: this is
-  execution evidence for the file a page belongs to, and it can credit a
-  library that has no thread of its own.
-- **Bounds.** 4 sessions, the oldest evicted; 64 threads per session, the
-  lowest thread ids, with `tracked_threads` reporting the coverage actually
-  achieved; 30 s idle timeout; 8 data pages per thread ring. A 5000-thread
-  process must not turn one page refresh into 5000 kernel events.
-- **Honest states.** A window with no record yet is *collecting* ("the first
-  measurement window is not complete yet"), not zero; a throttled event makes
-  `events_lost` `None`, so every count in that window is a lower bound and a
-  zero count under it stays "—" instead of reading as a measured idle; zero
-  tracked threads and zero decoded records are unavailable; a refused
-  `perf_event_open` surfaces as the error text naming
-  `kernel.perf_event_paranoid` (and its current value), which is the only
-  actionable part; `CodeSamples(None)` — a service with no sampler at all — is
-  unavailable without detail; and a platform without any sampling surface
-  (`code_samples: false`: macOS, or any backend keeping the default
-  capabilities) renders `CodeSamplesState::Unsupported`, a platform fact rather
-  than a privilege the user could fix. Under a refused sample, the module list
-  itself still renders.
 
 ## Process identity for protected processes (2026-10-02)
 

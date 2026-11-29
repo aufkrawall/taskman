@@ -31,11 +31,16 @@ The Linux core service closes that gap with the same shape:
 - The GUI stays unelevated. When a request needs more privilege than the GUI
   token has, it asks the broker first; if the broker is absent it may try the
   operation under its own token. An explicit broker rejection NEVER falls back
-  (a safety decision must not become permission), exactly like Windows.
+  (a safety decision must not become permission), exactly like Windows. The
+  exception is per-process code samples: sampling needs `CAP_PERFMON` even for
+  the GUI's own process at the default `kernel.perf_event_paranoid`, so that
+  read asks the broker first and drains locally only when no broker answers at
+  all.
 - The service never samples the machine on its own schedule and never keeps
   GUI state. Its only shared state is the cached sensor snapshot the GUI asks
   for, plus the sampled-code sessions a visible Modules page keeps alive
-  (demand-only, dropped after 30 s idle).
+  (demand-only; a 2 s maintenance tick drops a session that has gone 30 s
+  without a drain, independent of whether the file tracer is active).
 
 ## Trust boundary
 
@@ -101,11 +106,12 @@ authorization decisions are unit-tested there.
   GUI drain under its own token, which the kernel permits only where it
   already allows inspection; a service that did answer is never retried
   locally.
-- A window the kernel never produced is never fabricated: `CodeSamples(None)`
-  means this service has no sampler at all (a kernel built without perf
-  events), while a `perf_event_open` refusal answers `Refusal::Failed` with
-  the `errno` and the current `kernel.perf_event_paranoid` value in the
-  detail, because that knob is the only actionable part.
+- A window the kernel never produced is never fabricated: a `perf_event_open`
+  refusal answers `Refusal::Failed` with the `errno` in the detail, plus the
+  current `kernel.perf_event_paranoid` for `EPERM`/`EACCES` (the only
+  actionable part) or "this kernel has no perf event support" for `ENOSYS`.
+  `CodeSamples(None)` means "this service has no sampler at all"; the Linux
+  backend never answers it, because it always has one.
 
 ## Sensors
 

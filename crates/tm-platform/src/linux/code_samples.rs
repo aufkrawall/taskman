@@ -52,7 +52,9 @@ const PERF_RECORD_LOST: u32 = 2;
 const PERF_RECORD_THROTTLE: u32 = 5;
 const PERF_RECORD_UNTHROTTLE: u32 = 6;
 const PERF_RECORD_SAMPLE: u32 = 9;
-const PERF_RECORD_LOST_SAMPLES: u32 = 14;
+/// The kernel numbers `PERF_RECORD_LOST_SAMPLES` 13. Number 14 is
+/// `PERF_RECORD_SWITCH`, which this decoder must never read as lost samples.
+const PERF_RECORD_LOST_SAMPLES: u32 = 13;
 
 const PERF_EVENT_HEADER_BYTES: usize = 8;
 const SAMPLE_PAYLOAD_BYTES: usize = 8 + 4 + 4 + 8;
@@ -466,18 +468,23 @@ impl ThreadEvent {
 }
 
 /// The kernel's refusal, with the knob that decides it.
+/// The kernel's refusal, with the reason the user could act on.
+///
+/// `EPERM`/`EACCES` are decided by `kernel.perf_event_paranoid`, so that value
+/// travels with the error; a kernel built without perf events answers `ENOSYS`
+/// and no setting can help, which the message says instead of pointing at a
+/// knob that does not exist.
 fn perf_error(tid: u32) -> TmError {
-    TmError::platform(
-        "perf_event_open",
-        format!(
-            "thread {tid}: {}{}",
-            std::io::Error::last_os_error(),
-            match perf_event_paranoid() {
-                Some(level) => format!(" (kernel.perf_event_paranoid={level})"),
-                None => String::new(),
-            }
-        ),
-    )
+    let error = std::io::Error::last_os_error();
+    let hint = match error.raw_os_error() {
+        Some(libc::ENOSYS) => " (this kernel has no perf event support)".to_string(),
+        Some(libc::EPERM | libc::EACCES) => match perf_event_paranoid() {
+            Some(level) => format!(" (kernel.perf_event_paranoid={level})"),
+            None => String::new(),
+        },
+        _ => String::new(),
+    };
+    TmError::platform("perf_event_open", format!("thread {tid}: {error}{hint}"))
 }
 
 fn perf_event_paranoid() -> Option<i64> {
@@ -576,9 +583,26 @@ pub(crate) struct LinuxCodeSamples {
     sessions: Mutex<HashMap<(u32, u64), Session>>,
 }
 
+/// Drop sessions nothing has asked about for longer than `IDLE_TIMEOUT`.
+///
+/// A session holds one kernel event per target thread, so a page that was
+/// closed must not keep root-owned events attached to someone else's processes.
+fn retain_live(sessions: &mut HashMap<(u32, u64), Session>) {
+    sessions.retain(|_, session| session.last_drain.elapsed() < IDLE_TIMEOUT);
+}
+
 impl LinuxCodeSamples {
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    /// Release sessions that have gone idle.
+    ///
+    /// `drain` reaps as well, but it only runs when a page asks again: without
+    /// this the service would hold up to four processes' events until some
+    /// unrelated request happened to arrive. The service calls it on a timer.
+    pub(crate) fn reap(&self) {
+        retain_live(&mut tm_core::sync::lock(&self.sessions));
     }
 
     /// Drain one window for the exact process `(pid, start_ticks)`.
@@ -593,16 +617,16 @@ impl LinuxCodeSamples {
         modules: &[ProcessModule],
     ) -> Result<ProcessModuleCodeWindow> {
         let mut sessions = tm_core::sync::lock(&self.sessions);
-        sessions.retain(|_, session| session.last_drain.elapsed() < IDLE_TIMEOUT);
+        retain_live(&mut sessions);
         let key = (pid, start_ticks);
         if !sessions.contains_key(&key) {
             if sessions.len() >= MAX_SESSIONS
-                && let Some(oldest) = sessions
+                && let Some(idlest) = sessions
                     .iter()
-                    .min_by_key(|(_, session)| session.last_drain)
+                    .max_by_key(|(_, session)| session.last_drain.elapsed())
                     .map(|(key, _)| *key)
             {
-                sessions.remove(&oldest);
+                sessions.remove(&idlest);
             }
             sessions.insert(key, Session::open(pid)?);
         }
@@ -716,6 +740,45 @@ mod tests {
             Some(Record::Unthrottle)
         );
         assert_eq!(decode_record(3, &[0u8; 32]), Some(Record::Other));
+    }
+
+    /// The kernel's `enum perf_event_type` numbers are ABI. `SWITCH` sits at
+    /// 14 and carries a payload this decoder must never read as lost samples;
+    /// a wrong constant here silently converts context switches into a loss
+    /// count that reduces no window until switch records are enabled.
+    #[test]
+    fn record_numbers_match_the_kernel_abi() {
+        assert_eq!(PERF_RECORD_LOST, 2);
+        assert_eq!(PERF_RECORD_THROTTLE, 5);
+        assert_eq!(PERF_RECORD_UNTHROTTLE, 6);
+        assert_eq!(PERF_RECORD_SAMPLE, 9);
+        assert_eq!(PERF_RECORD_LOST_SAMPLES, 13);
+        assert_ne!(PERF_RECORD_LOST_SAMPLES, 14);
+    }
+
+    /// A page that is closed must lose its sessions without another request:
+    /// the service reaps on a timer, and this is the rule it applies.
+    #[test]
+    fn idle_sessions_are_released_and_recent_ones_stay() {
+        let stale = Session {
+            threads: HashMap::new(),
+            last_drain: Instant::now()
+                .checked_sub(IDLE_TIMEOUT + Duration::from_secs(1))
+                .expect("monotonic clock is older than the timeout"),
+            last_error: None,
+        };
+        let fresh = Session {
+            threads: HashMap::new(),
+            last_drain: Instant::now(),
+            last_error: None,
+        };
+        let mut sessions = HashMap::from([((1, 10), stale), ((2, 20), fresh)]);
+        retain_live(&mut sessions);
+        assert!(!sessions.contains_key(&(1, 10)), "an idle session must go");
+        assert!(
+            sessions.contains_key(&(2, 20)),
+            "a session that was just drained must stay"
+        );
     }
 
     /// A ring the kernel has not written yet must not look like measured
