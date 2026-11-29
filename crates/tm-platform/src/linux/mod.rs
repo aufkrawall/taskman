@@ -107,9 +107,10 @@ pub struct LinuxCollector {
     /// Cached Private Working Set (`smaps_rollup`) per process generation,
     /// refreshed when RSS moves materially or on a staggered TTL.
     private_ws: HashMap<u32, PrivateWsEntry>,
-    /// Cached `VmHWM` (`status`) per process generation, refreshed when RSS
-    /// exceeds the high-water mark or on a staggered TTL.
-    peak_mem: HashMap<u32, PeakMemEntry>,
+    /// Cached `/proc/<pid>/status` memory facts (`VmHWM`, `VmData`) per
+    /// process generation, refreshed when RSS exceeds the high-water mark or
+    /// on a staggered TTL.
+    status_mem: HashMap<u32, StatusMemEntry>,
     /// Whether each process generation's image is a 32-bit ELF (the Details
     /// Platform column); the header is read once per generation.
     elf_classes: HashMap<u32, (Option<i64>, Option<bool>)>,
@@ -149,7 +150,7 @@ const PRIVATE_WS_SLOW_READ_THRESHOLD: std::time::Duration = std::time::Duration:
 /// stale PIDs keep their clamped cached PWS (or live RSS) and refresh on
 /// subsequent ticks instead of stalling the sampling engine.
 const PRIVATE_WS_TICK_BUDGET: std::time::Duration = std::time::Duration::from_millis(25);
-const PEAK_MEM_BASE_TTL_SECS: u64 = 5;
+const STATUS_MEM_BASE_TTL_SECS: u64 = 5;
 const CMDLINE_NONE_RETRY_TTL: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[derive(Clone)]
@@ -168,11 +169,21 @@ struct PrivateWsEntry {
     slow_read: bool,
 }
 
+/// One process generation's `/proc/<pid>/status` memory facts, as last read.
 #[derive(Clone, Copy)]
-struct PeakMemEntry {
+struct StatusMemEntry {
     start_ticks: i64,
     peak_bytes: Option<u64>,
+    commit_bytes: Option<u64>,
     sampled_at: Instant,
+}
+
+/// The two memory facts one `status` read answers. Both are `None` when the
+/// file could not be read at all.
+#[derive(Clone, Copy, Default)]
+struct StatusMem {
+    peak_bytes: Option<u64>,
+    commit_bytes: Option<u64>,
 }
 
 fn staggered_ttl(base_secs: u64, pid: u32, spread: u64) -> std::time::Duration {
@@ -540,12 +551,16 @@ impl SystemCollector for LinuxCollector {
             } else {
                 entry.mem_bytes = rss;
             }
-            entry.commit_bytes = Some(p.virtual_memory());
-            entry.peak_mem_bytes = if is_kthread {
-                None
+            // One `status` read answers both of these. `Commit size` is the
+            // private writable mapping size, not the virtual size a `statm`
+            // read would give; `proc_status_mem` documents the mapping and why
+            // an absent `VmData` stays unknown. A kernel thread has no address
+            // space, so it gets neither fact and costs no read.
+            let status_mem = if is_kthread {
+                StatusMem::default()
             } else {
-                cached_peak_mem(
-                    &mut self.peak_mem,
+                cached_status_mem(
+                    &mut self.status_mem,
                     pid_u,
                     boot_start_ticks,
                     rss,
@@ -554,6 +569,8 @@ impl SystemCollector for LinuxCollector {
                     &mut text_buf,
                 )
             };
+            entry.commit_bytes = status_mem.commit_bytes;
+            entry.peak_mem_bytes = status_mem.peak_bytes;
             entry.boot_start_ticks = boot_start_ticks;
             entry.start_epoch_s =
                 entry
@@ -644,7 +661,7 @@ impl SystemCollector for LinuxCollector {
         self.process_cpu.retain_live(&live_pids);
         self.cmdlines.retain(|pid, _| live_pids.contains(pid));
         self.private_ws.retain(|pid, _| live_pids.contains(pid));
-        self.peak_mem.retain(|pid, _| live_pids.contains(pid));
+        self.status_mem.retain(|pid, _| live_pids.contains(pid));
         self.activity.retain(|pid, _| live_pids.contains(pid));
         self.elf_classes.retain(|pid, _| live_pids.contains(pid));
         let mut graphical_uids: HashSet<u32> = HashSet::new();
@@ -1151,6 +1168,26 @@ struct Activity {
 /// Fill a row's I/O and fault columns from `/proc/<pid>/io` and its stat
 /// record, differenced against the previous tick of the same generation.
 ///
+/// `/proc/<pid>/io` publishes two byte families that answer different
+/// questions, so this function carries both instead of letting one column
+/// silently change meaning:
+///
+/// * `rchar`/`wchar` count every byte the file API moved — cached reads, pipes,
+///   sockets, tmpfs included, paging I/O excluded. That is what Windows'
+///   `IO_COUNTERS` reports, so it feeds the Disk column (`disk_read_bps` /
+///   `disk_write_bps`), their totals and the read/write byte deltas: a cached
+///   `grep` moves MB/s on both platforms instead of reading 0 B/s here.
+/// * `read_bytes`/`write_bytes` count only the bytes that reached the block
+///   layer, i.e. the I/O a drive actually served. The disk-time share
+///   ([`linux_telemetry::disk_time_shares`]) is built on exactly those bytes
+///   and must not be fed the logical ones, or reading a cached tree would claim
+///   disk time the drive never spent.
+///
+/// The physical pair (`disk_phys_read_bps`/`disk_phys_write_bps`) keeps the
+/// block bytes, which is the closest Linux gets to "measured at the disk";
+/// writes are charged when dirtied, not when written back, as
+/// [`linux_telemetry::disk_time_shares`] documents.
+///
 /// Returns the block-layer bytes the process caused this window, when that
 /// was measured. A process whose `io` file this token cannot read (another
 /// user's, without root) keeps every I/O column unknown; the byte columns,
@@ -1168,25 +1205,30 @@ fn apply_activity(
     let rate = |delta: u64| delta as f64 / interval_s;
     let mut block = None;
     if let Some(io) = io {
-        entry.disk_read_total = io.read_bytes;
-        entry.disk_write_total = io.write_bytes;
+        // Totals come from the same family as the rates built below: a logical
+        // rate under a block-layer total would make the column's own history
+        // disagree with its current value.
+        entry.disk_read_total = io.rchar;
+        entry.disk_write_total = io.wchar;
         entry.io_read_ops = Some(io.syscr);
         entry.io_write_ops = Some(io.syscw);
         if let Some(before) = previous.and_then(|previous| previous.io) {
-            let read = io.read_bytes.saturating_sub(before.read_bytes);
-            let write = io.write_bytes.saturating_sub(before.write_bytes);
+            let read = io.rchar.saturating_sub(before.rchar);
+            let write = io.wchar.saturating_sub(before.wchar);
+            let block_read = io.read_bytes.saturating_sub(before.read_bytes);
+            let block_write = io.write_bytes.saturating_sub(before.write_bytes);
             let reads = io.syscr.saturating_sub(before.syscr);
             let writes = io.syscw.saturating_sub(before.syscw);
             entry.disk_read_bps = rate(read);
             entry.disk_write_bps = rate(write);
-            entry.disk_phys_read_bps = Some(rate(read));
-            entry.disk_phys_write_bps = Some(rate(write));
+            entry.disk_phys_read_bps = Some(rate(block_read));
+            entry.disk_phys_write_bps = Some(rate(block_write));
             entry.io_read_ops_delta = Some(reads);
             entry.io_write_ops_delta = Some(writes);
-            entry.io_read_bytes_delta = Some(io.rchar.saturating_sub(before.rchar));
-            entry.io_write_bytes_delta = Some(io.wchar.saturating_sub(before.wchar));
+            entry.io_read_bytes_delta = Some(read);
+            entry.io_write_bytes_delta = Some(write);
             entry.io_ops_per_s = Some(rate(reads.saturating_add(writes)));
-            block = Some(read.saturating_add(write));
+            block = Some(block_read.saturating_add(block_write));
         }
     }
     if let (Some((minor, major)), Some((minor_before, major_before))) =
@@ -1559,21 +1601,35 @@ fn mark_desktop_app_roots(processes: &mut [ProcessEntry]) {
     }
 }
 
-fn proc_status_kb_into(pid: u32, field: &str, buf: &mut String) -> Option<u64> {
-    read_proc_string(pid, "status", buf).ok()?;
-    for line in buf.lines() {
-        if line.split(':').next() == Some(field) {
-            let kb = line
-                .split_whitespace()
-                .find_map(|part| part.parse::<u64>().ok())?;
-            return Some(kb * 1024);
-        }
+/// Read the memory facts this collector takes from `/proc/<pid>/status`, in
+/// one file read.
+///
+/// `VmHWM` is the resident high-water mark. `VmData` is the size of the
+/// process' private writable mappings, which is the closest Linux analogue of
+/// Windows' private COMMIT charge (`win/cpu_load.rs` `commit_of`, the kernel
+/// table's `PagefileUsage`): the memory this process may grow into without
+/// sharing it with anyone. It is deliberately not `statm`'s `size`: that is
+/// `VmSize`, which also counts reserved-but-untouched mappings — a JVM or a
+/// browser reads multi-GB there and a few hundred MB in `VmData`, which is the
+/// order Windows shows for the same program. Nothing falls back to the virtual
+/// size when `VmData` is missing (a kernel thread has no address space to
+/// report), so the column stays unknown instead of silently reverting to the
+/// 10x figure.
+fn proc_status_mem(pid: u32, buf: &mut String) -> StatusMem {
+    if read_proc_string(pid, "status", buf).is_err() {
+        return StatusMem::default();
     }
-    None
+    StatusMem {
+        peak_bytes: linux_telemetry::parse_proc_status_bytes(buf, "VmHWM"),
+        commit_bytes: linux_telemetry::parse_proc_status_bytes(buf, "VmData"),
+    }
 }
 
-fn peak_mem_refresh_needed(
-    entry: &PeakMemEntry,
+/// Whether the cached pair must be re-read: a new process generation, an RSS
+/// above the recorded peak (which is exactly what raises `VmHWM`), or the
+/// staggered TTL that bounds how stale `VmData` may get.
+fn status_mem_refresh_needed(
+    entry: &StatusMemEntry,
     pid: u32,
     start_ticks: i64,
     rss: u64,
@@ -1581,41 +1637,58 @@ fn peak_mem_refresh_needed(
 ) -> bool {
     entry.start_ticks != start_ticks
         || entry.peak_bytes.is_some_and(|peak| rss > peak)
-        || now.duration_since(entry.sampled_at) >= staggered_ttl(PEAK_MEM_BASE_TTL_SECS, pid, 5)
+        || now.duration_since(entry.sampled_at) >= staggered_ttl(STATUS_MEM_BASE_TTL_SECS, pid, 5)
 }
 
-fn cached_peak_mem(
-    cache: &mut HashMap<u32, PeakMemEntry>,
+/// Both `status` facts of one process generation, cached together because one
+/// read produces them together.
+///
+/// A hit serves the cached pair: the peak is clamped up to a live RSS above it
+/// (`VmHWM` only grows, so a newer RSS is already the high-water mark) and
+/// `VmData` is the value the last read measured. That is what keeps the two
+/// columns to ONE file read per generation instead of two, at the cost of a
+/// `VmData` up to [`STATUS_MEM_BASE_TTL_SECS`] (plus the pid stagger) old on a
+/// process whose RSS is not moving. A row this token cannot sample — a hidden
+/// window, a kernel thread, an unreadable `status` — gets `None` for both, and
+/// the columns render as unavailable.
+fn cached_status_mem(
+    cache: &mut HashMap<u32, StatusMemEntry>,
     pid: u32,
     start_ticks: Option<i64>,
     rss: u64,
     now: Instant,
     background: bool,
     buf: &mut String,
-) -> Option<u64> {
+) -> StatusMem {
     let Some(ticks) = start_ticks else {
-        return (!background)
-            .then(|| proc_status_kb_into(pid, "VmHWM", buf))
-            .flatten();
+        return if background {
+            StatusMem::default()
+        } else {
+            proc_status_mem(pid, buf)
+        };
     };
     if let Some(cached) = cache.get(&pid).copied().filter(|c| c.start_ticks == ticks)
-        && (background || !peak_mem_refresh_needed(&cached, pid, ticks, rss, now))
+        && (background || !status_mem_refresh_needed(&cached, pid, ticks, rss, now))
     {
-        return cached.peak_bytes.map(|peak| peak.max(rss));
+        return StatusMem {
+            peak_bytes: cached.peak_bytes.map(|peak| peak.max(rss)),
+            commit_bytes: cached.commit_bytes,
+        };
     }
     if background {
-        return None;
+        return StatusMem::default();
     }
-    let peak = proc_status_kb_into(pid, "VmHWM", buf);
+    let measured = proc_status_mem(pid, buf);
     cache.insert(
         pid,
-        PeakMemEntry {
+        StatusMemEntry {
             start_ticks: ticks,
-            peak_bytes: peak,
+            peak_bytes: measured.peak_bytes,
+            commit_bytes: measured.commit_bytes,
             sampled_at: now,
         },
     );
-    peak
+    measured
 }
 
 /// Whether this token may list `/proc/<pid>/fd` -- the access the socket and
@@ -3012,7 +3085,7 @@ pub fn create_collector() -> LinuxCollector {
         process_net: process_net::ProcessNet::default(),
         process_gpu: process_gpu::ProcessGpu::default(),
         private_ws: HashMap::new(),
-        peak_mem: HashMap::new(),
+        status_mem: HashMap::new(),
         activity: HashMap::new(),
         elf_classes: HashMap::new(),
         net_totals: HashMap::new(),
@@ -3760,29 +3833,96 @@ mod tests {
     }
 
     #[test]
-    fn peak_mem_refresh_triggers_only_when_rss_exceeds_peak_or_ttl_expires() {
+    fn status_mem_refresh_triggers_only_when_rss_exceeds_peak_or_ttl_expires() {
         let base = Instant::now();
-        let entry = PeakMemEntry {
+        let entry = StatusMemEntry {
             start_ticks: 77,
             peak_bytes: Some(2048),
+            commit_bytes: Some(1024),
             sampled_at: base,
         };
-        assert!(!peak_mem_refresh_needed(
+        assert!(!status_mem_refresh_needed(
             &entry,
             10,
             77,
             2048,
             base + std::time::Duration::from_secs(1),
         ));
-        assert!(peak_mem_refresh_needed(
+        assert!(status_mem_refresh_needed(
             &entry,
             10,
             77,
             2049,
             base + std::time::Duration::from_secs(1),
         ));
-        let ttl = staggered_ttl(PEAK_MEM_BASE_TTL_SECS, 10, 5);
-        assert!(peak_mem_refresh_needed(&entry, 10, 77, 1024, base + ttl,));
+        let ttl = staggered_ttl(STATUS_MEM_BASE_TTL_SECS, 10, 5);
+        assert!(status_mem_refresh_needed(&entry, 10, 77, 1024, base + ttl,));
+    }
+
+    /// Regression: the Disk column and its totals are the logical (file-API)
+    /// family, the one Windows' `IO_COUNTERS` reports. Reading `read_bytes`
+    /// there showed 0 B/s for every cached read and every tmpfs write; only
+    /// the physical pair and the disk-time share keep the block bytes.
+    #[test]
+    fn io_columns_are_logical_and_the_drive_share_keeps_the_block_bytes() {
+        let mut activity = HashMap::new();
+        let mut entry = ProcessEntry::new(4242, "grep");
+        entry.boot_start_ticks = Some(100);
+        let baseline = linux_telemetry::ProcIo {
+            rchar: 1_000,
+            wchar: 2_000,
+            syscr: 10,
+            syscw: 20,
+            read_bytes: 0,
+            write_bytes: 0,
+        };
+        // A cache-hit read: a megabyte through the file API, nothing at the
+        // block layer.
+        let cached_read = linux_telemetry::ProcIo {
+            rchar: 1_000_000,
+            wchar: 2_000,
+            syscr: 110,
+            syscw: 20,
+            read_bytes: 0,
+            write_bytes: 0,
+        };
+        assert_eq!(
+            apply_activity(&mut activity, &mut entry, None, Some(baseline), 2.0),
+            None,
+            "a first tick has no previous counters to difference"
+        );
+        assert_eq!(
+            apply_activity(&mut activity, &mut entry, None, Some(cached_read), 2.0),
+            Some(0)
+        );
+        assert_eq!(entry.disk_read_total, 1_000_000);
+        assert_eq!(entry.disk_write_total, 2_000);
+        assert_eq!(entry.disk_read_bps, 499_500.0);
+        assert_eq!(entry.disk_write_bps, 0.0);
+        assert_eq!(entry.io_read_bytes_delta, Some(999_000));
+        assert_eq!(entry.io_write_bytes_delta, Some(0));
+        // Nothing reached a drive, so the physical pair is a measured zero and
+        // the disk-time share is handed no bytes at all.
+        assert_eq!(entry.disk_phys_read_bps, Some(0.0));
+        assert_eq!(entry.disk_phys_write_bps, Some(0.0));
+
+        // A write that does reach the block layer: both families move, and the
+        // drive share is charged its block bytes, not the larger logical ones.
+        let block_write = linux_telemetry::ProcIo {
+            rchar: 1_000_000,
+            wchar: 4_002_000,
+            syscr: 110,
+            syscw: 21,
+            read_bytes: 0,
+            write_bytes: 4_096,
+        };
+        assert_eq!(
+            apply_activity(&mut activity, &mut entry, None, Some(block_write), 2.0),
+            Some(4_096)
+        );
+        assert_eq!(entry.disk_write_total, 4_002_000);
+        assert_eq!(entry.disk_write_bps, 2_000_000.0);
+        assert_eq!(entry.disk_phys_write_bps, Some(2_048.0));
     }
 
     #[test]
