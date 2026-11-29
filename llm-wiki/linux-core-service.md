@@ -1,11 +1,13 @@
 # Linux Elevated Core Service and Desktop Integration
 
-Last cross-checked: 2026-11-27
+Last cross-checked: 2026-11-29
 
 Primary sources:
 
 - `crates/tm-platform/src/linux_core_service.rs` (wire protocol, manifest, peer policy)
 - `crates/tm-platform/src/linux_sensors.rs` (sensor reading types and conversions)
+- `crates/tm-platform/src/linux/code_samples.rs` (per-thread `perf_event_open` sampler)
+- `crates/tm-platform/src/linux_core_bridge.rs` (wire types to platform types)
 - `crates/tm-platform/src/linux/core_service/` (root-side server, GUI-side client)
 - `crates/tm-platform/src/linux/sensors.rs` (sysfs + NVML collection)
 - `crates/tm-service/src/main.rs` (the `taskman-service` binary)
@@ -32,7 +34,8 @@ The Linux core service closes that gap with the same shape:
   (a safety decision must not become permission), exactly like Windows.
 - The service never samples the machine on its own schedule and never keeps
   GUI state. Its only shared state is the cached sensor snapshot the GUI asks
-  for.
+  for, plus the sampled-code sessions a visible Modules page keeps alive
+  (demand-only, dropped after 30 s idle).
 
 ## Trust boundary
 
@@ -60,16 +63,17 @@ authorization decisions are unit-tested there.
 - Frame: big-endian `u32` body length + JSON body. Requests are capped at
   64 KiB, responses at 2 MiB. `RequestEnvelope { protocol, request }` and
   `ResponseEnvelope { protocol, response }` make a version mismatch an explicit
-  error instead of a misread field (`PROTOCOL_VERSION = 3`).
+  error instead of a misread field (`PROTOCOL_VERSION = 5`).
 - One request per connection: the server drops the stream after writing the
   response, and `client.rs` opens a fresh local socket per exchange rather than
   reusing a closed descriptor.
 - Requests (`Request`): `Status`, `Sensors`, `ProcessModules`,
   `ProcessThreads`, `ProcessConnections`, `ProcessFileIo` (combines `/proc/<pid>/fd`
   open handles with the root eBPF VFS tracer in `linux/file_trace.rs` using
-  `CAP_BPF` + `CAP_PERFMON` + `bpf` syscall), `ProcessEvidence`,
-  `ProcessTelemetry` (batched `/proc/<pid>/io` and `/proc/<pid>/fd` socket-inode
-  ownership for root and `PR_SET_DUMPABLE=0` processes), `Action`.
+  `CAP_BPF` + `CAP_PERFMON` + `bpf` syscall), `ProcessCodeSamples`,
+  `ProcessEvidence`, `ProcessTelemetry` (batched `/proc/<pid>/io` and
+  `/proc/<pid>/fd` socket-inode ownership for root and `PR_SET_DUMPABLE=0`
+  processes), `Action`.
 - Actions (`ActionRequest`): `kill` (optionally the descendant tree),
   `suspend`, `resume`, `set-priority`, `set-affinity`, `service` (`start`,
   `stop`, `restart`). Every process action carries `start_ticks`, the kernel
@@ -79,6 +83,29 @@ authorization decisions are unit-tested there.
   `client-not-listed`, `unprotected-client`, `protocol-mismatch`,
   `malformed-request`, `unsupported`, `not-found`, `rejected`, `failed`,
   `busy`. Only transport failure (no socket, timeout) allows a fallback.
+- Sampled code execution is a protocol-5 request pair: the request is
+  `Request::ProcessCodeSamples { pid, start_ticks }` and the answer is
+  `Response::CodeSamples(Option<Box<WireCodeSamples>>)` — one drained window
+  (`window_ms`, `events_seen`, `events_decoded`, `events_lost`,
+  `target_samples`, `attributed_samples`, `tracked_threads`) with
+  `WireModuleSamples { base_address, samples }` per attributed module;
+  `code_window_from_wire` converts it to the platform window the Modules page
+  renders. Like every other per-process read it carries `start_ticks`, and the
+  module inventory the samples are credited against is read inside the same
+  generation bracket as the drain.
+- The perf capability is the service's, not the GUI's: the unit grants
+  `CAP_PERFMON`, its `SystemCallFilter=` names `perf_event_open`, and
+  `linux/code_samples.rs` keeps one event per target thread open between
+  drains so a page that polls every couple of seconds still reads one
+  continuous measurement. Only when no broker can be reached at all does the
+  GUI drain under its own token, which the kernel permits only where it
+  already allows inspection; a service that did answer is never retried
+  locally.
+- A window the kernel never produced is never fabricated: `CodeSamples(None)`
+  means this service has no sampler at all (a kernel built without perf
+  events), while a `perf_event_open` refusal answers `Refusal::Failed` with
+  the `errno` and the current `kernel.perf_event_paranoid` value in the
+  detail, because that knob is the only actionable part.
 
 ## Sensors
 
