@@ -56,6 +56,7 @@ const BPF_FUNC_MAP_UPDATE_ELEM: i32 = 2;
 const BPF_FUNC_GET_CURRENT_PID_TGID: i32 = 14;
 const BPF_FUNC_GET_CURRENT_TASK: i32 = 35;
 const BPF_FUNC_PROBE_READ_KERNEL: i32 = 113;
+const BPF_FUNC_KTIME_GET_BOOT_NS: i32 = 125;
 const BPF_FUNC_RINGBUF_RESERVE: i32 = 131;
 const BPF_FUNC_RINGBUF_SUBMIT: i32 = 132;
 const BPF_FUNC_D_PATH: i32 = 147;
@@ -83,6 +84,9 @@ struct IoVal {
     write_bytes: u64,
     read_ops: u64,
     write_ops: u64,
+    /// CLOCK_BOOTTIME nanoseconds of the most recent measured transfer on the
+    /// file, `0` when the entry was never stamped.
+    last_ns: u64,
 }
 
 #[repr(C)]
@@ -418,6 +422,7 @@ fn emit_vfs_fexit_program(
     self_pid: u32,
     io_map_fd: RawFd,
     state_map_fd: RawFd,
+    stamp_ns: bool,
 ) -> Vec<BpfInsn> {
     let mut b = BpfBuilder::new();
     let mut exit = Label::new();
@@ -438,6 +443,13 @@ fn emit_vfs_fexit_program(
     b.mov64_imm(R8, 0);
     emit_populate_regular_file_key(&mut b, layout, self_pid, &mut exit);
 
+    // r9 = this transfer's CLOCK_BOOTTIME stamp; callee-saved, so it survives
+    // the map helpers below that reuse r1..r5.
+    if stamp_ns {
+        b.call(BPF_FUNC_KTIME_GET_BOOT_NS);
+        b.mov64_reg(R9, R0);
+    }
+
     // val = bpf_map_lookup_elem(&io_map, &key)
     b.ld_map_fd(R1, io_map_fd);
     b.mov64_reg(R2, R10);
@@ -445,27 +457,34 @@ fn emit_vfs_fexit_program(
     b.call(BPF_FUNC_MAP_LOOKUP_ELEM);
     b.jmp_to(BPF_JMP | BPF_JEQ | BPF_K, R0, 0, &mut not_found);
 
-    // Hit: atomic add bytes and ops
+    // Hit: atomic add bytes and ops, then stamp the transfer at val + 32
     b.mov64_imm(R1, 1);
     b.atomic_add64(R0, bytes_off, R7);
     b.atomic_add64(R0, ops_off, R1);
+    if stamp_ns {
+        b.stx(BPF_DW, R0, R9, 32);
+    }
     b.jmp_to(BPF_JMP | BPF_JA, 0, 0, &mut bump_total);
 
-    // Miss: build IoVal at r10 - 64 .. r10 - 32
+    // Miss: build IoVal at r10 - 72 .. r10 - 40 (the stamp lands at r10 - 40)
     b.bind(&mut not_found);
+    b.stx(BPF_DW, R10, R8, -72);
     b.stx(BPF_DW, R10, R8, -64);
     b.stx(BPF_DW, R10, R8, -56);
     b.stx(BPF_DW, R10, R8, -48);
     b.stx(BPF_DW, R10, R8, -40);
     b.mov64_imm(R1, 1);
-    b.stx(BPF_DW, R10, R7, -64 + bytes_off);
-    b.stx(BPF_DW, R10, R1, -64 + ops_off);
+    b.stx(BPF_DW, R10, R7, -72 + bytes_off);
+    b.stx(BPF_DW, R10, R1, -72 + ops_off);
+    if stamp_ns {
+        b.stx(BPF_DW, R10, R9, -40);
+    }
 
     b.ld_map_fd(R1, io_map_fd);
     b.mov64_reg(R2, R10);
     b.add64_imm(R2, -32);
     b.mov64_reg(R3, R10);
-    b.add64_imm(R3, -64);
+    b.add64_imm(R3, -72);
     b.mov64_imm(R4, BPF_NOEXIST as i32);
     b.call(BPF_FUNC_MAP_UPDATE_ELEM);
     b.jmp_to(BPF_JMP | BPF_JEQ | BPF_K, R0, 0, &mut bump_total);
@@ -479,6 +498,9 @@ fn emit_vfs_fexit_program(
     b.mov64_imm(R1, 1);
     b.atomic_add64(R0, bytes_off, R7);
     b.atomic_add64(R0, ops_off, R1);
+    if stamp_ns {
+        b.stx(BPF_DW, R0, R9, 32);
+    }
     b.jmp_to(BPF_JMP | BPF_JA, 0, 0, &mut bump_total);
 
     b.bind(&mut record_drop);
@@ -712,6 +734,43 @@ fn load_and_attach_tracing(
     Ok((prog, link))
 }
 
+/// Build and attach the four `fexit` programs of one stamping mode.
+///
+/// Returns only once every program attached, so a failed stamped attempt
+/// leaves no trampolines behind for the unstamped retry to duplicate.
+fn attach_vfs_fexit_programs(
+    layout: &KernelLayout,
+    self_pid: u32,
+    io_fd: RawFd,
+    state_fd: RawFd,
+    stamp_ns: bool,
+) -> Result<Vec<(OwnedFd, OwnedFd)>> {
+    let mut progs = Vec::with_capacity(4);
+    for (name, btf_id, ret_ctx_off, is_write) in [
+        ("tm_vfs_read", layout.vfs_read_id, 32i16, false),
+        ("tm_vfs_write", layout.vfs_write_id, 32i16, true),
+        ("tm_vfs_readv", layout.vfs_readv_id, 40i16, false),
+        ("tm_vfs_writev", layout.vfs_writev_id, 40i16, true),
+    ] {
+        let insns = emit_vfs_fexit_program(
+            layout,
+            ret_ctx_off,
+            is_write,
+            self_pid,
+            io_fd,
+            state_fd,
+            stamp_ns,
+        );
+        progs.push(load_and_attach_tracing(
+            name,
+            btf_id,
+            BPF_TRACE_FEXIT,
+            &insns,
+        )?);
+    }
+    Ok(progs)
+}
+
 fn map_lookup<K, V: Default>(map_fd: RawFd, key: &K) -> Option<V> {
     let mut value = V::default();
     let mut attr = BpfAttrMapElem {
@@ -909,6 +968,8 @@ struct ActiveTracer {
     started_at: Instant,
     started_boottime_ns: u64,
     tick_ns: u64,
+    /// Whether the attached `fexit` programs stamp each transfer (Linux 5.8+).
+    stamps_transfers: bool,
     closed_paths: HashMap<IoKey, String>,
     last_prune: Instant,
 }
@@ -949,22 +1010,22 @@ impl LinuxFileTrace {
         let state_fd = state_map.as_raw_fd();
         let rb_fd = path_rb_map.as_raw_fd();
 
-        let mut progs_and_links = Vec::with_capacity(5);
-        for (name, btf_id, ret_ctx_off, is_write) in [
-            ("tm_vfs_read", layout.vfs_read_id, 32i16, false),
-            ("tm_vfs_write", layout.vfs_write_id, 32i16, true),
-            ("tm_vfs_readv", layout.vfs_readv_id, 40i16, false),
-            ("tm_vfs_writev", layout.vfs_writev_id, 40i16, true),
-        ] {
-            let insns =
-                emit_vfs_fexit_program(&layout, ret_ctx_off, is_write, self_pid, io_fd, state_fd);
-            progs_and_links.push(load_and_attach_tracing(
-                name,
-                btf_id,
-                BPF_TRACE_FEXIT,
-                &insns,
-            )?);
-        }
+        // Stamping each transfer needs `bpf_ktime_get_boot_ns` (Linux 5.8+);
+        // without it the trace still counts bytes, only `Last I/O` stays
+        // unavailable, so a rejected stamp must not disable the tracer.
+        let stamped = attach_vfs_fexit_programs(&layout, self_pid, io_fd, state_fd, true);
+        let mut stamps_transfers = true;
+        let mut progs_and_links = match stamped {
+            Ok(progs) => progs,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "bpf_ktime_get_boot_ns unusable (needs Linux 5.8+); Last I/O unavailable"
+                );
+                stamps_transfers = false;
+                attach_vfs_fexit_programs(&layout, self_pid, io_fd, state_fd, false)?
+            }
+        };
 
         if let Some(filp_close_id) = layout.filp_close_id {
             let close_insns = emit_filp_close_fentry_program(&layout, self_pid, io_fd, rb_fd);
@@ -1004,6 +1065,7 @@ impl LinuxFileTrace {
                 started_at: now,
                 started_boottime_ns,
                 tick_ns,
+                stamps_transfers,
                 closed_paths: HashMap::new(),
                 last_prune: now,
             })),
@@ -1065,6 +1127,10 @@ impl LinuxFileTrace {
         let entries =
             collect_process_entries(tracer.io_map.as_raw_fd(), pid, target_ticks, tracer.tick_ns);
 
+        // Idle is measured against the same CLOCK_BOOTTIME the programs stamp
+        // with, read once so every row of this answer shares one instant.
+        let now_boottime_ns = clock_boottime_ns();
+
         Ok(build_measured_snapshot(
             detailed.files,
             detailed.counters,
@@ -1079,6 +1145,8 @@ impl LinuxFileTrace {
                 .min(u128::from(u64::MAX)) as u64,
             tracer.started_boottime_ns,
             target_ticks.saturating_mul(tracer.tick_ns),
+            now_boottime_ns,
+            tracer.stamps_transfers,
         ))
     }
 }
@@ -1214,6 +1282,15 @@ fn kernel_dev_to_userspace_dev(s_dev: u32) -> u64 {
     libc::makedev(major, minor)
 }
 
+/// Keep the most recent transfer when several entries aggregate onto one row,
+/// i.e. the smallest idle.
+fn merge_idle_ms(row_idle_ms: &mut Option<u64>, entry_idle_ms: Option<u64>) {
+    let Some(entry_ms) = entry_idle_ms else {
+        return;
+    };
+    *row_idle_ms = Some((*row_idle_ms).map_or(entry_ms, |known| known.min(entry_ms)));
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_measured_snapshot(
     open_rows: Vec<OpenHandleRow>,
@@ -1225,6 +1302,8 @@ fn build_measured_snapshot(
     since_ms: u64,
     trace_started_boottime_ns: u64,
     process_started_boottime_ns: u64,
+    now_boottime_ns: u64,
+    stamps_transfers: bool,
 ) -> ProcessFileIoSnapshot {
     let measured = stats.total_transfers > 0;
     let state = if measured {
@@ -1269,6 +1348,15 @@ fn build_measured_snapshot(
         total_read_ops = total_read_ops.saturating_add(val.read_ops);
         total_write_ops = total_write_ops.saturating_add(val.write_ops);
 
+        // A zero stamp means this entry was never timed (unstamped trace, or a
+        // transfer raced the program version that added the stamp): report
+        // unavailable rather than "just now".
+        let idle_ms = if stamps_transfers && val.last_ns != 0 {
+            Some(now_boottime_ns.saturating_sub(val.last_ns) / 1_000_000)
+        } else {
+            None
+        };
+
         let u_dev = kernel_dev_to_userspace_dev(key.s_dev);
         let matched_open = by_dev_ino.get(&(u_dev, key.i_ino)).copied().or_else(|| {
             // Anonymous kernel filesystems (major == 0, e.g. Btrfs subvolumes)
@@ -1290,6 +1378,7 @@ fn build_measured_snapshot(
             row.write_bytes = Some(row.write_bytes.unwrap_or(0).saturating_add(val.write_bytes));
             row.read_ops = Some(row.read_ops.unwrap_or(0).saturating_add(val.read_ops));
             row.write_ops = Some(row.write_ops.unwrap_or(0).saturating_add(val.write_ops));
+            merge_idle_ms(&mut row.idle_ms, idle_ms);
             continue;
         }
 
@@ -1301,6 +1390,7 @@ fn build_measured_snapshot(
                     Some(row.write_bytes.unwrap_or(0).saturating_add(val.write_bytes));
                 row.read_ops = Some(row.read_ops.unwrap_or(0).saturating_add(val.read_ops));
                 row.write_ops = Some(row.write_ops.unwrap_or(0).saturating_add(val.write_ops));
+                merge_idle_ms(&mut row.idle_ms, idle_ms);
             } else if rows.len() < MAX_TRACKED_FILES_PER_PID {
                 let idx = rows.len();
                 closed_by_path.insert(path.clone(), idx);
@@ -1316,7 +1406,7 @@ fn build_measured_snapshot(
                     is_read: false,
                     is_write: false,
                     open_handles: 0,
-                    idle_ms: None,
+                    idle_ms,
                 });
             } else {
                 omitted_read_bytes = omitted_read_bytes.saturating_add(val.read_bytes);
@@ -1406,11 +1496,87 @@ mod tests {
         }
     }
 
+    /// The open handle the single-file snapshot tests trace: inode 42 on
+    /// device `(259, 5)`.
+    fn app_log_open_row() -> OpenHandleRow {
+        OpenHandleRow {
+            file: ProcessFileIo {
+                path: "/var/log/app.log".into(),
+                read_bytes: None,
+                write_bytes: None,
+                read_ops: None,
+                write_ops: None,
+                file_size: Some(4096),
+                offset: Some(0),
+                access_known: true,
+                is_read: true,
+                is_write: true,
+                open_handles: 1,
+                idle_ms: None,
+            },
+            dev: libc::makedev(259, 5),
+            ino: 42,
+        }
+    }
+
+    fn app_log_key() -> IoKey {
+        IoKey {
+            start_boottime: 5_000_000_000,
+            tgid: 123,
+            s_dev: (259 << 20) | 5,
+            i_ino: 42,
+        }
+    }
+
+    fn read_io_val(read_bytes: u64, last_ns: u64) -> IoVal {
+        IoVal {
+            read_bytes,
+            write_bytes: 0,
+            read_ops: 1,
+            write_ops: 0,
+            last_ns,
+        }
+    }
+
+    /// Snapshot of one open file with one traced read, so `idle_ms` is the only
+    /// value those tests vary.
+    fn snapshot_of_one_traced_file(
+        last_ns: u64,
+        now_boottime_ns: u64,
+        stamps_transfers: bool,
+    ) -> ProcessFileIoSnapshot {
+        build_measured_snapshot(
+            vec![app_log_open_row()],
+            ProcessIoCounters::default(),
+            true,
+            &[(app_log_key(), read_io_val(4096, last_ns))],
+            &HashMap::new(),
+            TraceStats {
+                total_transfers: 1,
+                dropped_updates: 0,
+            },
+            1500,
+            1_000_000_000,
+            5_000_000_000,
+            now_boottime_ns,
+            stamps_transfers,
+        )
+    }
+
     #[test]
     fn emitted_ebpf_programs_have_valid_jump_targets_and_exit() {
         let layout = sample_layout();
-        for (ret_off, is_write) in [(32, false), (32, true), (40, false), (40, true)] {
-            let prog = emit_vfs_fexit_program(&layout, ret_off, is_write, 999, 5, 6);
+        for (ret_off, is_write, stamp_ns) in [
+            (32, false, false),
+            (32, true, false),
+            (40, false, false),
+            (40, true, false),
+            (32, false, true),
+            (32, true, true),
+            (40, false, true),
+            (40, true, true),
+        ] {
+            let prog = emit_vfs_fexit_program(&layout, ret_off, is_write, 999, 5, 6, stamp_ns);
             assert!(prog.len() > 20 && prog.len() < 256);
             assert_eq!(prog.last().unwrap().code, BPF_JMP | BPF_EXIT);
             for (idx, insn) in prog.iter().enumerate() {
@@ -1430,6 +1596,32 @@ mod tests {
         let close_prog = emit_filp_close_fentry_program(&layout, 999, 5, 7);
         assert!(close_prog.len() > 20 && close_prog.len() < 256);
         assert_eq!(close_prog.last().unwrap().code, BPF_JMP | BPF_EXIT);
+    }
+
+    #[test]
+    fn only_the_stamped_program_reads_the_boot_time_clock() {
+        let layout = sample_layout();
+        let stamped = emit_vfs_fexit_program(&layout, 32, false, 999, 5, 6, true);
+        let unstamped = emit_vfs_fexit_program(&layout, 32, false, 999, 5, 6, false);
+
+        fn is_ktime_call(insn: &BpfInsn) -> bool {
+            insn.code == (BPF_JMP | BPF_CALL) && insn.imm == BPF_FUNC_KTIME_GET_BOOT_NS
+        }
+        fn stores_r9_at(insn: &BpfInsn, off: i16) -> bool {
+            insn.code == (BPF_STX | BPF_DW | BPF_MEM)
+                && insn.off == off
+                && (insn.regs >> 4) == R9
+        }
+
+        assert!(stamped.iter().any(is_ktime_call));
+        assert!(!unstamped.iter().any(is_ktime_call));
+
+        let r9_stores_at =
+            |off: i16| stamped.iter().copied().filter(|i| stores_r9_at(i, off)).count();
+        // `IoVal::last_ns` on the map-hit and retry paths, the stack slot the
+        // fresh insert passes to BPF_MAP_UPDATE_ELEM.
+        assert_eq!(r9_stores_at(32), 2);
+        assert_eq!(r9_stores_at(-40), 1);
     }
 
     #[test]
@@ -1545,6 +1737,7 @@ mod tests {
                     write_bytes: 512,
                     read_ops: 0,
                     write_ops: 2,
+                    last_ns: 19_750_000_000,
                 },
             ),
             (
@@ -1559,6 +1752,7 @@ mod tests {
                     write_bytes: 0,
                     read_ops: 1,
                     write_ops: 0,
+                    last_ns: 19_999_000_000,
                 },
             ),
             (
@@ -1568,6 +1762,7 @@ mod tests {
                     write_bytes: 256,
                     read_ops: 1,
                     write_ops: 1,
+                    last_ns: 19_600_000_000,
                 },
             ),
             (
@@ -1582,6 +1777,7 @@ mod tests {
                     write_bytes: 0,
                     read_ops: 1,
                     write_ops: 0,
+                    last_ns: 19_500_000_000,
                 },
             ),
         ];
@@ -1604,6 +1800,8 @@ mod tests {
             1500,
             1_000_000_000,
             5_000_000_000,
+            20_000_000_000,
+            true,
         );
 
         assert_eq!(snap.accounting.state, FileIoAccountingState::Measured);
@@ -1622,6 +1820,8 @@ mod tests {
             .unwrap();
         assert_eq!(idle.read_bytes, Some(0));
         assert_eq!(idle.write_bytes, Some(0));
+        // No entry names this file, so no transfer was ever timed.
+        assert_eq!(idle.idle_ms, None);
 
         let closed = snap
             .files
@@ -1631,6 +1831,7 @@ mod tests {
         assert_eq!(closed.open_handles, 0);
         assert_eq!(closed.read_bytes, Some(128));
         assert_eq!(closed.write_bytes, Some(256));
+        assert_eq!(closed.idle_ms, Some(400));
 
         let btrfs = snap
             .files
@@ -1638,6 +1839,56 @@ mod tests {
             .find(|f| f.path == "/home/user/btrfs.db")
             .unwrap();
         assert_eq!(btrfs.read_bytes, Some(4096));
+        assert_eq!(btrfs.idle_ms, Some(1));
+
+        let app = snap
+            .files
+            .iter()
+            .find(|f| f.path == "/var/log/app.log")
+            .unwrap();
+        assert_eq!(app.idle_ms, Some(250));
+    }
+
+    #[test]
+    fn unstamped_trace_reports_no_idle_even_with_a_stamped_entry() {
+        let snap = snapshot_of_one_traced_file(19_750_000_000, 20_000_000_000, false);
+        // Without stamping programs the entry's stamp means nothing, but the
+        // transfer itself was still measured.
+        assert_eq!(snap.files[0].idle_ms, None);
+        assert_eq!(snap.files[0].read_bytes, Some(4096));
+    }
+
+    #[test]
+    fn idle_saturates_when_a_stamp_is_ahead_of_the_clock() {
+        let snap = snapshot_of_one_traced_file(20_500_000_000, 20_000_000_000, true);
+        assert_eq!(snap.files[0].idle_ms, Some(0));
+    }
+
+    #[test]
+    fn aggregated_entries_keep_the_most_recent_transfer() {
+        let snap = build_measured_snapshot(
+            vec![app_log_open_row()],
+            ProcessIoCounters::default(),
+            true,
+            &[
+                (app_log_key(), read_io_val(1024, 19_000_000_000)),
+                (app_log_key(), read_io_val(2048, 19_900_000_000)),
+            ],
+            &HashMap::new(),
+            TraceStats {
+                total_transfers: 2,
+                dropped_updates: 0,
+            },
+            1500,
+            1_000_000_000,
+            5_000_000_000,
+            20_000_000_000,
+            true,
+        );
+        assert_eq!(snap.files[0].read_bytes, Some(1024 + 2048));
+        // The row keeps the 100 ms of the newer transfer, not the 1000 ms of
+        // its older sibling.
+        assert_eq!(snap.files[0].idle_ms, Some(100));
     }
 
     #[test]
