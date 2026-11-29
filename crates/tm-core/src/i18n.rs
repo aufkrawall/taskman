@@ -994,6 +994,10 @@ keys! {
         "Sitzungsverwaltung auf dieser Plattform nicht verfügbar",
         "Session control is unavailable on this platform"
     ],
+    SessionActionNeedsSession => [
+        "Für diese Zeile ist keine Anmeldesitzung gelistet: nichts zu trennen, nichts abzumelden.",
+        "No login session is listed for this row: there is nothing to disconnect or sign out."
+    ],
 
     // ------------------------------------------------ app history
     HistorySinceLine => ["Ressourcenauslastung seit", "Resource usage since"],
