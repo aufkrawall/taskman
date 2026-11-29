@@ -22,9 +22,9 @@
   `inode.i_generation` (+ explicit pad, 32 bytes, stack moved to
   `STACK_KEY`/`STACK_VAL` = -40/-80), `PathEvent` carries it too (parts at 40),
   and `live_generations` picks the incarnation an open handle holds; a dead
-  incarnation named like an open handle joins that row. Not verifier-tested
-  here (no CAP_BPF in the agent sandbox): watch the service log for
-  "stamped attach failed" on the first run.
+  incarnation named like an open handle joins that row. Verified live by the
+  user: the installed service started the tracer without a fallback warning
+  (Linux 7.3) and the I/O page's written values no longer contradict.
 - Diagnosis note: the agent sandbox has its own PID namespace, so `ps`/`/proc`
   show neither the GUI nor the service; the service log is
   `/var/log/taskman/taskman-service.log.*`.

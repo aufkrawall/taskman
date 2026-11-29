@@ -962,8 +962,9 @@ Found by the 2026-10-21 row-vs-total audit and deliberately not changed:
   visible to `stat()`, so when several generations share its inode number the
   most recent transfer picks the live one (unstamped: the entry named with the
   handle's path), see `live_generations`. The 32-byte key and the 1064-byte
-  `PathEvent` (parts at `EV_PARTS` = 40) are pinned by instruction-shape tests,
-  not by a verifier run; without `taskman-core.service` active,
+  `PathEvent` (parts at `EV_PARTS` = 40) are pinned by instruction-shape tests
+  and were accepted by the verifier on the reporter's Linux 7.3 (CachyOS)
+  host on 2026-11-29 (stamped set, no fallback warning); without `taskman-core.service` active,
   per-file byte counts remain `Unavailable` (`—`). The I/O page's "Last I/O"
   age comes from a `bpf_ktime_get_boot_ns` stamp in `IoVal::last_ns`, so it
   needs Linux 5.8+; on 5.5-5.7 the four programs are reattached without the
