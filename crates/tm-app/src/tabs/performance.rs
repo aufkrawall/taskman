@@ -887,7 +887,10 @@ mod tests {
         assert_eq!(missing.right_pct, format::format_pct_hdr(42.0));
         assert_eq!(
             missing.title,
-            i18n::trf(K::GpuEngineNotReported, &[&engine_label("UnknownVendorEngine")]),
+            i18n::trf(
+                K::GpuEngineNotReported,
+                &[&engine_label("UnknownVendorEngine")]
+            ),
             "a substituted slot must explain the graph it shows"
         );
 

@@ -581,7 +581,11 @@ pub(super) struct AdapterEngines {
 /// one. `Some(empty)` is a measured answer: no process uses the GPU.
 pub(super) fn process_usage() -> Option<(Vec<ProcessUsage>, Vec<AdapterEngines>)> {
     let library = library()?;
-    if library.graphics_processes.or(library.compute_processes).is_none() {
+    if library
+        .graphics_processes
+        .or(library.compute_processes)
+        .is_none()
+    {
         return unpublished("nvmlDeviceGetGraphicsRunningProcesses_v3");
     }
     // Per-process engine load is the whole point of this path: without the
@@ -842,7 +846,11 @@ fn note_refusal(index: u32, last_named: Option<c_int>, code: c_int) {
             "nvmlDeviceGetProcessUtilization is refused; NVIDIA per-process use stays unavailable"
         );
     } else {
-        tracing::trace!(adapter = index, code, "nvmlDeviceGetProcessUtilization is refused");
+        tracing::trace!(
+            adapter = index,
+            code,
+            "nvmlDeviceGetProcessUtilization is refused"
+        );
     }
     let mut marks = tm_core::sync::lock(windows());
     marks.entry(index).or_default().refused = Some(code);
@@ -973,7 +981,10 @@ mod tests {
             reading(7, 2, 45, 25, 5),
             reading(9, 2, 0, 0, 0),
         ]);
-        assert_eq!(folded.get(&7), Some(&pcts(Some(45.0), Some(25.0), Some(60.0))));
+        assert_eq!(
+            folded.get(&7),
+            Some(&pcts(Some(45.0), Some(25.0), Some(60.0)))
+        );
         // A measured zero is a sample, not a missing one.
         assert_eq!(folded.get(&9), Some(&pcts(Some(0.0), Some(0.0), Some(0.0))));
         assert_eq!(folded.get(&11), None);
@@ -1021,8 +1032,14 @@ mod tests {
     /// carries the room the driver asks for.
     #[test]
     fn a_short_buffer_asks_for_the_room_the_driver_needs() {
-        assert_eq!(sample_window(NVML_ERROR_INSUFFICIENT_SIZE, 300), Window::TooSmall(300));
-        assert_eq!(sample_window(NVML_ERROR_INSUFFICIENT_SIZE, 0), Window::TooSmall(0));
+        assert_eq!(
+            sample_window(NVML_ERROR_INSUFFICIENT_SIZE, 300),
+            Window::TooSmall(300)
+        );
+        assert_eq!(
+            sample_window(NVML_ERROR_INSUFFICIENT_SIZE, 0),
+            Window::TooSmall(0)
+        );
     }
 
     /// The mark only moves to a timestamp a successful read observed, and only
@@ -1035,7 +1052,10 @@ mod tests {
             0,
             "the first read asks for every sample the driver holds"
         );
-        assert_eq!(next_last_seen(0, 1_700_000_000_000_000), 1_700_000_000_000_000);
+        assert_eq!(
+            next_last_seen(0, 1_700_000_000_000_000),
+            1_700_000_000_000_000
+        );
         assert_eq!(
             next_last_seen(1_700_000_000_000_400, 1_700_000_000_000_100),
             1_700_000_000_000_400

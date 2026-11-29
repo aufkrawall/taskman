@@ -822,8 +822,13 @@ impl SystemCollector for LinuxCollector {
         // `providers.process_gpu`, and the fd walk stays cached between ticks.
         let mut gpus = drm::gpus(true);
         if providers.measure_gpus {
-            self.process_gpu
-                .apply(&mut processes, &mut gpus, interval_s, started, providers.process_gpu);
+            self.process_gpu.apply(
+                &mut processes,
+                &mut gpus,
+                interval_s,
+                started,
+                providers.process_gpu,
+            );
         } else {
             self.process_gpu.forget();
         }

@@ -672,10 +672,7 @@ mod tests {
     /// busiest first, then by name, with an idle engine still chartable.
     #[test]
     fn one_engine_sums_across_processes_and_the_list_is_normalized() {
-        let mut processes = vec![
-            ProcessEntry::new(1, "game"),
-            ProcessEntry::new(2, "video"),
-        ];
+        let mut processes = vec![ProcessEntry::new(1, "game"), ProcessEntry::new(2, "video")];
         let mut gpus = vec![adapter(0, "0000:03:00.0")];
 
         fold(
@@ -692,10 +689,16 @@ mod tests {
             true,
         );
 
-        assert_eq!(engine_list(&gpus[0]), [("3D", 55.0), ("VideoDecode", 10.0), ("Copy", 0.0)]);
+        assert_eq!(
+            engine_list(&gpus[0]),
+            [("3D", 55.0), ("VideoDecode", 10.0), ("Copy", 0.0)]
+        );
         // The engine ids are opaque, but they must agree across rows: group
         // rows join shares by (adapter, engine).
-        assert_eq!(processes[0].gpu_engines[0].engine, processes[1].gpu_engines[0].engine);
+        assert_eq!(
+            processes[0].gpu_engines[0].engine,
+            processes[1].gpu_engines[0].engine
+        );
         assert_eq!(processes[0].gpu_util_pct, Some(30.0));
         assert_eq!(processes[0].gpu_engine_label.as_deref(), Some("GPU 0 - 3D"));
         // A row lists only the engines its own process is busy on.
@@ -771,8 +774,12 @@ mod tests {
         let nvidia = "drm-driver:\tnvidia-drm\ndrm-client-id:\t7\ndrm-pdev:\t0000:06:00.0\n";
         assert!(!reports_clients(nvidia));
         assert!(!reports_clients("pos:\t0\nflags:\t02100002\n"));
-        assert!(reports_clients("drm-driver:\tamdgpu\ndrm-engine-gfx:\t10 ns\n"));
+        assert!(reports_clients(
+            "drm-driver:\tamdgpu\ndrm-engine-gfx:\t10 ns\n"
+        ));
         // Memory counters without engine counters are a measurement too.
-        assert!(reports_clients("drm-driver:\ti915\ndrm-memory-vram:\t4 MiB\n"));
+        assert!(reports_clients(
+            "drm-driver:\ti915\ndrm-memory-vram:\t4 MiB\n"
+        ));
     }
 }
