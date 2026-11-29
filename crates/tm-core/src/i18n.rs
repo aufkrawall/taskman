@@ -463,12 +463,12 @@ keys! {
         "Inter-process I/O includes operations and transfers that do not target physical disks (named pipes, ALPC, socket controls, and IOCTLs)."
     ],
     PropIoOtherUnavailable => [
-        "Nicht jeder Kernel meldet Steuervorgänge pro Prozess. Wo der Zähler fehlt (Linux, macOS), bleibt der Wert unbekannt (—), statt eine erfundene Null zu zeigen.",
-        "Not every kernel reports per-process control operations. Where the counter does not exist (Linux, macOS), this stays unknown (—) instead of showing a fabricated zero."
+        "Nicht jeder Kernel meldet Steuervorgänge pro Prozess und die dabei bewegten Bytes. Wo der Zähler fehlt (Linux, macOS), bleibt der Wert unbekannt (—), statt eine erfundene Null zu zeigen.",
+        "Not every kernel reports per-process control operations and the bytes they move. Where the counter does not exist (Linux, macOS), this stays unknown (—) instead of showing a fabricated zero."
     ],
     PropIoLastIoTooltip => [
-        "Alter des letzten gemessenen Lese- oder Schreibzugriffs dieses Prozesses auf die Datei, gezählt ab dem Start der Dateiaufzeichnung. Eine Datei, die seither nicht gelesen oder geschrieben wurde, bleibt unbekannt (—).",
-        "Age of this process's most recent measured read or write on this file, counted from when the file trace started. A file the process has not read or written since then stays unknown (—)."
+        "Alter des letzten gemessenen Lese- oder Schreibzugriffs dieses Prozesses auf die Datei, gezählt ab dem Start der Dateiaufzeichnung. Eine Datei, die seither nicht gelesen oder geschrieben wurde, und eine Aufzeichnung, die Vorgänge nicht zeitlich einordnen kann, bleiben unbekannt (—).",
+        "Age of this process's most recent measured read or write on this file, counted from when the file trace started. A file it has not touched since then, and a trace that cannot time transfers, both stay unknown (—)."
     ],
     PropIoFiles => ["Dateien", "Files"],
     PropIoFilesTooltip => [

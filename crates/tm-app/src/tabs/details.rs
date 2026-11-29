@@ -4474,8 +4474,9 @@ fn process_properties_statistics(ui: &mut egui::Ui, process: &ProcessEntry) {
                 format::format_bytes_loc(process.disk_write_total),
                 false,
             );
-            // No kernel counts per-process control operations on Linux or
-            // macOS, so an unknown value says why instead of reading as a bug.
+            // No kernel counts per-process control operations or the bytes
+            // they move on Linux or macOS, so an unknown value says why
+            // instead of reading as a bug.
             let other_bytes_row = property_row(
                 ui,
                 i18n::tr(K::PropIoOtherBytes),

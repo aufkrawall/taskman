@@ -667,13 +667,18 @@ fn fmt_optional_bytes(value: Option<u64>) -> String {
     value.map_or_else(|| "\u{2014}".into(), format::format_bytes_loc)
 }
 
-/// Why an "Other (IPC)" counter reads "\u{2014}" instead of a number: the kernel
-/// exposes no per-process control-operation count. `None` once a value was
-/// measured, so a known counter keeps a clean label.
-fn other_counter_tip(measured: Option<u64>) -> Option<&'static str> {
-    measured
-        .is_none()
-        .then(|| i18n::tr(K::PropIoOtherUnavailable))
+/// Why the "Other (IPC)" counter behind `label` reads "\u{2014}" instead of a
+/// number. The two cumulative counters are unknown exactly when the kernel has
+/// none; the delta is also unknown on a process's first sample, where the
+/// counter does exist, so a tip there would blame the platform for a value it
+/// does report.
+fn other_counter_tip(label: K, measured: Option<u64>) -> Option<&'static str> {
+    match label {
+        K::PropIoOther | K::PropIoOtherBytes if measured.is_none() => {
+            Some(i18n::tr(K::PropIoOtherUnavailable))
+        }
+        _ => None,
+    }
 }
 
 /// Summary totals beside the file-list title, or `None` while nothing was
@@ -917,6 +922,12 @@ pub fn show(
             let other_bytes_str = fmt_optional_bytes(process.io_other_total);
             let other_delta_str = fmt_optional_bytes(process.io_other_bytes_delta);
 
+            // The two cumulative counters are absent only when the kernel has
+            // none; the delta is also absent on a process's first sample, so
+            // it stays unexplained.
+            let other_ops_tip = other_counter_tip(K::PropIoOther, process.io_other_ops);
+            let other_bytes_tip = other_counter_tip(K::PropIoOtherBytes, process.io_other_total);
+
             let font = egui::FontId::proportional(13.0);
             let text_w = |s: &str| {
                 ui.painter()
@@ -960,7 +971,7 @@ pub fn show(
                     show_val(ui, &write_ops_str, write_val_w);
 
                     let other_ops_label = ui.weak(i18n::tr(K::PropIoOther));
-                    if let Some(tip) = other_counter_tip(process.io_other_ops) {
+                    if let Some(tip) = other_ops_tip {
                         other_ops_label.on_hover_text(tip);
                     }
                     show_val(ui, &other_ops_str, other_val_w);
@@ -974,7 +985,7 @@ pub fn show(
                     show_val(ui, &write_bytes_str, write_val_w);
 
                     let other_bytes_label = ui.weak(i18n::tr(K::PropIoOtherBytes));
-                    if let Some(tip) = other_counter_tip(process.io_other_total) {
+                    if let Some(tip) = other_bytes_tip {
                         other_bytes_label.on_hover_text(tip);
                     }
                     show_val(ui, &other_bytes_str, other_val_w);
@@ -987,10 +998,7 @@ pub fn show(
                     ui.weak(i18n::tr(K::PropIoWriteDelta));
                     show_val(ui, &write_delta_str, write_val_w);
 
-                    let other_delta_label = ui.weak(i18n::tr(K::PropIoOtherDelta));
-                    if let Some(tip) = other_counter_tip(process.io_other_bytes_delta) {
-                        other_delta_label.on_hover_text(tip);
-                    }
+                    ui.weak(i18n::tr(K::PropIoOtherDelta));
                     show_val(ui, &other_delta_str, other_val_w);
                     ui.end_row();
                 });
@@ -2212,16 +2220,28 @@ mod tests {
         );
     }
 
-    /// The explanation of an "Other (IPC)" dash appears only where the counter
-    /// is unknown; a measured value, zero included, keeps a clean label.
+    /// The explanation of an "Other (IPC)" dash belongs to the two cumulative
+    /// counters, whose `None` is the missing-counter signal. The delta is also
+    /// unknown on a process's first sample, where Windows does report the
+    /// counter, so it carries no platform explanation; a measured value, zero
+    /// included, carries none either.
     #[test]
-    fn other_counter_tip_only_for_an_unknown_counter() {
+    fn only_the_cumulative_other_counters_explain_a_dash() {
+        let tip = i18n::tr(K::PropIoOtherUnavailable);
+        assert_eq!(other_counter_tip(K::PropIoOther, None), Some(tip));
+        assert_eq!(other_counter_tip(K::PropIoOtherBytes, None), Some(tip));
         assert_eq!(
-            other_counter_tip(None),
-            Some(i18n::tr(K::PropIoOtherUnavailable))
+            other_counter_tip(K::PropIoOtherDelta, None),
+            None,
+            "an absent previous sample is not a missing counter"
         );
-        assert_eq!(other_counter_tip(Some(0)), None, "a measured zero is a number");
-        assert_eq!(other_counter_tip(Some(7_000)), None);
+        assert_eq!(
+            other_counter_tip(K::PropIoOther, Some(0)),
+            None,
+            "a measured zero is a number"
+        );
+        assert_eq!(other_counter_tip(K::PropIoOtherBytes, Some(0)), None);
+        assert_eq!(other_counter_tip(K::PropIoOtherDelta, Some(0)), None);
     }
 
     #[test]
