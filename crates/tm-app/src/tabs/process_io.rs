@@ -561,13 +561,29 @@ fn empty_file_list_message(
 /// of the total that is: without it the table's own sum sat beside a total
 /// thousands of times larger and read as a broken column (a process with
 /// 4,9 MB written whose largest visible writer showed 4,9 KB).
-fn file_share_note(accounting: Option<&FileIoAccounting>, lang: i18n::Lang) -> Option<String> {
+///
+/// `process_totals` is the process's own lifetime read/written byte count, the
+/// same pair the Disk I/O block above the table prints. When the trace covered
+/// the process's whole life both sides measure the same span, and using the
+/// accounting's own copy of the counter printed "of 66,6 MB" directly under a
+/// "Read bytes 67,2 MB" that was one sampling tick fresher — a contradiction
+/// the reader has no way to resolve.
+fn file_share_note(
+    accounting: Option<&FileIoAccounting>,
+    process_totals: Option<(u64, u64)>,
+    lang: i18n::Lang,
+) -> Option<String> {
     let accounting = accounting?;
     if accounting.state != FileIoAccountingState::Measured {
         return None;
     }
-    let read_total = accounting.counter_window_read_bytes?;
-    let write_total = accounting.counter_window_write_bytes?;
+    let (read_total, write_total) = match (accounting.traced_since_process_start, process_totals) {
+        (true, Some((read, write))) => (read, write),
+        _ => (
+            accounting.counter_window_read_bytes?,
+            accounting.counter_window_write_bytes?,
+        ),
+    };
     let scope = if accounting.traced_since_process_start {
         i18n::tr_in(lang, K::PropIoCoverageSinceStart).to_string()
     } else {
@@ -1158,7 +1174,11 @@ pub fn show(
         ui.add_space(4.0);
         ui.label(egui::RichText::new(note).small().color(pal.text_dim));
     }
-    if let Some(note) = file_share_note(state.accounting.as_ref(), i18n::lang()) {
+    if let Some(note) = file_share_note(
+        state.accounting.as_ref(),
+        Some((process.disk_read_total, process.disk_write_total)),
+        i18n::lang(),
+    ) {
         ui.add_space(4.0);
         ui.label(egui::RichText::new(note).small().color(pal.text_dim));
     }
@@ -1682,7 +1702,7 @@ mod tests {
             counter_window_write_bytes: Some(98_480),
             ..Default::default()
         };
-        let line = file_share_note(Some(&measured), Lang::En).expect("a line");
+        let line = file_share_note(Some(&measured), None, Lang::En).expect("a line");
         assert_eq!(
             line,
             format!(
@@ -1699,9 +1719,27 @@ mod tests {
             ..measured.clone()
         };
         assert!(
-            file_share_note(Some(&lifetime), Lang::En)
+            file_share_note(Some(&lifetime), None, Lang::En)
                 .expect("a line")
                 .starts_with("Since process start: ")
+        );
+        // A trace that covered the process's whole life compares against the
+        // process's own lifetime counters - the pair the Disk I/O block above
+        // the table prints. Using the accounting's older copy printed "of
+        // 66,6 MB" under a "Read bytes 67,2 MB" that was one tick fresher.
+        let skewed =
+            file_share_note(Some(&lifetime), Some((8_000_000, 900_000)), Lang::En).expect("a line");
+        assert!(
+            skewed.contains(&format!("of {} read", format::format_bytes_loc(8_000_000))),
+            "the denominator must be the block's own counter: {skewed}"
+        );
+        // A trace that began after the process did keeps its own window: those
+        // bytes are all it has counted, and the scope says so.
+        let windowed =
+            file_share_note(Some(&measured), Some((8_000_000, 900_000)), Lang::En).expect("a line");
+        assert!(
+            windowed.contains(&format!("of {} read", format::format_bytes_loc(4_000))),
+            "a late trace compares against its own window: {windowed}"
         );
         // Bytes the tracer counted but cannot name are inside the total and can
         // never be a row: the note has to say so, or the table's own sum beside
@@ -1714,7 +1752,7 @@ mod tests {
             omitted_write_bytes: 50_000,
             ..measured.clone()
         };
-        let unnamed_line = file_share_note(Some(&unnamed), Lang::En).expect("a line");
+        let unnamed_line = file_share_note(Some(&unnamed), None, Lang::En).expect("a line");
         assert!(
             unnamed_line.contains(&format!(
                 "{} written of it have no name",
@@ -1723,14 +1761,14 @@ mod tests {
             "the unnamed part must be stated: {unnamed_line}"
         );
         // The German line carries the same two facts.
-        let unnamed_de = file_share_note(Some(&unnamed), Lang::De).expect("a line");
+        let unnamed_de = file_share_note(Some(&unnamed), None, Lang::De).expect("a line");
         assert!(
             unnamed_de.contains("ohne Namen") && unnamed_de.contains("Pipe"),
             "the German clause does not name the gap: {unnamed_de}"
         );
         // Named-only traffic states nothing extra: that is the line above.
         assert!(
-            !file_share_note(Some(&measured), Lang::En)
+            !file_share_note(Some(&measured), None, Lang::En)
                 .expect("a line")
                 .contains("have no name")
         );
@@ -1740,7 +1778,7 @@ mod tests {
             unnamed_write_bytes: u64::MAX,
             ..unnamed.clone()
         };
-        let over_line = file_share_note(Some(&over), Lang::En).expect("a line");
+        let over_line = file_share_note(Some(&over), None, Lang::En).expect("a line");
         assert!(
             over_line.contains(&format!(
                 "{} written of it have no name",
@@ -1755,7 +1793,7 @@ mod tests {
             read_bytes: 9_000,
             ..measured.clone()
         };
-        let ahead_line = file_share_note(Some(&ahead), Lang::En).expect("a line");
+        let ahead_line = file_share_note(Some(&ahead), None, Lang::En).expect("a line");
         assert!(ahead_line.contains(&format!(
             "{} of {} read",
             format::format_bytes_loc(4_000),
@@ -1772,9 +1810,9 @@ mod tests {
                 ..measured.clone()
             },
         ] {
-            assert_eq!(file_share_note(Some(&unknown), Lang::En), None);
+            assert_eq!(file_share_note(Some(&unknown), None, Lang::En), None);
         }
-        assert_eq!(file_share_note(None, Lang::En), None);
+        assert_eq!(file_share_note(None, None, Lang::En), None);
     }
 
     /// Every accounting state the file table can be in renders one exact line,

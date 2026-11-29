@@ -62,11 +62,36 @@ const BPF_FUNC_RINGBUF_SUBMIT: i32 = 132;
 const BPF_FUNC_D_PATH: i32 = 147;
 
 const IO_MAP_MAX_ENTRIES: u32 = 65_536;
-const RINGBUF_BYTES: u32 = 256 * 1024;
+/// Ring buffer for the path events the close hook emits, sized in RECORDS.
+///
+/// A path event is a whole `PathEvent` (544 bytes, rounded to 552 in the ring),
+/// and the buffer holds whatever the machine closes between two drains - every
+/// file close with traced I/O on the box, not just this process. At 256 KiB
+/// that was 475 records, less than one desktop tick of `/proc` reads (each of
+/// which is an open/read/close), so most events were refused by
+/// `bpf_ringbuf_reserve` and their bytes stayed unnamed: a process showed a few
+/// hundred KB written with almost all of it nameless and nothing said why.
+/// 4 MiB holds roughly 7 600 records, and the drain below is sized to empty it.
+const RINGBUF_BYTES: u32 = 4 * 1024 * 1024;
 const PATH_CAP: usize = 512;
 const MAX_TRACKED_FILES_PER_PID: usize = 2_048;
 const MAX_CACHED_CLOSED_PATHS: usize = 16_384;
-const MAX_RINGBUF_DRAIN_PER_CALL: usize = 4_096;
+/// How many records one drain may take. Must cover the whole ring: a drain runs
+/// once per refresh, so a cap below the buffer's capacity leaves events queued
+/// (and later refused) instead of in the closed-path cache.
+const MAX_RINGBUF_DRAIN_PER_CALL: usize = 16_384;
+
+/// One path event as the ring stores it: the `PathEvent` header plus padding to
+/// the ring's 8-byte alignment (`RINGBUF_ALIGN`).
+const PATH_EVENT_RECORD_BYTES: usize =
+    size_of::<PathEvent>().div_ceil(size_of::<u64>()) * size_of::<u64>();
+
+// The buffer size and the drain cap are ONE decision: a ring the drain cannot
+// empty refuses events, and a refused event is a file whose bytes can never be
+// named no matter how long the trace runs.
+const _: () = assert!(PATH_EVENT_RECORD_BYTES * 2 <= RINGBUF_BYTES as usize);
+const _: () =
+    assert!(MAX_RINGBUF_DRAIN_PER_CALL >= RINGBUF_BYTES as usize / PATH_EVENT_RECORD_BYTES);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -1480,6 +1505,23 @@ fn unavailable_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The path ring has to hold one drain window's closes and the drain has to
+    /// be able to empty it. At 256 KiB it held 475 records while the drain was
+    /// sized for 4 096, so most closes were refused by the kernel and their
+    /// bytes stayed unnamed for the life of the trace - the case a reader sees
+    /// as "written total with no file to show for it".
+    #[test]
+    fn the_path_ring_holds_what_one_drain_can_take() {
+        assert_eq!(std::mem::size_of::<PathEvent>(), 544);
+        assert_eq!(PATH_EVENT_RECORD_BYTES, 544);
+        let records = RINGBUF_BYTES as usize / PATH_EVENT_RECORD_BYTES;
+        assert!(records >= 7_000, "only {records} path records fit");
+        assert!(
+            MAX_RINGBUF_DRAIN_PER_CALL >= records,
+            "a drain of {MAX_RINGBUF_DRAIN_PER_CALL} cannot empty {records} records"
+        );
+    }
 
     fn sample_layout() -> KernelLayout {
         KernelLayout {
