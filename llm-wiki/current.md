@@ -24,6 +24,95 @@ default `kernel.perf_event_paranoid`. Linux also has a StatusNotifierItem
 tray, NVML-based NVIDIA telemetry, full hwmon/thermal/RAPL polling, a one-command
 installer and an Arch package — see `linux-core-service.md`.
 
+## Linux GPU engines and the per-process parity round (2026-11-29)
+
+The Performance page's per-engine GPU graphs never worked on Linux, and the
+per-process GPU verdict was wrong on the proprietary NVIDIA driver. Both were
+gating/detection faults, not missing hardware support.
+
+- **Adapter engines were gated on the wrong demand.** `ProcessGpu::apply` was
+  the only place an adapter's engine list was ever filled, and `linux/mod.rs`
+  called it only when `Providers::process_gpu` was set — i.e. only while the
+  Processes/Details GPU columns asked. The Performance tab demands
+  `GPU_ADAPTER` alone. On Windows that single bit keeps the PDH "GPU Engine"
+  group warm, which produces adapter *and* per-process records, so the page
+  worked there; on Linux the list stayed empty and every configured engine
+  slot resolved to "overall". Engine lists now follow
+  `Providers::measure_gpus` (any GPU bit) and only the per-process columns
+  wait for `PROCESS_GPU`/`PROCESS_GPU_MEMORY`. Do not re-gate the walk on the
+  process bits: that is the regression.
+- **`drm-driver` is not a measurement.** The kernel prints `drm-driver`,
+  `drm-client-id` and `drm-pdev` for every DRM file; the engine and memory
+  counters come from the driver. The probe treated the first line as "this
+  driver publishes usage stats", so on an NVIDIA host every render-node holder
+  became a covered, measured `0 %` with `0 B` VRAM and the fd walk ran for
+  nothing. `DrmClient::publishes_usage_stats()` is the predicate both the probe
+  and the per-process coverage use; a driver without counters now skips the
+  walk entirely.
+- **Coverage is a property of the source.** A process reads a measured `0 %`
+  only when a source that enumerates GPU users answered for it (NVML's
+  system-wide enumeration, or its own counters-publishing DRM client).
+  `nvml::process_usage()` returns `None` for a refused/unavailable per-process
+  window on purpose: its `Some` is the only signal that says "NVML covered
+  everyone", so a refusal that came back as `Some` would manufacture a zero for
+  every row (the columns read "—" instead).
+- **NVML's per-process query is not a list API.** `nvmlDeviceGetProcessUtilization`
+  was probed with a NULL buffer, a convention only the `…RunningProcesses`
+  calls document; a driver that refuses it left the sample set empty every
+  tick. It now reads a bounded buffer, retries once on
+  `NVML_ERROR_INSUFFICIENT_SIZE`, advances `lastSeenTimeStamp` (µs, driver CPU
+  clock) only from a timestamp it received, and treats `NOT_FOUND` as the
+  measured idle window it is.
+- **One engine-list shape for every backend.**
+  `GpuInfo::normalize_engines()` (tm-core) sorts busiest-first then by name and
+  caps at `MAX_GPU_ENGINE_TYPES`; Windows complied already, Linux now calls it.
+  Idle-but-published engines stay in the list (they are chartable); an engine a
+  platform cannot measure at all is absent, never 0.
+- **Class average, not busiest instance.** `drm-usage-stats` publishes time
+  summed over `drm-engine-capacity-<class>` instances with no per-instance
+  split, so Linux charts `delta_busy / (interval * capacity)` where PDH charts
+  the busiest instance. They agree on every single-instance class. Documented
+  as debt rather than faked.
+- **UI honesty rule for engine slots.** A slot whose engine the adapter never
+  reported resolves to the overall view AND says so in its caption; its header
+  is the dash, not `0 %`; a series for a never-reported engine is gaps while a
+  measured idle tick stays `0`. `unreported_engine_is_idle()` is
+  `cfg!(target_os = "windows")` because PDH's engine *types* are a fixed
+  enumeration while the Linux backends name whatever the driver exposes.
+
+Same round, per-process parity (each verified against the Windows source):
+
+- `commit_bytes` = `VmData` from the `status` read already made for `VmHWM`
+  (was `statm` size, i.e. VmSize; kernel threads read "—", no silent fallback).
+- Visible I/O byte columns and totals = `rchar`/`wchar` (Windows
+  `IO_COUNTERS` semantics: cache hits and pipes included); `read_bytes` /
+  `write_bytes` remain the physical-disk pair and the disk-time attribution's
+  input. Two families, one reason: Windows counts file-API level.
+- Loopback-to-loopback TCP pairs are dropped in `linux_net_accounting.rs`
+  (Windows drops loopback events); listeners, localhost-bound clients reaching
+  a remote peer and unknown families keep their bytes.
+- App history only records network availability from a positive delta on a
+  class-limited source: a TCP-only zero is unknown, not measured.
+- Users rows fall back to the account when a process has no login session
+  (SSH/daemon/cron, non-systemd hosts), and session row kind travels
+  explicitly so Disconnect/Sign-out can never target a synthetic account id —
+  those ids exist only to key expansion/scroll state. The dispatch path
+  re-validates against the platform's session list.
+- The Properties dialog demands the bits its visible rows read
+  (`PROCESS_GPU`, `PROCESS_GPU_MEMORY`, `PROCESS_DISK`, `DISK_RATE`); a hidden
+  window still demands nothing.
+
+Verification notes for this round: unit tests and clippy ran on `main` for
+every merged branch (Linux host). Two `tm-platform` tests fail in the agent
+sandbox only — `a_known_handle_count_does_not_imply_listable_descriptors` and
+`a_client_file_is_judged_through_the_chain_above_it_not_as_a_directory` —
+because the sandbox runs in a PID namespace where `/proc/1` is the agent's own
+process; they pass in a real session. Workers must never build, so their
+branches arrive uncompiled: `cargo check`/`test` with
+`CARGO_TARGET_DIR=<main checkout>/target` verifies a worktree, but cargo's
+mtime freshness makes it reuse another worktree's artifacts — run
+`cargo clean -p <crate>` first or the test list lies.
+
 ## Linux code-sample axis (2026-11-29)
 
 The Modules page's **Code samples** and **Sample share** columns are no longer

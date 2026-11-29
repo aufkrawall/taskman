@@ -1,6 +1,6 @@
 # Repo Map (code map)
 
-Last cross-checked: 2026-11-26 (Linux per-process network/GPU/disk providers, physical disks, SVG icons)
+Last cross-checked: 2026-11-29 (Linux GPU engine pipeline and adapter gating, loopback-free per-process network, commit/disk byte families)
 
 Primary sources:
 - workspace tree (verified against working tree)
@@ -236,18 +236,33 @@ platform boundary (`tm-core` ← `tm-platform` ← `tm-app` / `tm-service`), and
     the `/proc/<pid>/fd` directory size (Linux 6.2+, known even where listing
     is refused); socket coverage asks `access()` separately. Per-process network is `linux/process_net.rs` (netlink
     `sock_diag` TCP dumps, socket-inode → pid ownership cached and rescanned
-    only for unowned active sockets) over the platform-neutral
-    `linux_net_accounting.rs` (message decoding, per-cookie deltas). Per-process
-    GPU is `linux/process_gpu.rs` (DRM fd discovery only when some render node's
-    driver reports per-client fdinfo -- probed once per node set, so the
-    proprietary NVIDIA driver skips it; cached per process, rescanned after 5 s
-    only when its descriptor count moved, else after 60 s; fdinfo reads per tick, NVML `…RunningProcesses_v3` +
-    `nvmlDeviceGetProcessUtilization` from `linux/nvml.rs`, adapter engine
+    only for unowned active sockets; loopback-to-loopback pairs are dropped
+    like Windows' kernel network events drop them) over the platform-neutral
+    `linux_net_accounting.rs` (message decoding, per-cookie deltas,
+    `is_loopback_pair`). Per-process GPU is `linux/process_gpu.rs` (DRM fd
+    discovery only when some render node's driver publishes per-client
+    counters -- probed once per node set through
+    `DrmClient::publishes_usage_stats`, so the proprietary NVIDIA driver skips
+    it; cached per process, rescanned after 5 s only when its descriptor count
+    moved, else after 60 s; fdinfo reads per tick, NVML `…RunningProcesses_v3`
+    + `nvmlDeviceGetProcessUtilization` from `linux/nvml.rs`, adapter engine
     lists) over the neutral `linux_gpu_clients.rs` (fdinfo parsing, engine
-    deltas, engine naming). Physical disks are `linux_disks.rs` (drives from
+    deltas, engine-class naming). The adapter engine lists are folded from the
+    SAME per-process samples and follow `Providers::measure_gpus` (any GPU
+    demand), not `Providers::process_gpu`: the Performance page charts engines
+    from the adapter surface alone, while only the per-process columns wait for
+    `PROCESS_GPU`/`PROCESS_GPU_MEMORY`. A process reads a measured `0 %` only
+    when a source that enumerates GPU users answered for it (NVML's
+    system-wide enumeration, or its own counters-publishing DRM client), and
+    every list ends in `GpuInfo::normalize_engines`. Physical disks are `linux_disks.rs` (drives from
     `/sys/block/*/device`, partition/md/dm → drive resolution, volume grouping).
-    `linux_telemetry.rs` also holds `/proc/<pid>/io`/fault parsing, the
-    disk-time attribution, the ELF platform check, comm de-truncation and
+    `linux_telemetry.rs` also holds `/proc/<pid>/io`/fault parsing (two byte
+    families: `rchar`/`wchar` feed the per-process I/O columns and totals, the
+    Windows-comparable file-API level, while `read_bytes`/`write_bytes` feed
+    `disk_phys_*` and the disk-time attribution, the block layer), the
+    disk-time attribution, `/proc/<pid>/status` parsing (`VmHWM` peak and
+    `VmData` private commit, the Windows-parity "Commit size"), the ELF
+    platform check, comm de-truncation and
     meminfo page lists. Linux/macOS backends exist and are built by default
     (`build.py`). The Linux
     window observer uses a dedicated non-blocking `linux/x11_windows.rs`

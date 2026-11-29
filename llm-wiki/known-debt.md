@@ -626,7 +626,15 @@ remain follow-up rather than being simulated in headless tests:
   `taskman-core.service` (`ProcessTelemetry`) for root and `PR_SET_DUMPABLE=0`
   processes. When the service is absent or refuses, unreadable processes' rows
   stay "—". A socket that opens and closes between two dumps is missed. A full
-  answer needs eBPF in the root service.
+  answer needs eBPF in the root service. Two things this costs are now stated
+  where the numbers are: loopback-to-loopback pairs are dropped (Windows' kernel
+  network events drop them too, and charging both ends of one local connection
+  billed it twice), and because a TCP-only source cannot see a datagram-only
+  app, App history only records network availability from a positive delta
+  there — a zero from a source that does not observe every traffic class is
+  unknown, not a measurement. Showing a measured TCP figure *while* marking an
+  app's UDP side unknown needs a per-app traffic-class field the model does not
+  have.
 - **Per-process disk active time is an attribution, not a measurement.**
   Linux keeps no per-process disk service time. The drive's measured busy time
   is shared out by each readable process' block-layer bytes over
@@ -634,13 +642,35 @@ remain follow-up rather than being simulated in headless tests:
   I/O spreads over busy drives like the machine's (procfs does not say which
   drive). Exact with one busy drive up to the byte/time relation; writes are
   attributed when dirtied, not when written back. Delay accounting
-  (`kernel.task_delayacct`) is off by default and was not used.
+  (`kernel.task_delayacct`) is off by default and was not used. The column
+  states the estimate on Linux. The bytes it shares out are deliberately the
+  BLOCK-layer family: the user-facing I/O columns use `rchar`/`wchar`, because
+  Windows' `IO_COUNTERS` counts the file-API level (cache hits and pipes
+  included) and a block-only column reads 0 for a cached read where Windows
+  reads MB/s.
 - **NVIDIA has no shared GPU memory source on Linux.** The proprietary driver
   publishes no GTT/system-memory figure, so the GPU page hides the shared
   chart and stat there (amdgpu/Intel show GTT). Per-process GPU on NVIDIA
   comes from NVML's sampled SM/encoder/decoder utilization and framebuffer
   memory; NVML enumerates GPU users system-wide, so every process is covered
-  (non-users read a measured 0 %).
+  (non-users read a measured 0 %). Two consequences are deliberate: NVML
+  publishes no copy-engine counter at all, so a "Copy" graph slot on NVIDIA
+  resolves to the overall view and says so in its caption instead of drawing a
+  fabricated zero; and when the driver refuses the per-process window
+  (`NVML_ERROR_NO_PERMISSION` for a token outside the driver's reach), the
+  per-process GPU columns read "—" rather than 0 %, because the whole
+  `process_usage()` answer is the only thing that can say "this source
+  enumerated GPU users". The root service is the remedy for the refused case,
+  not a different parsing path.
+- **A DRM engine class with several instances reports its average.**
+  `drm-usage-stats` publishes engine time summed over the class's
+  `drm-engine-capacity-<class>` instances and no per-instance split, so Linux
+  charts `delta_busy / (interval * capacity)` — the class average — where
+  Windows' PDH engine instances let it chart the busiest instance of that type.
+  The two agree for every single-instance class (all graphics/copy/decode
+  classes on i915, xe's `ccs`, amdgpu's engines) and differ only where a
+  driver runs two decode or compute instances. Splitting them would need a
+  kernel interface that does not exist.
 - **CPU renderer on Wayland repaints incrementally again since 2026-11-26**
   (egui fork §20: per-present damage record, read through softbuffer's buffer
   age). A full-window software repaint at 4K/144 Hz still cannot be cheap: a
