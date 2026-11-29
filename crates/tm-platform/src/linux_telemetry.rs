@@ -974,7 +974,10 @@ VmRSS:\t  402345 kB
 VmData:\t  300000 kB
 VmStk:\t     132 kB
 ";
-        assert_eq!(parse_proc_status_bytes(sample, "VmData"), Some(300_000 * 1024));
+        assert_eq!(
+            parse_proc_status_bytes(sample, "VmData"),
+            Some(300_000 * 1024)
+        );
         // Each key answers with its own value — asking for `VmSize` never
         // reports the `VmData` line — and a field the kernel does not publish
         // is unknown rather than borrowed from its neighbour.
@@ -988,6 +991,9 @@ VmStk:\t     132 kB
         let kthread = "Name:\tkworker/0:0\nState:\tI (idle)\nThreads:\t1\n";
         assert_eq!(parse_proc_status_bytes(kthread, "VmData"), None);
         assert_eq!(parse_proc_status_bytes("", "VmData"), None);
-        assert_eq!(parse_proc_status_bytes("VmData: not-a-number kB\n", "VmData"), None);
+        assert_eq!(
+            parse_proc_status_bytes("VmData: not-a-number kB\n", "VmData"),
+            None
+        );
     }
 }

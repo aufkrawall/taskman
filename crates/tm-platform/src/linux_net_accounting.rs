@@ -171,9 +171,8 @@ fn address_is_loopback(family: u8, raw: &[u8; 16]) -> bool {
         AF_INET => raw[0] == 127,
         AF_INET6 => {
             let ipv6_loopback = raw[..15].iter().all(|&b| b == 0) && raw[15] == 1;
-            let mapped_v4_loopback = raw[..10].iter().all(|&b| b == 0)
-                && raw[10..12] == [0xff, 0xff]
-                && raw[12] == 127;
+            let mapped_v4_loopback =
+                raw[..10].iter().all(|&b| b == 0) && raw[10..12] == [0xff, 0xff] && raw[12] == 127;
             ipv6_loopback || mapped_v4_loopback
         }
         _ => false,
@@ -433,8 +432,16 @@ mod tests {
         public6[15] = 1;
         let lan = v4([192, 168, 1, 20]);
 
-        assert!(is_loopback_pair(AF_INET, &v4([127, 0, 0, 1]), &v4([127, 0, 0, 1])));
-        assert!(is_loopback_pair(AF_INET, &v4([127, 4, 5, 6]), &v4([127, 0, 0, 1])));
+        assert!(is_loopback_pair(
+            AF_INET,
+            &v4([127, 0, 0, 1]),
+            &v4([127, 0, 0, 1])
+        ));
+        assert!(is_loopback_pair(
+            AF_INET,
+            &v4([127, 4, 5, 6]),
+            &v4([127, 0, 0, 1])
+        ));
         // Bound to localhost but talking to a remote peer: still traffic.
         assert!(!is_loopback_pair(AF_INET, &v4([127, 0, 0, 1]), &lan));
         assert!(!is_loopback_pair(AF_INET, &lan, &v4([127, 0, 0, 1])));
@@ -442,14 +449,24 @@ mod tests {
         // A listening socket has no remote end at all.
         assert!(!is_loopback_pair(AF_INET, &v4([127, 0, 0, 1]), &any));
         assert!(!is_loopback_pair(AF_INET6, &lo6, &any));
-        assert!(!is_loopback_pair(AF_INET6, &any, &any), ":: is not loopback");
+        assert!(
+            !is_loopback_pair(AF_INET6, &any, &any),
+            ":: is not loopback"
+        );
 
         assert!(is_loopback_pair(AF_INET6, &lo6, &lo6));
-        assert!(is_loopback_pair(AF_INET6, &mapped_v4_lo, &lo6), "dual stack");
+        assert!(
+            is_loopback_pair(AF_INET6, &mapped_v4_lo, &lo6),
+            "dual stack"
+        );
         assert!(!is_loopback_pair(AF_INET6, &lo6, &public6));
         assert!(!is_loopback_pair(AF_INET6, &public6, &public6));
         // An address family this decoder does not know is never guessed away.
-        assert!(!is_loopback_pair(0, &v4([127, 0, 0, 1]), &v4([127, 0, 0, 1])));
+        assert!(!is_loopback_pair(
+            0,
+            &v4([127, 0, 0, 1]),
+            &v4([127, 0, 0, 1])
+        ));
     }
 
     /// Loopback records never reach the accountant, so one local connection

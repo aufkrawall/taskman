@@ -3779,7 +3779,10 @@ mod tests {
             let open = demand_for(tab, false, false, false, true, true, false);
             for (name, bit) in bits {
                 assert!(!closed.wants(bit), "{tab:?} alone must not demand {name}");
-                assert!(open.wants(bit), "{tab:?} with the inspector must demand {name}");
+                assert!(
+                    open.wants(bit),
+                    "{tab:?} with the inspector must demand {name}"
+                );
             }
         }
         // Closing to the tray still releases every one of them.

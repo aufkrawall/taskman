@@ -3814,7 +3814,9 @@ fn column_value_unknown(row: &Row, cid: ColumnId) -> bool {
 /// header promises.
 fn cell_note(row: &Row, cid: ColumnId) -> Option<&'static str> {
     if cid == ColumnId::Memory {
-        return row.mem_rss_fallback.then_some(i18n::tr(K::TipMemoryRssFallback));
+        return row
+            .mem_rss_fallback
+            .then_some(i18n::tr(K::TipMemoryRssFallback));
     }
     unavailable_column_tip(cid).filter(|_| column_value_unknown(row, cid))
 }

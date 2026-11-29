@@ -728,10 +728,22 @@ mod tests {
     /// only where the source observes every traffic class.
     #[test]
     fn a_zero_counts_only_where_the_source_observes_every_class() {
-        assert!(network_measured(true, true, 0), "both classes seen, zero real");
-        assert!(!network_measured(true, false, 0), "no counter, no measurement");
-        assert!(network_measured(true, false, 5), "bytes are always measured");
-        assert!(!network_measured(false, true, 0), "TCP-only zero is unknown");
+        assert!(
+            network_measured(true, true, 0),
+            "both classes seen, zero real"
+        );
+        assert!(
+            !network_measured(true, false, 0),
+            "no counter, no measurement"
+        );
+        assert!(
+            network_measured(true, false, 5),
+            "bytes are always measured"
+        );
+        assert!(
+            !network_measured(false, true, 0),
+            "TCP-only zero is unknown"
+        );
         assert!(network_measured(false, false, 5), "TCP bytes are measured");
     }
 

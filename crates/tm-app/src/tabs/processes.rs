@@ -2932,7 +2932,9 @@ fn emit_tree<'a>(
             gpu_available: cells.known[GPU_VALUE],
             // A rollup is only RSS when no member contributed a private
             // working set.
-            mem_rss: members.iter().all(|member| value_columns::mem_is_rss(member)),
+            mem_rss: members
+                .iter()
+                .all(|member| value_columns::mem_is_rss(member)),
             status: subtree.status(root.pid),
             power_throttled: subtree.efficiency(root.pid),
             synthetic: false,

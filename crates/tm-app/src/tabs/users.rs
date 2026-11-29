@@ -1586,11 +1586,18 @@ mod tests {
         let row_of =
             |process: &ProcessEntry| process_session_id(&sessions, &page.account_ids, process);
 
-        assert_eq!(row_of(&processes[0]), Some(7), "root has one session to join");
+        assert_eq!(
+            row_of(&processes[0]),
+            Some(7),
+            "root has one session to join"
+        );
         assert!(!page.account_ids.contains_key("root"));
         let bob_id = row_of(&processes[1]).expect("a session-less process still gets a row");
         assert_eq!(row_of(&processes[2]), Some(bob_id), "one account, one row");
-        assert!(row_of(&processes[3]).is_none(), "no account, no invented row");
+        assert!(
+            row_of(&processes[3]).is_none(),
+            "no account, no invented row"
+        );
 
         let bob_row = page
             .sessions
@@ -1600,7 +1607,10 @@ mod tests {
         assert_eq!(bob_row.user, "bob");
         assert_eq!(bob_row.state, tm_core::model::UserSessionState::Unknown);
         assert!(page.is_account_row(bob_id));
-        assert!(!page.is_account_row(7), "a listed session is not an account row");
+        assert!(
+            !page.is_account_row(7),
+            "a listed session is not an account row"
+        );
         assert!(
             !listed.iter().any(|session| session.id == bob_id),
             "an account row must not borrow a platform session number"
