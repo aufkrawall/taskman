@@ -1625,16 +1625,19 @@ mod tests {
             insn.code == (BPF_JMP | BPF_CALL) && insn.imm == BPF_FUNC_KTIME_GET_BOOT_NS
         }
         fn stores_r9_at(insn: &BpfInsn, off: i16) -> bool {
-            insn.code == (BPF_STX | BPF_DW | BPF_MEM)
-                && insn.off == off
-                && (insn.regs >> 4) == R9
+            insn.code == (BPF_STX | BPF_DW | BPF_MEM) && insn.off == off && (insn.regs >> 4) == R9
         }
 
         assert!(stamped.iter().any(is_ktime_call));
         assert!(!unstamped.iter().any(is_ktime_call));
 
-        let r9_stores_at =
-            |off: i16| stamped.iter().copied().filter(|i| stores_r9_at(i, off)).count();
+        let r9_stores_at = |off: i16| {
+            stamped
+                .iter()
+                .copied()
+                .filter(|i| stores_r9_at(i, off))
+                .count()
+        };
         // `IoVal::last_ns` on the map-hit and retry paths, the stack slot the
         // fresh insert passes to BPF_MAP_UPDATE_ELEM.
         assert_eq!(r9_stores_at(32), 2);
