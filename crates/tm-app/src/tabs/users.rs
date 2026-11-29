@@ -1672,7 +1672,7 @@ mod tests {
         };
         let mut daemon = ProcessEntry::new(22, "bob-daemon");
         daemon.user = Some("bob".into());
-        let page = page_sessions(&[alice.clone()], &[daemon]);
+        let page = page_sessions(std::slice::from_ref(&alice), &[daemon]);
         let bob_id = page
             .sessions
             .iter()
