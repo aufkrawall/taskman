@@ -815,12 +815,15 @@ impl SystemCollector for LinuxCollector {
             .unwrap_or_default();
         let page_lists = linux_telemetry::page_lists(&meminfo);
         // Device-level DRM/NVML stats are cheap to query and keep Performance
-        // GPU graphs continuous while hidden to tray; per-process GPU fdinfo
-        // walks below still follow `providers.process_gpu`.
+        // GPU graphs continuous while hidden to tray. The GPU readers follow
+        // any GPU demand too: the adapters' engine lists are folded from the
+        // per-process samples, and the Performance page charts them from the
+        // adapter surface alone. Only the per-process columns wait for
+        // `providers.process_gpu`, and the fd walk stays cached between ticks.
         let mut gpus = drm::gpus(true);
-        if providers.process_gpu {
+        if providers.measure_gpus {
             self.process_gpu
-                .apply(&mut processes, &mut gpus, interval_s, started);
+                .apply(&mut processes, &mut gpus, interval_s, started, providers.process_gpu);
         } else {
             self.process_gpu.forget();
         }

@@ -463,14 +463,21 @@ pub fn disk_time_shares(
 ///
 /// Per-process providers follow their Windows bits: `PROCESS_NET` runs the
 /// `sock_diag` TCP accountant, `PROCESS_GPU`/`PROCESS_GPU_MEMORY` the per-process
-/// GPU readers (DRM fdinfo, NVML), and `PROCESS_DISK` the per-process physical
-/// I/O read and its disk-time attribution.
+/// GPU columns, and `PROCESS_DISK` the per-process physical I/O read and its
+/// disk-time attribution. The GPU readers themselves (DRM fdinfo, NVML) follow
+/// every GPU bit, not just the process ones: Windows' "GPU Engine" PDH group
+/// serves both the adapter engines and the per-process shares, and Linux folds
+/// the adapter engine lists out of the same per-process samples — gating the
+/// readers on `PROCESS_GPU` alone would leave every engine slot on the
+/// Performance page with nothing to chart.
 ///
 /// Bits whose provider Linux does not have (WLAN details, token security)
 /// select nothing, and the columns they would fill stay unavailable.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Providers {
-    /// Measure GPU utilization, VRAM use and temperature.
+    /// Measure GPU utilization, VRAM use and temperature. The DRM/NVML readers
+    /// run for this bit alone as well, because the adapters' engine lists are
+    /// folded from the per-process samples.
     pub measure_gpus: bool,
     /// Read `/proc/diskstats` and publish disk rates and active time.
     pub disk_rates: bool,
@@ -478,7 +485,9 @@ pub struct Providers {
     pub cpu_speed: bool,
     /// Per-process TCP throughput (`sock_diag`).
     pub process_net: bool,
-    /// Per-process GPU engine time and memory.
+    /// The per-process GPU columns. The readers run whenever
+    /// [`Providers::measure_gpus`] does; this bit decides whether their samples
+    /// are written to the process rows.
     pub process_gpu: bool,
     /// Per-process physical disk I/O and disk-time share.
     pub process_disk: bool,
