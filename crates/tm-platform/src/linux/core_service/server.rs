@@ -1863,6 +1863,7 @@ fn file_io_response(state: &ServiceState, pid: u32, start_ticks: i64) -> Respons
                         is_read: file.is_read,
                         is_write: file.is_write,
                         open_handles: file.open_handles,
+                        idle_ms: file.idle_ms,
                     })
                     .collect(),
                 accounting: Some(WireFileIoAccounting {

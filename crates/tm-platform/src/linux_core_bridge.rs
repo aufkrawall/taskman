@@ -240,8 +240,7 @@ fn file_io_entry_from_wire(wire: WireFileIoEntry) -> ProcessFileIo {
         is_read: wire.is_read,
         is_write: wire.is_write,
         open_handles: wire.open_handles,
-        // The eBPF map carries no transfer timestamp; unknown, not "never".
-        idle_ms: None,
+        idle_ms: wire.idle_ms,
     }
 }
 
@@ -1131,6 +1130,7 @@ mod tests {
                     is_read: true,
                     is_write: false,
                     open_handles: 1,
+                    idle_ms: Some(1_500),
                 },
                 WireFileIoEntry {
                     path: "/tmp/scratch".into(),
@@ -1144,6 +1144,7 @@ mod tests {
                     is_read: false,
                     is_write: true,
                     open_handles: 2,
+                    idle_ms: None,
                 },
             ],
             accounting: None,
@@ -1157,6 +1158,15 @@ mod tests {
         );
         assert_eq!(snapshot.files[1].write_bytes, Some(512));
         assert_eq!(snapshot.files[1].open_handles, 2);
+        assert_eq!(
+            snapshot.files[0].idle_ms,
+            Some(1_500),
+            "the row's last-transfer idle time crosses the wire untouched"
+        );
+        assert_eq!(
+            snapshot.files[1].idle_ms, None,
+            "an untimestamped row stays unknown, never idle 0"
+        );
         // Without a wire accounting block, state stays conservative.
         assert_eq!(
             snapshot.accounting.state,

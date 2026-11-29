@@ -41,8 +41,11 @@ use tm_core::model::PriorityClass;
 /// Version of the request/response schema. Every wire-shape change after a
 /// release — a new variant, a field whose meaning shifts, a removed field —
 /// bumps it so a GUI and a service from different releases fail at the
-/// handshake instead of misreading each other.
-pub const PROTOCOL_VERSION: u32 = 5;
+/// handshake instead of misreading each other. An added field counts even
+/// where serde would default it for a frame that omits it: v6 adds each
+/// per-file row's idle time since its last measured transfer
+/// (`WireFileIoEntry::idle_ms`).
+pub const PROTOCOL_VERSION: u32 = 6;
 
 /// Root-owned runtime directory that systemd creates for the service.
 pub const SOCKET_DIR: &str = "/run/taskman";
@@ -835,6 +838,11 @@ pub struct WireFileIoEntry {
     pub is_read: bool,
     pub is_write: bool,
     pub open_handles: u32,
+    /// Milliseconds from the process's last measured transfer on this file to
+    /// the moment the snapshot was taken; `None` when no transfer was measured,
+    /// never a guess.
+    #[serde(default)]
+    pub idle_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1408,6 +1416,7 @@ mod tests {
                     is_read: true,
                     is_write: false,
                     open_handles: 1,
+                    idle_ms: Some(1_500),
                 }],
                 accounting: Some(WireFileIoAccounting {
                     state: WireFileIoState::Measured,
@@ -1468,6 +1477,50 @@ mod tests {
             let decoded: Response = decode_frame(body).expect("decode");
             assert_eq!(decoded, response);
         }
+    }
+
+    #[test]
+    fn a_file_row_carries_its_idle_time_and_defaults_its_absence() {
+        let entry = WireFileIoEntry {
+            path: "/var/log/syslog".into(),
+            read_bytes: Some(4096),
+            write_bytes: None,
+            read_ops: Some(2),
+            write_ops: None,
+            file_size: Some(8192),
+            offset: Some(4096),
+            access_known: true,
+            is_read: true,
+            is_write: false,
+            open_handles: 1,
+            idle_ms: Some(1_500),
+        };
+        let frame = encode_frame(&entry, MAX_RESPONSE_BYTES).expect("encode");
+        let decoded: WireFileIoEntry = decode_frame(&frame[4..]).expect("decode");
+        assert_eq!(decoded.idle_ms, Some(1_500));
+        assert_eq!(decoded, entry);
+
+        // A row written before the field existed decodes as unmeasured, so a
+        // service that does not timestamp transfers never reads as "idle 0".
+        let frame = encode_frame(
+            &serde_json::json!({
+                "path": "/tmp/scratch",
+                "read_bytes": null,
+                "write_bytes": null,
+                "read_ops": null,
+                "write_ops": null,
+                "file_size": null,
+                "offset": null,
+                "access_known": false,
+                "is_read": false,
+                "is_write": false,
+                "open_handles": 0,
+            }),
+            MAX_RESPONSE_BYTES,
+        )
+        .expect("encode");
+        let decoded: WireFileIoEntry = decode_frame(&frame[4..]).expect("decode");
+        assert_eq!(decoded.idle_ms, None);
     }
 
     #[test]
