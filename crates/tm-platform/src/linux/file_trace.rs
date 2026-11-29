@@ -71,15 +71,16 @@ const IO_MAP_MAX_ENTRIES: u32 = 65_536;
 /// which is an open/read/close), so most events were refused by
 /// `bpf_ringbuf_reserve` and their bytes stayed unnamed: a process showed a few
 /// hundred KB written with almost all of it nameless and nothing said why.
-/// 4 MiB holds roughly 7 600 records, and the drain below is sized to empty it.
-const RINGBUF_BYTES: u32 = 4 * 1024 * 1024;
+/// 16 MiB holds about 30 000 records, which covers a full second of a busy
+/// machine's closes even if a drain is delayed.
+const RINGBUF_BYTES: u32 = 16 * 1024 * 1024;
 const PATH_CAP: usize = 512;
 const MAX_TRACKED_FILES_PER_PID: usize = 2_048;
 const MAX_CACHED_CLOSED_PATHS: usize = 16_384;
 /// How many records one drain may take. Must cover the whole ring: a drain runs
-/// once per refresh, so a cap below the buffer's capacity leaves events queued
-/// (and later refused) instead of in the closed-path cache.
-const MAX_RINGBUF_DRAIN_PER_CALL: usize = 16_384;
+/// once per maintenance tick, so a cap below the buffer's capacity leaves events
+/// queued (and later refused) instead of in the closed-path cache.
+const MAX_RINGBUF_DRAIN_PER_CALL: usize = 32_768;
 
 /// One path event as the ring stores it: the `PathEvent` header plus padding to
 /// the ring's 8-byte alignment (`RINGBUF_ALIGN`).
@@ -119,6 +120,10 @@ struct IoVal {
 struct TraceStats {
     total_transfers: u64,
     dropped_updates: u64,
+    /// Path events the ring refused because it was full. A refused event is a
+    /// file whose bytes can never be named, so this counter is the only thing
+    /// that can tell "no name" apart from "never measured".
+    refused_path_events: u64,
 }
 
 #[repr(C)]
@@ -561,9 +566,11 @@ fn emit_filp_close_fentry_program(
     self_pid: u32,
     io_map_fd: RawFd,
     path_rb_fd: RawFd,
+    state_map_fd: RawFd,
 ) -> Vec<BpfInsn> {
     let mut b = BpfBuilder::new();
     let mut exit = Label::new();
+    let mut refused = Label::new();
 
     // r6 = ctx[0] (BTF PTR_TO_BTF_ID `struct file *`)
     b.ldx(BPF_DW, R6, R1, 0);
@@ -584,7 +591,7 @@ fn emit_filp_close_fentry_program(
     b.mov64_imm(R2, std::mem::size_of::<PathEvent>() as i32);
     b.mov64_imm(R3, 0);
     b.call(BPF_FUNC_RINGBUF_RESERVE);
-    b.jmp_to(BPF_JMP | BPF_JEQ | BPF_K, R0, 0, &mut exit);
+    b.jmp_to(BPF_JMP | BPF_JEQ | BPF_K, R0, 0, &mut refused);
 
     // Populate header fields in ringbuf record
     b.ldx(BPF_DW, R1, R10, -32);
@@ -609,6 +616,20 @@ fn emit_filp_close_fentry_program(
     b.mov64_reg(R1, R6);
     b.mov64_imm(R2, 0);
     b.call(BPF_FUNC_RINGBUF_SUBMIT);
+    b.jmp_to(BPF_JMP | BPF_JA, 0, 0, &mut exit);
+
+    // The ring was full, so this file can never be named. Count it instead of
+    // dropping it silently: the page can only say "no name", and this counter
+    // is what tells a full buffer apart from a file that has no path to name.
+    b.bind(&mut refused);
+    b.stx(BPF_W, R10, R8, -8);
+    b.ld_map_fd(R1, state_map_fd);
+    b.mov64_reg(R2, R10);
+    b.add64_imm(R2, -8);
+    b.call(BPF_FUNC_MAP_LOOKUP_ELEM);
+    b.jmp_to(BPF_JMP | BPF_JEQ | BPF_K, R0, 0, &mut exit);
+    b.mov64_imm(R1, 1);
+    b.atomic_add64(R0, 16, R1);
 
     b.bind(&mut exit);
     b.mov32_imm(R0, 0);
@@ -998,6 +1019,9 @@ struct ActiveTracer {
     stamps_transfers: bool,
     closed_paths: HashMap<IoKey, String>,
     last_prune: Instant,
+    /// Refused path events already reported, so a full ring is one log line per
+    /// change instead of one per maintenance tick.
+    reported_refused: u64,
 }
 
 /// Running root-side eBPF per-file tracer.
@@ -1054,7 +1078,8 @@ impl LinuxFileTrace {
         };
 
         if let Some(filp_close_id) = layout.filp_close_id {
-            let close_insns = emit_filp_close_fentry_program(&layout, self_pid, io_fd, rb_fd);
+            let close_insns =
+                emit_filp_close_fentry_program(&layout, self_pid, io_fd, rb_fd, state_fd);
             match load_and_attach_tracing(
                 "tm_filp_close",
                 filp_close_id,
@@ -1094,6 +1119,7 @@ impl LinuxFileTrace {
                 stamps_transfers,
                 closed_paths: HashMap::new(),
                 last_prune: now,
+                reported_refused: 0,
             })),
         })
     }
@@ -1119,6 +1145,19 @@ impl LinuxFileTrace {
         if tracer.last_prune.elapsed() >= std::time::Duration::from_secs(2) {
             prune_exited_entries(tracer);
             tracer.last_prune = Instant::now();
+        }
+        // A refused path event is a file whose bytes can never be named, and
+        // "no name" on screen cannot be told apart from a file that has no path
+        // without this. One line per change, at debug: a healthy session stays
+        // silent and a full ring leaves evidence.
+        let refused =
+            map_lookup::<u32, TraceStats>(tracer.state_map.as_raw_fd(), &0).unwrap_or_default();
+        if refused.refused_path_events > tracer.reported_refused {
+            tracing::debug!(
+                refused = refused.refused_path_events,
+                "path ring full; these files stay unnamed"
+            );
+            tracer.reported_refused = refused.refused_path_events;
         }
     }
 
@@ -1516,7 +1555,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<PathEvent>(), 544);
         assert_eq!(PATH_EVENT_RECORD_BYTES, 544);
         let records = RINGBUF_BYTES as usize / PATH_EVENT_RECORD_BYTES;
-        assert!(records >= 7_000, "only {records} path records fit");
+        assert!(records >= 30_000, "only {records} path records fit");
         assert!(
             MAX_RINGBUF_DRAIN_PER_CALL >= records,
             "a drain of {MAX_RINGBUF_DRAIN_PER_CALL} cannot empty {records} records"
@@ -1599,6 +1638,7 @@ mod tests {
             TraceStats {
                 total_transfers: 1,
                 dropped_updates: 0,
+                refused_path_events: 0,
             },
             1500,
             1_000_000_000,
@@ -1638,9 +1678,18 @@ mod tests {
                 }
             }
         }
-        let close_prog = emit_filp_close_fentry_program(&layout, 999, 5, 7);
+        let close_prog = emit_filp_close_fentry_program(&layout, 999, 5, 7, 9);
         assert!(close_prog.len() > 20 && close_prog.len() < 256);
         assert_eq!(close_prog.last().unwrap().code, BPF_JMP | BPF_EXIT);
+        // A refused reserve must be counted, not returned from silently: the
+        // program carries the atomic add on `TraceStats::refused_path_events`
+        // (byte offset 16) on top of the io_map lookup.
+        assert!(
+            close_prog
+                .iter()
+                .any(|insn| insn.code == BPF_STX | BPF_DW | BPF_ATOMIC && insn.off == 16),
+            "a full ring would drop the file's name without a trace"
+        );
     }
 
     /// The programs address `IoVal` by offset, so a reordered field would let
@@ -1876,6 +1925,7 @@ mod tests {
             TraceStats {
                 total_transfers: 6,
                 dropped_updates: 0,
+                refused_path_events: 0,
             },
             1500,
             1_000_000_000,
@@ -1982,6 +2032,7 @@ mod tests {
             TraceStats {
                 total_transfers: 2,
                 dropped_updates: 0,
+                refused_path_events: 0,
             },
             1500,
             1_000_000_000,

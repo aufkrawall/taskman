@@ -1756,6 +1756,15 @@ fn connections_response(pid: u32, start_ticks: i64) -> Response {
 }
 
 fn run_file_trace_maintenance(trace: &LinuxFileTrace, stop: &(Mutex<bool>, Condvar)) {
+    // Drain often, prune on its own 2 s cadence inside `maintain`. A drain is
+    // what empties the path ring, and the ring has to hold every file close on
+    // the machine between two of them: one sampler tick reads several `/proc`
+    // files of every process - about 8 800 opens and closes per second at the
+    // 250 ms interval - so a 2 s drain needed tens of thousands of records and
+    // lost most closes to a full buffer. Those losses are files whose names can
+    // never be recovered, which is what made a written total look impossible
+    // next to a table of named rows.
+    const DRAIN: Duration = Duration::from_millis(250);
     let mut guard = tm_core::sync::lock(&stop.0);
     while !*guard {
         drop(guard);
@@ -1766,7 +1775,7 @@ fn run_file_trace_maintenance(trace: &LinuxFileTrace, stop: &(Mutex<bool>, Condv
         }
         let (next, _) = stop
             .1
-            .wait_timeout(guard, Duration::from_secs(2))
+            .wait_timeout(guard, DRAIN)
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard = next;
     }
