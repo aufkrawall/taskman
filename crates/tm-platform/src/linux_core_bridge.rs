@@ -12,13 +12,14 @@
 
 use crate::actions::{
     ConnectionProtocol, CoreServiceState, FileIoAccounting, FileIoAccountingState,
-    ProcessConnection, ProcessFileIo, ProcessFileIoSnapshot, ProcessModule, ProcessThread,
-    ProcessThreads, ServiceAction, TcpState, ThreadState,
+    ProcessConnection, ProcessFileIo, ProcessFileIoSnapshot, ProcessModule,
+    ProcessModuleCodeSamples, ProcessModuleCodeWindow, ProcessThread, ProcessThreads,
+    ServiceAction, TcpState, ThreadState,
 };
 use crate::linux_core_service::{
     ACTION_DEADLINE_MS, CLIENT_DEADLINE_MS, Refusal, Request, Response, ServiceFailure,
-    ServiceStatusInfo, ServiceVerb, TELEMETRY_DEADLINE_MS, WireConnection, WireFileIo,
-    WireFileIoAccounting, WireFileIoEntry, WireFileIoState, WireModule, WireThread,
+    ServiceStatusInfo, ServiceVerb, TELEMETRY_DEADLINE_MS, WireCodeSamples, WireConnection,
+    WireFileIo, WireFileIoAccounting, WireFileIoEntry, WireFileIoState, WireModule, WireThread,
     WireThreadState, WireThreads,
 };
 use std::net::{IpAddr, SocketAddr};
@@ -88,6 +89,7 @@ pub(crate) fn response_label(response: &Response) -> &'static str {
         Response::Threads(_) => "threads",
         Response::Connections(_) => "connections",
         Response::FileIo(_) => "file-io",
+        Response::CodeSamples(_) => "code-samples",
         Response::Evidence(_) => "evidence",
         Response::Telemetry(_) => "telemetry",
         Response::Done => "done",
@@ -390,6 +392,27 @@ pub(crate) fn module_from_wire(wire: WireModule) -> ProcessModule {
         path: wire.path,
         base_address: wire.base_address,
         size_bytes: wire.size_bytes,
+    }
+}
+
+/// A brokered sample window as the Modules page consumes it.
+pub(crate) fn code_window_from_wire(wire: WireCodeSamples) -> ProcessModuleCodeWindow {
+    ProcessModuleCodeWindow {
+        window_ms: wire.window_ms,
+        events_seen: wire.events_seen,
+        events_decoded: wire.events_decoded,
+        events_lost: wire.events_lost,
+        target_samples: wire.target_samples,
+        attributed_samples: wire.attributed_samples,
+        tracked_threads: wire.tracked_threads,
+        modules: wire
+            .modules
+            .into_iter()
+            .map(|entry| ProcessModuleCodeSamples {
+                base_address: entry.base_address,
+                samples: entry.samples,
+            })
+            .collect(),
     }
 }
 

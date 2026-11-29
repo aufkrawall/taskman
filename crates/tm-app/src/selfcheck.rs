@@ -555,6 +555,15 @@ pub fn run(mock: bool) -> i32 {
 /// the installed client image, start a profile trace as LocalSystem, decode
 /// sampled instruction pointers, and attribute at least one page to a module.
 pub fn run_code_samples() -> i32 {
+    let actions = tm_platform::create_actions();
+    if !actions.capabilities().code_samples {
+        // Nothing to diagnose: the sampled-profile provider is Windows-only,
+        // so no service, privilege, or retry can produce a sample here.
+        let error = "this platform exposes no per-module code samples";
+        tracing::error!(error, "code-sample selfcheck: no sampled-code surface");
+        eprintln!("{}", serde_json::json!({"ok": false, "error": error}));
+        return 1;
+    }
     let mut collector = tm_platform::create_collector();
     let Ok(snapshot) = collector.sample(Instant::now()) else {
         tracing::error!("code-sample selfcheck: process snapshot failed");
@@ -605,7 +614,6 @@ pub fn run_code_samples() -> i32 {
         return 1;
     };
 
-    let actions = tm_platform::create_actions();
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut best = None;
     let mut last_error = None;

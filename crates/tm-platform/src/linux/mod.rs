@@ -4,6 +4,7 @@
 pub mod activation;
 mod autostart;
 mod btf;
+mod code_samples;
 pub mod core_service;
 mod cpu_stat;
 mod desktop_session;
@@ -34,8 +35,9 @@ use self::core_service::client::{self, ClientError};
 use crate::actions::*;
 use crate::linux_action_support::PrivilegedAction;
 use crate::linux_core_bridge::{
-    StatusProbe, client_error, connections_from_wire, core_service_state, file_io_from_wire,
-    merge_file_io, module_from_wire, response_label, service_verb, threads_from_wire,
+    StatusProbe, client_error, code_window_from_wire, connections_from_wire, core_service_state,
+    file_io_from_wire, merge_file_io, module_from_wire, response_label, service_verb,
+    threads_from_wire,
 };
 use crate::linux_core_service::{
     ActionRequest, MANIFEST_PATH, MAX_TELEMETRY_TARGETS, MAX_WANTED_SOCKET_INODES,
@@ -1995,7 +1997,11 @@ fn parse_file_nr(text: &str) -> Option<usize> {
 
 // ------------------------------------------------------------------ actions
 
-pub struct LinuxActions;
+pub struct LinuxActions {
+    /// Sampler used only when no broker answers: the GUI's own token can
+    /// sample the processes the kernel already lets it inspect.
+    code_samples: code_samples::LinuxCodeSamples,
+}
 
 impl PlatformActions for LinuxActions {
     fn capabilities(&self) -> Capabilities {
@@ -2029,6 +2035,12 @@ impl PlatformActions for LinuxActions {
             process_threads: true,
             process_connections: true,
             process_file_io: true,
+            // `perf_event_open` gives real instruction-pointer samples. It is
+            // a platform capability either way: the kernel's own
+            // `kernel.perf_event_paranoid` decides who may ask, and the service
+            // holds CAP_PERFMON. A refusal is reported as an error naming that
+            // knob, not as an empty column.
+            code_samples: true,
             unload_module: false,
             start_with_system: autostart::supported(),
             elevation_status: true,
@@ -2342,6 +2354,46 @@ impl PlatformActions for LinuxActions {
                 Ok(modules)
             }
             Err(error) => Err(error),
+        }
+    }
+
+    /// Drain one sampled-code window for the exact process shown by a Modules
+    /// page.
+    ///
+    /// The root service samples, because `perf_event_open` needs CAP_PERFMON
+    /// for another user's process and for the default
+    /// `kernel.perf_event_paranoid=4` even for one's own. Without a broker the
+    /// GUI tries its own token, which the kernel permits only where it already
+    /// allows inspection; either refusal is returned with its real reason
+    /// rather than collapsed into "no samples".
+    fn process_module_code_samples(
+        &self,
+        pid: u32,
+        expected_start_epoch_s: Option<i64>,
+    ) -> Result<Option<ProcessModuleCodeWindow>> {
+        let Some(start_ticks) = expected_start_epoch_s.filter(|value| *value > 0) else {
+            return Err(tm_core::TmError::platform(
+                "module code samples",
+                "a valid sampled process creation time is required",
+            ));
+        };
+        let before = process_start_for_read(pid, Some(start_ticks))?;
+        let request = Request::ProcessCodeSamples { pid, start_ticks };
+        match client::request(&request) {
+            Ok(Response::CodeSamples(window)) => {
+                ensure_process_generation(pid, before)?;
+                Ok(window.map(|window| code_window_from_wire(*window)))
+            }
+            Ok(other) => Err(unexpected_response(request.label(), &other)),
+            Err(ClientError::Unavailable(_)) => {
+                let modules = process_modules::list_process_modules(pid)?;
+                let window = self
+                    .code_samples
+                    .drain(pid, start_ticks.max(0) as u64, &modules)?;
+                ensure_process_generation(pid, before)?;
+                Ok(Some(window))
+            }
+            Err(error) => Err(client_error(request.label(), &error)),
         }
     }
 
@@ -2965,7 +3017,9 @@ pub fn create_collector() -> LinuxCollector {
 }
 
 pub fn create_actions() -> LinuxActions {
-    LinuxActions
+    LinuxActions {
+        code_samples: code_samples::LinuxCodeSamples::new(),
+    }
 }
 
 /// Whether this Linux process has effective uid 0.
@@ -2985,6 +3039,9 @@ mod tests {
         assert!(capabilities.process_connections);
         assert!(capabilities.end_process_tree);
         assert!(!capabilities.unload_module);
+        // Instruction-pointer sampling exists on this platform; whether the
+        // kernel permits it is a runtime answer, not a capability.
+        assert!(capabilities.code_samples);
         assert!(capabilities.run_new_task);
         assert!(!capabilities.run_elevated);
         assert!(capabilities.elevation_status);

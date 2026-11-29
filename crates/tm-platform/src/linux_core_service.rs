@@ -42,7 +42,7 @@ use tm_core::model::PriorityClass;
 /// release — a new variant, a field whose meaning shifts, a removed field —
 /// bumps it so a GUI and a service from different releases fail at the
 /// handshake instead of misreading each other.
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 
 /// Root-owned runtime directory that systemd creates for the service.
 pub const SOCKET_DIR: &str = "/run/taskman";
@@ -454,6 +454,12 @@ pub enum Request {
     ProcessConnections { pid: u32, start_ticks: i64 },
     /// Files one exact process has open, with its per-file I/O totals.
     ProcessFileIo { pid: u32, start_ticks: i64 },
+    /// One drained window of sampled instruction pointers for one exact
+    /// process. `perf_event_open` needs CAP_PERFMON (or a lowered
+    /// `kernel.perf_event_paranoid`), which is why this is a root request:
+    /// the service keeps the event alive between drains so a page that polls
+    /// every couple of seconds still sees one continuous measurement.
+    ProcessCodeSamples { pid: u32, start_ticks: i64 },
     /// Container/hardening evidence the kernel withholds from other users.
     ProcessEvidence { pid: u32, start_ticks: i64 },
     /// Batched `/proc/<pid>/io` and socket-ownership read for processes whose
@@ -477,6 +483,7 @@ impl Request {
             Self::ProcessThreads { .. } => "process-threads",
             Self::ProcessConnections { .. } => "process-connections",
             Self::ProcessFileIo { .. } => "process-file-io",
+            Self::ProcessCodeSamples { .. } => "process-code-samples",
             Self::ProcessEvidence { .. } => "process-evidence",
             Self::ProcessTelemetry { .. } => "process-telemetry",
             Self::Action { action } => action.label(),
@@ -491,6 +498,7 @@ impl Request {
             | Self::ProcessThreads { pid, .. }
             | Self::ProcessConnections { pid, .. }
             | Self::ProcessFileIo { pid, .. }
+            | Self::ProcessCodeSamples { pid, .. }
             | Self::ProcessEvidence { pid, .. } => valid_pid(*pid),
             Self::ProcessTelemetry {
                 targets,
@@ -626,6 +634,10 @@ pub enum Response {
     /// Per-file I/O accounting of one exact process (`/proc/<pid>/io` is
     /// owner-only, so another user's process needs the broker).
     FileIo(Box<WireFileIo>),
+    /// One drained sampled-code window. `None` means this service has no
+    /// sampler at all (a kernel built without perf events); a kernel that
+    /// refuses the request is an `Error`, because the reason is actionable.
+    CodeSamples(Option<Box<WireCodeSamples>>),
     Evidence(Box<ProcessEvidence>),
     Telemetry(Vec<ProcessTelemetryEntry>),
     /// An action completed.
@@ -679,6 +691,30 @@ pub struct WireModule {
     pub path: String,
     pub base_address: u64,
     pub size_bytes: u64,
+}
+
+/// Sampled instructions of one module, as the Modules page renders them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireModuleSamples {
+    pub base_address: u64,
+    pub samples: u64,
+}
+
+/// One drained sampled-code window of one exact process.
+///
+/// Mirrors the platform window: `events_lost` is `null` when the window is not
+/// an exact measurement (a throttled event), and a zero `events_seen` or
+/// `events_decoded` means "not measured yet", never a measured zero.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireCodeSamples {
+    pub window_ms: u64,
+    pub events_seen: u64,
+    pub events_decoded: u64,
+    pub events_lost: Option<u64>,
+    pub target_samples: u64,
+    pub attributed_samples: u64,
+    pub tracked_threads: u32,
+    pub modules: Vec<WireModuleSamples>,
 }
 
 /// Thread list of one process, with its base priority.
@@ -1396,6 +1432,20 @@ mod tests {
                     counter_window_write_bytes: Some(0),
                 }),
             })),
+            Response::CodeSamples(Some(Box::new(WireCodeSamples {
+                window_ms: 2_000,
+                events_seen: 40,
+                events_decoded: 40,
+                events_lost: Some(0),
+                target_samples: 39,
+                attributed_samples: 37,
+                tracked_threads: 3,
+                modules: vec![WireModuleSamples {
+                    base_address: 0x7f00_0000,
+                    samples: 21,
+                }],
+            }))),
+            Response::CodeSamples(None),
             Response::Telemetry(vec![ProcessTelemetryEntry {
                 pid: 42,
                 start_ticks: 1234,
@@ -1428,6 +1478,10 @@ mod tests {
                 start_ticks: 1234,
             },
             Request::ProcessFileIo {
+                pid: 42,
+                start_ticks: 1234,
+            },
+            Request::ProcessCodeSamples {
                 pid: 42,
                 start_ticks: 1234,
             },

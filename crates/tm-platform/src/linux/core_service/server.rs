@@ -65,10 +65,10 @@ use crate::linux_core_service::{
     MAX_MANIFEST_BYTES, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, Manifest, NamespaceId,
     PROTOCOL_VERSION, PeerCredentials, PeerVerdict, ProcessEvidence, ProcessTelemetryEntry,
     Refusal, Request, RequestEnvelope, ResourceLimit, Response, ResponseEnvelope, SERVICE_UNIT,
-    SOCKET_DIR, SOCKET_PATH, ServiceStatusInfo, ServiceVerb, TelemetryTarget, WireConnection,
-    WireFileIo, WireFileIoAccounting, WireFileIoEntry, WireFileIoState, WireModule, WireProcIo,
-    WireThread, WireThreadState, WireThreads, decode_frame, encode_frame, evaluate_peer,
-    is_inside_install_root, manifest_protection_problem, read_frame,
+    SOCKET_DIR, SOCKET_PATH, ServiceStatusInfo, ServiceVerb, TelemetryTarget, WireCodeSamples,
+    WireConnection, WireFileIo, WireFileIoAccounting, WireFileIoEntry, WireFileIoState, WireModule,
+    WireModuleSamples, WireProcIo, WireThread, WireThreadState, WireThreads, decode_frame,
+    encode_frame, evaluate_peer, is_inside_install_root, manifest_protection_problem, read_frame,
     service_image_protection_problem,
 };
 use crate::linux_sensors::SensorSnapshot;
@@ -77,9 +77,10 @@ use tm_core::error::TmError;
 use tm_core::model::PriorityClass;
 
 use super::super::{
-    descriptors_listable, ensure_process_generation, file_trace::LinuxFileTrace,
-    process_connections, process_modules, process_start_for_read, process_threads, process_tree,
-    send_signal_checked, sensors, services, set_affinity_direct, set_priority_direct,
+    code_samples::LinuxCodeSamples, descriptors_listable, ensure_process_generation,
+    file_trace::LinuxFileTrace, process_connections, process_modules, process_start_for_read,
+    process_threads, process_tree, send_signal_checked, sensors, services, set_affinity_direct,
+    set_priority_direct,
 };
 
 /// Version this build reports; the workspace version, so a status answer names
@@ -249,6 +250,7 @@ pub fn run_service(dev: bool) -> Result<(), String> {
         sensor_sample_unix_ms: AtomicI64::new(0),
         sensor_available: AtomicBool::new(false),
         file_trace: Arc::clone(&file_trace),
+        code_samples: Arc::new(LinuxCodeSamples::new()),
         units_in_flight: Mutex::new(HashSet::new()),
         requests_served: AtomicU64::new(0),
         refusals: AtomicU64::new(0),
@@ -437,6 +439,8 @@ struct ServiceState {
     sensor_available: AtomicBool,
     /// System-wide eBPF per-file I/O tracer (disabled gracefully when kernel/caps disallow).
     file_trace: Arc<LinuxFileTrace>,
+    /// Demand-only `perf_event_open` sample sessions, one per process page.
+    code_samples: Arc<LinuxCodeSamples>,
     /// Unit names with a verb in flight, so one unit's action can never be
     /// started twice by two clients.
     units_in_flight: Mutex<HashSet<String>>,
@@ -1626,6 +1630,9 @@ fn dispatch(state: &ServiceState, peer_pid: u32, request: Request) -> Response {
         Request::ProcessThreads { pid, start_ticks } => threads_response(pid, start_ticks),
         Request::ProcessConnections { pid, start_ticks } => connections_response(pid, start_ticks),
         Request::ProcessFileIo { pid, start_ticks } => file_io_response(state, pid, start_ticks),
+        Request::ProcessCodeSamples { pid, start_ticks } => {
+            code_samples_response(state, pid, start_ticks)
+        }
         Request::ProcessEvidence { pid, start_ticks } => match collect_evidence(pid, start_ticks) {
             Ok(evidence) => Response::Evidence(Box::new(evidence)),
             Err(error) => error_response(error),
@@ -1742,6 +1749,51 @@ fn run_file_trace_maintenance(trace: &LinuxFileTrace, stop: &(Mutex<bool>, Condv
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard = next;
     }
+}
+
+/// One drained sampled-code window of one exact process.
+///
+/// The module inventory is read under the same generation bracket as the
+/// drain, so an address is attributed against the mapping that was actually
+/// loaded when the samples were consumed. A kernel that refuses
+/// `perf_event_open` answers with the error (it names
+/// `kernel.perf_event_paranoid`), because that is the only actionable part.
+fn code_samples_response(state: &ServiceState, pid: u32, start_ticks: i64) -> Response {
+    let before = match process_start_for_read(pid, Some(start_ticks)) {
+        Ok(before) => before,
+        Err(error) => return error_response(error),
+    };
+    let modules = match process_modules::list_process_modules(pid) {
+        Ok(modules) => modules,
+        Err(error) => return error_response(error),
+    };
+    let window = match state
+        .code_samples
+        .drain(pid, before.max(0) as u64, &modules)
+    {
+        Ok(window) => window,
+        Err(error) => return error_response(error),
+    };
+    if let Err(error) = ensure_process_generation(pid, before) {
+        return error_response(error);
+    }
+    Response::CodeSamples(Some(Box::new(WireCodeSamples {
+        window_ms: window.window_ms,
+        events_seen: window.events_seen,
+        events_decoded: window.events_decoded,
+        events_lost: window.events_lost,
+        target_samples: window.target_samples,
+        attributed_samples: window.attributed_samples,
+        tracked_threads: window.tracked_threads,
+        modules: window
+            .modules
+            .into_iter()
+            .map(|entry| WireModuleSamples {
+                base_address: entry.base_address,
+                samples: entry.samples,
+            })
+            .collect(),
+    })))
 }
 
 /// Per-file I/O of one exact process.

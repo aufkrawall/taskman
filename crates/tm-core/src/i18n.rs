@@ -302,6 +302,10 @@ keys! {
         "Code-Stichproben nicht verfügbar",
         "Code samples unavailable"
     ],
+    CodeSamplesPlatformUnsupported => [
+        "Code-Stichproben benötigen Windows-ETW-Systemprofil-Ereignisse, die diese Plattform nicht bereitstellt; Rechte oder Dienste können sie nicht liefern",
+        "Code samples need Windows ETW system-profile events, which this platform does not provide; no privilege or service can supply them"
+    ],
     CodeSamplesDecodeFailed => [
         "Code-Stichproben erhalten, aber das Ereignisformat konnte nicht gelesen werden",
         "Code-sample records arrived, but their event format could not be decoded"

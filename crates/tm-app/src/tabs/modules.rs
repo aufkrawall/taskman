@@ -48,6 +48,10 @@ enum CodeSamplesState {
     Loading,
     Ready(ProcessModuleCodeWindow),
     Unavailable(Option<String>),
+    /// The platform has no sampled-code surface at all (see
+    /// `Capabilities::code_samples`), so this is a platform fact rather than
+    /// a privilege or service the user could fix.
+    Unsupported,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -388,6 +392,19 @@ impl State {
         tm_core::sync::lock(&self.code_samples).clone()
     }
 
+    /// A platform without a sampled-code surface records that once, so the
+    /// page explains itself instead of resting on `Loading` or on a privilege
+    /// failure no setting can fix.
+    fn note_code_sample_support(&self, supported: bool) {
+        if supported {
+            return;
+        }
+        let mut samples = tm_core::sync::lock(&self.code_samples);
+        if !matches!(*samples, CodeSamplesState::Unsupported) {
+            *samples = CodeSamplesState::Unsupported;
+        }
+    }
+
     fn code_sampled_at(&self) -> Option<Instant> {
         *tm_core::sync::lock(&self.code_sampled_at)
     }
@@ -395,9 +412,14 @@ impl State {
 
 /// Keep the list current while a page that reads it is on screen.
 pub fn tick(app: &TaskManApp, state: &mut State, profile_visible: bool, ctx: &egui::Context) {
-    if !app.actions.capabilities().process_modules {
+    let capabilities = app.actions.capabilities();
+    if !capabilities.process_modules {
         return;
     }
+    // Sampling is a Windows ETW surface. Asking a backend that has none would
+    // only turn the platform into an error the user cannot act on.
+    state.note_code_sample_support(capabilities.code_samples);
+    let sample_code = profile_visible && capabilities.code_samples;
     if !state.fetch.busy()
         && let Some(module) = state.queued_unload.take()
     {
@@ -406,7 +428,7 @@ pub fn tick(app: &TaskManApp, state: &mut State, profile_visible: bool, ctx: &eg
     let every = inspector::page_interval(app.shared.settings.update_speed, REFRESH_FLOOR);
     // An unload refreshes the list itself between its releases.
     if !state.unloading() && state.pace.due(Instant::now(), every) {
-        begin_fetch(state, app.actions.clone(), profile_visible, ctx);
+        begin_fetch(state, app.actions.clone(), sample_code, ctx);
     }
     if let Some(every) = every {
         ctx.request_repaint_after(every);
@@ -433,7 +455,7 @@ fn merge_fetch(load: &mut LoadState, result: Result<Vec<ProcessModule>, String>)
 fn begin_fetch(
     state: &mut State,
     actions: Arc<dyn PlatformActions>,
-    profile_visible: bool,
+    sample_code: bool,
     ctx: &egui::Context,
 ) {
     // The load Arc is shared by both workers. Never let a refresh race an
@@ -462,7 +484,7 @@ fn begin_fetch(
             // The sample request performs its own identity-bound module read.
             // Do not issue a second broker query while the inventory is still
             // pending or unavailable (notably the first csrss rundown).
-            let code_result = (profile_visible && ok).then(|| {
+            let code_result = (sample_code && ok).then(|| {
                 actions
                     .process_module_code_samples(identity.pid, identity.start_epoch_s)
                     .map_err(|error| error.to_string())
@@ -500,7 +522,7 @@ fn begin_fetch(
             Err(error.to_string()),
         );
         *tm_core::sync::lock(&state.stale) = notice;
-        if profile_visible {
+        if sample_code {
             *tm_core::sync::lock(&state.code_samples) =
                 CodeSamplesState::Unavailable(Some(error.to_string()));
             *tm_core::sync::lock(&state.code_sampled_at) = None;
@@ -773,6 +795,10 @@ fn sample_age(app: &TaskManApp, sampled_at: Instant, floor: Duration) -> (String
 fn code_sample_status(state: &CodeSamplesState) -> (String, bool) {
     match state {
         CodeSamplesState::Loading => (i18n::tr(K::CodeSamplesLoading).to_string(), false),
+        CodeSamplesState::Unsupported => (
+            i18n::tr(K::CodeSamplesPlatformUnsupported).to_string(),
+            false,
+        ),
         CodeSamplesState::Unavailable(Some(error)) => {
             (i18n::trf(K::CodeSamplesUnavailable, &[error]), true)
         }
@@ -1600,6 +1626,21 @@ mod tests {
                 share_pct: Some(37.5),
             })
         );
+    }
+
+    /// A platform without a sampled-code surface must say so once, as a
+    /// platform fact — never as a privilege failure the user could fix.
+    #[test]
+    fn unsupported_platform_states_the_platform_and_is_not_an_error() {
+        let (text, error) = code_sample_status(&CodeSamplesState::Unsupported);
+        assert!(!error, "a platform limit is not an error state");
+        assert!(
+            text.contains("ETW") || text.contains("Windows"),
+            "the reason must name the surface it needs: {text}"
+        );
+        // The empty cells reuse it, so the tooltip cannot drift from the line
+        // above the table.
+        assert_eq!(CodeSamplesState::Unsupported.cell(0x1000), None);
     }
 
     #[test]
