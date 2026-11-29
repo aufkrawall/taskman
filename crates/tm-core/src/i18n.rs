@@ -1215,6 +1215,29 @@ keys! {
         "Zugesicherter Speicher: Vom Betriebssystem für den Prozess reservierter virtueller Speicher.",
         "Commit size: virtual memory reserved by the operating system for the process.",
     ],
+    // Linux measures some of the same cells differently; these notes are
+    // attached only there, so Windows never reads a disclaimer for a
+    // measurement it actually takes.
+    TipNetLinuxTcpOnly => [
+        "Netzwerk pro Prozess zählt auf Linux nur TCP: UDP, QUIC und anderer Datagramm-Verkehr lassen sich ohne Ablaufverfolgung keinem Prozess zuordnen.",
+        "Per-process network counts TCP only on Linux: UDP, QUIC and other datagram traffic cannot be attributed to a process without tracing.",
+    ],
+    TipDiskActiveLinuxEstimate => [
+        "Auf Linux geschätzt: der Anteil des Prozesses an den Block-Bytes der Datenträger, verteilt auf deren gemessene aktive Zeit - keine gemessene Bedienzeit dieses Prozesses.",
+        "An estimate on Linux: the process's share of the disks' block-layer bytes spread over their measured active time - not this process's measured service time.",
+    ],
+    TipHandlesLinuxFds => [
+        "Auf Linux sind das die offenen Dateideskriptoren des Prozesses - eine andere Objektklasse als die Kernel-Handles von Windows.",
+        "On Linux this is the process's open file descriptors - a different object class than Windows kernel handles.",
+    ],
+    TipMemoryLinuxFallback => [
+        "Privater Arbeitssatz; wo smaps_rollup nicht lesbar ist, stattdessen der gesamte residente Speicher (RSS) des Prozesses.",
+        "Private working set; where smaps_rollup cannot be read, the process's total resident memory (RSS) instead.",
+    ],
+    TipMemoryRssFallback => [
+        "Ohne lesbares smaps_rollup zeigt diese Zelle den gesamten residenten Speicher (RSS) statt des privaten Arbeitssatzes.",
+        "Without a readable smaps_rollup this cell shows total resident memory (RSS) instead of the private working set.",
+    ],
 
     // ------------------------------------------------ misc words
     Bit32 => ["32 Bit", "32-bit"],
