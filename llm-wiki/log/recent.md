@@ -1,3 +1,21 @@
+## 2026-11-29 - Linux Processes: TaskMan and terminal-launched GUIs as own App rows
+
+- Symptom: TaskMan started from a Konsole tab did not show as an app; its row
+  was nested in the collapsed "Konsole" group (only search found it).
+- Root cause (verified live): TaskMan sat in
+  `app-org.kde.konsole-<pid>.scope/tab(<shell>).scope`, reparented to
+  `systemd --user`; native Wayland gave it no window evidence, so it carried
+  Konsole's app family as a non-root member. With a window fact alone it would
+  instead have become the head of the Konsole family (windowed members win).
+- Fix: GUI publishes its own window state (`linux::publish_own_window`);
+  `split_launched_windows` splits windowed members launched from another
+  sub-cgroup or a non-primary interactive shell. Verified with a scratch
+  collector dump on this host (own process split into
+  `#launched:shell-<pid>:<image>`, root, shell kept in the host family).
+- Not changed (open question for the user): XDG autostart units
+  (`app-*@autostart.service`: dropbox, geoclue agent, DiscoverNotifier) are
+  Apps on Wayland though most are tray agents.
+
 ## 2026-11-29 - Linux I/O page: file rows no longer sum short of the written total
 
 - Symptom: on `taskman` itself the title read "Written: 1,9 MB" over a share

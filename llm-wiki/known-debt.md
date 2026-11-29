@@ -605,6 +605,12 @@ remain follow-up rather than being simulated in headless tests:
   native-Wayland wrapper with no observable window can therefore still be the
   representative; a richer selection key would need additional launcher or
   compositor evidence.
+- **Native-Wayland GUIs launched from a terminal stay in the terminal's row.**
+  Only TaskMan's own window (published by the GUI) and XWayland clients are
+  window facts on Wayland, so `split_launched_windows` cannot separate a
+  native-Wayland program started from a shell; it remains a member of the
+  terminal's app family. Splitting it needs a compositor window inventory
+  (e.g. `ext-foreign-toplevel-list` app ids mapped to processes).
 - **Linux-only tests are still not executed by the Windows host gate.** The
   final gate cross-checks the non-host targets, which type-checks Linux tests
   only if the test targets themselves are included; parser/live-procfs

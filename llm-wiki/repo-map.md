@@ -291,7 +291,18 @@ platform boundary (`tm-core` ← `tm-platform` ← `tm-app` / `tm-service`), and
     entries expire on a deterministic 4.5-5.5 s stagger, and dead PIDs are
     pruned. Exec/cgroup same-generation changes can trail for that TTL. Session
     and unit paths remain stable family keys. This is launcher metadata, not
-    compositor focus or an exact window inventory.
+    compositor focus or an exact window inventory. The GUI's own window is the
+    one first-hand window fact on native Wayland: `main.rs` publishes it every
+    pass (`linux::publish_own_window`: mapped incl. minimized = App, hidden to
+    the tray = Background) and `with_own_window` lets it override observation
+    for the collector's own PID only. `split_launched_windows` (before
+    `merge_child_app_groups`) gives a windowed app-family member its own
+    `<unit>#launched:<context>:<image>` family when it sits in a delegated
+    sub-cgroup (`DesktopEvidence::app_subpath`) other than the unit's oldest
+    member's (Konsole: `main.scope` vs `tab(<pid>).scope`, robust to
+    reparenting) or when the first different image up its chain is an
+    interactive shell that is not the unit's oldest member; its descendants
+    follow it, windowless shells/CLI tools stay in the terminal family.
     Linux privileged execution adds `linux/polkit.rs` (direct-first escalation,
     trusted `systemctl` execution through Polkit, and explicit fail-closed
     portable-install behavior),

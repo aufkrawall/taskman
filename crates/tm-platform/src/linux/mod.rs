@@ -55,6 +55,7 @@ use crate::linux_telemetry;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use sysinfo::{
     Disks, MemoryRefreshKind, Networks, ProcessRefreshKind, ProcessesToUpdate, RefreshKind, System,
@@ -79,6 +80,37 @@ pub fn prioritize_control_plane() {
     if rc != 0 {
         let error = std::io::Error::last_os_error();
         tracing::debug!(%error, "could not adjust Linux control-plane nice value");
+    }
+}
+
+/// The GUI's own main window as its shell last reported it: 0 = no report
+/// (a headless `--selfcheck`, or before the first frame), 1 = mapped, 2 =
+/// hidden to the tray.
+static OWN_WINDOW: AtomicU8 = AtomicU8::new(0);
+
+/// Report whether this process's main window is on screen (mapped, including
+/// minimized) or hidden to the tray.
+///
+/// Native Wayland has no window inventory a client can read, so without this
+/// the collector could not tell that TaskMan itself has a window: its own row
+/// fell back to launcher metadata and joined whatever app launched it. The
+/// shell knows the answer exactly, the same fact Windows reads from the window
+/// list: a mapped window makes an App, a window hidden to the tray a
+/// Background process.
+pub fn publish_own_window(mapped: bool) {
+    OWN_WINDOW.store(if mapped { 1 } else { 2 }, Ordering::Relaxed);
+}
+
+/// The observed window evidence for `pid`, with this process's own window
+/// state taking precedence: it is first-hand knowledge, not an observation.
+fn with_own_window(pid: u32, observed: Option<bool>) -> Option<bool> {
+    if pid != std::process::id() {
+        return observed;
+    }
+    match OWN_WINDOW.load(Ordering::Relaxed) {
+        1 => Some(true),
+        2 => Some(false),
+        _ => observed,
     }
 }
 
@@ -436,10 +468,13 @@ impl SystemCollector for LinuxCollector {
             } else {
                 boot_start_ticks.map(|_| desktop_evidence.role_marker())
             };
-            let has_window = window_evidence(
-                window_observation.owners.get(&pid_u).copied(),
-                boot_start_ticks,
-                window_observation.coverage,
+            let has_window = with_own_window(
+                pid_u,
+                window_evidence(
+                    window_observation.owners.get(&pid_u).copied(),
+                    boot_start_ticks,
+                    window_observation.coverage,
+                ),
             );
             let category = classify_collected_process(pid_u, &name, has_window, desktop_role);
 
@@ -703,6 +738,7 @@ impl SystemCollector for LinuxCollector {
             &graphical_uids,
             crate::xdg_icons::visible_gui_desktop_id,
         );
+        split_launched_windows(&mut processes, &classification_ctx);
         merge_child_app_groups(&mut processes);
         mark_desktop_app_roots(&mut processes);
 
@@ -1598,6 +1634,148 @@ fn refine_linux_classification<'a>(
                     .then(|| format!("systemd:{user_scope}:desktop:{desktop_id}"));
             }
         }
+    }
+}
+
+/// Interactive shells. A program one of them starts is something the user
+/// launched, not part of the application hosting the shell — the Unix
+/// counterpart of the console shells the Processes page treats as Windows
+/// launch boundaries.
+const UNIX_INTERACTIVE_SHELLS: &[&str] = &[
+    "bash", "zsh", "fish", "sh", "dash", "ksh", "mksh", "yash", "tcsh", "csh", "nu", "xonsh",
+    "elvish", "pwsh",
+];
+
+fn is_interactive_shell(name: &str) -> bool {
+    UNIX_INTERACTIVE_SHELLS.contains(&name)
+}
+
+/// Give a windowed program launched from inside another application's unit
+/// its own app family.
+///
+/// A terminal's systemd unit also holds everything started from its shells,
+/// so without this a GUI started from Konsole joined the Konsole family — and,
+/// being the family's only windowed member, became its head. A windowed
+/// member is a launched program, not part of the unit's application, when
+///
+/// - it sits in a delegated sub-cgroup other than the one the unit's oldest
+///   member (the application itself) runs in: Konsole runs in `main.scope`
+///   and puts every tab in `tab(<pid>).scope`. This survives the launched
+///   program being reparented to `systemd --user`; or
+/// - walking up its own image's ancestors, the first different image is an
+///   interactive shell that is not the unit's oldest member. A wrapper
+///   script that IS the unit's first process (`sh` exec'ing a Java UI) keeps
+///   its window in the family.
+///
+/// The members below a split window (its helpers) follow it. Windowless
+/// members — shells and the console programs run in them — stay in the
+/// terminal's family, as on Windows.
+fn split_launched_windows(
+    processes: &mut [ProcessEntry],
+    ctx: &[(String, Option<bool>, desktop_session::DesktopEvidence)],
+) {
+    let by_pid: HashMap<u32, usize> = processes
+        .iter()
+        .enumerate()
+        .map(|(index, process)| (process.pid, index))
+        .collect();
+    let mut families: HashMap<String, Vec<usize>> = HashMap::new();
+    for (index, process) in processes.iter().enumerate() {
+        if process.category != ProcCategory::App {
+            continue;
+        }
+        if let Some(group) = process.app_group.as_deref().filter(|g| !g.is_empty()) {
+            families.entry(group.to_owned()).or_default().push(index);
+        }
+    }
+    let subpath = |index: usize| {
+        ctx.get(index)
+            .and_then(|(_, _, evidence)| evidence.app_subpath.as_deref())
+    };
+
+    let mut new_group: HashMap<usize, String> = HashMap::new();
+    for (group, members) in &families {
+        if !members.iter().any(|&index| processes[index].has_window) {
+            continue;
+        }
+        let Some(&primary) = members.iter().min_by_key(|&&index| {
+            let process = &processes[index];
+            (process.creation_identity().unwrap_or(i64::MAX), process.pid)
+        }) else {
+            continue;
+        };
+        let in_family = |index: usize| processes[index].app_group.as_deref() == Some(group);
+
+        let mut launched: HashMap<usize, String> = HashMap::new();
+        for &member in members {
+            let window = &processes[member];
+            if member == primary || !window.has_window {
+                continue;
+            }
+            let context = match subpath(member) {
+                Some(sub) if subpath(primary) != Some(sub) => Some(sub.to_owned()),
+                _ => {
+                    // The launching shell, if the first different image up
+                    // this window's own chain is one.
+                    let mut cur = member;
+                    let mut seen = HashSet::from([window.pid]);
+                    let mut shell = None;
+                    while let Some(&parent) = processes[cur].ppid.and_then(|p| by_pid.get(&p)) {
+                        let (child, up) = (&processes[cur], &processes[parent]);
+                        if !seen.insert(up.pid)
+                            || !in_family(parent)
+                            || !tm_core::model::is_plausible_parent(up, child)
+                        {
+                            break;
+                        }
+                        if up.name != window.name {
+                            if parent != primary && is_interactive_shell(&up.name) {
+                                shell = Some(format!("shell-{}", up.pid));
+                            }
+                            break;
+                        }
+                        cur = parent;
+                    }
+                    shell
+                }
+            };
+            if let Some(context) = context {
+                launched.insert(
+                    member,
+                    format!("{group}#launched:{context}:{}", window.name),
+                );
+            }
+        }
+        if launched.is_empty() {
+            continue;
+        }
+
+        // Helpers follow the nearest split window above them in the family.
+        for &member in members {
+            if let Some(key) = launched.get(&member) {
+                new_group.insert(member, key.clone());
+                continue;
+            }
+            let mut cur = member;
+            let mut seen = HashSet::from([processes[member].pid]);
+            while let Some(&parent) = processes[cur].ppid.and_then(|p| by_pid.get(&p)) {
+                if parent == primary
+                    || !seen.insert(processes[parent].pid)
+                    || !in_family(parent)
+                    || !tm_core::model::is_plausible_parent(&processes[parent], &processes[cur])
+                {
+                    break;
+                }
+                if let Some(key) = launched.get(&parent) {
+                    new_group.insert(member, key.clone());
+                    break;
+                }
+                cur = parent;
+            }
+        }
+    }
+    for (index, group) in new_group {
+        processes[index].app_group = Some(group);
     }
 }
 
@@ -3800,6 +3978,135 @@ mod tests {
         assert_eq!(processes[2].category, ProcCategory::Background);
         assert_eq!(processes[3].category, ProcCategory::App);
         assert_eq!(processes[4].category, ProcCategory::Background);
+    }
+
+    fn family_member(
+        pid: u32,
+        ppid: Option<u32>,
+        name: &str,
+        started: i64,
+        group: &str,
+        window: bool,
+    ) -> ProcessEntry {
+        let mut process = ProcessEntry::new(pid, name);
+        process.ppid = ppid;
+        process.category = ProcCategory::App;
+        process.boot_start_ticks = Some(started);
+        process.exe_path = Some(std::path::PathBuf::from(format!("/usr/bin/{name}")));
+        process.app_group = Some(group.into());
+        process.has_window = window;
+        process
+    }
+
+    fn launch_ctx(
+        processes: &[ProcessEntry],
+        subpaths: &[Option<&str>],
+    ) -> Vec<(String, Option<bool>, desktop_session::DesktopEvidence)> {
+        processes
+            .iter()
+            .zip(subpaths)
+            .map(|(process, sub)| {
+                let mut evidence = desktop_session::DesktopEvidence::default();
+                evidence.app_subpath = sub.map(str::to_owned);
+                (
+                    process.name.clone(),
+                    Some(process.has_window).filter(|w| *w),
+                    evidence,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_window_in_another_konsole_tab_scope_is_its_own_app_even_when_reparented() {
+        // Live layout: Konsole in `main.scope`, the tab's shell and the GUI
+        // started from it in `tab(<shell pid>).scope`, the GUI reparented to
+        // `systemd --user` (not an App, so absent from the family).
+        let konsole_unit = "systemd:/user/app.slice/app-org.kde.konsole-10.scope";
+        let mut processes = vec![
+            family_member(10, Some(1), "konsole", 100, konsole_unit, false),
+            family_member(11, Some(10), "bash", 110, konsole_unit, false),
+            family_member(12, Some(11), "cargo", 120, konsole_unit, false),
+            family_member(20, Some(2), "taskman", 200, konsole_unit, true),
+        ];
+        let tab = Some("tab(11).scope");
+        let ctx = launch_ctx(&processes, &[Some("main.scope"), tab, tab, tab]);
+
+        split_launched_windows(&mut processes, &ctx);
+        merge_child_app_groups(&mut processes);
+        mark_desktop_app_roots(&mut processes);
+
+        for process in &processes[..3] {
+            assert_eq!(
+                process.app_group.as_deref(),
+                Some(konsole_unit),
+                "windowless {} stays in the terminal's family",
+                process.name
+            );
+        }
+        assert_ne!(processes[3].app_group.as_deref(), Some(konsole_unit));
+        assert!(processes[0].app_root, "Konsole still heads its family");
+        assert!(processes[3].app_root, "the launched GUI heads its own");
+    }
+
+    #[test]
+    fn a_window_started_from_a_terminal_shell_takes_its_helpers_but_not_the_shell() {
+        // Terminals that create no sub-cgroups (kitty, Alacritty, foot).
+        let unit = "systemd:/user/app.slice/app-kitty-10.scope";
+        let mut processes = vec![
+            family_member(10, Some(1), "kitty", 100, unit, false),
+            family_member(11, Some(10), "bash", 110, unit, false),
+            family_member(12, Some(11), "gimp", 120, unit, true),
+            family_member(13, Some(12), "script-fu", 130, unit, false),
+        ];
+        let ctx = launch_ctx(&processes, &[None, None, None, None]);
+
+        split_launched_windows(&mut processes, &ctx);
+        mark_desktop_app_roots(&mut processes);
+
+        assert_eq!(processes[1].app_group.as_deref(), Some(unit));
+        assert_ne!(processes[2].app_group.as_deref(), Some(unit));
+        assert_eq!(processes[3].app_group, processes[2].app_group);
+        assert!(processes[0].app_root);
+        assert!(processes[2].app_root);
+        assert!(!processes[3].app_root);
+    }
+
+    #[test]
+    fn a_wrapper_script_that_is_the_unit_keeps_its_window_in_the_family() {
+        let unit = "systemd:/user/app.slice/app-foo-10.scope";
+        let mut processes = vec![
+            family_member(10, Some(1), "sh", 100, unit, false),
+            family_member(11, Some(10), "java", 110, unit, true),
+        ];
+        let ctx = launch_ctx(&processes, &[None, None]);
+
+        split_launched_windows(&mut processes, &ctx);
+        mark_desktop_app_roots(&mut processes);
+
+        assert_eq!(processes[0].app_group, processes[1].app_group);
+        assert!(
+            processes[1].app_root,
+            "the windowed member heads the family"
+        );
+    }
+
+    #[test]
+    fn the_own_window_report_overrides_only_this_process() {
+        let me = std::process::id();
+        let other = me.wrapping_add(1);
+        assert_eq!(with_own_window(other, None), None);
+        publish_own_window(true);
+        assert_eq!(with_own_window(me, None), Some(true));
+        assert_eq!(with_own_window(other, Some(false)), Some(false));
+        publish_own_window(false);
+        assert_eq!(
+            with_own_window(me, Some(true)),
+            Some(false),
+            "a window hidden to the tray is a Background process, as on Windows"
+        );
+        OWN_WINDOW.store(0, Ordering::Relaxed);
+        assert_eq!(with_own_window(me, None), None, "no report, no fact");
     }
 
     #[test]
