@@ -522,6 +522,13 @@ keys! {
         "an Dateien {} von {} gelesen und {} von {} geschrieben, der Rest ging an Pipes, Geräte oder das Netzwerk",
         "files got {} of {} read and {} of {} written, the rest went to pipes, devices or the network"
     ],
+    // Part of a file total the table can never show as a row: the tracer
+    // counted the bytes but could not name the target, so the row sum beside
+    // it looks broken unless the note says how much that is.
+    PropIoFileShareUnnamed => [
+        "davon {} gelesen und {} geschrieben ohne Namen (Pipe, Gerät, gelöschte Datei oder eine durch ein Kapazitätslimit verworfene Zeile)",
+        "{} read and {} written of it have no name (a pipe, a device, an unlinked file, or a row a capacity limit dropped)"
+    ],
     PropIoPathsDropped => ["Pfade verworfen", "paths dropped"],
     PropIoFileNamesCleared => ["Dateinamen verworfen", "file names cleared"],
     PropNetworkReceive => ["Netzwerk empfangen", "Network receive"],

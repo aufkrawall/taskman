@@ -554,6 +554,13 @@ fn empty_file_list_message(
 /// Only for a measured answer whose counter window is known; a count larger
 /// than the counter (records of a request still in flight) is shown as all of
 /// it rather than as more than everything.
+///
+/// The totals include bytes the tracer counted against something it could not
+/// name — a pipe, a device, an unlinked inode — and rows a capacity limit
+/// dropped. Those can never appear in the table, so the note states how much
+/// of the total that is: without it the table's own sum sat beside a total
+/// thousands of times larger and read as a broken column (a process with
+/// 4,9 MB written whose largest visible writer showed 4,9 KB).
 fn file_share_note(accounting: Option<&FileIoAccounting>, lang: i18n::Lang) -> Option<String> {
     let accounting = accounting?;
     if accounting.state != FileIoAccountingState::Measured {
@@ -578,6 +585,22 @@ fn file_share_note(accounting: Option<&FileIoAccounting>, lang: i18n::Lang) -> O
         write_total,
     ] {
         share = share.replacen("{}", &format::format_bytes_loc(value), 1);
+    }
+    let unnamed_read = accounting
+        .unnamed_read_bytes
+        .saturating_add(accounting.omitted_read_bytes)
+        .min(accounting.read_bytes);
+    let unnamed_write = accounting
+        .unnamed_write_bytes
+        .saturating_add(accounting.omitted_write_bytes)
+        .min(accounting.write_bytes);
+    if unnamed_read > 0 || unnamed_write > 0 {
+        let mut clause = i18n::tr_in(lang, K::PropIoFileShareUnnamed).to_string();
+        for value in [unnamed_read, unnamed_write] {
+            clause = clause.replacen("{}", &format::format_bytes_loc(value), 1);
+        }
+        share.push(' ');
+        share.push_str(&clause);
     }
     Some(format!("{scope}: {share}"))
 }
@@ -1680,6 +1703,52 @@ mod tests {
                 .expect("a line")
                 .starts_with("Since process start: ")
         );
+        // Bytes the tracer counted but cannot name are inside the total and can
+        // never be a row: the note has to say so, or the table's own sum beside
+        // it reads as a broken column. Regression: a process with 4,9 MB
+        // written whose largest visible writer showed 4,9 KB, explained away as
+        // "the rest went to pipes" while the pipes were inside the total.
+        let unnamed = FileIoAccounting {
+            write_bytes: 4_900_000,
+            unnamed_write_bytes: 4_800_000,
+            omitted_write_bytes: 50_000,
+            ..measured.clone()
+        };
+        let unnamed_line = file_share_note(Some(&unnamed), Lang::En).expect("a line");
+        assert!(
+            unnamed_line.contains(&format!(
+                "{} written of it have no name",
+                format::format_bytes_loc(4_850_000)
+            )),
+            "the unnamed part must be stated: {unnamed_line}"
+        );
+        // The German line carries the same two facts.
+        let unnamed_de = file_share_note(Some(&unnamed), Lang::De).expect("a line");
+        assert!(
+            unnamed_de.contains("ohne Namen") && unnamed_de.contains("Pipe"),
+            "the German clause does not name the gap: {unnamed_de}"
+        );
+        // Named-only traffic states nothing extra: that is the line above.
+        assert!(
+            !file_share_note(Some(&measured), Lang::En)
+                .expect("a line")
+                .contains("have no name")
+        );
+        // A portion larger than its own total (a row dropped twice, a stale
+        // field) never exceeds the total it belongs to.
+        let over = FileIoAccounting {
+            unnamed_write_bytes: u64::MAX,
+            ..unnamed.clone()
+        };
+        let over_line = file_share_note(Some(&over), Lang::En).expect("a line");
+        assert!(
+            over_line.contains(&format!(
+                "{} written of it have no name",
+                format::format_bytes_loc(4_900_000)
+            )),
+            "the unnamed part is clamped to the total: {over_line}"
+        );
+
         // More file bytes than the counter says (a request still in flight)
         // reads as all of it, never as more than everything.
         let ahead = FileIoAccounting {
