@@ -45,7 +45,9 @@ use tm_core::model::PriorityClass;
 /// where serde would default it for a frame that omits it: v6 adds each
 /// per-file row's idle time since its last measured transfer
 /// (`WireFileIoEntry::idle_ms`).
-pub const PROTOCOL_VERSION: u32 = 6;
+/// v7 adds `ActionRequest::SetEfficiencyMode`, `WireThread::{name, wait_channel}`,
+/// `SensorSnapshot::memory_hardware`, and `Request::CreateProcessDump` (`SCM_RIGHTS`).
+pub const PROTOCOL_VERSION: u32 = 7;
 
 /// Root-owned runtime directory that systemd creates for the service.
 pub const SOCKET_DIR: &str = "/run/taskman";
@@ -73,6 +75,17 @@ pub const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 /// Maximum targets in a single batched `ProcessTelemetry` request so one frame
 /// stays comfortably below [`MAX_REQUEST_BYTES`].
 pub const MAX_TELEMETRY_TARGETS: usize = 512;
+/// Client/server deadline for writing a process core dump via `SCM_RIGHTS`.
+pub const DUMP_DEADLINE_MS: u64 = 120_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WireDumpType {
+    Minimal,
+    Limited,
+    Normal,
+    Full,
+}
 /// Maximum unowned socket inodes in a single `ProcessTelemetry` request.
 pub const MAX_WANTED_SOCKET_INODES: usize = 4_096;
 /// How long a client waits for one response. A read (status, sensors, process
@@ -474,6 +487,13 @@ pub enum Request {
     },
     /// One privileged mutation.
     Action { action: ActionRequest },
+    /// Write an ELF64 core dump of a same-UID dumpable process into the
+    /// `SCM_RIGHTS` file descriptor attached to this request.
+    CreateProcessDump {
+        pid: u32,
+        start_ticks: i64,
+        dump_type: WireDumpType,
+    },
 }
 
 impl Request {
@@ -490,6 +510,7 @@ impl Request {
             Self::ProcessEvidence { .. } => "process-evidence",
             Self::ProcessTelemetry { .. } => "process-telemetry",
             Self::Action { action } => action.label(),
+            Self::CreateProcessDump { .. } => "create-process-dump",
         }
     }
 
@@ -525,6 +546,15 @@ impl Request {
                 Ok(())
             }
             Self::Action { action } => action.validate(),
+            Self::CreateProcessDump {
+                pid, start_ticks, ..
+            } => {
+                valid_pid(*pid)?;
+                if *start_ticks < 0 {
+                    return Err("start_ticks must be non-negative".into());
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -567,6 +597,11 @@ pub enum ActionRequest {
         start_ticks: i64,
         mask: u64,
     },
+    SetEfficiencyMode {
+        pid: u32,
+        start_ticks: i64,
+        enabled: bool,
+    },
     Service {
         unit: String,
         verb: ServiceVerb,
@@ -581,6 +616,7 @@ impl ActionRequest {
             Self::Resume { .. } => "resume",
             Self::SetPriority { .. } => "set-priority",
             Self::SetAffinity { .. } => "set-affinity",
+            Self::SetEfficiencyMode { .. } => "set-efficiency-mode",
             Self::Service { .. } => "service",
         }
     }
@@ -590,7 +626,8 @@ impl ActionRequest {
             Self::Kill { pid, .. }
             | Self::Suspend { pid, .. }
             | Self::Resume { pid, .. }
-            | Self::SetPriority { pid, .. } => valid_pid(*pid),
+            | Self::SetPriority { pid, .. }
+            | Self::SetEfficiencyMode { pid, .. } => valid_pid(*pid),
             // Checked before the pid so an empty mask can never reach the
             // kernel: it would stop the process on every CPU.
             Self::SetAffinity { pid, mask, .. } => {
@@ -749,6 +786,8 @@ pub enum WireThreadState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireThread {
     pub tid: u32,
+    #[serde(default)]
+    pub name: Option<String>,
     pub priority: i32,
     /// Raw nice value; `None` where the kernel does not expose one.
     pub nice: Option<i32>,
@@ -758,6 +797,8 @@ pub struct WireThread {
     pub user_time_100ns: u64,
     pub created_epoch_s: Option<i64>,
     pub state: WireThreadState,
+    #[serde(default)]
+    pub wait_channel: Option<String>,
     /// Cumulative CPU cycles where the kernel reports them.
     pub cycles: Option<u64>,
 }
@@ -877,6 +918,73 @@ pub struct ProcessTelemetryEntry {
     pub private_working_set_bytes: Option<u64>,
 }
 
+/// Standard Linux capability names indexed by bit (0..=40).
+const LINUX_CAP_NAMES: [&str; 41] = [
+    "CAP_CHOWN",
+    "CAP_DAC_OVERRIDE",
+    "CAP_DAC_READ_SEARCH",
+    "CAP_FOWNER",
+    "CAP_FSETID",
+    "CAP_KILL",
+    "CAP_SETGID",
+    "CAP_SETUID",
+    "CAP_SETPCAP",
+    "CAP_LINUX_IMMUTABLE",
+    "CAP_NET_BIND_SERVICE",
+    "CAP_NET_BROADCAST",
+    "CAP_NET_ADMIN",
+    "CAP_NET_RAW",
+    "CAP_IPC_LOCK",
+    "CAP_IPC_OWNER",
+    "CAP_SYS_MODULE",
+    "CAP_SYS_RAWIO",
+    "CAP_SYS_CHROOT",
+    "CAP_SYS_PTRACE",
+    "CAP_SYS_PACCT",
+    "CAP_SYS_ADMIN",
+    "CAP_SYS_BOOT",
+    "CAP_SYS_NICE",
+    "CAP_SYS_RESOURCE",
+    "CAP_SYS_TIME",
+    "CAP_SYS_TTY_CONFIG",
+    "CAP_MKNOD",
+    "CAP_LEASE",
+    "CAP_AUDIT_WRITE",
+    "CAP_AUDIT_CONTROL",
+    "CAP_SETFCAP",
+    "CAP_MAC_OVERRIDE",
+    "CAP_MAC_ADMIN",
+    "CAP_SYSLOG",
+    "CAP_WAKE_ALARM",
+    "CAP_BLOCK_SUSPEND",
+    "CAP_AUDIT_READ",
+    "CAP_PERFMON",
+    "CAP_BPF",
+    "CAP_CHECKPOINT_RESTORE",
+];
+
+/// Decode a Linux capability bitmask (`CapEff`/`CapPrm`/`CapBnd`) into a
+/// human-readable summary.
+pub fn decode_linux_capabilities(mask: u64) -> String {
+    if mask == 0 {
+        return "None".to_string();
+    }
+    let full_std_mask: u64 = (1u64 << LINUX_CAP_NAMES.len()) - 1;
+    if (mask & full_std_mask) == full_std_mask && (mask & !full_std_mask) == 0 {
+        return "All (root)".to_string();
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for (bit, name) in LINUX_CAP_NAMES.iter().enumerate() {
+        if (mask & (1u64 << bit)) != 0 {
+            parts.push((*name).to_string());
+        }
+    }
+    let unknown = mask & !full_std_mask;
+    if unknown != 0 {
+        parts.push(format!("0x{unknown:x}"));
+    }
+    parts.join(", ")
+}
 /// Root-only process evidence that `/proc` withholds from other users.
 ///
 /// Every field is optional: the service reports what the kernel actually made
@@ -1393,6 +1501,7 @@ mod tests {
                 process_base_priority: 0,
                 threads: vec![WireThread {
                     tid: 5,
+                    name: None,
                     priority: 0,
                     nice: Some(0),
                     context_switches: Some(12),
@@ -1400,6 +1509,7 @@ mod tests {
                     user_time_100ns: 4,
                     created_epoch_s: None,
                     state: WireThreadState::Sleeping,
+                    wait_channel: None,
                     cycles: None,
                 }],
             }),
@@ -1618,6 +1728,23 @@ mod tests {
         assert_eq!(
             parsed, PROTOCOL_VERSION,
             "packaging/linux/install-linux.sh PROTOCOL_VERSION ({parsed}) must match linux_core_service::PROTOCOL_VERSION ({PROTOCOL_VERSION})"
+        );
+    }
+
+    #[test]
+    fn decode_linux_capabilities_handles_empty_full_named_and_unknown_bits() {
+        assert_eq!(decode_linux_capabilities(0), "None");
+        assert_eq!(
+            decode_linux_capabilities(0x0000_01ff_ffff_ffff),
+            "All (root)"
+        );
+        assert_eq!(
+            decode_linux_capabilities((1u64 << 12) | (1u64 << 21)),
+            "CAP_NET_ADMIN, CAP_SYS_ADMIN"
+        );
+        assert_eq!(
+            decode_linux_capabilities((1u64 << 38) | (1u64 << 50)),
+            "CAP_PERFMON, 0x4000000000000"
         );
     }
 }

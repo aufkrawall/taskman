@@ -512,23 +512,25 @@ fn state_label(thread: &ProcessThread) -> String {
         ThreadState::Terminated => K::ThreadStateTerminated,
         ThreadState::Transition => K::ThreadStateTransition,
         ThreadState::DeferredReady => K::ThreadStateDeferredReady,
-        ThreadState::Waiting => {
-            let waiting = i18n::tr(K::ThreadStateWaiting);
-            return match thread
-                .wait_reason
-                .and_then(tm_platform::actions::wait_reason_name)
-            {
-                Some(reason) => format!("{waiting} ({reason})"),
-                None => waiting.to_string(),
-            };
-        }
+        ThreadState::Waiting => K::ThreadStateWaiting,
         ThreadState::Sleeping => K::ThreadStateSleeping,
         ThreadState::Stopped => K::ThreadStateStopped,
         ThreadState::Idle => K::ThreadStateIdle,
         ThreadState::Parked => K::ThreadStateParked,
         ThreadState::Other(raw) => return raw.to_string(),
     };
-    i18n::tr(key).to_string()
+    let base = i18n::tr(key);
+    if thread.state == ThreadState::Waiting
+        && let Some(reason) = thread
+            .wait_reason
+            .and_then(tm_platform::actions::wait_reason_name)
+    {
+        return format!("{base} ({reason})");
+    }
+    if let Some(wchan) = thread.wait_channel.as_deref() {
+        return format!("{base} ({wchan})");
+    }
+    base.to_string()
 }
 
 fn cpu_100ns(thread: &ProcessThread) -> u64 {
@@ -632,10 +634,10 @@ fn view_for<'a>(
     modules: &[ProcessModule],
     process_base_priority: Option<i32>,
 ) -> View<'a> {
-    let start = row
-        .thread
-        .start_address
-        .map_or_else(|| "—".to_string(), |address| symbolize(address, modules));
+    let start = row.thread.start_address.map_or_else(
+        || row.thread.name.clone().unwrap_or_else(|| "—".to_string()),
+        |address| symbolize(address, modules),
+    );
     let priority = priority_label(
         row.thread.base_priority,
         process_base_priority,
@@ -690,8 +692,12 @@ fn compare(a: &View<'_>, b: &View<'_>, sort: SortColumn) -> Ordering {
         SortColumn::CpuTime => cpu_100ns(&a.row.thread).cmp(&cpu_100ns(&b.row.thread)),
         // Sort the address itself, not the module+offset presentation. Names
         // differ in length and alphabetic order bears no relation to address
-        // order once addresses span multiple modules.
-        SortColumn::Start => a.row.thread.start_address.cmp(&b.row.thread.start_address),
+        // order once addresses span multiple modules. When neither row has a
+        // start address (Linux), sort by the thread name instead.
+        SortColumn::Start => match (a.row.thread.start_address, b.row.thread.start_address) {
+            (None, None) => tablekit::cmp_ignore_case(&a.start, &b.start),
+            (lhs, rhs) => lhs.cmp(&rhs),
+        },
         SortColumn::Priority => a.row.thread.base_priority.cmp(&b.row.thread.base_priority),
         SortColumn::State => tablekit::cmp_ignore_case(&a.state, &b.state),
         SortColumn::Activity => a.row.activity.rank().cmp(&b.row.activity.rank()),
@@ -845,7 +851,14 @@ pub fn show(
         TmColumn::num("tid", i18n::tr(K::ColTid), 80.0),
         TmColumn::num("cpu", i18n::tr(K::ColCpu), 70.0),
         TmColumn::num("cputime", i18n::tr(K::ColCpuTime), 110.0),
-        TmColumn::text("start", i18n::tr(K::ColStartAddress), 260.0),
+        TmColumn::text(
+            "start",
+            #[cfg(target_os = "linux")]
+            i18n::tr(K::ColName),
+            #[cfg(not(target_os = "linux"))]
+            i18n::tr(K::ColStartAddress),
+            260.0,
+        ),
         TmColumn::text("priority", i18n::tr(K::Priority), 140.0),
         TmColumn::text("state", i18n::tr(K::ColThreadState), 200.0),
         TmColumn::text("activity", i18n::tr(K::ColActivity), 150.0),
@@ -919,7 +932,11 @@ pub fn show(
                 } else if over(1) {
                     Some(cpu_pct_tip(view.row))
                 } else if thread.start_address.is_none() && over(3) {
-                    Some(i18n::tr(K::ThreadStartAddressTip).to_string())
+                    if thread.name.is_some() {
+                        Some(i18n::tr(K::ThreadNameTip).to_string())
+                    } else {
+                        Some(i18n::tr(K::ThreadStartAddressTip).to_string())
+                    }
                 } else if start_truncated && over(3) {
                     Some(view.start.clone())
                 } else if state_truncated && over(5) {
@@ -960,6 +977,7 @@ mod tests {
     fn thread(tid: u32, switches: u32, cpu: u64, state: ThreadState) -> ProcessThread {
         ProcessThread {
             tid,
+            name: None,
             start_address: Some(0x1000),
             priority: 8,
             base_priority: 8,
@@ -970,6 +988,7 @@ mod tests {
             created_epoch_s: Some(100),
             state,
             wait_reason: Some(6),
+            wait_channel: None,
             cycles: Some(u64::from(switches) * 1000),
         }
     }
@@ -1332,5 +1351,29 @@ mod tests {
             assert!(view.matches_filter(needle), "{needle} should match");
         }
         assert!(!view.matches_filter("idle"));
+    }
+
+    #[test]
+    fn linux_thread_name_and_wchan_render_and_match_filter() {
+        let mut t = thread(99, 1, 0, ThreadState::Sleeping);
+        t.start_address = None;
+        t.name = Some("tokio-runtime-w".into());
+        t.wait_reason = None;
+        t.wait_channel = Some("futex_wait_queue".into());
+        assert_eq!(
+            state_label(&t),
+            format!("{} (futex_wait_queue)", i18n::tr(K::ThreadStateSleeping))
+        );
+        let row = ThreadRow {
+            thread: t,
+            cpu_pct: None,
+            avg_cpu_pct: None,
+            cycles_delta: None,
+            activity: Activity::Unknown,
+        };
+        let view = view_for(&row, &[], Some(0));
+        assert_eq!(view.start, "tokio-runtime-w");
+        assert!(view.matches_filter("tokio-runtime-w"));
+        assert!(view.matches_filter("futex_wait_queue"));
     }
 }

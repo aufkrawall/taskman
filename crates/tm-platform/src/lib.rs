@@ -24,6 +24,8 @@ pub mod linux_sensors;
 /// Linux host-fact parsing and telemetry-demand selection, shared by the
 /// Linux backend. Platform-neutral on purpose so its tests run on every host.
 pub mod linux_telemetry;
+/// SMBIOS Type 16/17 RAM hardware parser shared across Windows and Linux.
+pub mod smbios;
 /// Freedesktop icon-theme lookup, shared by the Unix backends. Platform-
 /// neutral on purpose so its tests run on every host.
 pub mod xdg_icons;

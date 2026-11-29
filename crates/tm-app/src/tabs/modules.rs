@@ -1447,6 +1447,7 @@ mod tests {
         ThreadRow {
             thread: tm_platform::actions::ProcessThread {
                 tid,
+                name: None,
                 start_address: start,
                 priority: 8,
                 base_priority: 8,
@@ -1457,6 +1458,7 @@ mod tests {
                 created_epoch_s: Some(1),
                 state: tm_platform::actions::ThreadState::Waiting,
                 wait_reason: Some(6),
+                wait_channel: None,
                 cycles: None,
             },
             cpu_pct: None,

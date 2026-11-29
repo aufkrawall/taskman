@@ -255,6 +255,7 @@ fn file_io_entry_from_wire(wire: WireFileIoEntry) -> ProcessFileIo {
 pub(crate) fn request_deadline(request: &Request) -> Duration {
     let millis = match request {
         Request::Action { .. } => ACTION_DEADLINE_MS,
+        Request::CreateProcessDump { .. } => crate::linux_core_service::DUMP_DEADLINE_MS,
         Request::ProcessTelemetry { .. } => TELEMETRY_DEADLINE_MS,
         _ => CLIENT_DEADLINE_MS,
     };
@@ -268,7 +269,11 @@ pub(crate) fn request_deadline(request: &Request) -> Duration {
 /// have executed it, so "I never got an answer" must be reported as a final
 /// failure instead of becoming a second mutation.
 pub(crate) fn may_retry_elsewhere(request: &Request, frame_written: bool) -> bool {
-    !(frame_written && matches!(request, Request::Action { .. }))
+    !(frame_written
+        && matches!(
+            request,
+            Request::Action { .. } | Request::CreateProcessDump { .. }
+        ))
 }
 
 /// What the client knows about the broker right now.
@@ -430,6 +435,7 @@ pub(crate) fn threads_from_wire(wire: WireThreads) -> ProcessThreads {
 fn thread_from_wire(wire: WireThread, process_base_priority: i32) -> ProcessThread {
     ProcessThread {
         tid: wire.tid,
+        name: wire.name,
         // Procfs exposes no thread entry routine on either path.
         start_address: None,
         priority: wire.priority,
@@ -445,6 +451,7 @@ fn thread_from_wire(wire: WireThread, process_base_priority: i32) -> ProcessThre
         state: thread_state_from_wire(wire.state),
         // Linux wait channels are names/addresses, not KWAIT_REASON ids.
         wait_reason: None,
+        wait_channel: wire.wait_channel,
         cycles: wire.cycles,
     }
 }
@@ -1213,6 +1220,7 @@ mod tests {
     fn wire_thread(tid: u32, state: WireThreadState) -> crate::linux_core_service::WireThread {
         crate::linux_core_service::WireThread {
             tid,
+            name: None,
             priority: 20,
             nice: Some(-5),
             context_switches: Some(9),
@@ -1220,6 +1228,7 @@ mod tests {
             user_time_100ns: 12,
             created_epoch_s: Some(1_700_000_123),
             state,
+            wait_channel: None,
             cycles: Some(13),
         }
     }
@@ -1232,6 +1241,7 @@ mod tests {
                 wire_thread(41, WireThreadState::Running),
                 crate::linux_core_service::WireThread {
                     tid: 42,
+                    name: None,
                     priority: 25,
                     nice: None,
                     context_switches: None,
@@ -1239,6 +1249,7 @@ mod tests {
                     user_time_100ns: 0,
                     created_epoch_s: None,
                     state: WireThreadState::DiskSleep,
+                    wait_channel: None,
                     cycles: None,
                 },
             ],

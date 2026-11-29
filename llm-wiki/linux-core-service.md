@@ -65,27 +65,30 @@ The Linux core service closes that gap with the same shape:
 `linux_core_service.rs` owns the contract; it compiles on every host and its
 authorization decisions are unit-tested there.
 
-- Frame: big-endian `u32` body length + JSON body. Requests are capped at
-  64 KiB, responses at 2 MiB. `RequestEnvelope { protocol, request }` and
+- Frame: big-endian `u32` body length + JSON body (with optional `SCM_RIGHTS`
+  file descriptor on `CreateProcessDump`). Requests are capped at 64 KiB,
+  responses at 2 MiB. `RequestEnvelope { protocol, request }` and
   `ResponseEnvelope { protocol, response }` make a version mismatch an explicit
-  error instead of a misread field (`PROTOCOL_VERSION = 6`).
+  error instead of a misread field (`PROTOCOL_VERSION = 7`).
 - One request per connection: the server drops the stream after writing the
   response, and `client.rs` opens a fresh local socket per exchange rather than
   reusing a closed descriptor.
-- Requests (`Request`): `Status`, `Sensors`, `ProcessModules`,
-  `ProcessThreads`, `ProcessConnections`, `ProcessFileIo` (combines `/proc/<pid>/fd`
-  open handles with the root eBPF VFS tracer in `linux/file_trace.rs` using
-  `CAP_BPF` + `CAP_PERFMON` + `bpf` syscall; v6 adds each row's
-  `WireFileIoEntry::idle_ms`, the time since the process last transferred on
-  that file, `None` when nothing was measured), `ProcessCodeSamples`,
-  `ProcessEvidence`, `ProcessTelemetry` (batched `/proc/<pid>/io` and
-  `/proc/<pid>/fd` socket-inode ownership for root and `PR_SET_DUMPABLE=0`
-  processes), `Action`.
+- Requests (`Request`): `Status`, `Sensors` (includes `memory_hardware` SMBIOS
+  RAM facts in v7), `ProcessModules`, `ProcessThreads` (includes `name` and
+  `wait_channel` in v7), `ProcessConnections`, `ProcessFileIo` (combines
+  `/proc/<pid>/fd` open handles with the root eBPF VFS tracer in
+  `linux/file_trace.rs` using `CAP_BPF` + `CAP_PERFMON` + `bpf` syscall; v6
+  adds `WireFileIoEntry::idle_ms`), `ProcessCodeSamples`, `ProcessEvidence`,
+  `ProcessTelemetry` (batched `/proc/<pid>/io` and `/proc/<pid>/fd`
+  socket-inode ownership for root and `PR_SET_DUMPABLE=0` processes), `Action`,
+  and `CreateProcessDump` (`SCM_RIGHTS` FD-passing for same-UID dumpable
+  ELF64 core dumps in v7).
 - Actions (`ActionRequest`): `kill` (optionally the descendant tree),
-  `suspend`, `resume`, `set-priority`, `set-affinity`, `service` (`start`,
-  `stop`, `restart`). Every process action carries `start_ticks`, the kernel
-  creation identity, and the service re-reads `/proc/<pid>/stat` before acting
-  so a recycled pid cannot address a different process.
+  `suspend`, `resume`, `set-priority`, `set-affinity`, `set-efficiency-mode`
+  (`SCHED_IDLE` + `IOPRIO_CLASS_IDLE`, v7), `service` (`start`, `stop`,
+  `restart`). Every process action carries `start_ticks`, the kernel creation
+  identity, and the service re-reads `/proc/<pid>/stat` before acting so a
+  recycled pid cannot address a different process.
 - Refusals are typed (`Refusal`): `unauthorized-user`, `missing-client-image`,
   `client-not-listed`, `unprotected-client`, `protocol-mismatch`,
   `malformed-request`, `unsupported`, `not-found`, `rejected`, `failed`,

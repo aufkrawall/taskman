@@ -1,3 +1,17 @@
+## 2026-11-29 - Linux per-file path capture, parity suite & ELF64 core dumps (protocol 7)
+
+- Fixed Linux 6.14+/7.x `unnamed_creates` gap (`filp_close` -> `filp_close_sync`)
+  by walking `dentry` + `vfsmount` inline in `vfs_*` `fexit` eBPF programs
+  (`linux/btf.rs`, `linux/file_trace.rs`), updated `PropIoFileShareUnnamed`
+  wording, and throttled `app-history.json` background saves (60 s visible /
+  300 s hidden).
+- Added Linux Process Properties `Security` tab (`linux/process_evidence.rs`),
+  native Efficiency Mode (`SCHED_IDLE` + `IOPRIO_CLASS_IDLE`), `FileManager1`
+  D-Bus (`ShowItems` / `ShowItemProperties`) + `Go to services`, thread `comm`
+  names + `wchan` wait channels, shared `smbios.rs` RAM hardware details, XDG
+  `.desktop` friendly descriptions, and pure-Rust ELF64 `ET_CORE` process dumps
+  (`linux/process_dump.rs` + same-UID `SCM_RIGHTS` broker path in protocol v7).
+
 ## 2026-11-29 - Per-file "Last I/O" reaches Linux (core-service protocol 6)
 
 - Symptom: the I/O page's per-file "Last I/O" column read "—" on every Linux

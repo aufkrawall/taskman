@@ -206,6 +206,7 @@ fn parse_thread(buf: &[u8], base: usize, off: &ThreadOffsets) -> ParsedThread {
     ParsedThread {
         thread: ProcessThread {
             tid: read_usize(buf, base + off.tid) as u32,
+            name: None,
             start_address: (start != 0).then_some(start),
             priority: read_u32(buf, base + off.priority) as i32,
             base_priority: read_u32(buf, base + off.base_priority) as i32,
@@ -216,6 +217,7 @@ fn parse_thread(buf: &[u8], base: usize, off: &ThreadOffsets) -> ParsedThread {
             created_epoch_s: super::cpu_load::filetime_to_unix_ticks(created_raw),
             state: ThreadState::from_raw(read_u32(buf, base + off.state)),
             wait_reason: Some(read_u32(buf, base + off.wait_reason)),
+            wait_channel: None,
             cycles: None,
         },
         created_raw,

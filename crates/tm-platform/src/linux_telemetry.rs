@@ -133,6 +133,12 @@ pub fn parse_proc_stat_num_threads(stat: &[u8]) -> Option<u32> {
     proc_stat_field(stat, 20)
 }
 
+/// Scheduling policy (stat field 41, e.g. `0` = `SCHED_NORMAL`, `5` = `SCHED_IDLE`)
+/// of a `/proc/<pid>/stat` record.
+pub fn parse_proc_stat_policy(stat: &[u8]) -> Option<u32> {
+    proc_stat_field(stat, 41)
+}
+
 /// Numeric field `field` (1-based, as in proc(5)) of a `/proc/<pid>/stat`
 /// record; fields are counted from the record's final `')'`, past `comm`.
 fn proc_stat_field<T: std::str::FromStr>(stat: &[u8], field: usize) -> Option<T> {
@@ -706,6 +712,16 @@ Committed_AS:   12345 kB
             None
         );
         assert_eq!(parse_proc_stat_nice(b""), None);
+    }
+
+    #[test]
+    fn proc_stat_policy_reads_field_41_after_parens_comm() {
+        let mut fields: Vec<String> = vec!["0".into(); 39];
+        fields[0] = "S".into();
+        fields[38] = "5".into(); // field 41 = SCHED_IDLE
+        let line = format!("123 (worker (1)) {}", fields.join(" "));
+        assert_eq!(parse_proc_stat_policy(line.as_bytes()), Some(5));
+        assert_eq!(parse_proc_stat_policy(b"123 (a) S 1 2 3"), None);
     }
 
     #[test]

@@ -2,6 +2,12 @@
 //! autostart + X11/EWMH window evidence.
 
 pub mod activation;
+
+/// Format the ELF architecture label of an executable for the Process Properties
+/// General/Security pages (`"x86_64 (64-bit)"`, etc.).
+pub fn elf_machine_label(exe_path: &Path) -> Option<String> {
+    process_evidence::elf_machine_label(exe_path)
+}
 mod autostart;
 mod btf;
 mod code_samples;
@@ -18,6 +24,8 @@ mod nvml;
 pub mod polkit;
 mod process_connections;
 mod process_cpu;
+mod process_dump;
+mod process_evidence;
 mod process_gpu;
 mod process_io;
 mod process_modules;
@@ -622,6 +630,11 @@ impl SystemCollector for LinuxCollector {
                 None
             };
             entry.exe_path = p.exe().map(|e| e.to_path_buf());
+            entry.description = entry
+                .exe_path
+                .as_deref()
+                .and_then(crate::xdg_icons::app_display_name)
+                .map(str::to_owned);
             entry.wow64 = if is_kthread || entry.exe_path.is_none() {
                 None
             } else {
@@ -653,6 +666,13 @@ impl SystemCollector for LinuxCollector {
             entry.handles = fd_count(pid_u);
             entry.command_line = command_line;
             entry.priority = proc_priority(stat_slice);
+            entry.power_throttled = if is_kthread {
+                None
+            } else {
+                stat_slice
+                    .and_then(linux_telemetry::parse_proc_stat_policy)
+                    .map(|pol| pol == libc::SCHED_IDLE as u32)
+            };
             entry.elevated = entry.user.as_deref().map(|u| u == "root");
             classification_ctx.push((name, has_window, desktop_evidence));
             processes.push(entry);
@@ -884,25 +904,38 @@ impl SystemCollector for LinuxCollector {
                 l3_kb: self.cache_kb[2],
                 virtualization: cpu_virtualization().into(),
             },
-            memory: MemoryInfo {
-                total_bytes: self.sys.total_memory(),
-                used_bytes: self.sys.used_memory(),
-                available_bytes: self.sys.available_memory(),
-                cached_bytes: meminfo
-                    .cached_bytes
-                    .unwrap_or(0)
-                    .saturating_add(meminfo.buffers_bytes.unwrap_or(0))
-                    .saturating_add(meminfo.sreclaimable_bytes.unwrap_or(0)),
-                commit_total_bytes: meminfo.commit_limit_bytes.unwrap_or(0),
-                commit_used_bytes: meminfo.committed_as_bytes.unwrap_or(0),
-                paged_pool_bytes: 0,
-                non_paged_pool_bytes: 0,
-                swap_total_bytes: self.sys.total_swap(),
-                swap_used_bytes: self.sys.used_swap(),
-                modified_bytes: page_lists.map_or(0, |(modified, _, _)| modified),
-                standby_bytes: page_lists.map_or(0, |(_, standby, _)| standby),
-                free_bytes: page_lists.map_or(0, |(_, _, free)| free),
-                ..Default::default()
+            memory: {
+                let ram = sensors::ram_static().unwrap_or_default();
+                let total_bytes = self.sys.total_memory();
+                let hardware_reserved_bytes = ram.installed_bytes.saturating_sub(total_bytes);
+                MemoryInfo {
+                    total_bytes,
+                    used_bytes: self.sys.used_memory(),
+                    available_bytes: self.sys.available_memory(),
+                    cached_bytes: meminfo
+                        .cached_bytes
+                        .unwrap_or(0)
+                        .saturating_add(meminfo.buffers_bytes.unwrap_or(0))
+                        .saturating_add(meminfo.sreclaimable_bytes.unwrap_or(0)),
+                    commit_total_bytes: meminfo.commit_limit_bytes.unwrap_or(0),
+                    commit_used_bytes: meminfo.committed_as_bytes.unwrap_or(0),
+                    paged_pool_bytes: 0,
+                    non_paged_pool_bytes: 0,
+                    swap_total_bytes: self.sys.total_swap(),
+                    swap_used_bytes: self.sys.used_swap(),
+                    modified_bytes: page_lists.map_or(0, |(modified, _, _)| modified),
+                    standby_bytes: page_lists.map_or(0, |(_, standby, _)| standby),
+                    free_bytes: page_lists.map_or(0, |(_, _, free)| free),
+                    installed_bytes: ram.installed_bytes,
+                    speed_mts: ram.speed_mts,
+                    speed_max_mts: ram.speed_max_mts,
+                    slots_used: ram.slots_used,
+                    slots_total: ram.slots_total,
+                    form_factor: ram.form_factor,
+                    hw_reserved_bytes: hardware_reserved_bytes,
+                    manufacturer: ram.manufacturer,
+                    part_number: ram.part_number,
+                }
             },
             disks,
             networks: nets,
@@ -2106,7 +2139,7 @@ impl PlatformActions for LinuxActions {
             suspend_resume: true,
             set_priority: true,
             set_affinity: true,
-            efficiency_mode: false,
+            efficiency_mode: true,
             run_new_task: true,
             run_elevated: false,
             // TCP throughput per process through `sock_diag` (UDP is not
@@ -2365,6 +2398,26 @@ impl PlatformActions for LinuxActions {
         }
     }
 
+    fn set_efficiency_mode_checked(
+        &self,
+        pid: u32,
+        expected_start_epoch_s: Option<i64>,
+        on: bool,
+    ) -> Result<()> {
+        validate_mutation_target(pid)?;
+        let direct = set_efficiency_mode_direct(pid, expected_start_epoch_s, on);
+        if let Some(result) = brokered_action(&direct, expected_start_epoch_s, |start_ticks| {
+            ActionRequest::SetEfficiencyMode {
+                pid,
+                start_ticks,
+                enabled: on,
+            }
+        }) {
+            return result;
+        }
+        direct
+    }
+
     fn run_new_task(&self, command_line: &str, elevate: bool) -> Result<()> {
         polkit::run_new_task(command_line, elevate)
     }
@@ -2377,6 +2430,75 @@ impl PlatformActions for LinuxActions {
 
     fn relaunch_elevated(&self) -> Result<()> {
         polkit::relaunch_elevated()
+    }
+
+    fn create_dump_file_with_progress(
+        &self,
+        pid: u32,
+        expected_start_epoch_s: Option<i64>,
+        path: &std::path::Path,
+        dump_type: tm_core::model::DumpType,
+        progress: Option<std::sync::Arc<tm_core::model::DumpProgressTracker>>,
+    ) -> Result<()> {
+        use std::os::fd::AsFd as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        validate_mutation_target(pid)?;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|error| tm_core::TmError::platform("create dump file", error.to_string()))?;
+
+        let cb = |written: u64, _total: u64| {
+            if let Some(tracker) = &progress {
+                tracker.set_bytes_written(written);
+            }
+        };
+        let direct = process_dump::write_core_dump(
+            pid,
+            expected_start_epoch_s,
+            dump_type,
+            &mut file,
+            progress.as_ref().map(|_| &cb as &dyn Fn(u64, u64)),
+        );
+        if may_escalate(&direct, expected_start_epoch_s)
+            && let Some(start_ticks) = expected_start_epoch_s
+            && manifest_installed()
+        {
+            let wire_dump_type = match dump_type {
+                tm_core::model::DumpType::Minimal => {
+                    crate::linux_core_service::WireDumpType::Minimal
+                }
+                tm_core::model::DumpType::Limited => {
+                    crate::linux_core_service::WireDumpType::Limited
+                }
+                tm_core::model::DumpType::Normal => crate::linux_core_service::WireDumpType::Normal,
+                tm_core::model::DumpType::Full => crate::linux_core_service::WireDumpType::Full,
+            };
+            let req = crate::linux_core_service::Request::CreateProcessDump {
+                pid,
+                start_ticks,
+                dump_type: wire_dump_type,
+            };
+            let res = match client::request_with_fd(&req, file.as_fd()) {
+                Ok(Response::Done) => Ok(()),
+                Ok(other) => Err(unexpected_response(req.label(), &other)),
+                Err(error) if error.may_fall_back() => direct,
+                Err(error) => Err(client_error(req.label(), &error)),
+            };
+            if res.is_err() {
+                drop(file);
+                let _ = std::fs::remove_file(path);
+            }
+            return res;
+        }
+        if direct.is_err() {
+            drop(file);
+            let _ = std::fs::remove_file(path);
+        }
+        direct
     }
 
     fn core_service_state(&self) -> CoreServiceState {
@@ -2592,6 +2714,35 @@ impl PlatformActions for LinuxActions {
         }
         process_io::list_process_file_io(pid, Some(before)).map(|read| read.snapshot)
     }
+
+    fn process_evidence_checked(
+        &self,
+        pid: u32,
+        expected_start_epoch_s: Option<i64>,
+    ) -> Result<crate::linux_core_service::ProcessEvidence> {
+        let before = process_start_for_read(pid, expected_start_epoch_s)?;
+        let local = process_evidence::collect_evidence(pid, Some(before));
+        let needs_broker = match &local {
+            Ok(ev) => ev.cwd.is_none() || ev.namespaces.is_empty() || ev.oom_score.is_none(),
+            Err(err) => polkit::is_permission_denied(err),
+        };
+        if !needs_broker {
+            return local;
+        }
+        let request = Request::ProcessEvidence {
+            pid,
+            start_ticks: before,
+        };
+        match client::request(&request) {
+            Ok(Response::Evidence(ev)) => {
+                ensure_process_generation(pid, before)?;
+                Ok(*ev)
+            }
+            Ok(other) => Err(unexpected_response(request.label(), &other)),
+            Err(ClientError::Unavailable(_)) => local,
+            Err(error) => Err(client_error(request.label(), &error)),
+        }
+    }
 }
 
 // -------------------------------------------------------- core service bridge
@@ -2773,6 +2924,42 @@ fn set_affinity_direct(pid: u32, expected_start_epoch_s: Option<i64>, mask: u64)
             )
         };
         if rc == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    })
+}
+
+pub(super) fn set_efficiency_mode_direct(
+    pid: u32,
+    expected_start_epoch_s: Option<i64>,
+    enabled: bool,
+) -> Result<()> {
+    verify_process_identity(pid, expected_start_epoch_s)?;
+    let policy = if enabled {
+        libc::SCHED_IDLE
+    } else {
+        libc::SCHED_OTHER
+    };
+    let param = libc::sched_param { sched_priority: 0 };
+    // `IOPRIO_WHO_PROCESS = 1`, `IOPRIO_CLASS_IDLE = 3` (encoded as `3 << 13`),
+    // `0` resets to `IOPRIO_CLASS_NONE`.
+    let ioprio: libc::c_long = if enabled { 3 << 13 } else { 0 };
+    let tids = process_tids(pid);
+    verify_process_identity(pid, expected_start_epoch_s)?;
+    apply_to_threads("sched_setscheduler", &tids, |tid| {
+        let rc = unsafe { libc::sched_setscheduler(tid as libc::pid_t, policy, &param) };
+        if rc == 0 {
+            // I/O priority is best-effort alongside the CPU scheduling policy.
+            let _ = unsafe {
+                libc::syscall(
+                    libc::SYS_ioprio_set,
+                    1 as libc::c_long,
+                    tid as libc::c_long,
+                    ioprio,
+                )
+            };
             Ok(())
         } else {
             Err(std::io::Error::last_os_error())
@@ -3964,5 +4151,32 @@ mod tests {
         );
         let _ = std::fs::remove_file(&bin);
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn efficiency_mode_toggles_sched_idle_on_child() {
+        let Ok(mut child) = std::process::Command::new("/bin/sleep").arg("10").spawn() else {
+            return;
+        };
+        let pid = child.id();
+        let start_ticks = read_proc_start_ticks(pid).expect("child start ticks");
+        let stat_path = format!("/proc/{pid}/stat");
+
+        set_efficiency_mode_direct(pid, Some(start_ticks), true).expect("enable efficiency mode");
+        let stat_on = std::fs::read(&stat_path).expect("read stat after enable");
+        assert_eq!(
+            linux_telemetry::parse_proc_stat_policy(&stat_on),
+            Some(libc::SCHED_IDLE as u32)
+        );
+
+        set_efficiency_mode_direct(pid, Some(start_ticks), false).expect("disable efficiency mode");
+        let stat_off = std::fs::read(&stat_path).expect("read stat after disable");
+        assert_eq!(
+            linux_telemetry::parse_proc_stat_policy(&stat_off),
+            Some(libc::SCHED_OTHER as u32)
+        );
+
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }

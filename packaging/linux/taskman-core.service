@@ -70,7 +70,7 @@ RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 # failure that looks like a permission bug in the action code instead of a unit
 # problem. `systemd-analyze syscall-filter @system-service` (and
 # `systemd-analyze verify taskman-core.service`) confirm the set on an Arch host.
-SystemCallFilter=@system-service bpf perf_event_open setpriority sched_setaffinity sched_getaffinity prlimit64 sched_getscheduler sched_setscheduler
+SystemCallFilter=@system-service bpf perf_event_open setpriority sched_setaffinity sched_getaffinity prlimit64 sched_getscheduler sched_setscheduler ioprio_set ioprio_get ptrace process_vm_readv
 # PrivateDevices= is deliberately NOT set: NVML reads /dev/nvidia* to serve the
 # GPU telemetry the unelevated GUI cannot read itself. RestrictRealtime= is not
 # set either — setting a realtime policy is one of the allowlisted actions.

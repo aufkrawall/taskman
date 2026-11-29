@@ -1763,7 +1763,7 @@ mod tests {
         // The German line carries the same two facts.
         let unnamed_de = file_share_note(Some(&unnamed), None, Lang::De).expect("a line");
         assert!(
-            unnamed_de.contains("ohne Namen") && unnamed_de.contains("Pipe"),
+            unnamed_de.contains("ohne Dateinamen") && unnamed_de.contains("gelöschte"),
             "the German clause does not name the gap: {unnamed_de}"
         );
         // Named-only traffic states nothing extra: that is the line above.

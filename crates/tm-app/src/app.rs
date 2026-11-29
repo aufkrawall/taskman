@@ -2316,8 +2316,13 @@ impl eframe::App for TaskManApp {
             }
             tracing::debug!(cap = want_cap, "graph window changed; history resized");
         }
+        let history_save_interval = if !self.surface_visible {
+            std::time::Duration::from_secs(300)
+        } else {
+            std::time::Duration::from_secs(60)
+        };
         if self.poll_engine(ctx).is_some()
-            && self.last_app_history_save.elapsed() >= std::time::Duration::from_secs(30)
+            && self.last_app_history_save.elapsed() >= history_save_interval
         {
             self.app_history_db.save_async();
             self.last_app_history_save = std::time::Instant::now();

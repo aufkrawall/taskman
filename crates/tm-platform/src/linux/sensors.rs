@@ -47,7 +47,57 @@ pub fn snapshot() -> SensorSnapshot {
         readings,
         gpus: nvml_gpus(),
         unreadable,
+        memory_hardware: read_dmi_ram_static(),
     }
+}
+
+/// Static RAM hardware facts from `/sys/firmware/dmi/tables/DMI` (when
+/// readable directly) or cached from the root core service.
+pub(super) fn ram_static() -> Option<crate::smbios::RamStatic> {
+    if let Some(local) = read_dmi_ram_static() {
+        return Some(local);
+    }
+    if super::is_elevated() {
+        return None;
+    }
+    let (start, hw) = {
+        let mut readings = tm_core::sync::lock(broker_readings());
+        let start = !readings.started;
+        readings.started = true;
+        (start, readings.memory_hardware.clone())
+    };
+    if start {
+        start_broker_worker();
+    }
+    hw
+}
+
+fn read_dmi_ram_static() -> Option<crate::smbios::RamStatic> {
+    use std::io::Read as _;
+    const MAX_DMI_BYTES: usize = 512 * 1024;
+    static LOCAL: OnceLock<Option<crate::smbios::RamStatic>> = OnceLock::new();
+    LOCAL
+        .get_or_init(|| {
+            let file = std::fs::File::open("/sys/firmware/dmi/tables/DMI").ok()?;
+            let mut buf = Vec::new();
+            file.take((MAX_DMI_BYTES + 1) as u64)
+                .read_to_end(&mut buf)
+                .ok()?;
+            if buf.is_empty() || buf.len() > MAX_DMI_BYTES {
+                return None;
+            }
+            let ram = crate::smbios::ram_static_from_table(&buf);
+            if ram.slots_total == 0
+                && ram.installed_bytes == 0
+                && ram.speed_mts == 0
+                && ram.form_factor.is_empty()
+            {
+                None
+            } else {
+                Some(ram)
+            }
+        })
+        .clone()
 }
 
 /// Direct (unelevated) NVML query for every adapter, from a short-lived cache.
@@ -94,6 +144,7 @@ pub fn nvml_available() -> bool {
 /// The fallback's shared state: the last broker answer and how far asking got.
 struct BrokerReadings {
     gpus: Vec<GpuSensors>,
+    memory_hardware: Option<crate::smbios::RamStatic>,
     gate: BrokerGate,
     /// Whether the worker was started, so one process runs one worker and a
     /// failed spawn is not retried on every tick.
@@ -108,6 +159,7 @@ fn broker_readings() -> &'static Mutex<BrokerReadings> {
     READINGS.get_or_init(|| {
         Mutex::new(BrokerReadings {
             gpus: Vec::new(),
+            memory_hardware: None,
             gate: BrokerGate::Ask,
             started: false,
             reported: false,
@@ -198,6 +250,9 @@ fn ask_broker() -> BrokerAttempt {
     match outcome {
         Ok(Response::Sensors(snapshot)) => {
             readings.gpus = snapshot.gpus;
+            if snapshot.memory_hardware.is_some() {
+                readings.memory_hardware = snapshot.memory_hardware;
+            }
             readings.reported = false;
         }
         Ok(_) => {

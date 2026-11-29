@@ -4,9 +4,11 @@
 //! open file paths and process-wide totals, but has no per-file transfer
 //! counters. When `taskman-service` starts with `CAP_BPF` + `CAP_PERFMON` and
 //! `/sys/kernel/btf/vmlinux` is readable, this module attaches BTF `fexit`
-//! trampolines to `vfs_read`, `vfs_write`, `vfs_readv`, and `vfs_writev` (plus a
-//! best-effort `fentry` probe on `filp_close` using `bpf_d_path` to retain
-//! paths of short-lived files closed between polls).
+//! trampolines to `vfs_read`, `vfs_write`, `vfs_readv`, and `vfs_writev`. On
+//! the first traced transfer for each `(start_boottime, tgid, s_dev, i_ino)`,
+//! the `fexit` program walks `file->f_path` (`dentry` + `mount` chain) and
+//! emits the path components into a ring buffer so short-lived files closed
+//! between polls retain their paths.
 //!
 //! Every entry in the kernel hash map is keyed by
 //! `(start_boottime_ns, tgid, s_dev, i_ino)` so a recycled PID can never
@@ -40,7 +42,6 @@ const BPF_MAP_TYPE_ARRAY: u32 = 2;
 const BPF_MAP_TYPE_RINGBUF: u32 = 27;
 
 const BPF_PROG_TYPE_TRACING: u32 = 26;
-const BPF_TRACE_FENTRY: u32 = 24;
 const BPF_TRACE_FEXIT: u32 = 25;
 
 const BPF_NOEXIST: u64 = 1;
@@ -56,37 +57,32 @@ const BPF_FUNC_MAP_UPDATE_ELEM: i32 = 2;
 const BPF_FUNC_GET_CURRENT_PID_TGID: i32 = 14;
 const BPF_FUNC_GET_CURRENT_TASK: i32 = 35;
 const BPF_FUNC_PROBE_READ_KERNEL: i32 = 113;
+const BPF_FUNC_PROBE_READ_KERNEL_STR: i32 = 115;
 const BPF_FUNC_KTIME_GET_BOOT_NS: i32 = 125;
 const BPF_FUNC_RINGBUF_RESERVE: i32 = 131;
 const BPF_FUNC_RINGBUF_SUBMIT: i32 = 132;
-const BPF_FUNC_D_PATH: i32 = 147;
 
 const IO_MAP_MAX_ENTRIES: u32 = 65_536;
-/// Ring buffer for the path events the close hook emits, sized in RECORDS.
+/// Ring buffer for the path events emitted on first transfer, sized in RECORDS.
 ///
-/// A path event is a whole `PathEvent` (544 bytes, rounded to 552 in the ring),
-/// and the buffer holds whatever the machine closes between two drains - every
-/// file close with traced I/O on the box, not just this process. At 256 KiB
-/// that was 475 records, less than one desktop tick of `/proc` reads (each of
-/// which is an open/read/close), so most events were refused by
-/// `bpf_ringbuf_reserve` and their bytes stayed unnamed: a process showed a few
-/// hundred KB written with almost all of it nameless and nothing said why.
-/// 16 MiB holds about 30 000 records, which covers a full second of a busy
-/// machine's closes even if a drain is delayed.
+/// Each `PathEvent` is 1056 bytes (1064 in the ring), and the buffer holds
+/// newly seen `(process, device, inode)` entries between two drains. 16 MiB
+/// holds ~15 700 records, covering bursts of short-lived file creation.
 const RINGBUF_BYTES: u32 = 16 * 1024 * 1024;
-const PATH_CAP: usize = 512;
+const PATH_PARTS: usize = 16;
+const PATH_PART_BYTES: usize = 64;
+const PATH_FLAG_TRUNCATED: u32 = 1;
 const MAX_TRACKED_FILES_PER_PID: usize = 2_048;
 /// Closed-file names the tracer keeps: one entry per (process instance, device,
-/// inode) whose close it saw. It is a LIFETIME cache - a closed file never closes
-/// again, so an evicted or refused entry is a name lost for good - and it was
-/// 16 384, which a desktop session reaches and then silently stops learning new
-/// names. 65 536 matches the transfer map it describes; refusing is still
-/// counted and logged so a saturated cache is never silent again.
+/// inode) whose path it saw. It is a LIFETIME cache - a short-lived file only
+/// emits its path on its first transfer, so an evicted or refused entry is a
+/// name lost for good. 65 536 matches the transfer map it describes; refusing
+/// is still counted and logged so a saturated cache is never silent.
 const MAX_CACHED_CLOSED_PATHS: usize = 65_536;
 /// How many records one drain may take. Must cover the whole ring: a drain runs
 /// once per maintenance tick, so a cap below the buffer's capacity leaves events
 /// queued (and later refused) instead of in the closed-path cache.
-const MAX_RINGBUF_DRAIN_PER_CALL: usize = 32_768;
+const MAX_RINGBUF_DRAIN_PER_CALL: usize = 16_384;
 
 /// One path event as the ring stores it: the `PathEvent` header plus padding to
 /// the ring's 8-byte alignment (`RINGBUF_ALIGN`).
@@ -139,8 +135,9 @@ struct PathEvent {
     tgid: u32,
     s_dev: u32,
     i_ino: u64,
-    path_len: i64,
-    path: [u8; PATH_CAP],
+    parts_written: u32,
+    flags: u32,
+    parts: [[u8; PATH_PART_BYTES]; PATH_PARTS],
 }
 
 #[repr(C)]
@@ -254,6 +251,7 @@ const BPF_ALU64: u8 = 0x07;
 
 const BPF_W: u8 = 0x00;
 const BPF_H: u8 = 0x08;
+const BPF_B: u8 = 0x10;
 const BPF_DW: u8 = 0x18;
 
 const BPF_IMM: u8 = 0x00;
@@ -268,6 +266,7 @@ const BPF_MOV: u8 = 0xb0;
 const BPF_JA: u8 = 0x00;
 const BPF_JEQ: u8 = 0x10;
 const BPF_JNE: u8 = 0x50;
+const BPF_JSGE: u8 = 0x70;
 const BPF_CALL: u8 = 0x80;
 const BPF_EXIT: u8 = 0x90;
 const BPF_JSLT: u8 = 0xc0;
@@ -365,6 +364,18 @@ impl BpfBuilder {
         self.emit(code, dst, 0, off, imm);
     }
 
+    fn jmp_reg_to(&mut self, code: u8, dst: u8, src: u8, label: &mut Label) {
+        let idx = self.insns.len();
+        let off = match label.pos {
+            Some(target) => (target as isize - idx as isize - 1) as i16,
+            None => {
+                label.refs.push(idx);
+                0
+            }
+        };
+        self.emit(code, dst, src, off, 0);
+    }
+
     fn bind(&mut self, label: &mut Label) {
         let target = self.insns.len();
         label.pos = Some(target);
@@ -451,6 +462,7 @@ fn emit_populate_regular_file_key(
     b.probe_read_kernel_to_stack(-32, 8, R3, layout.off_task_start_boottime);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_vfs_fexit_program(
     layout: &KernelLayout,
     ret_ctx_off: i16,
@@ -459,10 +471,12 @@ fn emit_vfs_fexit_program(
     io_map_fd: RawFd,
     state_map_fd: RawFd,
     stamp_ns: bool,
+    path_walk: Option<(btf::PathWalkOffsets, RawFd)>,
 ) -> Vec<BpfInsn> {
     let mut b = BpfBuilder::new();
     let mut exit = Label::new();
     let mut not_found = Label::new();
+    let mut inserted = Label::new();
     let mut record_drop = Label::new();
     let mut bump_total = Label::new();
 
@@ -524,7 +538,7 @@ fn emit_vfs_fexit_program(
     b.add64_imm(R3, -72);
     b.mov64_imm(R4, BPF_NOEXIST as i32);
     b.call(BPF_FUNC_MAP_UPDATE_ELEM);
-    b.jmp_to(BPF_JMP | BPF_JEQ | BPF_K, R0, 0, &mut bump_total);
+    b.jmp_to(BPF_JMP | BPF_JEQ | BPF_K, R0, 0, &mut inserted);
 
     // Update failed (likely concurrent first insert -> retry lookup once).
     b.ld_map_fd(R1, io_map_fd);
@@ -539,6 +553,140 @@ fn emit_vfs_fexit_program(
         b.stx(BPF_DW, R0, R9, 32);
     }
     b.jmp_to(BPF_JMP | BPF_JA, 0, 0, &mut bump_total);
+
+    // Winning first-insert path: emit the file path once per (process, dev, ino)
+    // by walking `file->f_path` directly in this VFS `fexit` context.
+    b.bind(&mut inserted);
+    if let Some((pw, path_rb_fd)) = path_walk {
+        let mut refused_path = Label::new();
+        let mut walk_start = Label::new();
+        let mut submit = Label::new();
+
+        // R7 = dentry = *(file + off_file_f_path + off_path_dentry)
+        b.stx(BPF_DW, R10, R8, -8);
+        b.probe_read_kernel_to_stack(-8, 8, R6, layout.off_file_f_path + pw.off_path_dentry);
+        b.ldx(BPF_DW, R7, R10, -8);
+        b.jmp_to(BPF_JMP | BPF_JEQ | BPF_K, R7, 0, &mut bump_total);
+
+        // R9 = vfsmount = *(file + off_file_f_path + off_path_mnt)
+        b.stx(BPF_DW, R10, R8, -8);
+        b.probe_read_kernel_to_stack(-8, 8, R6, layout.off_file_f_path + pw.off_path_mnt);
+        b.ldx(BPF_DW, R9, R10, -8);
+
+        // ev = bpf_ringbuf_reserve(&path_rb, sizeof(PathEvent), 0)
+        b.ld_map_fd(R1, path_rb_fd);
+        b.mov64_imm(R2, std::mem::size_of::<PathEvent>() as i32);
+        b.mov64_imm(R3, 0);
+        b.call(BPF_FUNC_RINGBUF_RESERVE);
+        b.jmp_to(BPF_JMP | BPF_JEQ | BPF_K, R0, 0, &mut refused_path);
+
+        // R6 = ev (PTR_TO_MEM); copy IoKey (r10 - 32 .. r10 - 8) and zero parts_written/flags.
+        b.mov64_reg(R6, R0);
+        b.ldx(BPF_DW, R1, R10, -32);
+        b.stx(BPF_DW, R6, R1, 0);
+        b.ldx(BPF_DW, R1, R10, -24);
+        b.stx(BPF_DW, R6, R1, 8);
+        b.ldx(BPF_DW, R1, R10, -16);
+        b.stx(BPF_DW, R6, R1, 16);
+        b.stx(BPF_DW, R6, R8, 24);
+
+        // Mount state: R8 = struct mount * (0 if vfsmount == 0), R9 = mnt_root.
+        b.jmp_to(BPF_JMP | BPF_JEQ | BPF_K, R9, 0, &mut walk_start);
+        b.mov64_reg(R8, R9);
+        b.add64_imm(R8, -(i32::from(pw.off_mount_mnt)));
+        b.stx(BPF_DW, R10, R8, -8);
+        b.probe_read_kernel_to_stack(-8, 8, R9, pw.off_vfsmount_mnt_root);
+        b.ldx(BPF_DW, R9, R10, -8);
+
+        b.bind(&mut walk_start);
+        for step in 0..PATH_PARTS {
+            let part_off = (32 + step * PATH_PART_BYTES) as i16;
+            let mut not_mnt_root = Label::new();
+            let mut next_step = Label::new();
+            let mut stop_here = Label::new();
+            let mut stop_inclusive = Label::new();
+            let mut str_ok = Label::new();
+
+            b.jmp_to(BPF_JMP | BPF_JEQ | BPF_K, R8, 0, &mut not_mnt_root);
+            b.jmp_reg_to(BPF_JMP | BPF_JNE | BPF_X, R7, R9, &mut not_mnt_root);
+
+            // At mount root: cross to parent mount if possible.
+            b.probe_read_kernel_to_stack(-8, 8, R8, pw.off_mount_mnt_parent);
+            b.ldx(BPF_DW, R1, R10, -8);
+            b.jmp_to(BPF_JMP | BPF_JEQ | BPF_K, R1, 0, &mut stop_here);
+            b.jmp_reg_to(BPF_JMP | BPF_JEQ | BPF_X, R1, R8, &mut stop_here);
+            // Save m_parent at r10 - 40 (disjoint from IoKey -32..-8 and scratch -8..0).
+            b.stx(BPF_DW, R10, R1, -40);
+            b.probe_read_kernel_to_stack(-8, 8, R8, pw.off_mount_mnt_mountpoint);
+            b.ldx(BPF_DW, R7, R10, -8);
+            b.jmp_to(BPF_JMP | BPF_JEQ | BPF_K, R7, 0, &mut stop_here);
+            b.ldx(BPF_DW, R8, R10, -40);
+            b.probe_read_kernel_to_stack(-8, 8, R8, pw.off_mount_mnt + pw.off_vfsmount_mnt_root);
+            b.ldx(BPF_DW, R9, R10, -8);
+            b.mov32_imm(R1, 0);
+            b.stx(BPF_B, R6, R1, part_off);
+            b.jmp_to(BPF_JMP | BPF_JA, 0, 0, &mut next_step);
+
+            b.bind(&mut not_mnt_root);
+            b.probe_read_kernel_to_stack(-8, 8, R7, pw.off_dentry_d_name + pw.off_qstr_name);
+            b.ldx(BPF_DW, R3, R10, -8);
+            b.jmp_to(BPF_JMP | BPF_JEQ | BPF_K, R3, 0, &mut stop_here);
+            b.mov64_reg(R1, R6);
+            b.add64_imm(R1, i32::from(part_off));
+            b.mov32_imm(R2, PATH_PART_BYTES as i32);
+            b.call(BPF_FUNC_PROBE_READ_KERNEL_STR);
+            b.jmp_to(BPF_JMP | BPF_JSGE | BPF_K, R0, 2, &mut str_ok);
+            b.mov32_imm(R1, 0);
+            b.stx(BPF_B, R6, R1, part_off);
+            b.bind(&mut str_ok);
+
+            b.probe_read_kernel_to_stack(-8, 8, R7, pw.off_dentry_d_parent);
+            b.ldx(BPF_DW, R1, R10, -8);
+            b.jmp_to(BPF_JMP | BPF_JEQ | BPF_K, R1, 0, &mut stop_inclusive);
+            b.jmp_reg_to(BPF_JMP | BPF_JEQ | BPF_X, R1, R7, &mut stop_inclusive);
+            b.mov64_reg(R7, R1);
+            b.jmp_to(BPF_JMP | BPF_JA, 0, 0, &mut next_step);
+
+            b.bind(&mut stop_here);
+            b.mov32_imm(R1, step as i32);
+            b.stx(BPF_W, R6, R1, 24);
+            b.jmp_to(BPF_JMP | BPF_JA, 0, 0, &mut submit);
+
+            b.bind(&mut stop_inclusive);
+            b.mov32_imm(R1, (step + 1) as i32);
+            b.stx(BPF_W, R6, R1, 24);
+            b.jmp_to(BPF_JMP | BPF_JA, 0, 0, &mut submit);
+
+            b.bind(&mut next_step);
+        }
+
+        // Loop fell through all PATH_PARTS without reaching root: mark truncated.
+        b.mov32_imm(R1, PATH_PARTS as i32);
+        b.stx(BPF_W, R6, R1, 24);
+        b.mov32_imm(R1, PATH_FLAG_TRUNCATED as i32);
+        b.stx(BPF_W, R6, R1, 28);
+
+        b.bind(&mut submit);
+        b.mov64_reg(R1, R6);
+        b.mov64_imm(R2, 0);
+        b.call(BPF_FUNC_RINGBUF_SUBMIT);
+        b.mov64_imm(R8, 0);
+        b.jmp_to(BPF_JMP | BPF_JA, 0, 0, &mut bump_total);
+
+        // Ring was full; increment TraceStats::refused_path_events (offset 16).
+        b.bind(&mut refused_path);
+        b.stx(BPF_W, R10, R8, -8);
+        b.ld_map_fd(R1, state_map_fd);
+        b.mov64_reg(R2, R10);
+        b.add64_imm(R2, -8);
+        b.call(BPF_FUNC_MAP_LOOKUP_ELEM);
+        b.jmp_to(BPF_JMP | BPF_JEQ | BPF_K, R0, 0, &mut bump_total);
+        b.mov64_imm(R1, 1);
+        b.atomic_add64(R0, 16, R1);
+        b.jmp_to(BPF_JMP | BPF_JA, 0, 0, &mut bump_total);
+    } else {
+        b.jmp_to(BPF_JMP | BPF_JA, 0, 0, &mut bump_total);
+    }
 
     b.bind(&mut record_drop);
     b.stx(BPF_W, R10, R8, -8);
@@ -560,82 +708,6 @@ fn emit_vfs_fexit_program(
     b.jmp_to(BPF_JMP | BPF_JEQ | BPF_K, R0, 0, &mut exit);
     b.mov64_imm(R1, 1);
     b.atomic_add64(R0, 0, R1);
-
-    b.bind(&mut exit);
-    b.mov32_imm(R0, 0);
-    b.exit();
-    b.finish()
-}
-
-fn emit_filp_close_fentry_program(
-    layout: &KernelLayout,
-    self_pid: u32,
-    io_map_fd: RawFd,
-    path_rb_fd: RawFd,
-    state_map_fd: RawFd,
-) -> Vec<BpfInsn> {
-    let mut b = BpfBuilder::new();
-    let mut exit = Label::new();
-    let mut refused = Label::new();
-
-    // r6 = ctx[0] (BTF PTR_TO_BTF_ID `struct file *`)
-    b.ldx(BPF_DW, R6, R1, 0);
-    b.jmp_to(BPF_JMP | BPF_JEQ | BPF_K, R6, 0, &mut exit);
-
-    b.mov64_imm(R8, 0);
-    emit_populate_regular_file_key(&mut b, layout, self_pid, &mut exit);
-
-    // Only capture paths of files that actually have traced I/O in `io_map`.
-    b.ld_map_fd(R1, io_map_fd);
-    b.mov64_reg(R2, R10);
-    b.add64_imm(R2, -32);
-    b.call(BPF_FUNC_MAP_LOOKUP_ELEM);
-    b.jmp_to(BPF_JMP | BPF_JEQ | BPF_K, R0, 0, &mut exit);
-
-    // ev = bpf_ringbuf_reserve(&path_rb, sizeof(PathEvent), 0)
-    b.ld_map_fd(R1, path_rb_fd);
-    b.mov64_imm(R2, std::mem::size_of::<PathEvent>() as i32);
-    b.mov64_imm(R3, 0);
-    b.call(BPF_FUNC_RINGBUF_RESERVE);
-    b.jmp_to(BPF_JMP | BPF_JEQ | BPF_K, R0, 0, &mut refused);
-
-    // Populate header fields in ringbuf record
-    b.ldx(BPF_DW, R1, R10, -32);
-    b.stx(BPF_DW, R0, R1, 0);
-    b.ldx(BPF_W, R1, R10, -24);
-    b.stx(BPF_W, R0, R1, 8);
-    b.ldx(BPF_W, R1, R10, -20);
-    b.stx(BPF_W, R0, R1, 12);
-    b.ldx(BPF_DW, R1, R10, -16);
-    b.stx(BPF_DW, R0, R1, 16);
-
-    // bpf_d_path((struct path *)(r6 + off_f_path), ev->path, PATH_CAP)
-    b.mov64_reg(R1, R6);
-    b.add64_imm(R1, i32::from(layout.off_file_f_path));
-    b.mov64_reg(R2, R0);
-    b.add64_imm(R2, 32);
-    b.mov32_imm(R3, PATH_CAP as i32);
-    b.mov64_reg(R6, R0);
-    b.call(BPF_FUNC_D_PATH);
-
-    b.stx(BPF_DW, R6, R0, 24);
-    b.mov64_reg(R1, R6);
-    b.mov64_imm(R2, 0);
-    b.call(BPF_FUNC_RINGBUF_SUBMIT);
-    b.jmp_to(BPF_JMP | BPF_JA, 0, 0, &mut exit);
-
-    // The ring was full, so this file can never be named. Count it instead of
-    // dropping it silently: the page can only say "no name", and this counter
-    // is what tells a full buffer apart from a file that has no path to name.
-    b.bind(&mut refused);
-    b.stx(BPF_W, R10, R8, -8);
-    b.ld_map_fd(R1, state_map_fd);
-    b.mov64_reg(R2, R10);
-    b.add64_imm(R2, -8);
-    b.call(BPF_FUNC_MAP_LOOKUP_ELEM);
-    b.jmp_to(BPF_JMP | BPF_JEQ | BPF_K, R0, 0, &mut exit);
-    b.mov64_imm(R1, 1);
-    b.atomic_add64(R0, 16, R1);
 
     b.bind(&mut exit);
     b.mov32_imm(R0, 0);
@@ -797,6 +869,7 @@ fn attach_vfs_fexit_programs(
     io_fd: RawFd,
     state_fd: RawFd,
     stamp_ns: bool,
+    path_walk: Option<(btf::PathWalkOffsets, RawFd)>,
 ) -> Result<Vec<(OwnedFd, OwnedFd)>> {
     let mut progs = Vec::with_capacity(4);
     for (name, btf_id, ret_ctx_off, is_write) in [
@@ -813,6 +886,7 @@ fn attach_vfs_fexit_programs(
             io_fd,
             state_fd,
             stamp_ns,
+            path_walk,
         );
         progs.push(load_and_attach_tracing(
             name,
@@ -1076,55 +1150,44 @@ impl LinuxFileTrace {
         let state_fd = state_map.as_raw_fd();
         let rb_fd = path_rb_map.as_raw_fd();
 
+        let path_walk = layout.path_walk.map(|pw| (pw, rb_fd));
+        if path_walk.is_none() {
+            tracing::warn!(
+                "kernel BTF lacks path/dentry/mount offsets; closed files will aggregate under unnamed"
+            );
+        }
+
         // Stamping each transfer needs `bpf_ktime_get_boot_ns` (Linux 5.8+);
         // without it the trace still counts bytes, only `Last I/O` stays
         // unavailable, so a rejected stamp must not disable the tracer.
-        let stamped = attach_vfs_fexit_programs(&layout, self_pid, io_fd, state_fd, true);
+        // Likewise, if the inline dentry/mount path walk is rejected by an
+        // older verifier, fall back to counting bytes without closed-file names.
         let mut stamps_transfers = true;
-        let mut progs_and_links = match stamped {
+        let progs_and_links = match attach_vfs_fexit_programs(
+            &layout, self_pid, io_fd, state_fd, true, path_walk,
+        ) {
             Ok(progs) => progs,
-            Err(error) => {
+            Err(first_err) => {
                 tracing::warn!(
-                    %error,
+                    error = %first_err,
                     "stamped attach failed; retrying unstamped, Last I/O unavailable"
                 );
                 stamps_transfers = false;
-                attach_vfs_fexit_programs(&layout, self_pid, io_fd, state_fd, false)?
-            }
-        };
-
-        match (layout.file_close_id, layout.file_close_symbol) {
-            (Some(close_id), Some(symbol)) => {
-                let close_insns =
-                    emit_filp_close_fentry_program(&layout, self_pid, io_fd, rb_fd, state_fd);
-                match load_and_attach_tracing(
-                    "tm_file_close",
-                    close_id,
-                    BPF_TRACE_FENTRY,
-                    &close_insns,
+                match attach_vfs_fexit_programs(
+                    &layout, self_pid, io_fd, state_fd, false, path_walk,
                 ) {
-                    Ok(pair) => {
-                        // Name the hook that took: a kernel where this is a
-                        // fallback is one where `filp_close` is inlined, and
-                        // knowing which program owns the names is the first
-                        // thing a "closed files have no name" report needs.
-                        tracing::debug!(symbol, "file-close path hook attached");
-                        progs_and_links.push(pair);
-                    }
-                    Err(error) => {
+                    Ok(progs) => progs,
+                    Err(second_err) if path_walk.is_some() => {
                         tracing::warn!(
-                            %error,
-                            symbol,
-                            "optional file-close path tracker disabled; closed files will aggregate under unnamed"
+                            error = %second_err,
+                            "inline path-walk attach failed; retrying without closed-file path capture"
                         );
+                        attach_vfs_fexit_programs(&layout, self_pid, io_fd, state_fd, false, None)?
                     }
+                    Err(second_err) => return Err(second_err),
                 }
             }
-            _ => tracing::warn!(
-                hooks = ?btf::FILE_CLOSE_HOOKS,
-                "no file-close function in this kernel's BTF; closed files will aggregate under unnamed"
-            ),
-        }
+        };
 
         // SAFETY: `sysconf(_SC_CLK_TCK)` has no preconditions.
         let clk_tck = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
@@ -1312,28 +1375,66 @@ fn drain_closed_paths(tracer: &mut ActiveTracer) {
 }
 
 fn parse_path_event(payload: &[u8]) -> Option<(IoKey, String)> {
-    if payload.len() < 32 {
+    if payload.len() < 32 + PATH_PART_BYTES {
         return None;
     }
     let start_boottime = u64::from_ne_bytes(payload[0..8].try_into().ok()?);
     let tgid = u32::from_ne_bytes(payload[8..12].try_into().ok()?);
     let s_dev = u32::from_ne_bytes(payload[12..16].try_into().ok()?);
     let i_ino = u64::from_ne_bytes(payload[16..24].try_into().ok()?);
-    let path_len = i64::from_ne_bytes(payload[24..32].try_into().ok()?);
-    if path_len <= 1 {
+    let parts_written = u32::from_ne_bytes(payload[24..28].try_into().ok()?) as usize;
+    let flags = u32::from_ne_bytes(payload[28..32].try_into().ok()?);
+    let count = parts_written.min(PATH_PARTS);
+    if count == 0 {
         return None;
     }
-    let avail = payload.len() - 32;
-    let take = (path_len as usize).min(avail);
-    let raw = &payload[32..32 + take];
-    let end = raw.iter().position(|b| *b == 0).unwrap_or(raw.len());
-    if end == 0 {
-        return None;
+
+    let mut segments: Vec<&[u8]> = Vec::with_capacity(count);
+    let mut saw_root_slash = false;
+    for slot in 0..count {
+        let start = 32 + slot * PATH_PART_BYTES;
+        let Some(slice) = payload.get(start..start + PATH_PART_BYTES) else {
+            break;
+        };
+        let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+        if end == 0 {
+            continue;
+        }
+        let raw = &slice[..end];
+        if raw == b"/" {
+            saw_root_slash = true;
+            continue;
+        }
+        let trimmed = raw.strip_prefix(b"/").unwrap_or(raw);
+        if !trimmed.is_empty() {
+            segments.push(trimmed);
+        }
     }
-    let path = String::from_utf8_lossy(&raw[..end]).into_owned();
-    if !path.starts_with('/') {
-        return None;
-    }
+
+    let path = if segments.is_empty() {
+        if saw_root_slash {
+            "/".to_string()
+        } else {
+            return None;
+        }
+    } else {
+        let truncated = (flags & PATH_FLAG_TRUNCATED) != 0;
+        let total_len: usize = segments.iter().map(|s| s.len() + 1).sum::<usize>() + 4;
+        let mut out = String::with_capacity(total_len);
+        if truncated {
+            out.push_str("…/");
+        } else {
+            out.push('/');
+        }
+        for (idx, seg) in segments.iter().rev().enumerate() {
+            if idx > 0 {
+                out.push('/');
+            }
+            out.push_str(&String::from_utf8_lossy(seg));
+        }
+        out
+    };
+
     Some((
         IoKey {
             start_boottime,
@@ -1613,21 +1714,32 @@ fn unavailable_snapshot(
 mod tests {
     use super::*;
 
-    /// The path ring has to hold one drain window's closes and the drain has to
-    /// be able to empty it. At 256 KiB it held 475 records while the drain was
-    /// sized for 4 096, so most closes were refused by the kernel and their
-    /// bytes stayed unnamed for the life of the trace - the case a reader sees
-    /// as "written total with no file to show for it".
+    /// The path ring has to hold one drain window's events and the drain has to
+    /// be able to empty it.
     #[test]
     fn the_path_ring_holds_what_one_drain_can_take() {
-        assert_eq!(std::mem::size_of::<PathEvent>(), 544);
-        assert_eq!(PATH_EVENT_RECORD_BYTES, 544);
+        assert_eq!(std::mem::size_of::<PathEvent>(), 1056);
+        assert_eq!(PATH_EVENT_RECORD_BYTES, 1056);
         let records = RINGBUF_BYTES as usize / PATH_EVENT_RECORD_BYTES;
-        assert!(records >= 30_000, "only {records} path records fit");
+        assert!(records >= 15_000, "only {records} path records fit");
         assert!(
             MAX_RINGBUF_DRAIN_PER_CALL >= records,
             "a drain of {MAX_RINGBUF_DRAIN_PER_CALL} cannot empty {records} records"
         );
+    }
+
+    fn sample_path_walk() -> btf::PathWalkOffsets {
+        btf::PathWalkOffsets {
+            off_path_mnt: 0,
+            off_path_dentry: 8,
+            off_dentry_d_parent: 24,
+            off_dentry_d_name: 32,
+            off_qstr_name: 8,
+            off_vfsmount_mnt_root: 0,
+            off_mount_mnt_parent: 16,
+            off_mount_mnt_mountpoint: 24,
+            off_mount_mnt: 32,
+        }
     }
 
     fn sample_layout() -> KernelLayout {
@@ -1636,8 +1748,6 @@ mod tests {
             vfs_write_id: 11,
             vfs_readv_id: 12,
             vfs_writev_id: 13,
-            file_close_id: Some(14),
-            file_close_symbol: Some("filp_close"),
             off_file_f_inode: 32,
             off_file_f_path: 64,
             off_inode_i_mode: 0,
@@ -1646,6 +1756,7 @@ mod tests {
             off_sb_s_dev: 16,
             off_task_group_leader: 3000,
             off_task_start_boottime: 3288,
+            path_walk: Some(sample_path_walk()),
         }
     }
 
@@ -1720,18 +1831,20 @@ mod tests {
     #[test]
     fn emitted_ebpf_programs_have_valid_jump_targets_and_exit() {
         let layout = sample_layout();
-        for (ret_off, is_write, stamp_ns) in [
-            (32, false, false),
-            (32, true, false),
-            (40, false, false),
-            (40, true, false),
-            (32, false, true),
-            (32, true, true),
-            (40, false, true),
-            (40, true, true),
+        let pw = layout.path_walk.map(|pw| (pw, 7));
+        for (ret_off, is_write, stamp_ns, walk) in [
+            (32, false, false, None),
+            (32, true, false, None),
+            (40, false, false, pw),
+            (40, true, false, pw),
+            (32, false, true, None),
+            (32, true, true, pw),
+            (40, false, true, pw),
+            (40, true, true, pw),
         ] {
-            let prog = emit_vfs_fexit_program(&layout, ret_off, is_write, 999, 5, 6, stamp_ns);
-            assert!(prog.len() > 20 && prog.len() < 256);
+            let prog =
+                emit_vfs_fexit_program(&layout, ret_off, is_write, 999, 5, 6, stamp_ns, walk);
+            assert!(prog.len() > 20 && prog.len() < 2048);
             assert_eq!(prog.last().unwrap().code, BPF_JMP | BPF_EXIT);
             for (idx, insn) in prog.iter().enumerate() {
                 let class = insn.code & 0x07;
@@ -1746,19 +1859,23 @@ mod tests {
                     );
                 }
             }
-        }
-        let close_prog = emit_filp_close_fentry_program(&layout, 999, 5, 7, 9);
-        assert!(close_prog.len() > 20 && close_prog.len() < 256);
-        assert_eq!(close_prog.last().unwrap().code, BPF_JMP | BPF_EXIT);
-        // A refused reserve must be counted, not returned from silently: the
-        // program carries the atomic add on `TraceStats::refused_path_events`
-        // (byte offset 16) on top of the io_map lookup.
-        assert!(
-            close_prog
+            let has_str_read = prog.iter().any(|insn| {
+                insn.code == (BPF_JMP | BPF_CALL) && insn.imm == BPF_FUNC_PROBE_READ_KERNEL_STR
+            });
+            let has_rb_submit = prog.iter().any(|insn| {
+                insn.code == (BPF_JMP | BPF_CALL) && insn.imm == BPF_FUNC_RINGBUF_SUBMIT
+            });
+            let has_refused_counter = prog
                 .iter()
-                .any(|insn| insn.code == BPF_STX | BPF_DW | BPF_ATOMIC && insn.off == 16),
-            "a full ring would drop the file's name without a trace"
-        );
+                .any(|insn| insn.code == BPF_STX | BPF_DW | BPF_ATOMIC && insn.off == 16);
+            assert_eq!(has_str_read, walk.is_some());
+            assert_eq!(has_rb_submit, walk.is_some());
+            if is_write {
+                assert_eq!(has_refused_counter, walk.is_some());
+            } else {
+                assert!(has_refused_counter);
+            }
+        }
     }
 
     /// The programs address `IoVal` by offset, so a reordered field would let
@@ -1778,8 +1895,8 @@ mod tests {
     #[test]
     fn stamped_program_shape_pins_clock_slot_and_value_pointer() {
         let layout = sample_layout();
-        let stamped = emit_vfs_fexit_program(&layout, 32, false, 999, 5, 6, true);
-        let unstamped = emit_vfs_fexit_program(&layout, 32, false, 999, 5, 6, false);
+        let stamped = emit_vfs_fexit_program(&layout, 32, false, 999, 5, 6, true, None);
+        let unstamped = emit_vfs_fexit_program(&layout, 32, false, 999, 5, 6, false, None);
 
         fn is_ktime_call(insn: &BpfInsn) -> bool {
             insn.code == (BPF_JMP | BPF_CALL) && insn.imm == BPF_FUNC_KTIME_GET_BOOT_NS
@@ -2116,21 +2233,42 @@ mod tests {
     }
 
     #[test]
-    fn parse_path_event_handles_nul_termination_and_rejects_bad_lengths() {
-        let mut buf = [0u8; 32 + 64];
-        buf[0..8].copy_from_slice(&100u64.to_ne_bytes());
-        buf[8..12].copy_from_slice(&42u32.to_ne_bytes());
-        buf[12..16].copy_from_slice(&7u32.to_ne_bytes());
-        buf[16..24].copy_from_slice(&99u64.to_ne_bytes());
-        let path = b"/tmp/hello.txt\0";
-        buf[24..32].copy_from_slice(&(path.len() as i64).to_ne_bytes());
-        buf[32..32 + path.len()].copy_from_slice(path);
+    fn parse_path_event_reconstructs_components_mounts_and_truncation() {
+        fn build_event(parts: &[&[u8]], flags: u32) -> Vec<u8> {
+            let mut buf = vec![0u8; std::mem::size_of::<PathEvent>()];
+            buf[0..8].copy_from_slice(&100u64.to_ne_bytes());
+            buf[8..12].copy_from_slice(&42u32.to_ne_bytes());
+            buf[12..16].copy_from_slice(&7u32.to_ne_bytes());
+            buf[16..24].copy_from_slice(&99u64.to_ne_bytes());
+            buf[24..28].copy_from_slice(&(parts.len() as u32).to_ne_bytes());
+            buf[28..32].copy_from_slice(&flags.to_ne_bytes());
+            for (idx, part) in parts.iter().enumerate() {
+                let start = 32 + idx * PATH_PART_BYTES;
+                let n = part.len().min(PATH_PART_BYTES - 1);
+                buf[start..start + n].copy_from_slice(&part[..n]);
+                buf[start + n] = 0;
+            }
+            buf
+        }
 
+        // Normal path with a mount-crossing empty slot (`b""`).
+        let buf = build_event(&[b"hello.txt", b"tmp", b"", b"home"], 0);
         let (key, parsed) = parse_path_event(&buf).expect("valid path event");
         assert_eq!(key.tgid, 42);
-        assert_eq!(parsed, "/tmp/hello.txt");
+        assert_eq!(parsed, "/home/tmp/hello.txt");
 
-        buf[24..32].copy_from_slice(&(-36i64).to_ne_bytes());
-        assert!(parse_path_event(&buf).is_none());
+        // Pseudo-dentry with leading slash (e.g. memfd) must not produce `//`.
+        let memfd = build_event(&[b"/memfd:smithay"], 0);
+        let (_, memfd_path) = parse_path_event(&memfd).expect("memfd path");
+        assert_eq!(memfd_path, "/memfd:smithay");
+
+        // Truncated deep path prefixes `…/`.
+        let trunc = build_event(&[b"leaf.log", b"sub"], PATH_FLAG_TRUNCATED);
+        let (_, trunc_path) = parse_path_event(&trunc).expect("truncated path");
+        assert_eq!(trunc_path, "…/sub/leaf.log");
+
+        // Zero components -> None.
+        let empty = build_event(&[], 0);
+        assert!(parse_path_event(&empty).is_none());
     }
 }

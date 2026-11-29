@@ -47,7 +47,7 @@ use std::collections::HashSet;
 use std::ffi::CString;
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
-use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -61,26 +61,26 @@ use crate::actions::{
     ConnectionProtocol, FileIoAccountingState, ServiceAction, TcpState, ThreadState,
 };
 use crate::linux_core_service::{
-    ACTION_DEADLINE_MS, ActionRequest, ClientImage, INSTALL_ROOT, InstalledClient, MANIFEST_PATH,
-    MAX_MANIFEST_BYTES, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, Manifest, NamespaceId,
-    PROTOCOL_VERSION, PeerCredentials, PeerVerdict, ProcessEvidence, ProcessTelemetryEntry,
-    Refusal, Request, RequestEnvelope, ResourceLimit, Response, ResponseEnvelope, SERVICE_UNIT,
-    SOCKET_DIR, SOCKET_PATH, ServiceStatusInfo, ServiceVerb, TelemetryTarget, WireCodeSamples,
-    WireConnection, WireFileIo, WireFileIoAccounting, WireFileIoEntry, WireFileIoState, WireModule,
+    ACTION_DEADLINE_MS, ActionRequest, ClientImage, DUMP_DEADLINE_MS, INSTALL_ROOT,
+    InstalledClient, MANIFEST_PATH, MAX_MANIFEST_BYTES, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES,
+    Manifest, PROTOCOL_VERSION, PeerCredentials, PeerVerdict, ProcessTelemetryEntry, Refusal,
+    Request, RequestEnvelope, Response, ResponseEnvelope, SERVICE_UNIT, SOCKET_DIR, SOCKET_PATH,
+    ServiceStatusInfo, ServiceVerb, TelemetryTarget, WireCodeSamples, WireConnection, WireDumpType,
+    WireFileIo, WireFileIoAccounting, WireFileIoEntry, WireFileIoState, WireModule,
     WireModuleSamples, WireProcIo, WireThread, WireThreadState, WireThreads, decode_frame,
-    encode_frame, evaluate_peer, is_inside_install_root, manifest_protection_problem, read_frame,
+    encode_frame, evaluate_peer, is_inside_install_root, manifest_protection_problem,
     service_image_protection_problem,
 };
 use crate::linux_sensors::SensorSnapshot;
 use crate::linux_telemetry;
 use tm_core::error::TmError;
-use tm_core::model::PriorityClass;
+use tm_core::model::{DumpType, PriorityClass};
 
 use super::super::{
     code_samples::LinuxCodeSamples, descriptors_listable, ensure_process_generation,
-    file_trace::LinuxFileTrace, process_connections, process_modules, process_start_for_read,
-    process_threads, process_tree, send_signal_checked, sensors, services, set_affinity_direct,
-    set_priority_direct,
+    file_trace::LinuxFileTrace, process_connections, process_dump, process_evidence,
+    process_modules, process_start_for_read, process_threads, process_tree, send_signal_checked,
+    sensors, services, set_affinity_direct, set_efficiency_mode_direct, set_priority_direct,
 };
 
 /// Version this build reports; the workspace version, so a status answer names
@@ -153,14 +153,6 @@ const SOCKET_DIRECTORY_MODE: u32 = 0o755;
 /// `/proc/<pid>/status` are a few KiB; `/proc/<pid>/smaps` (never read here) is
 /// the one that grows with the address space.
 const MAX_PROC_TEXT_BYTES: u64 = 64 * 1024;
-/// `/proc/<pid>/limits` has 16 rows. A hostile procfs replacement must not turn
-/// one evidence request into an unbounded list.
-const MAX_LIMIT_ROWS: usize = 64;
-/// The kernel publishes at most ~15 namespace entries per process.
-const MAX_NAMESPACE_ENTRIES: usize = 32;
-/// A file descriptor table larger than this is not counted: a truncated count
-/// would be a fabricated number, so the answer is "unknown" instead.
-const MAX_OPEN_FDS: u32 = 1_000_000;
 
 /// One log line per refusal kind per window, and the same rule for the
 /// accept-path warnings: a client in a loop must not become a log flood.
@@ -1481,8 +1473,8 @@ fn handle_client(work: ClientWork, state: &ServiceState) {
         return;
     }
 
-    let body = match read_frame(&mut stream, MAX_REQUEST_BYTES) {
-        Ok(Some(body)) => body,
+    let (body, attached_fd) = match read_frame_with_fd(&stream, MAX_REQUEST_BYTES) {
+        Ok(Some((body, attached_fd))) => (body, attached_fd),
         // A client that connects and closes without a request is ordinary: the
         // self-check's connection probe does exactly this.
         Ok(None) => return,
@@ -1524,8 +1516,9 @@ fn handle_client(work: ClientWork, state: &ServiceState) {
 
     let label = envelope.request.label();
     let is_action = matches!(&envelope.request, Request::Action { .. });
+    let is_dump = matches!(&envelope.request, Request::CreateProcessDump { .. });
     state.count_request();
-    let response = dispatch(state, peer.pid, envelope.request);
+    let response = dispatch(state, &peer, envelope.request, attached_fd);
     tracing::debug!(
         peer_uid = peer.uid,
         request = label,
@@ -1535,7 +1528,9 @@ fn handle_client(work: ClientWork, state: &ServiceState) {
     // restart` waits on systemd's job), so its answer gets that budget instead
     // of the read deadline: a client that is still waiting must not be cut off
     // by a write timeout, and it must not see a half-written frame either.
-    let write_budget = if is_action {
+    let write_budget = if is_dump {
+        Duration::from_millis(DUMP_DEADLINE_MS)
+    } else if is_action {
         Duration::from_millis(ACTION_DEADLINE_MS)
     } else {
         REQUEST_TIMEOUT
@@ -1643,7 +1638,12 @@ fn auth_refusal_detail(
 
 // ------------------------------------------------------------------ dispatch
 
-fn dispatch(state: &ServiceState, peer_pid: u32, request: Request) -> Response {
+fn dispatch(
+    state: &ServiceState,
+    peer: &PeerCredentials,
+    request: Request,
+    attached_fd: Option<OwnedFd>,
+) -> Response {
     match request {
         Request::Status => Response::Status(Box::new(state.status())),
         Request::Sensors => Response::Sensors(Box::new(state.sensor_snapshot())),
@@ -1654,16 +1654,148 @@ fn dispatch(state: &ServiceState, peer_pid: u32, request: Request) -> Response {
         Request::ProcessCodeSamples { pid, start_ticks } => {
             code_samples_response(state, pid, start_ticks)
         }
-        Request::ProcessEvidence { pid, start_ticks } => match collect_evidence(pid, start_ticks) {
-            Ok(evidence) => Response::Evidence(Box::new(evidence)),
-            Err(error) => error_response(error),
-        },
+        Request::ProcessEvidence { pid, start_ticks } => {
+            match process_evidence::collect_evidence(pid, Some(start_ticks)) {
+                Ok(evidence) => Response::Evidence(Box::new(evidence)),
+                Err(error) => error_response(error),
+            }
+        }
         Request::ProcessTelemetry {
             targets,
             wanted_socket_inodes,
         } => Response::Telemetry(collect_process_telemetry(&targets, &wanted_socket_inodes)),
-        Request::Action { action } => run_action(state, peer_pid, action),
+        Request::Action { action } => run_action(state, peer.pid, action),
+        Request::CreateProcessDump {
+            pid,
+            start_ticks,
+            dump_type,
+        } => create_process_dump_response(peer.uid, pid, start_ticks, dump_type, attached_fd),
     }
+}
+
+fn create_process_dump_response(
+    caller_uid: u32,
+    pid: u32,
+    start_ticks: i64,
+    dump_type: WireDumpType,
+    attached_fd: Option<OwnedFd>,
+) -> Response {
+    let Some(fd) = attached_fd else {
+        return Response::error(
+            Refusal::MalformedRequest,
+            "missing SCM_RIGHTS file descriptor for process dump",
+        );
+    };
+    let mut file = std::fs::File::from(fd);
+    let meta = match file.metadata() {
+        Ok(meta) => meta,
+        Err(error) => {
+            return Response::error(Refusal::Failed, format!("stat dump target fd: {error}"));
+        }
+    };
+    if !meta.is_file() || meta.uid() != caller_uid {
+        return Response::error(
+            Refusal::Rejected,
+            "dump target must be a regular file owned by the caller",
+        );
+    }
+    if let Err(error) = process_dump::check_same_uid_dumpable(pid, caller_uid) {
+        return Response::error(Refusal::Rejected, error.to_string());
+    }
+    let dt = match dump_type {
+        WireDumpType::Minimal => DumpType::Minimal,
+        WireDumpType::Limited => DumpType::Limited,
+        WireDumpType::Normal => DumpType::Normal,
+        WireDumpType::Full => DumpType::Full,
+    };
+    match process_dump::write_core_dump(pid, Some(start_ticks), dt, &mut file, None) {
+        Ok(()) => Response::Done,
+        Err(error) => error_response(error),
+    }
+}
+
+fn read_frame_with_fd(
+    stream: &UnixStream,
+    max_bytes: usize,
+) -> io::Result<Option<(Vec<u8>, Option<OwnedFd>)>> {
+    let mut len_buf = [0u8; 4];
+    let (read, attached_fd) = recv_len_prefix_with_fd(stream, &mut len_buf)?;
+    if read == 0 {
+        return Ok(None);
+    }
+    if read < len_buf.len() {
+        let mut s = stream;
+        s.read_exact(&mut len_buf[read..])?;
+    }
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len == 0 || len > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("frame length {len} outside 1..={max_bytes}"),
+        ));
+    }
+    let mut body = vec![0u8; len];
+    let mut s = stream;
+    s.read_exact(&mut body)?;
+    Ok(Some((body, attached_fd)))
+}
+
+fn recv_len_prefix_with_fd(
+    stream: &UnixStream,
+    len_buf: &mut [u8; 4],
+) -> io::Result<(usize, Option<OwnedFd>)> {
+    let cmsg_space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32 * 4) } as usize;
+    let mut cmsg_buf = vec![0u64; cmsg_space.div_ceil(std::mem::size_of::<u64>())];
+    let mut iov = libc::iovec {
+        iov_base: len_buf.as_mut_ptr().cast::<libc::c_void>(),
+        iov_len: len_buf.len(),
+    };
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &raw mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cmsg_buf.as_mut_ptr().cast::<libc::c_void>();
+    msg.msg_controllen = cmsg_space as _;
+    let rc = loop {
+        let rc = unsafe { libc::recvmsg(stream.as_raw_fd(), &raw mut msg, libc::MSG_CMSG_CLOEXEC) };
+        if rc < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        break rc;
+    };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut fds = Vec::new();
+    unsafe {
+        let mut cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
+        while !cmsg.is_null() {
+            if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
+                let data_ptr = libc::CMSG_DATA(cmsg);
+                let header_len = libc::CMSG_LEN(0) as usize;
+                let data_len = ((*cmsg).cmsg_len as usize).saturating_sub(header_len);
+                let count = data_len / std::mem::size_of::<RawFd>();
+                for i in 0..count {
+                    let mut raw: RawFd = -1;
+                    std::ptr::copy_nonoverlapping(
+                        data_ptr.add(i * std::mem::size_of::<RawFd>()),
+                        (&raw mut raw).cast::<u8>(),
+                        std::mem::size_of::<RawFd>(),
+                    );
+                    if raw >= 0 {
+                        fds.push(OwnedFd::from_raw_fd(raw));
+                    }
+                }
+            }
+            cmsg = libc::CMSG_NXTHDR(&raw const msg, cmsg);
+        }
+    }
+    if (msg.msg_flags & libc::MSG_CTRUNC) != 0 || fds.len() > 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected SCM_RIGHTS control data",
+        ));
+    }
+    Ok((rc as usize, fds.into_iter().next()))
 }
 
 fn modules_response(pid: u32, start_ticks: i64) -> Response {
@@ -1712,6 +1844,7 @@ fn threads_response(pid: u32, start_ticks: i64) -> Response {
             .into_iter()
             .map(|thread| WireThread {
                 tid: thread.tid,
+                name: thread.name,
                 priority: thread.priority,
                 nice: thread.nice,
                 context_switches: thread.context_switches,
@@ -1719,6 +1852,7 @@ fn threads_response(pid: u32, start_ticks: i64) -> Response {
                 user_time_100ns: thread.user_time_100ns,
                 created_epoch_s: thread.created_epoch_s,
                 state: wire_thread_state(thread.state),
+                wait_channel: thread.wait_channel,
                 // Procfs publishes neither an entry routine nor cumulative CPU
                 // cycles, so the wire keeps both unavailable.
                 cycles: thread.cycles,
@@ -2037,6 +2171,19 @@ fn run_action(state: &ServiceState, peer_pid: u32, action: ActionRequest) -> Res
                 Err(error) => error_response(error),
             }
         }
+        ActionRequest::SetEfficiencyMode {
+            pid,
+            start_ticks,
+            enabled,
+        } => {
+            if let Some(refusal) = mutation_target_refusal(pid, peer_pid) {
+                return refusal;
+            }
+            match set_efficiency_mode_direct(pid, Some(start_ticks), enabled) {
+                Ok(()) => Response::Done,
+                Err(error) => error_response(error),
+            }
+        }
         ActionRequest::Service { unit, verb } => {
             // The same rule pkexec uses, so a unit name can never become a
             // systemctl option or reach outside `*.service`.
@@ -2149,85 +2296,8 @@ fn is_not_found_detail(detail: &str) -> bool {
 }
 
 // ------------------------------------------------------------------ evidence
-
-/// Read the root-only process evidence the wire carries.
-///
-/// `/proc/<pid>/io` is deliberately not read: [`ProcessEvidence`] has no field
-/// for it, and touching a file nothing can render would only widen what the
-/// broker reaches into without producing an answer.
-fn collect_evidence(pid: u32, start_ticks: i64) -> Result<ProcessEvidence, TmError> {
-    // `/proc/<pid>/stat` is the creation identity, read before and after the
-    // walk so a recycled pid cannot be described with a mix of two processes.
-    let before = process_start_for_read(pid, Some(start_ticks))?;
-    let status = read_proc_text(pid, "status")
-        .as_deref()
-        .map(parse_status_fields)
-        .unwrap_or_default();
-    let rollup = read_proc_text(pid, "smaps_rollup")
-        .as_deref()
-        .map(parse_smaps_rollup)
-        .unwrap_or_default();
-    let limits = read_proc_text(pid, "limits")
-        .as_deref()
-        .map(parse_limits)
-        .unwrap_or_default();
-    let StatusFields {
-        name,
-        state,
-        threads,
-        uid,
-        gid,
-        euid,
-        egid,
-        capability_effective,
-        capability_permitted,
-        capability_bounding,
-        seccomp_mode,
-        no_new_privs,
-        dumpable,
-        rss_bytes,
-        swap_bytes,
-    } = status;
-
-    let evidence = ProcessEvidence {
-        pid,
-        start_ticks,
-        name: name.unwrap_or_default(),
-        exe: read_link_text(format!("/proc/{pid}/exe")),
-        cwd: read_link_text(format!("/proc/{pid}/cwd")),
-        root: read_link_text(format!("/proc/{pid}/root")),
-        uid,
-        gid,
-        euid,
-        egid,
-        state,
-        threads,
-        capability_effective,
-        capability_permitted,
-        capability_bounding,
-        seccomp_mode,
-        no_new_privs,
-        dumpable,
-        oom_score: read_proc_i32(pid, "oom_score"),
-        oom_score_adj: read_proc_i32(pid, "oom_score_adj"),
-        // smaps_rollup is the accounting sum; status carries the coarse
-        // `VmRSS`/`VmSwap` when the rollup is not readable.
-        rss_bytes: rollup.rss_bytes.or(rss_bytes),
-        pss_bytes: rollup.pss_bytes,
-        swap_bytes: rollup.swap_bytes.or(swap_bytes),
-        open_fds: count_open_fds(pid),
-        namespaces: read_namespaces(pid),
-        cgroup: read_proc_text(pid, "cgroup")
-            .as_deref()
-            .and_then(parse_cgroup),
-        security_label: read_proc_text(pid, "attr/current")
-            .as_deref()
-            .and_then(parse_security_label),
-        limits,
-    };
-    ensure_process_generation(pid, before)?;
-    Ok(evidence)
-}
+// (`collect_evidence` and its parsers live in `linux::process_evidence` so the
+// GUI and the root service share one identity-bracketed collector.)
 
 /// Total time budget for `/proc/<pid>/smaps_rollup` PTE walks inside a single
 /// batched `ProcessTelemetry` request. Under a multi-GB root-owned RAM tester
@@ -2314,11 +2384,6 @@ fn collect_process_telemetry(
     entries
 }
 
-fn read_link_text(path: impl AsRef<Path>) -> Option<String> {
-    let target = std::fs::read_link(path.as_ref()).ok()?;
-    Some(target.to_string_lossy().into_owned())
-}
-
 /// Read one `/proc/<pid>` text record with a hard size cap.
 ///
 /// A truncated read drops its last line: a half record must not be parsed into a
@@ -2348,253 +2413,6 @@ fn cut_last_line(text: &str) -> String {
         Some(end) => text[..=end].to_string(),
         None => String::new(),
     }
-}
-
-fn read_proc_i32(pid: u32, name: &str) -> Option<i32> {
-    read_proc_text(pid, name)?.trim().parse().ok()
-}
-
-fn count_open_fds(pid: u32) -> Option<u32> {
-    let entries = std::fs::read_dir(format!("/proc/{pid}/fd")).ok()?;
-    let mut count = 0u32;
-    for _ in entries.flatten() {
-        count = count.saturating_add(1);
-        if count > MAX_OPEN_FDS {
-            // A truncated count is a fabricated number, so answer unknown.
-            return None;
-        }
-    }
-    Some(count)
-}
-
-fn read_namespaces(pid: u32) -> Vec<NamespaceId> {
-    let Ok(entries) = std::fs::read_dir(format!("/proc/{pid}/ns")) else {
-        return Vec::new();
-    };
-    let mut namespaces = Vec::new();
-    for entry in entries.flatten() {
-        if namespaces.len() >= MAX_NAMESPACE_ENTRIES {
-            break;
-        }
-        let Some(target) = read_link_text(entry.path()) else {
-            continue;
-        };
-        if let Some(namespace) = parse_namespace_link(&target) {
-            namespaces.push(namespace);
-        }
-    }
-    namespaces.sort_by(|a, b| a.kind.cmp(&b.kind).then_with(|| a.inode.cmp(&b.inode)));
-    namespaces.dedup_by(|a, b| a.kind == b.kind && a.inode == b.inode);
-    namespaces
-}
-
-/// Everything one `/proc/<pid>/status` read can state. Every field is optional
-/// because a line the kernel does not publish must not read as a value.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct StatusFields {
-    name: Option<String>,
-    state: Option<String>,
-    threads: Option<u32>,
-    uid: Option<u32>,
-    gid: Option<u32>,
-    euid: Option<u32>,
-    egid: Option<u32>,
-    capability_effective: Option<u64>,
-    capability_permitted: Option<u64>,
-    capability_bounding: Option<u64>,
-    seccomp_mode: Option<u32>,
-    no_new_privs: Option<bool>,
-    dumpable: Option<bool>,
-    rss_bytes: Option<u64>,
-    swap_bytes: Option<u64>,
-}
-
-fn parse_status_fields(text: &str) -> StatusFields {
-    let mut fields = StatusFields::default();
-    for line in text.lines() {
-        let Some((key, value)) = line.split_once(':') else {
-            continue;
-        };
-        let value = value.trim();
-        match key {
-            "Name" => fields.name = (!value.is_empty()).then(|| value.to_string()),
-            // `State` is "S (sleeping)"; the single-letter code is the fact.
-            "State" => fields.state = value.split_whitespace().next().map(str::to_string),
-            "Threads" => fields.threads = value.parse().ok(),
-            "Uid" => {
-                let (real, effective) = parse_id_pair(value);
-                fields.uid = real;
-                fields.euid = effective;
-            }
-            "Gid" => {
-                let (real, effective) = parse_id_pair(value);
-                fields.gid = real;
-                fields.egid = effective;
-            }
-            "CapEff" => fields.capability_effective = parse_hex_u64(value),
-            "CapPrm" => fields.capability_permitted = parse_hex_u64(value),
-            "CapBnd" => fields.capability_bounding = parse_hex_u64(value),
-            "Seccomp" => fields.seccomp_mode = value.parse().ok(),
-            "NoNewPrivs" => fields.no_new_privs = parse_bool_flag(value),
-            // Only newer kernels publish `Dumpable`; where it is missing the
-            // answer stays unknown instead of being inferred from ptrace rules.
-            "Dumpable" => fields.dumpable = parse_bool_flag(value),
-            "VmRSS" => fields.rss_bytes = parse_kib_bytes(value),
-            "VmSwap" => fields.swap_bytes = parse_kib_bytes(value),
-            _ => {}
-        }
-    }
-    fields
-}
-
-fn parse_id_pair(value: &str) -> (Option<u32>, Option<u32>) {
-    let ids = value
-        .split_whitespace()
-        .filter_map(|part| part.parse::<u32>().ok())
-        .collect::<Vec<_>>();
-    match ids.as_slice() {
-        [real, effective, ..] => (Some(*real), Some(*effective)),
-        _ => (None, None),
-    }
-}
-
-fn parse_bool_flag(value: &str) -> Option<bool> {
-    match value {
-        "0" => Some(false),
-        "1" => Some(true),
-        _ => None,
-    }
-}
-
-fn parse_hex_u64(value: &str) -> Option<u64> {
-    u64::from_str_radix(value, 16).ok()
-}
-
-fn parse_kib_bytes(value: &str) -> Option<u64> {
-    let kib: u64 = value.split_whitespace().next()?.parse().ok()?;
-    kib.checked_mul(1024)
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct RollupFields {
-    rss_bytes: Option<u64>,
-    pss_bytes: Option<u64>,
-    swap_bytes: Option<u64>,
-}
-
-fn parse_smaps_rollup(text: &str) -> RollupFields {
-    let mut fields = RollupFields::default();
-    for line in text.lines() {
-        let Some((key, value)) = line.split_once(':') else {
-            continue;
-        };
-        let bytes = parse_kib_bytes(value);
-        match key {
-            "Rss" => fields.rss_bytes = bytes,
-            "Pss" => fields.pss_bytes = bytes,
-            "Swap" => fields.swap_bytes = bytes,
-            _ => {}
-        }
-    }
-    fields
-}
-
-/// `/proc/<pid>/limits` rows are `<name> <soft> <hard> [<unit>]`, and the last
-/// two rows (`Max nice priority`, `Max realtime priority`) have no unit column,
-/// so the unit is the last word only when that word is not a value.
-fn parse_limits(text: &str) -> Vec<ResourceLimit> {
-    let mut limits = Vec::new();
-    for line in text.lines().skip(1) {
-        if limits.len() >= MAX_LIMIT_ROWS {
-            break;
-        }
-        if let Some(limit) = parse_limit_row(line) {
-            limits.push(limit);
-        }
-    }
-    limits
-}
-
-fn parse_limit_row(line: &str) -> Option<ResourceLimit> {
-    let words = line.split_whitespace().collect::<Vec<_>>();
-    let unit_present = words.len() >= 4 && !is_limit_value(words[words.len() - 1]);
-    let value_words = if unit_present {
-        &words[..words.len() - 1]
-    } else {
-        &words[..]
-    };
-    if value_words.len() < 3 {
-        return None;
-    }
-    let name_end = value_words.len() - 2;
-    let name = value_words[..name_end].join(" ");
-    if name.is_empty() || !name.bytes().any(|byte| byte.is_ascii_alphabetic()) {
-        return None;
-    }
-    Some(ResourceLimit {
-        name,
-        soft: parse_limit_value(value_words[name_end])?,
-        hard: parse_limit_value(value_words[name_end + 1])?,
-    })
-}
-
-/// `RLIM_INFINITY` on the wire is `u64::MAX`, so `unlimited` and the numeric
-/// form of infinity cannot be confused with a real limit.
-fn parse_limit_value(value: &str) -> Option<u64> {
-    if value == "unlimited" {
-        return Some(u64::MAX);
-    }
-    value.parse().ok()
-}
-
-fn is_limit_value(value: &str) -> bool {
-    value == "unlimited" || value.parse::<u64>().is_ok()
-}
-
-/// Pick one cgroup path: the unified (v2) hierarchy when it exists, otherwise
-/// the first hierarchy the kernel lists.
-fn parse_cgroup(text: &str) -> Option<String> {
-    let mut unified = None;
-    let mut first = None;
-    for line in text.lines() {
-        let mut parts = line.splitn(3, ':');
-        let (Some(hierarchy), Some(controllers), Some(path)) =
-            (parts.next(), parts.next(), parts.next())
-        else {
-            continue;
-        };
-        let path = path.trim();
-        if path.is_empty() {
-            continue;
-        }
-        if hierarchy == "0" && controllers.is_empty() {
-            unified.get_or_insert_with(|| path.to_string());
-        } else {
-            first.get_or_insert_with(|| path.to_string());
-        }
-    }
-    unified.or(first)
-}
-
-fn parse_security_label(text: &str) -> Option<String> {
-    let label = text.trim().trim_matches('\0').trim();
-    (!label.is_empty()).then(|| label.to_string())
-}
-
-fn parse_namespace_link(target: &str) -> Option<NamespaceId> {
-    let (kind, rest) = target.split_once(":[")?;
-    if kind.is_empty()
-        || !kind
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-    {
-        return None;
-    }
-    let inode = rest.strip_suffix(']')?;
-    Some(NamespaceId {
-        kind: kind.to_string(),
-        inode: inode.parse().ok()?,
-    })
 }
 
 // -------------------------------------------------------------- rate limiting
@@ -2863,153 +2681,6 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    /// A realistic `/proc/<pid>/status` for a root service process.
-    const STATUS_TEXT: &str = "\
-Name:\ttaskman-service\n\
-Umask:\t0022\n\
-State:\tS (sleeping)\n\
-Tgid:\t812\n\
-Pid:\t812\n\
-PPid:\t1\n\
-Threads:\t4\n\
-Uid:\t0\t0\t0\t0\n\
-Gid:\t0\t0\t0\t0\n\
-CapEff:\t000001ffffffffff\n\
-CapPrm:\t000001ffffffffff\n\
-CapBnd:\t000001ffffffffff\n\
-Seccomp:\t0\n\
-NoNewPrivs:\t1\n\
-VmRSS:\t  12345 kB\n\
-VmSwap:\t      8 kB\n";
-
-    #[test]
-    fn status_text_supplies_identity_and_hardening_fields() {
-        let fields = parse_status_fields(STATUS_TEXT);
-        assert_eq!(fields.name.as_deref(), Some("taskman-service"));
-        assert_eq!(fields.state.as_deref(), Some("S"));
-        assert_eq!(fields.threads, Some(4));
-        assert_eq!((fields.uid, fields.euid), (Some(0), Some(0)));
-        assert_eq!((fields.gid, fields.egid), (Some(0), Some(0)));
-        assert_eq!(fields.capability_effective, Some(0x0000_01ff_ffff_ffff));
-        assert_eq!(fields.capability_permitted, Some(0x0000_01ff_ffff_ffff));
-        assert_eq!(fields.capability_bounding, Some(0x0000_01ff_ffff_ffff));
-        assert_eq!(fields.seccomp_mode, Some(0));
-        assert_eq!(fields.no_new_privs, Some(true));
-        assert_eq!(fields.rss_bytes, Some(12_345 * 1024));
-        assert_eq!(fields.swap_bytes, Some(8 * 1024));
-    }
-
-    #[test]
-    fn absent_status_lines_stay_unknown_rather_than_defaulting() {
-        let fields = parse_status_fields("Name:\tworker\nUid:\tbroken\n");
-        assert_eq!(fields.name.as_deref(), Some("worker"));
-        // A malformed Uid line must not become uid 0.
-        assert_eq!((fields.uid, fields.euid), (None, None));
-        assert_eq!(fields.capability_effective, None);
-        assert_eq!(fields.dumpable, None);
-        assert_eq!(fields.seccomp_mode, None);
-        assert_eq!(fields.no_new_privs, None);
-        assert_eq!(fields.state, None);
-        assert_eq!(fields.rss_bytes, None);
-    }
-
-    #[test]
-    fn smaps_rollup_converts_kib_and_ignores_derived_rows() {
-        let rollup = parse_smaps_rollup(
-            "\
-Rss:               40960 kB\n\
-Pss:               20480 kB\n\
-Pss_Dirty:             0 kB\n\
-Swap:               1024 kB\n",
-        );
-        assert_eq!(rollup.rss_bytes, Some(40_960 * 1024));
-        assert_eq!(rollup.pss_bytes, Some(20_480 * 1024));
-        assert_eq!(rollup.swap_bytes, Some(1024 * 1024));
-
-        let missing = parse_smaps_rollup("Rss:            12 kB\n");
-        assert_eq!(missing.pss_bytes, None);
-        assert_eq!(missing.swap_bytes, None);
-    }
-
-    #[test]
-    fn limit_rows_tolerate_a_missing_units_column() {
-        let limits = parse_limits(
-            "\
-Limit                     Soft Limit           Hard Limit           Units     \n\
-Max cpu time              unlimited            unlimited            seconds   \n\
-Max open files            1024                 1048576              files     \n\
-Max nice priority         0                    0                              \n\
-Max realtime timeout      unlimited            unlimited            us        \n",
-        );
-        assert_eq!(limits.len(), 4);
-        assert_eq!(limits[0].name, "Max cpu time");
-        assert_eq!((limits[0].soft, limits[0].hard), (u64::MAX, u64::MAX));
-        assert_eq!(limits[1].name, "Max open files");
-        assert_eq!((limits[1].soft, limits[1].hard), (1024, 1_048_576));
-        assert_eq!(limits[2].name, "Max nice priority");
-        assert_eq!((limits[2].soft, limits[2].hard), (0, 0));
-        assert_eq!(limits[3].name, "Max realtime timeout");
-    }
-
-    #[test]
-    fn rlimit_infinity_is_u64_max_and_nothing_else() {
-        assert_eq!(parse_limit_value("unlimited"), Some(u64::MAX));
-        assert_eq!(parse_limit_value("0"), Some(0));
-        assert_eq!(parse_limit_value("-1"), None);
-        assert_eq!(parse_limit_value("lots"), None);
-        assert_eq!(parse_limit_row("garbage"), None);
-    }
-
-    #[test]
-    fn limit_parsing_is_bounded() {
-        let mut text = String::from("header\n");
-        for row in 0..500 {
-            text.push_str(&format!(
-                "Max limit {row}    1                    2                    files\n"
-            ));
-        }
-        assert_eq!(parse_limits(&text).len(), MAX_LIMIT_ROWS);
-    }
-
-    #[test]
-    fn cgroup_prefers_the_unified_hierarchy() {
-        assert_eq!(
-            parse_cgroup("1:name=systemd:/system.slice/taskman-core.service\n0::/system.slice\n")
-                .as_deref(),
-            Some("/system.slice")
-        );
-        assert_eq!(
-            parse_cgroup("4:cpu,cpuacct:/system.slice\n").as_deref(),
-            Some("/system.slice")
-        );
-        assert_eq!(parse_cgroup("\n"), None);
-    }
-
-    #[test]
-    fn namespace_links_need_a_kind_and_an_inode() {
-        assert_eq!(
-            parse_namespace_link("pid:[4026531836]"),
-            Some(NamespaceId {
-                kind: "pid".into(),
-                inode: 4_026_531_836,
-            })
-        );
-        assert_eq!(parse_namespace_link("garbage"), None);
-        assert_eq!(parse_namespace_link(":[1]"), None);
-        assert_eq!(parse_namespace_link("net:[not-a-number]"), None);
-        assert_eq!(parse_namespace_link("net:4026531840"), None);
-    }
-
-    #[test]
-    fn security_labels_never_become_an_empty_string() {
-        assert_eq!(
-            parse_security_label("unconfined\n").as_deref(),
-            Some("unconfined")
-        );
-        assert_eq!(parse_security_label("  \n"), None);
-        assert_eq!(parse_security_label("\0\0"), None);
-    }
-
     #[test]
     fn truncated_proc_text_drops_its_partial_tail() {
         assert_eq!(cut_last_line("Name:\tx\nState:\tS (slee"), "Name:\tx\n");
@@ -3162,7 +2833,8 @@ Max realtime timeout      unlimited            unlimited            us        \n
     fn this_process_evidence_reports_identity_and_limits() {
         let pid = std::process::id();
         let start_ticks = crate::linux::read_proc_start_ticks(pid).expect("own start ticks");
-        let evidence = collect_evidence(pid, start_ticks).expect("own process evidence");
+        let evidence = process_evidence::collect_evidence(pid, Some(start_ticks))
+            .expect("own process evidence");
         assert_eq!(evidence.pid, pid);
         assert_eq!(evidence.start_ticks, start_ticks);
         assert!(!evidence.name.is_empty());
@@ -3184,7 +2856,8 @@ Max realtime timeout      unlimited            unlimited            us        \n
     fn evidence_for_a_changed_identity_is_not_found() {
         let pid = std::process::id();
         let start_ticks = crate::linux::read_proc_start_ticks(pid).expect("own start ticks");
-        let error = collect_evidence(pid, start_ticks + 1).expect_err("identity mismatch");
+        let error = process_evidence::collect_evidence(pid, Some(start_ticks + 1))
+            .expect_err("identity mismatch");
         assert!(
             matches!(error, TmError::ProcessNotFound { .. }),
             "unexpected error: {error:?}"
@@ -3494,5 +3167,70 @@ Max realtime timeout      unlimited            unlimited            us        \n
         };
         let error = resolve_installed_clients(&manifest).expect_err("nothing resolved");
         assert!(error.contains("no manifest client resolved"), "{error}");
+    }
+
+    #[test]
+    fn scm_rights_transfers_fd_and_frame() {
+        use std::os::fd::AsFd;
+        let (tx, rx) = UnixStream::pair().expect("unix pair");
+        let tmp_path =
+            std::env::temp_dir().join(format!("tm-scm-rights-{}.tmp", std::process::id()));
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&tmp_path)
+            .expect("temp file");
+        let req = Request::CreateProcessDump {
+            pid: 1234,
+            start_ticks: 5678,
+            dump_type: WireDumpType::Minimal,
+        };
+        let frame = encode_frame(
+            &RequestEnvelope {
+                protocol: PROTOCOL_VERSION,
+                request: req.clone(),
+            },
+            MAX_REQUEST_BYTES,
+        )
+        .expect("encode frame");
+
+        let mut iov = libc::iovec {
+            iov_base: frame.as_ptr().cast::<libc::c_void>().cast_mut(),
+            iov_len: frame.len(),
+        };
+        let fd_raw = file.as_fd().as_raw_fd();
+        let cmsg_space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) } as usize;
+        let mut cmsg_buf = vec![0u64; cmsg_space.div_ceil(std::mem::size_of::<u64>())];
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_iov = &raw mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = cmsg_buf.as_mut_ptr().cast::<libc::c_void>();
+        msg.msg_controllen = cmsg_space as _;
+        unsafe {
+            let cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
+            (*cmsg).cmsg_level = libc::SOL_SOCKET;
+            (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+            (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<RawFd>() as u32) as _;
+            std::ptr::copy_nonoverlapping(
+                (&raw const fd_raw).cast::<u8>(),
+                libc::CMSG_DATA(cmsg),
+                std::mem::size_of::<RawFd>(),
+            );
+        }
+        let sent = unsafe { libc::sendmsg(tx.as_raw_fd(), &raw const msg, 0) };
+        assert_eq!(sent as usize, frame.len());
+        drop(tx);
+
+        let (body, received_fd) = read_frame_with_fd(&rx, MAX_REQUEST_BYTES)
+            .expect("read frame")
+            .expect("some frame");
+        let decoded: RequestEnvelope = decode_frame(&body).expect("decode");
+        assert_eq!(decoded.request, req);
+        let mut received_file = std::fs::File::from(received_fd.expect("received fd"));
+        received_file.write_all(b"ok").expect("write to passed fd");
+        assert_eq!(std::fs::read(&tmp_path).expect("read back"), b"ok");
+        let _ = std::fs::remove_file(&tmp_path);
     }
 }

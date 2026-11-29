@@ -429,11 +429,10 @@ remain follow-up rather than being simulated in headless tests:
   deliberate: the same action must never become arbitrary text on a future
   privileged surface. A user who needs shell composition should run a shell
   explicitly and remains responsible for that unprivileged launch.
-- **Linux Properties uses the containing directory.** `xdg-open` has no
-  standardized properties verb, so the action opens the parent directory
-  rather than opening the file with an unrelated default application. A
-  proper properties dialog needs a FileManager1 implementation or
-  file-manager-specific integration.
+- **Linux Properties uses `FileManager1` with directory fallback.**
+  `linux/shell.rs` invokes `org.freedesktop.FileManager1` (`ShowItems` /
+  `ShowItemProperties`) over session D-Bus (2 s timeout) and falls back to
+  opening the containing directory via `xdg-open` when unavailable.
 - **Privileged process actions need a protected helper.** A portable install
   deliberately refuses to elevate the mutable TaskMan image, so kill/suspend/
   resume, priority and affinity remain limited to processes the same user may
@@ -949,10 +948,11 @@ Found by the 2026-10-21 row-vs-total audit and deliberately not changed:
   processes older than the service are counted from its start (stated on the
   page).
 - Linux per-file accounting (`linux/btf.rs` + `linux/file_trace.rs`, added
-  2026-11-27) uses pure-Rust eBPF `fexit` trampolines on `vfs_read`,
-  `vfs_write`, `vfs_readv`, and `vfs_writev` plus a best-effort `fentry` probe
-  on `filp_close` (`bpf_d_path`) inside `taskman-service` (`CAP_BPF` +
-  `CAP_PERFMON` + `bpf` syscall). Open limits: requires Linux 5.5+ with
+  2026-11-27, updated 2026-11-29) uses pure-Rust eBPF `fexit` trampolines on
+  `vfs_read`, `vfs_write`, `vfs_readv`, and `vfs_writev` inside
+  `taskman-service` (`CAP_BPF` + `CAP_PERFMON` + `bpf` syscall), walking the
+  `dentry`/`vfsmount` chain inline on first map insert to emit `PathEvent`
+  records (avoiding Linux 6.14+/7.x `filp_close_sync` bypass of `filp_close`). Open limits: requires Linux 5.5+ with
   `/sys/kernel/btf/vmlinux` (5.10+ for `filp_close` `bpf_d_path`); `io_uring`
   and memory-mapped I/O are not traced; without `taskman-core.service` active,
   per-file byte counts remain `Unavailable` (`—`). The I/O page's "Last I/O"

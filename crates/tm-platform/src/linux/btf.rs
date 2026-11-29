@@ -1,8 +1,8 @@
 //! Minimal pure-Rust BTF parser for `/sys/kernel/btf/vmlinux`.
 //!
 //! Resolves kernel function BTF type IDs (`vfs_read`, `vfs_write`, `vfs_readv`,
-//! `vfs_writev`, `filp_close`) and struct member byte offsets at runtime so the
-//! eBPF file-I/O tracer works across kernel versions without build-time C headers
+//! `vfs_writev`) and struct member byte offsets at runtime so the eBPF
+//! file-I/O tracer works across kernel versions without build-time C headers
 //! or CO-RE relocations.
 
 use std::collections::HashMap;
@@ -32,25 +32,19 @@ const BTF_KIND_DECL_TAG: u32 = 17;
 const BTF_KIND_TYPE_TAG: u32 = 18;
 const BTF_KIND_ENUM64: u32 = 19;
 
-/// File-close functions the tracer can attach its path hook to, in preference
-/// order.
-///
-/// `filp_close` is the documented close path, but it is also small enough for
-/// an LTO kernel to inline into every caller: the BTF entry survives, the
-/// `fentry` attaches, and it never fires — which shows up only as "every closed
-/// file is unnamed" on a page whose totals still add up. `__fput` and `fput`
-/// are the actual release paths and are far less likely to be inlined, and the
-/// hook program reads the same first argument (`struct file *`) from either.
-pub(super) const FILE_CLOSE_HOOKS: [&str; 3] = ["filp_close", "__fput", "fput"];
-
-/// Pick the file-close hook this kernel offers, preferring the earliest entry of
-/// [`FILE_CLOSE_HOOKS`].
-fn pick_file_close(
-    funcs: &std::collections::HashMap<&'static str, u32>,
-) -> Option<(&'static str, u32)> {
-    FILE_CLOSE_HOOKS
-        .iter()
-        .find_map(|hook| funcs.get(hook).copied().map(|id| (*hook, id)))
+/// Struct member byte offsets needed to walk `file->f_path` (`dentry` +
+/// `vfsmount` / `mount` tree) directly inside the VFS `fexit` programs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct PathWalkOffsets {
+    pub off_path_mnt: u16,
+    pub off_path_dentry: u16,
+    pub off_dentry_d_parent: u16,
+    pub off_dentry_d_name: u16,
+    pub off_qstr_name: u16,
+    pub off_vfsmount_mnt_root: u16,
+    pub off_mount_mnt_parent: u16,
+    pub off_mount_mnt_mountpoint: u16,
+    pub off_mount_mnt: u16,
 }
 
 /// Kernel BTF IDs and struct field byte offsets needed by the VFS eBPF tracer.
@@ -60,14 +54,6 @@ pub(super) struct KernelLayout {
     pub vfs_write_id: u32,
     pub vfs_readv_id: u32,
     pub vfs_writev_id: u32,
-    /// The file-close hook the tracer attaches, in preference order: the first
-    /// of [`FILE_CLOSE_HOOKS`] this kernel's BTF declares. `filp_close` alone
-    /// is not enough - an LTO kernel inlines it at every call site while the
-    /// BTF entry stays, so the hook attaches and never fires, and every closed
-    /// file stays unnamed while the page reports traffic it cannot attribute.
-    pub file_close_id: Option<u32>,
-    /// The name of the hook `file_close_id` belongs to, for the attach log.
-    pub file_close_symbol: Option<&'static str>,
     pub off_file_f_inode: u16,
     pub off_file_f_path: u16,
     pub off_inode_i_mode: u16,
@@ -76,6 +62,7 @@ pub(super) struct KernelLayout {
     pub off_sb_s_dev: u16,
     pub off_task_group_leader: u16,
     pub off_task_start_boottime: u16,
+    pub path_walk: Option<PathWalkOffsets>,
 }
 
 #[derive(Clone, Copy)]
@@ -185,16 +172,7 @@ pub(super) fn parse_btf_layout(bytes: &[u8]) -> Result<KernelLayout, String> {
             }
             BTF_KIND_FUNC => {
                 if let Some(name) = btf_name(strings, name_off)
-                    && matches!(
-                        name,
-                        "vfs_read"
-                            | "vfs_write"
-                            | "vfs_readv"
-                            | "vfs_writev"
-                            | "filp_close"
-                            | "__fput"
-                            | "fput"
-                    )
+                    && matches!(name, "vfs_read" | "vfs_write" | "vfs_readv" | "vfs_writev")
                 {
                     wanted_funcs.entry(static_func_key(name)).or_insert(tid);
                 }
@@ -219,7 +197,18 @@ pub(super) fn parse_btf_layout(bytes: &[u8]) -> Result<KernelLayout, String> {
                 pos = next_pos;
                 if kind == BTF_KIND_STRUCT
                     && let Some(name) = btf_name(strings, name_off)
-                    && matches!(name, "file" | "inode" | "super_block" | "task_struct")
+                    && matches!(
+                        name,
+                        "file"
+                            | "inode"
+                            | "super_block"
+                            | "task_struct"
+                            | "path"
+                            | "dentry"
+                            | "qstr"
+                            | "vfsmount"
+                            | "mount"
+                    )
                 {
                     wanted_structs.entry(static_struct_key(name)).or_insert(tid);
                 }
@@ -249,13 +238,29 @@ pub(super) fn parse_btf_layout(bytes: &[u8]) -> Result<KernelLayout, String> {
             .ok_or_else(|| format!("BTF field '{struct_name}.{field_name}' not found"))
     };
 
+    let opt_field = |struct_name: &str, field_name: &str| -> Option<u16> {
+        let stid = wanted_structs.get(struct_name).copied()?;
+        find_member_byte_offset(&entries, &members, strings, stid, field_name, 0, 0)
+    };
+    let path_walk = (|| -> Option<PathWalkOffsets> {
+        Some(PathWalkOffsets {
+            off_path_mnt: opt_field("path", "mnt")?,
+            off_path_dentry: opt_field("path", "dentry")?,
+            off_dentry_d_parent: opt_field("dentry", "d_parent")?,
+            off_dentry_d_name: opt_field("dentry", "d_name")?,
+            off_qstr_name: opt_field("qstr", "name")?,
+            off_vfsmount_mnt_root: opt_field("vfsmount", "mnt_root")?,
+            off_mount_mnt_parent: opt_field("mount", "mnt_parent")?,
+            off_mount_mnt_mountpoint: opt_field("mount", "mnt_mountpoint")?,
+            off_mount_mnt: opt_field("mount", "mnt")?,
+        })
+    })();
+
     Ok(KernelLayout {
         vfs_read_id: req_func("vfs_read")?,
         vfs_write_id: req_func("vfs_write")?,
         vfs_readv_id: req_func("vfs_readv")?,
         vfs_writev_id: req_func("vfs_writev")?,
-        file_close_id: pick_file_close(&wanted_funcs).map(|(_, id)| id),
-        file_close_symbol: pick_file_close(&wanted_funcs).map(|(name, _)| name),
         off_file_f_inode: req_field("file", "f_inode")?,
         off_file_f_path: req_field("file", "f_path")?,
         off_inode_i_mode: req_field("inode", "i_mode")?,
@@ -264,6 +269,7 @@ pub(super) fn parse_btf_layout(bytes: &[u8]) -> Result<KernelLayout, String> {
         off_sb_s_dev: req_field("super_block", "s_dev")?,
         off_task_group_leader: req_field("task_struct", "group_leader")?,
         off_task_start_boottime: req_field("task_struct", "start_boottime")?,
+        path_walk,
     })
 }
 
@@ -323,9 +329,6 @@ fn static_func_key(name: &str) -> &'static str {
         "vfs_write" => "vfs_write",
         "vfs_readv" => "vfs_readv",
         "vfs_writev" => "vfs_writev",
-        "filp_close" => "filp_close",
-        "__fput" => "__fput",
-        "fput" => "fput",
         _ => unreachable!(),
     }
 }
@@ -336,6 +339,11 @@ fn static_struct_key(name: &str) -> &'static str {
         "inode" => "inode",
         "super_block" => "super_block",
         "task_struct" => "task_struct",
+        "path" => "path",
+        "dentry" => "dentry",
+        "qstr" => "qstr",
+        "vfsmount" => "vfsmount",
+        "mount" => "mount",
         _ => unreachable!(),
     }
 }
@@ -473,14 +481,8 @@ mod tests {
         btf.push_member("group_leader", 1, (1u32 << 24) | (3000 * 8));
         btf.push_member("start_boottime", 1, (64u32 << 24) | (3288 * 8));
 
-        // tid 7..11: VFS functions
-        for fname in [
-            "vfs_read",
-            "vfs_write",
-            "vfs_readv",
-            "vfs_writev",
-            "filp_close",
-        ] {
+        // tid 7..10: VFS functions
+        for fname in ["vfs_read", "vfs_write", "vfs_readv", "vfs_writev"] {
             let no = btf.add_str(fname);
             btf.push_type(no, BTF_KIND_FUNC, 0, false, 1);
         }
@@ -490,8 +492,6 @@ mod tests {
         assert_eq!(layout.vfs_write_id, 8);
         assert_eq!(layout.vfs_readv_id, 9);
         assert_eq!(layout.vfs_writev_id, 10);
-        assert_eq!(layout.file_close_id, Some(11));
-        assert_eq!(layout.file_close_symbol, Some("filp_close"));
         assert_eq!(layout.off_file_f_inode, 32);
         assert_eq!(layout.off_file_f_path, 64);
         assert_eq!(layout.off_inode_i_mode, 0);
@@ -500,21 +500,89 @@ mod tests {
         assert_eq!(layout.off_sb_s_dev, 16);
         assert_eq!(layout.off_task_group_leader, 3000);
         assert_eq!(layout.off_task_start_boottime, 3288);
+        assert_eq!(layout.path_walk, None);
     }
 
-    /// A kernel that inlines `filp_close` still declares it in BTF, so an
-    /// attached hook on it never fires and every closed file loses its name.
-    /// The release paths are the fallback, in the order the list declares.
     #[test]
-    fn the_close_hook_prefers_filp_close_and_falls_back_to_the_release_path() {
-        let mut funcs = std::collections::HashMap::new();
-        assert_eq!(pick_file_close(&funcs), None);
-        funcs.insert("fput", 30u32);
-        assert_eq!(pick_file_close(&funcs), Some(("fput", 30)));
-        funcs.insert("__fput", 20);
-        assert_eq!(pick_file_close(&funcs), Some(("__fput", 20)));
-        funcs.insert("filp_close", 10);
-        assert_eq!(pick_file_close(&funcs), Some(("filp_close", 10)));
+    fn parses_synthetic_btf_with_path_walk_offsets() {
+        let mut btf = SyntheticBtf::new();
+        let n_u64 = btf.add_str("u64");
+        btf.push_type(n_u64, BTF_KIND_INT, 0, false, 8);
+        btf.types.extend_from_slice(&0u32.to_ne_bytes());
+
+        // tid 2: struct file
+        let n_file = btf.add_str("file");
+        btf.push_type(n_file, BTF_KIND_STRUCT, 2, false, 128);
+        btf.push_member("f_inode", 1, 32 * 8);
+        btf.push_member("f_path", 1, 64 * 8);
+
+        // tid 3: struct inode
+        let n_inode = btf.add_str("inode");
+        btf.push_type(n_inode, BTF_KIND_STRUCT, 3, false, 96);
+        btf.push_member("i_mode", 1, 0);
+        btf.push_member("i_sb", 1, 40 * 8);
+        btf.push_member("i_ino", 1, 64 * 8);
+
+        // tid 4: struct super_block
+        let n_sb = btf.add_str("super_block");
+        btf.push_type(n_sb, BTF_KIND_STRUCT, 1, false, 32);
+        btf.push_member("s_dev", 1, 16 * 8);
+
+        // tid 5: struct task_struct
+        let n_task = btf.add_str("task_struct");
+        btf.push_type(n_task, BTF_KIND_STRUCT, 2, false, 4000);
+        btf.push_member("group_leader", 1, 3000 * 8);
+        btf.push_member("start_boottime", 1, 3288 * 8);
+
+        // tid 6: struct path
+        let n_path = btf.add_str("path");
+        btf.push_type(n_path, BTF_KIND_STRUCT, 2, false, 16);
+        btf.push_member("mnt", 1, 0);
+        btf.push_member("dentry", 1, 8 * 8);
+
+        // tid 7: anonymous union in dentry containing d_name
+        btf.push_type(0, BTF_KIND_UNION, 1, false, 16);
+        btf.push_member("d_name", 1, 0);
+
+        // tid 8: struct dentry
+        let n_dentry = btf.add_str("dentry");
+        btf.push_type(n_dentry, BTF_KIND_STRUCT, 2, false, 64);
+        btf.push_member("d_parent", 1, 24 * 8);
+        btf.push_member("", 7, 32 * 8);
+
+        // tid 9: struct qstr
+        let n_qstr = btf.add_str("qstr");
+        btf.push_type(n_qstr, BTF_KIND_STRUCT, 1, false, 16);
+        btf.push_member("name", 1, 8 * 8);
+
+        // tid 10: struct vfsmount
+        let n_vfsmount = btf.add_str("vfsmount");
+        btf.push_type(n_vfsmount, BTF_KIND_STRUCT, 1, false, 32);
+        btf.push_member("mnt_root", 1, 0);
+
+        // tid 11: struct mount
+        let n_mount = btf.add_str("mount");
+        btf.push_type(n_mount, BTF_KIND_STRUCT, 3, false, 64);
+        btf.push_member("mnt_parent", 1, 16 * 8);
+        btf.push_member("mnt_mountpoint", 1, 24 * 8);
+        btf.push_member("mnt", 1, 32 * 8);
+
+        for fname in ["vfs_read", "vfs_write", "vfs_readv", "vfs_writev"] {
+            let no = btf.add_str(fname);
+            btf.push_type(no, BTF_KIND_FUNC, 0, false, 1);
+        }
+
+        let layout = parse_btf_layout(&btf.build()).expect("valid synthetic BTF");
+        let pw = layout.path_walk.expect("path_walk offsets");
+        assert_eq!(pw.off_path_mnt, 0);
+        assert_eq!(pw.off_path_dentry, 8);
+        assert_eq!(pw.off_dentry_d_parent, 24);
+        assert_eq!(pw.off_dentry_d_name, 32);
+        assert_eq!(pw.off_qstr_name, 8);
+        assert_eq!(pw.off_vfsmount_mnt_root, 0);
+        assert_eq!(pw.off_mount_mnt_parent, 16);
+        assert_eq!(pw.off_mount_mnt_mountpoint, 24);
+        assert_eq!(pw.off_mount_mnt, 32);
     }
 
     #[test]
@@ -534,8 +602,6 @@ mod tests {
         assert!(layout.vfs_write_id > 0);
         assert!(layout.vfs_readv_id > 0);
         assert!(layout.vfs_writev_id > 0);
-        assert!(layout.file_close_id.is_some());
-        assert!(layout.file_close_symbol.is_some());
         assert!(layout.off_file_f_inode > 0);
         assert!(layout.off_file_f_path > 0);
         assert!(layout.off_inode_i_ino > 0);
@@ -543,5 +609,6 @@ mod tests {
         assert!(layout.off_sb_s_dev > 0);
         assert!(layout.off_task_group_leader > 0);
         assert!(layout.off_task_start_boottime > 0);
+        assert!(layout.path_walk.is_some());
     }
 }

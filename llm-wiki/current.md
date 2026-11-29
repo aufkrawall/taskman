@@ -1,6 +1,6 @@
 # Current State
 
-Last cross-checked: 2026-11-29 (Linux per-file last-transfer stamps, core-service protocol 6)
+Last cross-checked: 2026-11-29 (Linux per-file inline path walk, Linux parity suite + ELF64 core dumps, core-service protocol 7)
 
 ## Summary
 

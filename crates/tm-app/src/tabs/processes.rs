@@ -34,7 +34,6 @@
 use eframe::egui;
 use std::collections::{HashMap, HashSet};
 use tm_core::i18n::{self, K};
-#[cfg(target_os = "windows")]
 use tm_core::model::DumpType;
 use tm_core::model::{
     DiskGroupLoad, GpuGroupLoad, ProcCategory, ProcStatus, ProcessEntry, Snapshot,
@@ -1564,8 +1563,9 @@ fn context_menu(app: &mut TaskManApp, ui: &mut egui::Ui, row: &RowData) {
         app.tab = crate::app::Tab::Details;
         ui.close();
     }
-    #[cfg(target_os = "windows")]
-    if menu::item(ui, i18n::tr(K::GoToServices)).clicked() {
+    if app.actions.capabilities().services_list
+        && menu::item(ui, i18n::tr(K::GoToServices)).clicked()
+    {
         app.goto_services_for_pid(row.pid, &ctx);
         ui.close();
     }
@@ -1586,7 +1586,7 @@ fn context_menu(app: &mut TaskManApp, ui: &mut egui::Ui, row: &RowData) {
         }
         ui.close();
     }
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     menu::submenu(ui, &batch_label(i18n::tr(K::CreateDumpFile)), |ui| {
         for (dump_type, key, tip_key) in [
             (DumpType::Minimal, K::DumpMinimal, K::DumpMinimalTip),
@@ -1652,7 +1652,7 @@ fn context_menu(app: &mut TaskManApp, ui: &mut egui::Ui, row: &RowData) {
         ui.close();
     }
     menu::separator(ui);
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     {
         let file_properties =
             menu::item_enabled(ui, i18n::tr(K::FileProperties), row.icon_path.is_some())

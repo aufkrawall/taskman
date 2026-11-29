@@ -264,6 +264,10 @@ keys! {
         "Startadresse oder Zyklen sind auf dieser Plattform nicht verfügbar. Linux-procfs stellt weder die Einstiegsroutine eines Threads noch seine CPU-Zyklen bereit; auf Windows kann der Zugriff auf geschützte Threads verweigert werden",
         "The entry routine or CPU cycles are unavailable on this platform. Linux procfs exposes neither a thread entry routine nor per-thread CPU cycles; Windows can deny access to protected threads"
     ],
+    ThreadNameTip => [
+        "Thread-Name (comm) aus /proc/<pid>/task/<tid>/stat; Linux-procfs stellt keine Einstiegsroutine bereit",
+        "Thread name (comm) from /proc/<pid>/task/<tid>/stat; Linux procfs does not expose a thread entry routine"
+    ],
     ThreadCpuPercentTip => [
         "Anteil an allen logischen Prozessoren.\nAktuelle Messung: {}\nDurchschnitt seit Öffnen der Seite: {}",
         "Share of all logical processors.\nCurrent sample: {}\nAverage since the page opened: {}"
@@ -526,8 +530,8 @@ keys! {
     // counted the bytes but could not name the target, so the row sum beside
     // it looks broken unless the note says how much that is.
     PropIoFileShareUnnamed => [
-        "davon {} gelesen und {} geschrieben ohne Namen (Pipe, Gerät, gelöschte Datei oder eine durch ein Kapazitätslimit verworfene Zeile)",
-        "{} read and {} written of it have no name (a pipe, a device, an unlinked file, or a row a capacity limit dropped)"
+        "Davon {} gelesen und {} geschrieben ohne Dateinamen (gelöschte oder unbenannte Datei oder durch ein Kapazitätslimit verworfen).",
+        "{} read and {} written of it have no name (an unlinked or unnamed file, or a row a capacity limit dropped)."
     ],
     PropIoPathsDropped => ["Pfade verworfen", "paths dropped"],
     PropIoFileNamesCleared => ["Dateinamen verworfen", "file names cleared"],
@@ -570,6 +574,26 @@ keys! {
     MitSehop => ["SEHOP", "SEHOP"],
     MitSideChannel => ["Seitenkanalisolierung", "Side-channel isolation"],
     MitPayload => ["Exploit-Nutzlastbeschränkungen", "Exploit payload restrictions"],
+    SecCredentials => ["Anmeldeinformationen", "Credentials"],
+    SecUidEuid => ["UID / Effektive UID", "UID / Effective UID"],
+    SecGidEgid => ["GID / Effektive GID", "GID / Effective GID"],
+    SecDumpable => ["Dumpable (ptrace)", "Dumpable (ptrace)"],
+    SecOomScore => ["OOM-Score / Anpassung", "OOM score / adj"],
+    SecSandboxing => ["Sandboxing & Isolierung", "Sandboxing & isolation"],
+    SecSecurityLabel => ["Sicherheitslabel (LSM)", "Security label (LSM)"],
+    SecSeccomp => ["Seccomp-Modus", "Seccomp mode"],
+    SecNoNewPrivs => ["Keine neuen Privilegien (NoNewPrivs)", "No new privileges (NoNewPrivs)"],
+    SecCgroup => ["Kontrollgruppe (cgroup)", "Control group (cgroup)"],
+    SecCwd => ["Arbeitsverzeichnis", "Working directory"],
+    SecRootDir => ["Wurzelverzeichnis", "Root directory"],
+    SecCapabilities => ["Linux-Capabilities", "Linux capabilities"],
+    SecCapEffective => ["Effektiv (CapEff)", "Effective (CapEff)"],
+    SecCapPermitted => ["Erlaubt (CapPrm)", "Permitted (CapPrm)"],
+    SecCapBounding => ["Begrenzung (CapBnd)", "Bounding (CapBnd)"],
+    SecNamespaces => ["Namensräume", "Namespaces"],
+    SecResourceLimits => ["Ressourcenlimits", "Resource limits"],
+    SecSoftHardLimit => ["Soft / Hard", "Soft / Hard"],
+    SecUnlimited => ["Unbegrenzt", "Unlimited"],
     OnlineSearch => ["Online suchen", "Search online"],
     CopyName => ["Namen kopieren", "Copy name"],
     Copied => ["Kopiert", "Copied"],

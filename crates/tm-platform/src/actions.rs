@@ -263,6 +263,8 @@ pub fn wait_reason_name(raw: u32) -> Option<&'static str> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessThread {
     pub tid: u32,
+    /// Thread name (`comm` on Linux) when the platform exposes per-thread names.
+    pub name: Option<String>,
     /// The routine the thread was created to run (`Win32StartAddress`),
     /// `None` when the kernel reported none.
     pub start_address: Option<u64>,
@@ -282,6 +284,8 @@ pub struct ProcessThread {
     /// Only meaningful while `state` is `Waiting`. `None` when this platform
     /// does not expose a Windows-compatible wait reason.
     pub wait_reason: Option<u32>,
+    /// Kernel wait channel symbol on Linux (`/proc/<pid>/task/<tid>/wchan`).
+    pub wait_channel: Option<String>,
     /// Cumulative CPU cycles. `None` when the thread could not be opened
     /// (another user's or a protected process) — never a fabricated zero.
     pub cycles: Option<u64>,
@@ -669,6 +673,15 @@ pub trait PlatformActions: Send + Sync {
         Err(tm_core::TmError::Unsupported(
             "process security information",
         ))
+    }
+    /// Lazily inspect security/hardening evidence for one exact Linux process.
+    #[cfg(target_os = "linux")]
+    fn process_evidence_checked(
+        &self,
+        _pid: u32,
+        _expected_start_epoch_s: Option<i64>,
+    ) -> Result<crate::linux_core_service::ProcessEvidence> {
+        Err(tm_core::TmError::Unsupported("process evidence"))
     }
     fn list_process_modules(
         &self,

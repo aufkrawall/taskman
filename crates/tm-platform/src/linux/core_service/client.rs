@@ -77,6 +77,7 @@
 //! its own thread — so a status row cannot be blocked by a request on the wire.
 
 use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, TryLockError};
@@ -188,7 +189,22 @@ fn connection() -> MutexGuard<'static, Connection> {
 /// the status row is showing.
 pub fn request(request: &Request) -> Result<Response, ClientError> {
     let mut connection = connection();
-    exchange(&mut connection, request)
+    exchange_with_fd(&mut connection, request, None)
+}
+
+/// Send one request with an attached `SCM_RIGHTS` file descriptor through the
+/// shared connection.
+pub(crate) fn request_with_fd(
+    request: &Request,
+    fd: BorrowedFd<'_>,
+) -> Result<Response, ClientError> {
+    let mut connection = connection();
+    exchange_with_fd(&mut connection, request, Some(fd))
+}
+
+#[cfg(test)]
+fn exchange(connection: &mut Connection, request: &Request) -> Result<Response, ClientError> {
+    exchange_with_fd(connection, request, None)
 }
 
 /// What the broker looks like right now, refreshing it behind the caller.
@@ -287,7 +303,11 @@ fn probe_once() {
     });
 }
 
-fn exchange(connection: &mut Connection, request: &Request) -> Result<Response, ClientError> {
+fn exchange_with_fd(
+    connection: &mut Connection,
+    request: &Request,
+    fd: Option<BorrowedFd<'_>>,
+) -> Result<Response, ClientError> {
     if connection.in_cooldown() {
         return Err(ClientError::Unavailable(
             "the service did not answer recently; waiting out the cooldown".into(),
@@ -311,7 +331,7 @@ fn exchange(connection: &mut Connection, request: &Request) -> Result<Response, 
     // The action budget starts here, where the service starts working: a
     // `systemctl restart` is allowed to outlive the read deadline.
     let deadline = Instant::now() + request_deadline(request);
-    let body = match transact(&socket, request, deadline) {
+    let body = match transact_with_fd(&socket, request, fd, deadline) {
         Ok(body) => body,
         Err(attempt) => {
             return Err(transport_failure(
@@ -493,9 +513,10 @@ struct AttemptError {
 /// dispatched only after its declared length arrived, so a short write is a
 /// request the service discards — never an action that started. Every failure
 /// after the last byte is ambiguous by definition.
-fn transact(
+fn transact_with_fd(
     socket: &UnixStream,
     request: &Request,
+    fd: Option<BorrowedFd<'_>>,
     deadline: Instant,
 ) -> std::result::Result<Vec<u8>, AttemptError> {
     let frame = encode_frame(
@@ -508,6 +529,27 @@ fn transact(
     .map_err(|error| AttemptError { sent: false, error })?;
     let mut wire = Deadlined { socket, deadline };
     let mut written = 0usize;
+    if let Some(fd) = fd {
+        loop {
+            match send_chunk_with_fd(socket, &frame, fd.as_raw_fd(), deadline) {
+                Ok(0) => {
+                    return Err(AttemptError {
+                        sent: false,
+                        error: io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "the service accepted no request bytes",
+                        ),
+                    });
+                }
+                Ok(count) => {
+                    written = count;
+                    break;
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(AttemptError { sent: false, error }),
+            }
+        }
+    }
     while written < frame.len() {
         match wire.write(&frame[written..]) {
             Ok(0) => break,
@@ -542,6 +584,43 @@ fn transact(
             "the service closed the connection without answering",
         ),
     })
+}
+
+fn send_chunk_with_fd(
+    socket: &UnixStream,
+    buf: &[u8],
+    fd: RawFd,
+    deadline: Instant,
+) -> io::Result<usize> {
+    socket.set_write_timeout(Some(remaining(deadline)?))?;
+    let mut iov = libc::iovec {
+        iov_base: buf.as_ptr().cast::<libc::c_void>().cast_mut(),
+        iov_len: buf.len(),
+    };
+    let cmsg_space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) } as usize;
+    let mut cmsg_buf = vec![0u64; cmsg_space.div_ceil(std::mem::size_of::<u64>())];
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &raw mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cmsg_buf.as_mut_ptr().cast::<libc::c_void>();
+    msg.msg_controllen = cmsg_space as _;
+    unsafe {
+        let cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
+        (*cmsg).cmsg_level = libc::SOL_SOCKET;
+        (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+        (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<RawFd>() as u32) as _;
+        std::ptr::copy_nonoverlapping(
+            (&raw const fd).cast::<u8>(),
+            libc::CMSG_DATA(cmsg),
+            std::mem::size_of::<RawFd>(),
+        );
+    }
+    let rc = unsafe { libc::sendmsg(socket.as_raw_fd(), &raw const msg, 0) };
+    if rc < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(rc as usize)
+    }
 }
 
 #[cfg(test)]
