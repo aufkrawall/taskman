@@ -462,6 +462,14 @@ keys! {
         "Inter-Prozess-E/A umfasst Vorgänge und Übertragungen ohne physische Datenträger (Named Pipes, ALPC, Socket-Steuerung, IOCTLs).",
         "Inter-process I/O includes operations and transfers that do not target physical disks (named pipes, ALPC, socket controls, and IOCTLs)."
     ],
+    PropIoOtherUnavailable => [
+        "Nicht jeder Kernel meldet Steuervorgänge pro Prozess. Wo der Zähler fehlt (Linux, macOS), bleibt der Wert unbekannt (—), statt eine erfundene Null zu zeigen.",
+        "Not every kernel reports per-process control operations. Where the counter does not exist (Linux, macOS), this stays unknown (—) instead of showing a fabricated zero."
+    ],
+    PropIoLastIoTooltip => [
+        "Alter des letzten gemessenen Lese- oder Schreibzugriffs dieses Prozesses auf die Datei, gezählt ab dem Start der Dateiaufzeichnung. Eine Datei, die seither nicht gelesen oder geschrieben wurde, bleibt unbekannt (—).",
+        "Age of this process's most recent measured read or write on this file, counted from when the file trace started. A file the process has not read or written since then stays unknown (—)."
+    ],
     PropIoFiles => ["Dateien", "Files"],
     PropIoFilesTooltip => [
         "Dateiliste erfasst offene Datei-Handles des Prozesses und deren Position. Prozess-E/A-Graphen oben erfassen alle E/A-Vorgänge (inklusive Netzwerk-Sockets, Pipes, IPC und kurzlebiger geschlossener Dateien).",
@@ -1359,6 +1367,24 @@ mod tests {
                 de.matches("{}").count(),
                 en.matches("{}").count(),
                 "{key:?} placeholder count differs between de/en: {de:?} vs {en:?}"
+            );
+        }
+    }
+
+    /// The hover texts that explain an unknown counter are the only place the
+    /// UI says WHY a cell reads "—", so they must exist in both languages and
+    /// name the dash the cell actually shows.
+    #[test]
+    fn io_unavailable_hover_texts_are_translated_and_name_the_dash() {
+        for key in [K::PropIoOtherUnavailable, K::PropIoLastIoTooltip] {
+            let de = tr_in(Lang::De, key);
+            let en = tr_in(Lang::En, key);
+            assert!(!de.trim().is_empty(), "{key:?} has no German text");
+            assert!(!en.trim().is_empty(), "{key:?} has no English text");
+            assert_ne!(de, en, "{key:?} was not translated: both say {de:?}");
+            assert!(
+                de.contains('\u{2014}') && en.contains('\u{2014}'),
+                "{key:?} does not name the dash the cell shows: {de:?} / {en:?}"
             );
         }
     }

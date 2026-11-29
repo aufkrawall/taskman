@@ -667,6 +667,15 @@ fn fmt_optional_bytes(value: Option<u64>) -> String {
     value.map_or_else(|| "\u{2014}".into(), format::format_bytes_loc)
 }
 
+/// Why an "Other (IPC)" counter reads "\u{2014}" instead of a number: the kernel
+/// exposes no per-process control-operation count. `None` once a value was
+/// measured, so a known counter keeps a clean label.
+fn other_counter_tip(measured: Option<u64>) -> Option<&'static str> {
+    measured
+        .is_none()
+        .then(|| i18n::tr(K::PropIoOtherUnavailable))
+}
+
 /// Summary totals beside the file-list title, or `None` while nothing was
 /// measured (an empty list, or every row's counters unknown).
 ///
@@ -950,7 +959,10 @@ pub fn show(
                     ui.weak(i18n::tr(K::PropIoWrites));
                     show_val(ui, &write_ops_str, write_val_w);
 
-                    ui.weak(i18n::tr(K::PropIoOther));
+                    let other_ops_label = ui.weak(i18n::tr(K::PropIoOther));
+                    if let Some(tip) = other_counter_tip(process.io_other_ops) {
+                        other_ops_label.on_hover_text(tip);
+                    }
                     show_val(ui, &other_ops_str, other_val_w);
                     ui.end_row();
 
@@ -961,7 +973,10 @@ pub fn show(
                     ui.weak(i18n::tr(K::PropIoWriteBytes));
                     show_val(ui, &write_bytes_str, write_val_w);
 
-                    ui.weak(i18n::tr(K::PropIoOtherBytes));
+                    let other_bytes_label = ui.weak(i18n::tr(K::PropIoOtherBytes));
+                    if let Some(tip) = other_counter_tip(process.io_other_total) {
+                        other_bytes_label.on_hover_text(tip);
+                    }
                     show_val(ui, &other_bytes_str, other_val_w);
                     ui.end_row();
 
@@ -972,7 +987,10 @@ pub fn show(
                     ui.weak(i18n::tr(K::PropIoWriteDelta));
                     show_val(ui, &write_delta_str, write_val_w);
 
-                    ui.weak(i18n::tr(K::PropIoOtherDelta));
+                    let other_delta_label = ui.weak(i18n::tr(K::PropIoOtherDelta));
+                    if let Some(tip) = other_counter_tip(process.io_other_bytes_delta) {
+                        other_delta_label.on_hover_text(tip);
+                    }
                     show_val(ui, &other_delta_str, other_val_w);
                     ui.end_row();
                 });
@@ -1456,10 +1474,13 @@ fn show_file_header_cell(
             );
         }
     }
-    if resp
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .clicked()
-    {
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let resp = if col == FileSortColumn::LastIo {
+        resp.on_hover_text(i18n::tr(K::PropIoLastIoTooltip))
+    } else {
+        resp
+    };
+    if resp.clicked() {
         *sort_change = Some(col);
     }
 }
@@ -2189,6 +2210,18 @@ mod tests {
             fmt_last_io(Some(now + Duration::from_secs(5)), now, Lang::En),
             "0 s"
         );
+    }
+
+    /// The explanation of an "Other (IPC)" dash appears only where the counter
+    /// is unknown; a measured value, zero included, keeps a clean label.
+    #[test]
+    fn other_counter_tip_only_for_an_unknown_counter() {
+        assert_eq!(
+            other_counter_tip(None),
+            Some(i18n::tr(K::PropIoOtherUnavailable))
+        );
+        assert_eq!(other_counter_tip(Some(0)), None, "a measured zero is a number");
+        assert_eq!(other_counter_tip(Some(7_000)), None);
     }
 
     #[test]
