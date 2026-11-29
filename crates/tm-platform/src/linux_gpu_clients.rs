@@ -44,6 +44,21 @@ pub struct DrmClient {
     pub shared_bytes: Option<u64>,
 }
 
+impl DrmClient {
+    /// Whether this client actually carries usage counters.
+    ///
+    /// `drm-driver:` alone only says the descriptor belongs to a DRM device.
+    /// The kernel prints it — together with `drm-client-id` and `drm-pdev` —
+    /// for every DRM file, while the engine and memory counters come from the
+    /// DRIVER's own `show_fdinfo`. The proprietary NVIDIA driver implements
+    /// none of them, so a `nvidia-drm` client is a DRM client that measures
+    /// nothing: treating it as a measurement records a fabricated 0 % for
+    /// every process that merely keeps a render node open.
+    pub fn publishes_usage_stats(&self) -> bool {
+        !self.engines.is_empty() || self.vram_bytes.is_some() || self.shared_bytes.is_some()
+    }
+}
+
 /// Parse one `/proc/<pid>/fdinfo/<fd>` text. `None` unless it describes a
 /// DRM client (`drm-driver:` present).
 pub fn parse_fdinfo(text: &str) -> Option<DrmClient> {
@@ -324,6 +339,29 @@ drm-engine-gfx:\t1000000000 ns\ndrm-engine-dec:\t5000 ns\n";
     #[test]
     fn non_drm_descriptors_are_not_clients() {
         assert_eq!(parse_fdinfo("pos:\t0\nflags:\t02\nmnt_id:\t5\n"), None);
+    }
+
+    /// The kernel prints `drm-driver`, `drm-client-id` and `drm-pdev` for every
+    /// DRM file; only the driver's own counters make it a measurement. The
+    /// proprietary NVIDIA driver's client must not pass for one — that is what
+    /// turned "keeps a render node open" into a fabricated 0 %.
+    #[test]
+    fn a_client_without_counters_is_not_a_measurement() {
+        let nvidia = parse_fdinfo(
+            "pos:\t0\nflags:\t02100002\nmnt_id:\t30\nino:\t252\n\
+             drm-driver:\tnvidia-drm\ndrm-client-id:\t7\ndrm-pdev:\t0000:06:00.0\n",
+        )
+        .expect("a DRM client");
+        assert!(!nvidia.publishes_usage_stats());
+
+        let amdgpu = parse_fdinfo(AMDGPU).expect("a DRM client");
+        assert!(amdgpu.publishes_usage_stats());
+
+        // Memory without engine counters is still a measurement.
+        let memory_only =
+            parse_fdinfo("drm-driver:\tnouveau\ndrm-client-id:\t1\ndrm-memory-vram:\t4 MiB\n")
+                .expect("a DRM client");
+        assert!(memory_only.publishes_usage_stats());
     }
 
     #[test]

@@ -451,7 +451,47 @@ pub struct GpuInfo {
     pub temperature_c: Option<f32>,
     /// LUID of this adapter when known; PDH engine records join on this.
     pub luid: Option<AdapterLuid>,
+    /// Measured load per engine TYPE on this adapter, in the shape every
+    /// backend must produce: one entry per engine type some source reported
+    /// this tick (idle engines included, so the Performance page can chart an
+    /// engine that is not busy), busiest first and then by name, at most
+    /// [`MAX_GPU_ENGINE_TYPES`] entries. Backends fill it through
+    /// [`GpuInfo::normalize_engines`] so Windows (PDH) and Linux (DRM fdinfo /
+    /// NVML) feed the same charts and the same \"change graph to\" menu.
+    ///
+    /// An engine type no source on this platform can measure is ABSENT, never
+    /// a zero: the proprietary NVIDIA driver publishes no copy-engine counter
+    /// on Linux, and "—" is the honest answer there.
     pub engines: Vec<GpuEngine>,
+}
+
+/// How many engine types one adapter may report.
+///
+/// Every engine type has to survive, not just the busy ones: the Performance
+/// page lets the user chart a SPECIFIC engine, and an encoder that is idle
+/// right now is exactly the one they are about to ask about. A modern GPU
+/// exposes 3D, Compute, Copy, VideoDecode, VideoEncode, VideoProcessing,
+/// Security and a couple of vendor engines, so this is a sanity bound against
+/// a driver publishing unbounded instance names, not a display limit.
+pub const MAX_GPU_ENGINE_TYPES: usize = 16;
+
+impl GpuInfo {
+    /// Put [`GpuInfo::engines`] into the shape its documentation promises:
+    /// busiest first, then by name (a fully idle adapter keeps a stable order
+    /// instead of the map or driver enumeration order), truncated to
+    /// [`MAX_GPU_ENGINE_TYPES`].
+    ///
+    /// Every backend ends its engine merge with this, so `engines[0]` is
+    /// always the engine the adapter's own utilization number came from.
+    pub fn normalize_engines(&mut self) {
+        self.engines.sort_by(|a, b| {
+            b.util_pct
+                .partial_cmp(&a.util_pct)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        self.engines.truncate(MAX_GPU_ENGINE_TYPES);
+    }
 }
 
 // ---------------------------------------------------------------- processes
@@ -1103,6 +1143,50 @@ mod tests {
         let restored: ProcessEntry =
             serde_json::from_value(value).expect("deserialize legacy process");
         assert_eq!(restored.desktop_role, None);
+    }
+
+    #[test]
+    fn adapter_engines_are_busiest_first_by_name_then_capped() {
+        let engine = |name: &str, util_pct: f32| GpuEngine {
+            name: name.to_string(),
+            util_pct,
+        };
+        let mut gpu = GpuInfo {
+            engines: vec![
+                engine("Copy", 0.0),
+                engine("VideoDecode", 40.0),
+                engine("3D", 40.0),
+                engine("Security", 0.0),
+            ],
+            ..GpuInfo::default()
+        };
+        gpu.normalize_engines();
+        // Ties break by name, so a fully idle adapter still has an order.
+        assert_eq!(
+            gpu.engines
+                .iter()
+                .map(|e| e.name.as_str())
+                .collect::<Vec<_>>(),
+            ["3D", "VideoDecode", "Copy", "Security"]
+        );
+        // The busiest entry is the one the adapter's utilization came from.
+        assert_eq!(gpu.engines[0].util_pct, 40.0);
+
+        let mut crowded = GpuInfo {
+            engines: (0..MAX_GPU_ENGINE_TYPES + 4)
+                .map(|index| engine(&format!("Vendor{index:02}"), 1.0))
+                .collect(),
+            ..GpuInfo::default()
+        };
+        crowded.normalize_engines();
+        assert_eq!(crowded.engines.len(), MAX_GPU_ENGINE_TYPES);
+        assert_eq!(crowded.engines[0].name, "Vendor00");
+
+        // An adapter that measured nothing keeps an empty list: no engine is
+        // ever invented for it.
+        let mut none = GpuInfo::default();
+        none.normalize_engines();
+        assert!(none.engines.is_empty());
     }
 
     #[test]
