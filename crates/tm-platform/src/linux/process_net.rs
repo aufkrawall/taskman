@@ -4,6 +4,12 @@
 //! [`crate::linux_net_accounting`]; this module owns the netlink socket and
 //! the `/proc/<pid>/fd` walk that joins a socket inode to its process.
 //!
+//! A connection that stayed on this machine is not part of that accounting:
+//! [`crate::linux_net_accounting::is_loopback_pair`] drops it while decoding,
+//! so a local client/server pair is charged to neither end (Windows drops the
+//! same traffic). A listening socket has no remote end, and a client bound to
+//! a loopback address that talks to a remote server keeps its bytes.
+//!
 //! Ownership is cached: the descriptor walk only runs when a socket carrying
 //! traffic has an inode no known process holds (a new connection), so a steady
 //! state costs two netlink dumps per tick and no procfs walk at all.
