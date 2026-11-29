@@ -782,6 +782,13 @@ keys! {
     ChangeGraphTo => ["Diagramm ändern zu", "Change graph to"],
     GpuAllEngines => ["Alle Engines", "All engines"],
     GpuMultiEngine => ["Mehrere Engines (2×2)", "Multiple engines (2×2)"],
+    // A graph slot for an engine this adapter never reported charts the
+    // overall view instead of a fabricated zero; the caption is the only
+    // place that says so.
+    GpuEngineNotReported => [
+        "{} — nicht gemeldet, zeigt die Gesamtauslastung",
+        "{} — not reported, showing overall utilization",
+    ],
     CpuGraphLogical => ["Logische Prozessoren", "Logical processors"],
     ShowKernelTimes => ["Kernelzeiten anzeigen", "Show kernel times"],
     MinShort => ["Min.", "min"],

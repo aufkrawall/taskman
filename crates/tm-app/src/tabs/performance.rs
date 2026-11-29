@@ -700,14 +700,40 @@ mod tests {
         assert!(other[0].is_nan());
         assert_eq!(other[1], 5.0);
         assert!(other[2].is_nan());
-        // Once the adapter itself supplied engine counters, an engine it did
-        // not report is a measured idle zero.
+
+        // An engine the adapter reported and then omitted for a tick is a
+        // measured idle zero on that tick: it is hardware the platform does
+        // measure, and nothing was scheduled on it.
+        let mut with_copy = busy.clone();
+        with_copy.gpu_engines = vec![(0, "3D".into(), 90.0), (0, "Copy".into(), 4.0)];
+        let mut copy_idle = pt(1_500);
+        copy_idle.gpus = busy.gpus.clone();
+        copy_idle.gpu_engines = vec![(0, "3D".into(), 90.0)];
+        assert_eq!(
+            gpu_engine_series(&[with_copy, copy_idle], "0", "Copy"),
+            vec![4.0, 0.0],
+            "a measured idle tick stays a real zero"
+        );
+
+        // Regression: an engine this adapter never reported ANYWHERE in the
+        // window is not idle, it is unmeasured - the proprietary NVIDIA driver
+        // on Linux publishes no copy-engine counter at all, and a flat 0 % line
+        // claimed hardware the platform cannot see. PDH's fixed engine
+        // enumeration is the one place where a missing instance really does
+        // mean nothing was scheduled.
         let copy = gpu_engine_series(&win, "0", "Copy");
         assert!(copy[0].is_nan());
-        assert_eq!(copy[1], 0.0);
         assert!(copy[2].is_nan());
+        if unreported_engine_is_idle() {
+            assert_eq!(copy[1], 0.0);
+        } else {
+            assert!(
+                copy[1].is_nan(),
+                "an engine the adapter never reported must gap, not chart 0 %: {copy:?}"
+            );
+        }
 
-        // A present adapter whose PDH engine sample failed is unknown, not a
+        // A present adapter whose engine sample failed is unknown, not a
         // fabricated zero.
         let mut unavailable = pt(1_500);
         unavailable.gpus = vec![crate::app::GpuHistoryPoint {
@@ -716,8 +742,8 @@ mod tests {
             ..Default::default()
         }];
         let win = vec![busy, unavailable];
-        let unavailable = gpu_engine_series(&win, "0", "Copy");
-        assert_eq!(unavailable[0], 0.0);
+        let unavailable = gpu_engine_series(&win, "0", "3D");
+        assert_eq!(unavailable[0], 90.0);
         assert!(unavailable[1].is_nan());
     }
 
@@ -751,6 +777,29 @@ mod tests {
         assert_eq!(engine_label("VideoDecode"), "Video Decode");
         assert_eq!(engine_label("3D"), "3D");
         assert_eq!(engine_label("Compute"), "Compute");
+    }
+
+    /// The substituted caption is the only place the page says why a slot shows
+    /// another graph, so both languages must carry both facts: the engine is not
+    /// reported, and the graph is the overall view.
+    #[test]
+    fn the_substituted_engine_caption_states_the_engine_and_the_view() {
+        let en = i18n::tr_in(i18n::Lang::En, K::GpuEngineNotReported);
+        assert!(
+            en.contains("not reported") && en.contains("overall"),
+            "English caption does not say both facts: {en:?}"
+        );
+        let de = i18n::tr_in(i18n::Lang::De, K::GpuEngineNotReported);
+        assert!(
+            de.contains("nicht gemeldet") && de.contains("Gesamtauslastung"),
+            "German caption does not say both facts: {de:?}"
+        );
+        for lang in [i18n::Lang::De, i18n::Lang::En] {
+            assert!(
+                i18n::tr_in(lang, K::GpuEngineNotReported).starts_with("{} —"),
+                "{lang:?} caption must lead with the engine name"
+            );
+        }
     }
 
     #[test]
@@ -830,10 +879,113 @@ mod tests {
         assert_eq!(enc.title, "Video Encode");
         assert_eq!(enc.right_pct, format::format_pct_hdr(18.0));
 
-        // Unknown engine on this adapter falls back to overall instead of flat 0.
+        // Unknown engine on this adapter falls back to overall instead of a flat
+        // zero - and says so: the caption names the engine it stands in for and
+        // the view it shows instead.
         let missing = gpu_engine_chart_spec(&win, &gpu, "0", "UnknownVendorEngine", &engines, &pal);
         assert_eq!(missing.resolved_mode, "overall");
         assert_eq!(missing.right_pct, format::format_pct_hdr(42.0));
+        assert_eq!(
+            missing.title,
+            i18n::trf(K::GpuEngineNotReported, &[&engine_label("UnknownVendorEngine")]),
+            "a substituted slot must explain the graph it shows"
+        );
+
+        // The header states the engine's own sample, and a reported idle engine
+        // is a real 0 % rather than a missing reading.
+        let idle = tm_core::model::GpuInfo {
+            engines: vec![tm_core::model::GpuEngine {
+                name: "VideoEncode".into(),
+                util_pct: 0.0,
+            }],
+            ..gpu.clone()
+        };
+        let idle_enc = gpu_engine_chart_spec(&win, &idle, "0", "VideoEncode", &engines, &pal);
+        assert_eq!(idle_enc.resolved_mode, "VideoEncode");
+        assert_eq!(idle_enc.title, "Video Encode");
+        assert_eq!(idle_enc.right_pct, format::format_pct_hdr(0.0));
+
+        // The window holds a VideoEncode sample but the newest snapshot does
+        // not: the slot is a real engine slot, and its header has no current
+        // reading - the dash, not a fabricated 0 %.
+        let stale = tm_core::model::GpuInfo {
+            engines: vec![tm_core::model::GpuEngine {
+                name: "3D".into(),
+                util_pct: 42.0,
+            }],
+            ..gpu.clone()
+        };
+        let stale_enc = gpu_engine_chart_spec(&win, &stale, "0", "VideoEncode", &engines, &pal);
+        assert_eq!(stale_enc.resolved_mode, "VideoEncode");
+        assert_eq!(stale_enc.title, "Video Encode");
+        assert_eq!(
+            stale_enc.right_pct, "\u{2014}",
+            "an engine with no current sample is unavailable, not 0 %"
+        );
+    }
+
+    /// The reported defect: four slots configured (overall, Copy, Video Encode,
+    /// Video Decode) on an adapter that reports only 3D and Video Encode drew
+    /// the overall graph in every slot, so the page showed the same Utilization
+    /// chart four times with no explanation.
+    ///
+    /// A Linux driver that publishes no counter for an engine (the proprietary
+    /// NVIDIA driver has no copy-engine counter at all) puts the slot on the
+    /// overall view WITH its reason in the caption. PDH's engine enumeration is
+    /// fixed, so an idle Copy really is a reading of its own there: the slot
+    /// keeps its title and graphs PDH's zero.
+    #[test]
+    fn a_slot_for_an_engine_this_adapter_cannot_measure_says_so() {
+        let mut p1 = pt(500);
+        p1.gpus = vec![crate::app::GpuHistoryPoint {
+            id: 0,
+            util_pct_available: true,
+            util_pct: 42.0,
+            ..Default::default()
+        }];
+        p1.gpu_engines = vec![(0, "3D".into(), 42.0), (0, "VideoEncode".into(), 18.0)];
+        let win = vec![pt(0), p1];
+        let gpu = tm_core::model::GpuInfo {
+            id: 0,
+            util_pct_available: true,
+            util_pct: 42.0,
+            engines: vec![
+                tm_core::model::GpuEngine {
+                    name: "3D".into(),
+                    util_pct: 42.0,
+                },
+                tm_core::model::GpuEngine {
+                    name: "VideoEncode".into(),
+                    util_pct: 18.0,
+                },
+            ],
+            ..Default::default()
+        };
+        let pal = crate::theme::DARK;
+        // The menu list offers every standard engine as soon as the adapter
+        // reports any engine data, so "Copy" is selectable without ever having
+        // been measured here.
+        let engines = gpu_engine_names(&win, &gpu.engines, "0");
+        assert!(engines.iter().any(|e| e == "Copy"));
+
+        let copy = gpu_engine_chart_spec(&win, &gpu, "0", "Copy", &engines, &pal);
+        if unreported_engine_is_idle() {
+            assert_eq!(copy.resolved_mode, "Copy");
+            assert_eq!(copy.title, "Copy");
+            assert_eq!(copy.right_pct, "\u{2014}");
+        } else {
+            assert_eq!(copy.resolved_mode, "overall");
+            assert_eq!(
+                copy.title,
+                i18n::trf(K::GpuEngineNotReported, &[&engine_label("Copy")])
+            );
+            assert_eq!(copy.right_pct, format::format_pct_hdr(42.0));
+            assert_eq!(
+                copy.series[0].samples[1],
+                Some(42.0),
+                "the substituted slot charts the overall view, not a zero line"
+            );
+        }
     }
 
     #[test]
@@ -1678,12 +1830,54 @@ fn peak_measured<'a>(samples: impl Iterator<Item = &'a Option<f64>>) -> f64 {
         .fold(0.0f64, f64::max)
 }
 
+/// Whether an engine the adapter did not report on a tick can only mean that
+/// engine was idle there.
+///
+/// PDH publishes a GPU Engine instance only while something is scheduled on
+/// it, but the engine TYPES a Windows adapter knows are a fixed enumeration:
+/// a missing instance is an idle engine, and "Copy 0 %" is a reading. The
+/// Linux backends name an adapter's engines from what the driver exposes (DRM
+/// fdinfo engine keys, NVML codec counters), and the proprietary NVIDIA
+/// driver publishes no copy-engine counter at all - an engine that never
+/// appears there is one the platform cannot measure, and a zero would claim
+/// it can. Same shape of decision as `shows_shared` further down this page.
+fn unreported_engine_is_idle() -> bool {
+    cfg!(target_os = "windows")
+}
+
+/// Whether this adapter reported `engine` anywhere in the visible window.
+fn engine_in_window(win: &[HistoryPoint], key: &str, engine: &str) -> bool {
+    win.iter().any(|h| {
+        h.gpu_engines
+            .iter()
+            .any(|(id, name, _)| id.to_string() == key && name == engine)
+    })
+}
+
+/// Whether this adapter measures `engine` at all: in the newest snapshot or
+/// anywhere in the visible window.
+fn engine_measured(
+    win: &[HistoryPoint],
+    snapshot: &[tm_core::model::GpuEngine],
+    key: &str,
+    engine: &str,
+) -> bool {
+    snapshot.iter().any(|e| e.name == engine) || engine_in_window(win, key, engine)
+}
+
 /// Utilization history of ONE engine type on one adapter.
 ///
 /// A tick where the adapter reported no instance of that engine is a real
-/// zero, not a gap: PDH only publishes an engine instance while something is
-/// scheduled on it, so "no NVENC instance" means nothing was encoding.
+/// zero, not a gap, where the platform's engine enumeration is fixed and the
+/// engine is merely idle: PDH omits an idle engine instance, so "no NVENC
+/// instance" means nothing was encoding. That reading is only available for
+/// an engine the adapter measures at all, which is why a series with no
+/// sample in the whole window is gaps throughout instead: a flat 0 % line
+/// would claim the platform can measure hardware it never reported.
 fn gpu_engine_series(win: &[HistoryPoint], key: &str, engine: &str) -> Vec<f64> {
+    if !engine_in_window(win, key, engine) && !unreported_engine_is_idle() {
+        return vec![f64::NAN; win.len()];
+    }
     win.iter()
         .map(|h| {
             let Some(adapter) = h.gpus.iter().find(|point| point.id.to_string() == key) else {
@@ -3469,14 +3663,16 @@ fn gpu_engine_chart_spec(
 ) -> GpuEngineChartSpec {
     // An engine this adapter never reported falls back to the overall
     // (busiest-engine) view rather than drawing a flat zero the user cannot
-    // tell from an idle engine.
-    let resolved_mode = if engines.is_empty() {
+    // tell from an idle engine. The slot then has to SAY it is substituted:
+    // every slot silently titled "Utilization" read as four broken graphs,
+    // not as one engine the platform cannot measure.
+    let own_engine = engines.iter().any(|e| e == requested)
+        && (unreported_engine_is_idle() || engine_measured(win, &gpu.engines, key, requested));
+    let substituted = !matches!(requested, "overall" | "all") && !own_engine;
+    let resolved_mode = if substituted || (requested == "all" && engines.is_empty()) {
         "overall".to_string()
-    } else if requested == "overall" || requested == "all" || engines.iter().any(|e| e == requested)
-    {
-        requested.to_string()
     } else {
-        "overall".to_string()
+        requested.to_string()
     };
 
     match resolved_mode.as_str() {
@@ -3501,7 +3697,11 @@ fn gpu_engine_chart_spec(
         },
         "overall" => GpuEngineChartSpec {
             resolved_mode,
-            title: i18n::tr(K::StatUtilization).to_string(),
+            title: if substituted {
+                i18n::trf(K::GpuEngineNotReported, &[&engine_label(requested)])
+            } else {
+                i18n::tr(K::StatUtilization).to_string()
+            },
             right_pct: gpu_util_text(gpu),
             series: vec![MultiSeries::new(
                 i18n::tr(K::StatUtilization),
@@ -3510,12 +3710,15 @@ fn gpu_engine_chart_spec(
             )],
         },
         engine => {
-            let pct = gpu.util_pct_available.then(|| {
-                gpu.engines
-                    .iter()
-                    .find(|e| e.name == engine)
-                    .map_or(0.0, |e| e.util_pct)
-            });
+            // `util_pct_available` describes the adapter's aggregate; a
+            // per-engine number exists only where the adapter reported that
+            // engine. Reading 0.0 for a missing one stated a measured idle
+            // for an engine the platform cannot see at all.
+            let pct = gpu
+                .engines
+                .iter()
+                .find(|e| e.name == engine)
+                .map(|e| e.util_pct);
             let label = engine_label(engine);
             let series = vec![MultiSeries::new(
                 label.clone(),
