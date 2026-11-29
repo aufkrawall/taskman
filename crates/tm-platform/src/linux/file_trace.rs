@@ -466,7 +466,8 @@ fn emit_vfs_fexit_program(
     }
     b.jmp_to(BPF_JMP | BPF_JA, 0, 0, &mut bump_total);
 
-    // Miss: build IoVal at r10 - 72 .. r10 - 40 (the stamp lands at r10 - 40)
+    // Miss: build the 40-byte IoVal at r10 - 72 .. r10 - 32, abutting the key;
+    // `last_ns` is the slot at r10 - 40.
     b.bind(&mut not_found);
     b.stx(BPF_DW, R10, R8, -72);
     b.stx(BPF_DW, R10, R8, -64);
@@ -1020,7 +1021,7 @@ impl LinuxFileTrace {
             Err(error) => {
                 tracing::warn!(
                     %error,
-                    "bpf_ktime_get_boot_ns unusable (needs Linux 5.8+); Last I/O unavailable"
+                    "stamped attach failed; retrying unstamped, Last I/O unavailable"
                 );
                 stamps_transfers = false;
                 attach_vfs_fexit_programs(&layout, self_pid, io_fd, state_fd, false)?
@@ -1348,10 +1349,12 @@ fn build_measured_snapshot(
         total_read_ops = total_read_ops.saturating_add(val.read_ops);
         total_write_ops = total_write_ops.saturating_add(val.write_ops);
 
-        // A zero stamp means this entry was never timed (unstamped trace, or a
-        // transfer raced the program version that added the stamp): report
-        // unavailable rather than "just now".
-        let idle_ms = if stamps_transfers && val.last_ns != 0 {
+        // Idle needs both a timed transfer and a readable clock: a zero stamp
+        // means the entry was never timed (unstamped trace, or a transfer that
+        // raced the program version which added the stamp), a zero `now` means
+        // `clock_gettime` failed. Either way the answer is unavailable, never
+        // "just now".
+        let idle_ms = if stamps_transfers && val.last_ns != 0 && now_boottime_ns != 0 {
             Some(now_boottime_ns.saturating_sub(val.last_ns) / 1_000_000)
         } else {
             None
@@ -1598,8 +1601,22 @@ mod tests {
         assert_eq!(close_prog.last().unwrap().code, BPF_JMP | BPF_EXIT);
     }
 
+    /// The programs address `IoVal` by offset, so a reordered field would let
+    /// userspace read a byte counter as the transfer stamp. `#[repr(C)]` makes
+    /// the offsets predictable; this pins the ones the instructions hardcode.
     #[test]
-    fn only_the_stamped_program_reads_the_boot_time_clock() {
+    fn io_val_field_offsets_match_the_emitted_instructions() {
+        use std::mem::offset_of;
+        assert_eq!(offset_of!(IoVal, read_bytes), 0);
+        assert_eq!(offset_of!(IoVal, write_bytes), 8);
+        assert_eq!(offset_of!(IoVal, read_ops), 16);
+        assert_eq!(offset_of!(IoVal, write_ops), 24);
+        assert_eq!(offset_of!(IoVal, last_ns), 32);
+        assert_eq!(std::mem::size_of::<IoVal>(), 40);
+    }
+
+    #[test]
+    fn stamped_program_shape_pins_clock_slot_and_value_pointer() {
         let layout = sample_layout();
         let stamped = emit_vfs_fexit_program(&layout, 32, false, 999, 5, 6, true);
         let unstamped = emit_vfs_fexit_program(&layout, 32, false, 999, 5, 6, false);
@@ -1622,6 +1639,24 @@ mod tests {
         // fresh insert passes to BPF_MAP_UPDATE_ELEM.
         assert_eq!(r9_stores_at(32), 2);
         assert_eq!(r9_stores_at(-40), 1);
+
+        // The insert must point at the whole 40-byte value. Pointing one slot
+        // higher is verifier-clean but reads every counter as its neighbour.
+        let value_ptr = stamped
+            .iter()
+            .position(|insn| {
+                insn.code == (BPF_ALU64 | BPF_ADD | BPF_K)
+                    && (insn.regs & 0x0f) == R3
+                    && insn.imm == -72
+            })
+            .expect("r3 = r10 - 72");
+        let update_call = stamped
+            .iter()
+            .position(|insn| {
+                insn.code == (BPF_JMP | BPF_CALL) && insn.imm == BPF_FUNC_MAP_UPDATE_ELEM
+            })
+            .expect("BPF_MAP_UPDATE_ELEM");
+        assert!(value_ptr < update_call);
     }
 
     #[test]
@@ -1865,14 +1900,38 @@ mod tests {
     }
 
     #[test]
+    fn unreadable_boot_clock_reports_no_idle() {
+        // `clock_boottime_ns` answers 0 when `clock_gettime` fails. "0 s" would
+        // be the same fabrication as calling a missing stamp "just now".
+        let snap = snapshot_of_one_traced_file(19_750_000_000, 0, true);
+        assert_eq!(snap.files[0].idle_ms, None);
+        assert_eq!(snap.files[0].read_bytes, Some(4096));
+    }
+
+    #[test]
     fn aggregated_entries_keep_the_most_recent_transfer() {
+        // Two distinct kernel keys, as `collect_process_entries` can yield
+        // them: an anonymous superblock reports a different `s_dev` per
+        // subvolume, so the inode match folds both entries onto one open row.
         let snap = build_measured_snapshot(
             vec![app_log_open_row()],
             ProcessIoCounters::default(),
             true,
             &[
-                (app_log_key(), read_io_val(1024, 19_000_000_000)),
-                (app_log_key(), read_io_val(2048, 19_900_000_000)),
+                (
+                    IoKey {
+                        s_dev: 34,
+                        ..app_log_key()
+                    },
+                    read_io_val(1024, 19_000_000_000),
+                ),
+                (
+                    IoKey {
+                        s_dev: 37,
+                        ..app_log_key()
+                    },
+                    read_io_val(2048, 19_900_000_000),
+                ),
             ],
             &HashMap::new(),
             TraceStats {
