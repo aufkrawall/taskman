@@ -416,8 +416,9 @@ pub fn tick(app: &TaskManApp, state: &mut State, profile_visible: bool, ctx: &eg
     if !capabilities.process_modules {
         return;
     }
-    // Sampling is a Windows ETW surface. Asking a backend that has none would
-    // only turn the platform into an error the user cannot act on.
+    // Sampling is a Windows ETW / Linux perf surface; both are declared by the
+    // backend's capability. Asking a backend that has none would only turn the
+    // platform into an error the user cannot act on.
     state.note_code_sample_support(capabilities.code_samples);
     let sample_code = profile_visible && capabilities.code_samples;
     if !state.fetch.busy()

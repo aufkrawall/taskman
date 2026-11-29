@@ -323,8 +323,8 @@ keys! {
         "Code samples: at least {} process samples in {} s · {} outside known modules · the sampler reported {} lost events"
     ],
     CodeSamplesSummaryLossUnknown => [
-        "Code-Stichproben: mindestens {} Prozess-Stichproben in {} s · {} ohne bekannte Modulzuordnung · Erfassungsverluste unbekannt",
-        "Code samples: at least {} process samples in {} s · {} outside known modules · sampler loss unknown"
+        "Code-Stichproben: mindestens {} Prozess-Stichproben in {} s · {} ohne bekannte Modulzuordnung · Verlustzahl der Erfassung unbekannt",
+        "Code samples: at least {} process samples in {} s · {} outside known modules · the sampler's loss count is unknown"
     ],
     CodeSamplesColumnTip => [
         "Anzahl der Ausführungsstichproben, deren Befehlszeiger in diesem Modul lag. Ein Messwert von 0 bedeutet nicht, dass das Modul dauerhaft inaktiv ist",
