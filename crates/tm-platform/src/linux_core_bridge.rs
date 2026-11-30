@@ -603,7 +603,7 @@ mod tests {
     use super::*;
     use crate::linux_core_service::{
         ActionRequest, ProcessEvidence, ServiceStatusInfo, WireConnection, WireFileIo, WireModule,
-        WireThreads,
+        WireModuleSamples, WireThreads,
     };
     use tm_core::model::PriorityClass;
 
@@ -1403,5 +1403,56 @@ mod tests {
         );
         assert_eq!(parse_socket_addr("127.0.0.1"), None);
         assert_eq!(parse_socket_addr(""), None);
+    }
+
+    /// The Modules page renders the mapped window, and on Linux a brokered
+    /// sample window is its only source, so every counter has to carry over.
+    /// An unqueried loss figure in particular must stay unknown: turning it
+    /// into a measured zero would claim the trace saw no loss.
+    #[test]
+    fn a_brokered_code_window_keeps_every_counter_and_an_unknown_loss() {
+        let mapped = code_window_from_wire(WireCodeSamples {
+            window_ms: 1_000,
+            events_seen: 4_096,
+            events_decoded: 4_000,
+            events_lost: None,
+            target_samples: 512,
+            attributed_samples: 480,
+            tracked_threads: 3,
+            modules: vec![
+                WireModuleSamples {
+                    base_address: 0x55d6_c0a4_1000,
+                    samples: 301,
+                },
+                WireModuleSamples {
+                    base_address: 0x7f2c_9b80_0000,
+                    samples: 179,
+                },
+            ],
+        });
+
+        assert_eq!(mapped.window_ms, 1_000);
+        assert_eq!(mapped.events_seen, 4_096);
+        assert_eq!(mapped.events_decoded, 4_000);
+        assert_eq!(
+            mapped.events_lost, None,
+            "an unqueried loss must stay unknown, not become a measured zero"
+        );
+        assert_eq!(mapped.target_samples, 512);
+        assert_eq!(mapped.attributed_samples, 480);
+        assert_eq!(mapped.tracked_threads, 3);
+        assert_eq!(
+            mapped.modules,
+            vec![
+                ProcessModuleCodeSamples {
+                    base_address: 0x55d6_c0a4_1000,
+                    samples: 301,
+                },
+                ProcessModuleCodeSamples {
+                    base_address: 0x7f2c_9b80_0000,
+                    samples: 179,
+                },
+            ]
+        );
     }
 }
