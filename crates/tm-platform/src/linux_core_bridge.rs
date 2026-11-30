@@ -12,13 +12,14 @@
 
 use crate::actions::{
     ConnectionProtocol, CoreServiceState, FileIoAccounting, FileIoAccountingState,
-    ProcessConnection, ProcessFileIo, ProcessFileIoSnapshot, ProcessModule, ProcessThread,
-    ProcessThreads, ServiceAction, TcpState, ThreadState,
+    ProcessConnection, ProcessFileIo, ProcessFileIoSnapshot, ProcessModule,
+    ProcessModuleCodeSamples, ProcessModuleCodeWindow, ProcessThread, ProcessThreads,
+    ServiceAction, TcpState, ThreadState,
 };
 use crate::linux_core_service::{
     ACTION_DEADLINE_MS, CLIENT_DEADLINE_MS, Refusal, Request, Response, ServiceFailure,
-    ServiceStatusInfo, ServiceVerb, TELEMETRY_DEADLINE_MS, WireConnection, WireFileIo,
-    WireFileIoAccounting, WireFileIoEntry, WireFileIoState, WireModule, WireThread,
+    ServiceStatusInfo, ServiceVerb, TELEMETRY_DEADLINE_MS, WireCodeSamples, WireConnection,
+    WireFileIo, WireFileIoAccounting, WireFileIoEntry, WireFileIoState, WireModule, WireThread,
     WireThreadState, WireThreads,
 };
 use std::net::{IpAddr, SocketAddr};
@@ -88,6 +89,7 @@ pub(crate) fn response_label(response: &Response) -> &'static str {
         Response::Threads(_) => "threads",
         Response::Connections(_) => "connections",
         Response::FileIo(_) => "file-io",
+        Response::CodeSamples(_) => "code-samples",
         Response::Evidence(_) => "evidence",
         Response::Telemetry(_) => "telemetry",
         Response::Done => "done",
@@ -238,8 +240,7 @@ fn file_io_entry_from_wire(wire: WireFileIoEntry) -> ProcessFileIo {
         is_read: wire.is_read,
         is_write: wire.is_write,
         open_handles: wire.open_handles,
-        // The eBPF map carries no transfer timestamp; unknown, not "never".
-        idle_ms: None,
+        idle_ms: wire.idle_ms,
     }
 }
 
@@ -254,6 +255,7 @@ fn file_io_entry_from_wire(wire: WireFileIoEntry) -> ProcessFileIo {
 pub(crate) fn request_deadline(request: &Request) -> Duration {
     let millis = match request {
         Request::Action { .. } => ACTION_DEADLINE_MS,
+        Request::CreateProcessDump { .. } => crate::linux_core_service::DUMP_DEADLINE_MS,
         Request::ProcessTelemetry { .. } => TELEMETRY_DEADLINE_MS,
         _ => CLIENT_DEADLINE_MS,
     };
@@ -267,7 +269,11 @@ pub(crate) fn request_deadline(request: &Request) -> Duration {
 /// have executed it, so "I never got an answer" must be reported as a final
 /// failure instead of becoming a second mutation.
 pub(crate) fn may_retry_elsewhere(request: &Request, frame_written: bool) -> bool {
-    !(frame_written && matches!(request, Request::Action { .. }))
+    !(frame_written
+        && matches!(
+            request,
+            Request::Action { .. } | Request::CreateProcessDump { .. }
+        ))
 }
 
 /// What the client knows about the broker right now.
@@ -393,6 +399,27 @@ pub(crate) fn module_from_wire(wire: WireModule) -> ProcessModule {
     }
 }
 
+/// A brokered sample window as the Modules page consumes it.
+pub(crate) fn code_window_from_wire(wire: WireCodeSamples) -> ProcessModuleCodeWindow {
+    ProcessModuleCodeWindow {
+        window_ms: wire.window_ms,
+        events_seen: wire.events_seen,
+        events_decoded: wire.events_decoded,
+        events_lost: wire.events_lost,
+        target_samples: wire.target_samples,
+        attributed_samples: wire.attributed_samples,
+        tracked_threads: wire.tracked_threads,
+        modules: wire
+            .modules
+            .into_iter()
+            .map(|entry| ProcessModuleCodeSamples {
+                base_address: entry.base_address,
+                samples: entry.samples,
+            })
+            .collect(),
+    }
+}
+
 pub(crate) fn threads_from_wire(wire: WireThreads) -> ProcessThreads {
     let base = wire.process_base_priority;
     ProcessThreads {
@@ -408,6 +435,7 @@ pub(crate) fn threads_from_wire(wire: WireThreads) -> ProcessThreads {
 fn thread_from_wire(wire: WireThread, process_base_priority: i32) -> ProcessThread {
     ProcessThread {
         tid: wire.tid,
+        name: wire.name,
         // Procfs exposes no thread entry routine on either path.
         start_address: None,
         priority: wire.priority,
@@ -423,6 +451,7 @@ fn thread_from_wire(wire: WireThread, process_base_priority: i32) -> ProcessThre
         state: thread_state_from_wire(wire.state),
         // Linux wait channels are names/addresses, not KWAIT_REASON ids.
         wait_reason: None,
+        wait_channel: wire.wait_channel,
         cycles: wire.cycles,
     }
 }
@@ -1108,6 +1137,7 @@ mod tests {
                     is_read: true,
                     is_write: false,
                     open_handles: 1,
+                    idle_ms: Some(1_500),
                 },
                 WireFileIoEntry {
                     path: "/tmp/scratch".into(),
@@ -1121,6 +1151,7 @@ mod tests {
                     is_read: false,
                     is_write: true,
                     open_handles: 2,
+                    idle_ms: None,
                 },
             ],
             accounting: None,
@@ -1134,6 +1165,15 @@ mod tests {
         );
         assert_eq!(snapshot.files[1].write_bytes, Some(512));
         assert_eq!(snapshot.files[1].open_handles, 2);
+        assert_eq!(
+            snapshot.files[0].idle_ms,
+            Some(1_500),
+            "the row's last-transfer idle time crosses the wire untouched"
+        );
+        assert_eq!(
+            snapshot.files[1].idle_ms, None,
+            "an untimestamped row stays unknown, never idle 0"
+        );
         // Without a wire accounting block, state stays conservative.
         assert_eq!(
             snapshot.accounting.state,
@@ -1180,6 +1220,7 @@ mod tests {
     fn wire_thread(tid: u32, state: WireThreadState) -> crate::linux_core_service::WireThread {
         crate::linux_core_service::WireThread {
             tid,
+            name: None,
             priority: 20,
             nice: Some(-5),
             context_switches: Some(9),
@@ -1187,6 +1228,7 @@ mod tests {
             user_time_100ns: 12,
             created_epoch_s: Some(1_700_000_123),
             state,
+            wait_channel: None,
             cycles: Some(13),
         }
     }
@@ -1199,6 +1241,7 @@ mod tests {
                 wire_thread(41, WireThreadState::Running),
                 crate::linux_core_service::WireThread {
                     tid: 42,
+                    name: None,
                     priority: 25,
                     nice: None,
                     context_switches: None,
@@ -1206,6 +1249,7 @@ mod tests {
                     user_time_100ns: 0,
                     created_epoch_s: None,
                     state: WireThreadState::DiskSleep,
+                    wait_channel: None,
                     cycles: None,
                 },
             ],

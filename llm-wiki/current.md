@@ -1,6 +1,6 @@
 # Current State
 
-Last cross-checked: 2026-11-25 (four-week review round; Linux sampling cost and telemetry demand)
+Last cross-checked: 2026-11-29 (Linux per-file inline path walk, Linux parity suite + ELF64 core dumps, core-service protocol 7)
 
 ## Summary
 
@@ -17,9 +17,182 @@ can cross a protected, allowlisted service boundary after one explicit install.
 Linux has the same split since 2026-11-26: `taskman-core.service` runs a root
 broker over a Unix socket (kernel peer credentials + a root-owned manifest,
 client image identified by device/inode), while the GUI stays unelevated and
-asks it only after its own token is denied. Linux also has a StatusNotifierItem
+asks it only after its own token is denied. The exception is per-process code
+samples, which ask the broker first and read locally only when no broker can be
+reached at all — sampling needs `CAP_PERFMON` even for one's own process at the
+default `kernel.perf_event_paranoid`. Linux also has a StatusNotifierItem
 tray, NVML-based NVIDIA telemetry, full hwmon/thermal/RAPL polling, a one-command
 installer and an Arch package — see `linux-core-service.md`.
+
+## Linux GPU engines and the per-process parity round (2026-11-29)
+
+The Performance page's per-engine GPU graphs never worked on Linux, and the
+per-process GPU verdict was wrong on the proprietary NVIDIA driver. Both were
+gating/detection faults, not missing hardware support.
+
+- **Adapter engines were gated on the wrong demand.** `ProcessGpu::apply` was
+  the only place an adapter's engine list was ever filled, and `linux/mod.rs`
+  called it only when `Providers::process_gpu` was set — i.e. only while the
+  Processes/Details GPU columns asked. The Performance tab demands
+  `GPU_ADAPTER` alone. On Windows that single bit keeps the PDH "GPU Engine"
+  group warm, which produces adapter *and* per-process records, so the page
+  worked there; on Linux the list stayed empty and every configured engine
+  slot resolved to "overall". Engine lists now follow
+  `Providers::measure_gpus` (any GPU bit) and only the per-process columns
+  wait for `PROCESS_GPU`/`PROCESS_GPU_MEMORY`. Do not re-gate the walk on the
+  process bits: that is the regression.
+- **`drm-driver` is not a measurement.** The kernel prints `drm-driver`,
+  `drm-client-id` and `drm-pdev` for every DRM file; the engine and memory
+  counters come from the driver. The probe treated the first line as "this
+  driver publishes usage stats", so on an NVIDIA host every render-node holder
+  became a covered, measured `0 %` with `0 B` VRAM and the fd walk ran for
+  nothing. `DrmClient::publishes_usage_stats()` is the predicate both the probe
+  and the per-process coverage use; a driver without counters now skips the
+  walk entirely.
+- **Coverage is a property of the source.** A process reads a measured `0 %`
+  only when a source that enumerates GPU users answered for it (NVML's
+  system-wide enumeration, or its own counters-publishing DRM client).
+  `nvml::process_usage()` returns `None` for a refused/unavailable per-process
+  window on purpose: its `Some` is the only signal that says "NVML covered
+  everyone", so a refusal that came back as `Some` would manufacture a zero for
+  every row (the columns read "—" instead).
+- **NVML's per-process query is not a list API.** `nvmlDeviceGetProcessUtilization`
+  was probed with a NULL buffer, a convention only the `…RunningProcesses`
+  calls document; a driver that refuses it left the sample set empty every
+  tick. It now reads a bounded buffer, retries once on
+  `NVML_ERROR_INSUFFICIENT_SIZE`, advances `lastSeenTimeStamp` (µs, driver CPU
+  clock) only from a timestamp it received, and treats `NOT_FOUND` as the
+  measured idle window it is.
+- **One engine-list shape for every backend.**
+  `GpuInfo::normalize_engines()` (tm-core) sorts busiest-first then by name and
+  caps at `MAX_GPU_ENGINE_TYPES`; Windows complied already, Linux now calls it.
+  Idle-but-published engines stay in the list (they are chartable); an engine a
+  platform cannot measure at all is absent, never 0.
+- **Class average, not busiest instance.** `drm-usage-stats` publishes time
+  summed over `drm-engine-capacity-<class>` instances with no per-instance
+  split, so Linux charts `delta_busy / (interval * capacity)` where PDH charts
+  the busiest instance. They agree on every single-instance class. Documented
+  as debt rather than faked.
+- **UI honesty rule for engine slots.** A slot whose engine the adapter never
+  reported resolves to the overall view AND says so in its caption; its header
+  is the dash, not `0 %`; a series for a never-reported engine is gaps while a
+  measured idle tick stays `0`. `unreported_engine_is_idle()` is
+  `cfg!(target_os = "windows")` because PDH's engine *types* are a fixed
+  enumeration while the Linux backends name whatever the driver exposes.
+- **The file-trace path ring is sized in RECORDS, not bytes.**
+  `PathEvent` is 544 bytes (552 in the ring), and the close hook names a file
+  only through that ring. At 256 KiB the buffer held 475 records while one
+  drain was sized for 4096, so on a box where every `/proc` read is an
+  open/read/close the kernel refused most reserves and those bytes stayed
+  unnamed for the trace's lifetime — the case a reader sees as a written total
+  with no file to show for it. It is 4 MiB (about 7 600 records) with the drain
+  sized to empty it, and `const _: () = assert!(...)` ties the two constants so
+  a future buffer growth cannot quietly reintroduce the loss. Refused events
+  are still not counted anywhere: if unnamed bytes stay large, that counter is
+  the missing diagnostic.
+- **A share line must compare against the numbers it is printed under.** The
+  I/O tab's file-share note used the trace's own copy of the process counter,
+  one sampling tick older than the Disk I/O block above it ("of 66,6 MB" under
+  "Read bytes 67,2 MB"). A trace that covered the process's whole life now uses
+  that block's lifetime totals; a trace that started later compares against its
+  own window, which its scope prefix names.
+
+Same round, per-process parity (each verified against the Windows source):
+
+- `commit_bytes` = `VmData` from the `status` read already made for `VmHWM`
+  (was `statm` size, i.e. VmSize; kernel threads read "—", no silent fallback).
+- Visible I/O byte columns and totals = `rchar`/`wchar` (Windows
+  `IO_COUNTERS` semantics: cache hits and pipes included); `read_bytes` /
+  `write_bytes` remain the physical-disk pair and the disk-time attribution's
+  input. Two families, one reason: Windows counts file-API level.
+- Loopback-to-loopback TCP pairs are dropped in `linux_net_accounting.rs`
+  (Windows drops loopback events); listeners, localhost-bound clients reaching
+  a remote peer and unknown families keep their bytes.
+- App history only records network availability from a positive delta on a
+  class-limited source: a TCP-only zero is unknown, not measured.
+- Users rows fall back to the account when a process has no login session
+  (SSH/daemon/cron, non-systemd hosts), and session row kind travels
+  explicitly so Disconnect/Sign-out can never target a synthetic account id —
+  those ids exist only to key expansion/scroll state. The dispatch path
+  re-validates against the platform's session list.
+- The Properties dialog demands the bits its visible rows read
+  (`PROCESS_GPU`, `PROCESS_GPU_MEMORY`, `PROCESS_DISK`, `DISK_RATE`); a hidden
+  window still demands nothing.
+
+Verification notes for this round: unit tests and clippy ran on `main` for
+every merged branch (Linux host). Two `tm-platform` tests fail in the agent
+sandbox only — `a_known_handle_count_does_not_imply_listable_descriptors` and
+`a_client_file_is_judged_through_the_chain_above_it_not_as_a_directory` —
+because the sandbox runs in a PID namespace where `/proc/1` is the agent's own
+process; they pass in a real session. Workers must never build, so their
+branches arrive uncompiled: `cargo check`/`test` with
+`CARGO_TARGET_DIR=<main checkout>/target` verifies a worktree, but cargo's
+mtime freshness makes it reuse another worktree's artifacts — run
+`cargo clean -p <crate>` first or the test list lies.
+
+## Linux code-sample axis (2026-11-29)
+
+The Modules page's **Code samples** and **Sample share** columns are no longer
+Windows-only: `Capabilities::code_samples` is now true on Linux too, and the
+columns are measured there from the kernel's own sampler instead of ETW.
+`crates/tm-platform/src/linux/code_samples.rs` is the whole backend;
+`crates/tm-platform/src/linux/mod.rs` binds it to
+`PlatformActions::process_module_code_samples`, served by the root broker as
+the protocol-5 `ProcessCodeSamples` request (`linux-core-service.md`).
+
+- **Per-thread perf clock sampling.** One `perf_event_open` software event per
+  thread of the exact process instance (`PERF_COUNT_SW_CPU_CLOCK`, 5 ms
+  period, `exclude_kernel` + `exclude_hv`, `PERF_FLAG_FD_CLOEXEC`), each with
+  its own 8-data-page ring. One event per thread is forced, not chosen: the
+  kernel refuses `mmap` of a ring belonging to an event with `inherit` set
+  (`EINVAL`), so process-wide coverage comes from the thread fan-out. No eBPF
+  program and no tracepoint is involved.
+- **Ring-buffer drain.** A drain resumes at the tail the previous drain stored,
+  walks the records the kernel has fully written, decodes `PERF_RECORD_SAMPLE`
+  (instruction pointer, then `PERF_SAMPLE_TID`), `LOST`/`LOST_SAMPLES` and
+  `THROTTLE`/`UNTHROTTLE`, and stops at the first record that is still being
+  written or whose size is nonsensical rather than reading past it. A sample
+  naming another pid is seen but never counted. One window per Modules refresh
+  and `window_ms` is the time since the previous drain; the events stay open
+  between drains, so consecutive windows cover one continuous measurement.
+- **Attribution to executable spans.** A sample is credited to the module whose
+  `/proc/<pid>/maps` span contains its instruction pointer
+  (`ip - base < size` over the inventory sorted by base), against the inventory
+  read inside the same generation bracket as the drain so a replaced library
+  cannot be credited for an older page. Nothing is symbolized: this is
+  execution evidence for the file a page belongs to, and it can credit a
+  library that has no thread of its own.
+- **Bounds.** 4 sessions, the one idle longest evicted; 64 threads per session,
+  the lowest thread ids, with `tracked_threads` reporting the coverage actually
+  achieved; 8 data pages per thread ring. A 5000-thread process must not turn
+  one page refresh into 5000 kernel events.
+- **The thread set is re-read on every drain.** A render thread created after
+  the page opened is covered from the next window, and a thread that exits
+  between the `/proc/<pid>/task` read and `perf_event_open` (`ESRCH`) is simply
+  not covered by that window rather than failing it.
+- **Sessions are released on a timer, not by a request.** The service runs a
+  2 s maintenance tick that drops any session which has gone 30 s without a
+  drain, independent of whether the file tracer is active. Draining also reaps,
+  but a drain only happens when a page asks again, so without the tick a closed
+  dialog would leave root-owned kernel events attached to another process's
+  threads until some unrelated request arrived. A gap longer than the timeout
+  therefore starts a fresh session, and that window's `window_ms` covers only
+  the new gap.
+- **Honest states.** A window with no record yet is *collecting* ("the first
+  measurement window is not complete yet"), not zero; a throttled event makes
+  `events_lost` `None`, so every count in that window is a lower bound and a
+  zero count under it stays "—" instead of reading as a measured idle; zero
+  tracked threads and zero decoded records are unavailable; a refused
+  `perf_event_open` surfaces as the error text, naming
+  `kernel.perf_event_paranoid` (with its current value) when the kernel refused
+  for privilege and saying "this kernel has no perf event support" when it
+  refused with `ENOSYS`, since no knob helps there. This backend never answers
+  `CodeSamples(None)`; the wire keeps it as the "no sampler at all" affordance
+  and Linux always has one. A platform without any sampling surface
+  (`code_samples: false`: macOS, or any backend keeping the default
+  capabilities) renders `CodeSamplesState::Unsupported`, a platform fact rather
+  than a privilege the user could fix. Under a refused sample, the module list
+  itself still renders.
 
 ## Linux parity round (2026-11-26)
 
@@ -170,8 +343,8 @@ from the same device set with the same "busiest device" rule:
 
 - **Modules has two independent evidence axes.** “Threads started here” and
   “Started-thread activity” remain origin-thread evidence. The separate
-  **Code samples** and **Sample share** columns use the system-profile ETW
-  provider (`SampledProfile`, MOF event type 46 in
+  **Code samples** and **Sample share** columns use, on Windows, the
+  system-profile ETW provider (`SampledProfile`, MOF event type 46 in
   `EVENT_DESCRIPTOR.Opcode`) and attribute the sampled instruction pointer's
   page to the exact process's current module ranges. This is how injected
   hooks such as `rtsshooks64.dll` can show execution on a game/render thread
@@ -1136,7 +1309,19 @@ rebase runbook.
   snapshot's arrival (`TrackedFileIo::last_io_at`, never moved backwards by a
   merge) and shows a "Last I/O" age column (sortable, most recent first) plus
   a "Hide closed" view filter that leaves the totals counting closed rows.
-  Linux rows carry `idle_ms: None` ("—").
+  Linux gets the same fact from its own clock: the four `vfs_*` `fexit`
+  programs store `bpf_ktime_get_boot_ns` into `IoVal::last_ns` (map offset 32,
+  `0` = never stamped) on the hit, insert and concurrent-retry paths, and
+  `build_measured_snapshot` subtracts that from one CLOCK_BOOTTIME reading
+  taken at snapshot time, so every row of an answer shares one instant and the
+  page anchors the age to that snapshot's arrival exactly as it does for the
+  Windows consumption stamp. Entries that aggregate onto one row keep the
+  SMALLEST idle, i.e. the most recent transfer. A stamp of `0` and a trace
+  without stamping both stay `None` ("—"), never "just now". Stamping needs
+  `bpf_ktime_get_boot_ns` (Linux 5.8+): `start` attaches the stamped set first
+  and, when a load is refused, warns once and reattaches the same four
+  programs unstamped, which keeps per-file byte accounting and leaves only the
+  age unavailable (`ActiveTracer::stamps_transfers`).
   States: `Undelivered` until the session has decoded one completed transfer
   anywhere; from then on the session is proven, and a process with no transfer
   is `Measured` at zero. Rows the trace knows to be open read "0 B"; rows it
@@ -1153,7 +1338,14 @@ rebase runbook.
   `MAX_UNRESOLVED_OBJECTS` (bytes waiting for a name; past it they are unnamed)
   and the per-process/session path budgets (past them bytes go to the omitted
   remainder, counted). Rows plus the unnamed and omitted remainders are the
-  process total. Limits: a handle duplicated into another process keeps that
+  process total. Past the per-process cap the Linux snapshot keeps open rows
+  and then the LARGEST closed rows (ranked after aggregating every entry, not
+  in kernel-map order), and the page's `MAX_RETAINED_IO_ROWS` trim keeps the
+  largest closed rows too. The share note's "no name" figure is the file total
+  minus the title's row sums (`State::table_sums`), not the answer's own
+  unnamed + omitted counts: the page keeps rows across answers, so those
+  counts double-counted retained rows and missed rows the page trimmed.
+  Limits: a handle duplicated into another process keeps that
   process's bytes unnamed; an object closed before it could be named stays
   unnamed; `events_lost` makes every count a lower bound; totals restart when
   a session is restarted (service restart, an external stop); the payloads

@@ -16,6 +16,19 @@
 //!   counter direction.
 //! * Missing per-process network telemetry is never accumulated as a fake
 //!   zero measurement.
+//!
+//! Availability is one flag per application for every traffic class it used.
+//! Windows counts kernel TCP *and* UDP byte events, so a reported zero there
+//! means the app moved nothing in either class and is a measurement. The Linux
+//! backend differences TCP socket counters out of `sock_diag`, and the kernel
+//! keeps no per-socket UDP counters at all, so UDP-only traffic (QUIC and
+//! HTTP/3, most games, DNS) is invisible and arrives as a delta of exactly
+//! zero — indistinguishable from "used only UDP". Such an app reads as unknown
+//! ("—") until this source is seen delivering bytes it does observe; from then
+//! on its total is a proven lower bound instead of an invented one. A
+//! per-class field in the model would say more, but availability is a single
+//! flag, so the honest direction wins: a source never sets it from a zero it
+//! cannot vouch for.
 
 use crate::model::{ProcCategory, Snapshot};
 use serde::{Deserialize, Serialize};
@@ -62,8 +75,9 @@ fn read_db_text(path: &std::path::Path) -> Option<String> {
 pub struct AppUsage {
     pub cpu_seconds: f64,
     pub network_bytes: u64,
-    /// At least one real per-process network counter was observed for this
-    /// application. False means unavailable, not a measured zero.
+    /// This application's network traffic was measured: either the source saw
+    /// bytes of a class it can observe, or it observes every class. False means
+    /// unavailable, not a measured zero (module docs).
     #[serde(default)]
     pub network_available: bool,
 }
@@ -80,12 +94,32 @@ fn entry_key(p: &crate::model::ProcessEntry) -> String {
     p.name.to_ascii_lowercase()
 }
 
+/// Whether the platform's per-process network counter observes every traffic
+/// class that carries user-visible network I/O.
+///
+/// Windows reads kernel TCP and UDP byte events, so a reported zero covers
+/// both classes and is a measurement. The Linux backend differences TCP socket
+/// counters only; the module docs say what that costs and why a zero from it
+/// never sets the flag.
+const NETWORK_SOURCE_SEES_EVERY_CLASS: bool = cfg!(target_os = "windows");
+
 fn history_eligible(category: ProcCategory, windows: bool) -> bool {
     // Windows has a real visible-window App classification. The Unix
     // collectors cannot establish that boundary (in particular on Wayland),
     // so keep non-system process history useful instead of leaving it empty.
     category == ProcCategory::App
         || (!windows && matches!(category, ProcCategory::Background | ProcCategory::Unknown))
+}
+
+/// Whether one tick is a real network measurement for an application.
+///
+/// A source that observes every traffic class makes a reported counter a
+/// measurement, zero included. A class-limited source can only prove a
+/// measurement by delivering bytes of a class it can see: its zero is
+/// indistinguishable from traffic it cannot observe (module docs), and
+/// recording it would turn "unknown" into a fabricated measured zero.
+fn network_measured(source_sees_every_class: bool, reported: bool, delta: u64) -> bool {
+    (source_sees_every_class && reported) || delta > 0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -578,7 +612,9 @@ impl AppHistoryDb {
                 (Some(r), Some(s)) => Some(r + s),
                 _ => None,
             };
-            let network_available =
+            // A counter being present is not the same as every traffic class
+            // being observable; see `NETWORK_SOURCE_SEES_EVERY_CLASS`.
+            let net_reported =
                 net_total.is_some() || p.net_recv_bps.is_some() || p.net_sent_bps.is_some();
 
             let key = entry_key(p);
@@ -620,8 +656,10 @@ impl AppHistoryDb {
             let e = self.entries.entry(key.clone()).or_default();
             // Availability is state, not a delta. Record it even on a quiet
             // tick so a measured zero can never be mistaken for unsupported
-            // telemetry in the App history table.
-            e.network_available |= network_available;
+            // telemetry in the App history table — but a zero is a measurement
+            // only where the source observes every traffic class.
+            let measured = network_measured(NETWORK_SOURCE_SEES_EVERY_CLASS, net_reported, d_net);
+            e.network_available |= measured;
             if d_cpu > 1e-6 || d_net > 0 {
                 e.cpu_seconds += d_cpu;
                 e.network_bytes += d_net;
@@ -715,7 +753,10 @@ mod tests {
         let e = db.entries().get("app.exe").unwrap();
         assert_eq!(e.cpu_seconds, 0.0);
         assert_eq!(e.network_bytes, 0);
-        assert!(e.network_available, "a real measured zero stays available");
+        // A first sighting has no delta, so on a class-limited source the zero
+        // is unknown rather than measured; Windows sees TCP and UDP, so there
+        // it is a real measurement.
+        assert_eq!(e.network_available, cfg!(windows));
     }
 
     #[test]
@@ -737,6 +778,29 @@ mod tests {
         assert!(!history_eligible(ProcCategory::System, false));
         assert!(!history_eligible(ProcCategory::Background, true));
         assert!(!history_eligible(ProcCategory::Unknown, true));
+    }
+
+    /// The App history page's "—" hangs on this rule: a zero is a measurement
+    /// only where the source observes every traffic class.
+    #[test]
+    fn a_zero_counts_only_where_the_source_observes_every_class() {
+        assert!(
+            network_measured(true, true, 0),
+            "both classes seen, zero real"
+        );
+        assert!(
+            !network_measured(true, false, 0),
+            "no counter, no measurement"
+        );
+        assert!(
+            network_measured(true, false, 5),
+            "bytes are always measured"
+        );
+        assert!(
+            !network_measured(false, true, 0),
+            "TCP-only zero is unknown"
+        );
+        assert!(network_measured(false, false, 5), "TCP bytes are measured");
     }
 
     #[test]
@@ -798,8 +862,46 @@ mod tests {
         snap.processes[0].net_recv_bps = Some(0.0);
         snap.timestamp_ms += 1000;
         db.observe(&snap, 1.0);
-        assert!(db.entries()["app.exe"].network_available);
+        // A zero from a source that cannot see every class proves nothing: the
+        // TCP-only Linux counter says exactly as much about an app whose
+        // traffic is UDP/QUIC as it does about a quiet one.
+        assert_eq!(db.entries()["app.exe"].network_available, cfg!(windows));
         assert_eq!(db.entries()["app.exe"].network_bytes, 0);
+
+        // Bytes the source did observe are a real measurement everywhere.
+        snap.processes[0].net_recv_bps = Some(4096.0);
+        snap.timestamp_ms += 1000;
+        db.observe(&snap, 1.0);
+        assert!(db.entries()["app.exe"].network_available);
+        assert_eq!(db.entries()["app.exe"].network_bytes, 4096);
+    }
+
+    /// The Linux backend differences TCP socket counters only, so an app whose
+    /// traffic is QUIC/HTTP-3 or a game accumulates a delta of exactly zero.
+    /// That zero is unknown, not a measurement, and must stay unknown until
+    /// the source is seen delivering bytes it can observe.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_tcp_only_source_reports_zero_as_unknown_until_bytes_appear() {
+        let mut db = AppHistoryDb::in_memory();
+        db.observe(&snap_with(6, "quic.exe", ProcCategory::App, 2.0, 0), 1.0);
+        db.observe(&snap_with(6, "quic.exe", ProcCategory::App, 3.0, 0), 1.0);
+        let e = &db.entries()["quic.exe"];
+        assert_eq!(e.network_bytes, 0);
+        assert!(
+            !e.network_available,
+            "a TCP-only zero cannot be told apart from UDP-only traffic"
+        );
+        assert!((e.cpu_seconds - 1.0).abs() < 1e-6, "{}", e.cpu_seconds);
+
+        // Observed bytes are a measurement, and stay one on later quiet ticks
+        // instead of falling back to "unknown".
+        db.observe(&snap_with(6, "quic.exe", ProcCategory::App, 4.0, 900), 1.0);
+        assert_eq!(db.entries()["quic.exe"].network_bytes, 900);
+        assert!(db.entries()["quic.exe"].network_available);
+        db.observe(&snap_with(6, "quic.exe", ProcCategory::App, 5.0, 900), 1.0);
+        assert!(db.entries()["quic.exe"].network_available);
+        assert_eq!(db.entries()["quic.exe"].network_bytes, 900);
     }
 
     /// A tick without a cumulative counter (the page that wants network

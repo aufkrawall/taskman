@@ -29,6 +29,9 @@ pub struct SensorSnapshot {
     /// Diagnostics only: an unreadable sensor is unavailable, not zero.
     #[serde(default)]
     pub unreadable: Vec<String>,
+    /// Static RAM hardware facts from `/sys/firmware/dmi/tables/DMI`.
+    #[serde(default)]
+    pub memory_hardware: Option<crate::smbios::RamStatic>,
 }
 
 impl SensorSnapshot {

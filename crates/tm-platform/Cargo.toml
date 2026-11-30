@@ -6,6 +6,9 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+dbus = ["dep:zbus"]
+
 [dependencies]
 tm-core = { workspace = true }
 sysinfo = { workspace = true }
@@ -88,6 +91,7 @@ windows-service = { workspace = true }
 [target.'cfg(target_os = "linux")'.dependencies]
 x11rb = { version = "0.13", default-features = false, features = ["res"] }
 x11rb-protocol = { version = "0.13", default-features = false, features = ["std"] }
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

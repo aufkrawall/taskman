@@ -510,7 +510,7 @@ impl FontColorTransferFunction {
             Self::PolarityGamma {
                 light_text,
                 dark_text,
-            } => 0.5 * (light_text + dark_text),
+            } => light_text.midpoint(dark_text),
         }
     }
 }
@@ -526,7 +526,9 @@ pub fn polarity_split(background_luma: f32, inverse_background_luma: f32) -> f32
     match (known(background_luma), known(inverse_background_luma)) {
         (false, _) => 0.5,
         (true, false) => background_luma.min(1.0),
-        (true, true) => 0.5 * (background_luma.min(1.0) + inverse_background_luma.min(1.0)),
+        (true, true) => background_luma
+            .min(1.0)
+            .midpoint(inverse_background_luma.min(1.0)),
     }
 }
 

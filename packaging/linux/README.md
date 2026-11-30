@@ -89,8 +89,9 @@ prints the command that authorizes a user, enables and starts the unit.
 
 `/etc/taskman/core-service.json` is root-owned (0644) and lists:
 
-- `protocol` — the wire version (`1`); a GUI and a service from different
-  releases fail at the handshake instead of misreading each other.
+- `protocol` — the wire version (`taskman-service --version` prints the one
+  this build speaks, `6`); a GUI and a service from different releases fail at
+  the handshake instead of misreading each other.
 - `authorized_uids` — the local accounts allowed to connect. The installer
   records the user that ran it. On a machine with several desktop users, run
   the installer once per user (or `--user <name>`): an existing list is

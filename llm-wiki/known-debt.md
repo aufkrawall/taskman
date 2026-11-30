@@ -429,11 +429,10 @@ remain follow-up rather than being simulated in headless tests:
   deliberate: the same action must never become arbitrary text on a future
   privileged surface. A user who needs shell composition should run a shell
   explicitly and remains responsible for that unprivileged launch.
-- **Linux Properties uses the containing directory.** `xdg-open` has no
-  standardized properties verb, so the action opens the parent directory
-  rather than opening the file with an unrelated default application. A
-  proper properties dialog needs a FileManager1 implementation or
-  file-manager-specific integration.
+- **Linux Properties uses `FileManager1` with directory fallback.**
+  `linux/shell.rs` invokes `org.freedesktop.FileManager1` (`ShowItems` /
+  `ShowItemProperties`) over session D-Bus (2 s timeout) and falls back to
+  opening the containing directory via `xdg-open` when unavailable.
 - **Privileged process actions need a protected helper.** A portable install
   deliberately refuses to elevate the mutable TaskMan image, so kill/suspend/
   resume, priority and affinity remain limited to processes the same user may
@@ -608,6 +607,12 @@ remain follow-up rather than being simulated in headless tests:
   native-Wayland wrapper with no observable window can therefore still be the
   representative; a richer selection key would need additional launcher or
   compositor evidence.
+- **Native-Wayland GUIs launched from a terminal stay in the terminal's row.**
+  Only TaskMan's own window (published by the GUI) and XWayland clients are
+  window facts on Wayland, so `split_launched_windows` cannot separate a
+  native-Wayland program started from a shell; it remains a member of the
+  terminal's app family. Splitting it needs a compositor window inventory
+  (e.g. `ext-foreign-toplevel-list` app ids mapped to processes).
 - **Linux-only tests are still not executed by the Windows host gate.** The
   final gate cross-checks the non-host targets, which type-checks Linux tests
   only if the test targets themselves are included; parser/live-procfs
@@ -628,7 +633,15 @@ remain follow-up rather than being simulated in headless tests:
   `taskman-core.service` (`ProcessTelemetry`) for root and `PR_SET_DUMPABLE=0`
   processes. When the service is absent or refuses, unreadable processes' rows
   stay "—". A socket that opens and closes between two dumps is missed. A full
-  answer needs eBPF in the root service.
+  answer needs eBPF in the root service. Two things this costs are now stated
+  where the numbers are: loopback-to-loopback pairs are dropped (Windows' kernel
+  network events drop them too, and charging both ends of one local connection
+  billed it twice), and because a TCP-only source cannot see a datagram-only
+  app, App history only records network availability from a positive delta
+  there — a zero from a source that does not observe every traffic class is
+  unknown, not a measurement. Showing a measured TCP figure *while* marking an
+  app's UDP side unknown needs a per-app traffic-class field the model does not
+  have.
 - **Per-process disk active time is an attribution, not a measurement.**
   Linux keeps no per-process disk service time. The drive's measured busy time
   is shared out by each readable process' block-layer bytes over
@@ -636,13 +649,35 @@ remain follow-up rather than being simulated in headless tests:
   I/O spreads over busy drives like the machine's (procfs does not say which
   drive). Exact with one busy drive up to the byte/time relation; writes are
   attributed when dirtied, not when written back. Delay accounting
-  (`kernel.task_delayacct`) is off by default and was not used.
+  (`kernel.task_delayacct`) is off by default and was not used. The column
+  states the estimate on Linux. The bytes it shares out are deliberately the
+  BLOCK-layer family: the user-facing I/O columns use `rchar`/`wchar`, because
+  Windows' `IO_COUNTERS` counts the file-API level (cache hits and pipes
+  included) and a block-only column reads 0 for a cached read where Windows
+  reads MB/s.
 - **NVIDIA has no shared GPU memory source on Linux.** The proprietary driver
   publishes no GTT/system-memory figure, so the GPU page hides the shared
   chart and stat there (amdgpu/Intel show GTT). Per-process GPU on NVIDIA
   comes from NVML's sampled SM/encoder/decoder utilization and framebuffer
   memory; NVML enumerates GPU users system-wide, so every process is covered
-  (non-users read a measured 0 %).
+  (non-users read a measured 0 %). Two consequences are deliberate: NVML
+  publishes no copy-engine counter at all, so a "Copy" graph slot on NVIDIA
+  resolves to the overall view and says so in its caption instead of drawing a
+  fabricated zero; and when the driver refuses the per-process window
+  (`NVML_ERROR_NO_PERMISSION` for a token outside the driver's reach), the
+  per-process GPU columns read "—" rather than 0 %, because the whole
+  `process_usage()` answer is the only thing that can say "this source
+  enumerated GPU users". The root service is the remedy for the refused case,
+  not a different parsing path.
+- **A DRM engine class with several instances reports its average.**
+  `drm-usage-stats` publishes engine time summed over the class's
+  `drm-engine-capacity-<class>` instances and no per-instance split, so Linux
+  charts `delta_busy / (interval * capacity)` — the class average — where
+  Windows' PDH engine instances let it chart the busiest instance of that type.
+  The two agree for every single-instance class (all graphics/copy/decode
+  classes on i915, xe's `ccs`, amdgpu's engines) and differ only where a
+  driver runs two decode or compute instances. Splitting them would need a
+  kernel interface that does not exist.
 - **CPU renderer on Wayland repaints incrementally again since 2026-11-26**
   (egui fork §20: per-present damage record, read through softbuffer's buffer
   age). A full-window software repaint at 4K/144 Hz still cannot be cheap: a
@@ -921,13 +956,29 @@ Found by the 2026-10-21 row-vs-total audit and deliberately not changed:
   processes older than the service are counted from its start (stated on the
   page).
 - Linux per-file accounting (`linux/btf.rs` + `linux/file_trace.rs`, added
-  2026-11-27) uses pure-Rust eBPF `fexit` trampolines on `vfs_read`,
-  `vfs_write`, `vfs_readv`, and `vfs_writev` plus a best-effort `fentry` probe
-  on `filp_close` (`bpf_d_path`) inside `taskman-service` (`CAP_BPF` +
-  `CAP_PERFMON` + `bpf` syscall). Open limits: requires Linux 5.5+ with
+  2026-11-27, updated 2026-11-29) uses pure-Rust eBPF `fexit` trampolines on
+  `vfs_read`, `vfs_write`, `vfs_readv`, and `vfs_writev` inside
+  `taskman-service` (`CAP_BPF` + `CAP_PERFMON` + `bpf` syscall), walking the
+  `dentry`/`vfsmount` chain inline on first map insert to emit `PathEvent`
+  records (avoiding Linux 6.14+/7.x `filp_close_sync` bypass of `filp_close`). Open limits: requires Linux 5.5+ with
   `/sys/kernel/btf/vmlinux` (5.10+ for `filp_close` `bpf_d_path`); `io_uring`
-  and memory-mapped I/O are not traced; without `taskman-core.service` active,
-  per-file byte counts remain `Unavailable` (`—`). The eBPF map carries no
-  per-entry timestamp, so the I/O page's "Last I/O" column is "—" on Linux;
-  filling it needs a `bpf_ktime_get_boot_ns` store in the `fexit` programs
-  (an `IoVal` layout change) that could not be tested from the Windows host.
+  and memory-mapped I/O are not traced; the map key is `(start_boottime, tgid,
+  s_dev, i_ino, i_generation)` (32 bytes, `STACK_KEY` = `r10 - 40`) because ext4
+  recycles inode numbers, and a filesystem that leaves `i_generation` at 0
+  while recycling inode numbers would still merge incarnations (procfs/sysfs
+  leave it 0 but do not recycle that way). An open handle's generation is not
+  visible to `stat()`, so when several generations share its inode number the
+  most recent transfer picks the live one (unstamped: the entry named with the
+  handle's path), see `live_generations`. The 32-byte key and the 1064-byte
+  `PathEvent` (parts at `EV_PARTS` = 40) are pinned by instruction-shape tests
+  and were accepted by the verifier on the reporter's Linux 7.3 (CachyOS)
+  host on 2026-11-29 (stamped set, no fallback warning); without `taskman-core.service` active,
+  per-file byte counts remain `Unavailable` (`—`). The I/O page's "Last I/O"
+  age comes from a `bpf_ktime_get_boot_ns` stamp in `IoVal::last_ns`, so it
+  needs Linux 5.8+; on 5.5-5.7 the four programs are reattached without the
+  stamp and only that column stays `—`. The programs are emitted as raw
+  instruction arrays, so the widened 40-byte `IoVal`, the stamp stores and the
+  fallback are pinned by instruction-shape unit tests and by reading the
+  builder — not by a verifier run on a live kernel, which this project has no
+  way to automate. Watch the first run on an older kernel for a
+  `bpf_ktime_get_boot_ns unusable` warning, which is the fallback speaking.

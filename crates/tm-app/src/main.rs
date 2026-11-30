@@ -1444,6 +1444,11 @@ impl eframe::App for NativeApp {
         self.resolve_linux_display(frame);
         #[cfg(target_os = "linux")]
         self.resolve_linux_activations(ctx);
+        // Native Wayland gives the collector no window list, so it learns that
+        // this process has a window (an App) or sits in the tray (Background)
+        // from here. Minimized still counts as mapped, as on Windows.
+        #[cfg(target_os = "linux")]
+        tm_platform::linux::publish_own_window(!self.hidden_to_tray && !self.initial_hide_pending);
         #[cfg(target_os = "linux")]
         let activation_requests = self.activation.apply_pending(ctx);
         #[cfg(not(target_os = "linux"))]

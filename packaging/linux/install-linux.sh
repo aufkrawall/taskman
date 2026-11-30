@@ -48,7 +48,7 @@ readonly RUNTIME_DIR=/run/taskman
 # also queried from `taskman-service --version` when runnable on the host so a
 # script and binary on the target system cannot drift, and a crate unit test
 # pins the fallback value below.
-PROTOCOL_VERSION=4
+PROTOCOL_VERSION=7
 readonly SOCKET_PATH=/run/taskman/core.sock
 readonly SENSOR_CACHE_MS=500
 

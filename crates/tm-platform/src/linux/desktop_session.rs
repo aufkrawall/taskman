@@ -64,6 +64,12 @@ pub(super) struct DesktopEvidence {
     /// Validated user `app.slice` family awaiting the graphical-environment
     /// gate. It becomes `app_group` only when that gate is positive.
     pub(super) app_unit_group: Option<String>,
+    /// Sub-cgroup path below a validated application unit, when the unit
+    /// delegated its processes into nested cgroups (Konsole runs itself in
+    /// `main.scope` and every tab in `tab(<pid>).scope`). The application
+    /// family is still the unit; this only tells the collector which launch
+    /// context inside it a process belongs to.
+    pub(super) app_subpath: Option<String>,
     pub(super) user_session: bool,
     /// Canonical user session/user-manager prefix, always with exactly one
     /// leading slash. It keeps app families from colliding across users and
@@ -444,6 +450,7 @@ fn parse_systemd_path(path: &str, system_manager: bool) -> Option<DesktopEvidenc
                     let scope = evidence.user_scope.as_deref()?;
                     evidence.app_unit_group =
                         Some(format!("systemd:{scope}/{}", rest[..=1].join("/")));
+                    evidence.app_subpath = (rest.len() > 2).then(|| rest[2..].join("/"));
                 } else {
                     // Valid user units in app.slice that are neither `app-*`
                     // launchers nor `snap.*` apps (e.g. `dconf.service`,
@@ -775,6 +782,27 @@ mod tests {
         let hints = parse_environment(b"WAYLAND_DISPLAY=wayland-0\0")
             .expect("complete graphical environment");
         apply_environment_hints(evidence, hints);
+    }
+
+    #[test]
+    fn delegated_sub_cgroups_keep_the_unit_family_and_record_the_launch_context() {
+        let unit = "app.slice/app-org.kde.konsole-421056.scope";
+        let family = format!("systemd:{}", user_path(unit));
+        for (sub, expected) in [
+            ("", None),
+            ("/main.scope", Some("main.scope")),
+            ("/tab(421065).scope", Some("tab(421065).scope")),
+        ] {
+            let mut evidence = parse_v2(&user_path(&format!("{unit}{sub}"))).expect("valid path");
+            apply_graphical_gate(&mut evidence);
+            assert_eq!(evidence.role, Some(DesktopRoleEvidence::App), "{sub}");
+            assert_eq!(
+                evidence.app_group.as_deref(),
+                Some(family.as_str()),
+                "{sub}"
+            );
+            assert_eq!(evidence.app_subpath.as_deref(), expected, "{sub}");
+        }
     }
 
     #[test]

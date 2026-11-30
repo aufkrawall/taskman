@@ -607,6 +607,7 @@ impl PlatformActions for WinActions {
             process_threads: true,
             process_connections: true,
             process_file_io: true,
+            code_samples: true,
             unload_module: true,
             start_with_system: true,
             elevation_status: true,
@@ -921,6 +922,8 @@ mod tests {
         assert!(capabilities.start_elevated);
         assert!(capabilities.supports_elevated_run());
         assert!(capabilities.end_process_tree);
+        // The sampled-profile ETW surface is Windows-only.
+        assert!(capabilities.code_samples);
     }
 
     /// Parse with the OS ground truth (CommandLineToArgvW — the same rules

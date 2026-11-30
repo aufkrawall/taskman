@@ -41,8 +41,13 @@ use tm_core::model::PriorityClass;
 /// Version of the request/response schema. Every wire-shape change after a
 /// release — a new variant, a field whose meaning shifts, a removed field —
 /// bumps it so a GUI and a service from different releases fail at the
-/// handshake instead of misreading each other.
-pub const PROTOCOL_VERSION: u32 = 4;
+/// handshake instead of misreading each other. An added field counts even
+/// where serde would default it for a frame that omits it: v6 adds each
+/// per-file row's idle time since its last measured transfer
+/// (`WireFileIoEntry::idle_ms`).
+/// v7 adds `ActionRequest::SetEfficiencyMode`, `WireThread::{name, wait_channel}`,
+/// `SensorSnapshot::memory_hardware`, and `Request::CreateProcessDump` (`SCM_RIGHTS`).
+pub const PROTOCOL_VERSION: u32 = 7;
 
 /// Root-owned runtime directory that systemd creates for the service.
 pub const SOCKET_DIR: &str = "/run/taskman";
@@ -70,6 +75,17 @@ pub const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 /// Maximum targets in a single batched `ProcessTelemetry` request so one frame
 /// stays comfortably below [`MAX_REQUEST_BYTES`].
 pub const MAX_TELEMETRY_TARGETS: usize = 512;
+/// Client/server deadline for writing a process core dump via `SCM_RIGHTS`.
+pub const DUMP_DEADLINE_MS: u64 = 120_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WireDumpType {
+    Minimal,
+    Limited,
+    Normal,
+    Full,
+}
 /// Maximum unowned socket inodes in a single `ProcessTelemetry` request.
 pub const MAX_WANTED_SOCKET_INODES: usize = 4_096;
 /// How long a client waits for one response. A read (status, sensors, process
@@ -454,6 +470,12 @@ pub enum Request {
     ProcessConnections { pid: u32, start_ticks: i64 },
     /// Files one exact process has open, with its per-file I/O totals.
     ProcessFileIo { pid: u32, start_ticks: i64 },
+    /// One drained window of sampled instruction pointers for one exact
+    /// process. `perf_event_open` needs CAP_PERFMON (or a lowered
+    /// `kernel.perf_event_paranoid`), which is why this is a root request:
+    /// the service keeps the event alive between drains so a page that polls
+    /// every couple of seconds still sees one continuous measurement.
+    ProcessCodeSamples { pid: u32, start_ticks: i64 },
     /// Container/hardening evidence the kernel withholds from other users.
     ProcessEvidence { pid: u32, start_ticks: i64 },
     /// Batched `/proc/<pid>/io` and socket-ownership read for processes whose
@@ -465,6 +487,13 @@ pub enum Request {
     },
     /// One privileged mutation.
     Action { action: ActionRequest },
+    /// Write an ELF64 core dump of a same-UID dumpable process into the
+    /// `SCM_RIGHTS` file descriptor attached to this request.
+    CreateProcessDump {
+        pid: u32,
+        start_ticks: i64,
+        dump_type: WireDumpType,
+    },
 }
 
 impl Request {
@@ -477,9 +506,11 @@ impl Request {
             Self::ProcessThreads { .. } => "process-threads",
             Self::ProcessConnections { .. } => "process-connections",
             Self::ProcessFileIo { .. } => "process-file-io",
+            Self::ProcessCodeSamples { .. } => "process-code-samples",
             Self::ProcessEvidence { .. } => "process-evidence",
             Self::ProcessTelemetry { .. } => "process-telemetry",
             Self::Action { action } => action.label(),
+            Self::CreateProcessDump { .. } => "create-process-dump",
         }
     }
 
@@ -491,6 +522,7 @@ impl Request {
             | Self::ProcessThreads { pid, .. }
             | Self::ProcessConnections { pid, .. }
             | Self::ProcessFileIo { pid, .. }
+            | Self::ProcessCodeSamples { pid, .. }
             | Self::ProcessEvidence { pid, .. } => valid_pid(*pid),
             Self::ProcessTelemetry {
                 targets,
@@ -514,6 +546,15 @@ impl Request {
                 Ok(())
             }
             Self::Action { action } => action.validate(),
+            Self::CreateProcessDump {
+                pid, start_ticks, ..
+            } => {
+                valid_pid(*pid)?;
+                if *start_ticks < 0 {
+                    return Err("start_ticks must be non-negative".into());
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -556,6 +597,11 @@ pub enum ActionRequest {
         start_ticks: i64,
         mask: u64,
     },
+    SetEfficiencyMode {
+        pid: u32,
+        start_ticks: i64,
+        enabled: bool,
+    },
     Service {
         unit: String,
         verb: ServiceVerb,
@@ -570,6 +616,7 @@ impl ActionRequest {
             Self::Resume { .. } => "resume",
             Self::SetPriority { .. } => "set-priority",
             Self::SetAffinity { .. } => "set-affinity",
+            Self::SetEfficiencyMode { .. } => "set-efficiency-mode",
             Self::Service { .. } => "service",
         }
     }
@@ -579,7 +626,8 @@ impl ActionRequest {
             Self::Kill { pid, .. }
             | Self::Suspend { pid, .. }
             | Self::Resume { pid, .. }
-            | Self::SetPriority { pid, .. } => valid_pid(*pid),
+            | Self::SetPriority { pid, .. }
+            | Self::SetEfficiencyMode { pid, .. } => valid_pid(*pid),
             // Checked before the pid so an empty mask can never reach the
             // kernel: it would stop the process on every CPU.
             Self::SetAffinity { pid, mask, .. } => {
@@ -626,6 +674,10 @@ pub enum Response {
     /// Per-file I/O accounting of one exact process (`/proc/<pid>/io` is
     /// owner-only, so another user's process needs the broker).
     FileIo(Box<WireFileIo>),
+    /// One drained sampled-code window. `None` means this service has no
+    /// sampler at all (a kernel built without perf events); a kernel that
+    /// refuses the request is an `Error`, because the reason is actionable.
+    CodeSamples(Option<Box<WireCodeSamples>>),
     Evidence(Box<ProcessEvidence>),
     Telemetry(Vec<ProcessTelemetryEntry>),
     /// An action completed.
@@ -681,6 +733,30 @@ pub struct WireModule {
     pub size_bytes: u64,
 }
 
+/// Sampled instructions of one module, as the Modules page renders them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireModuleSamples {
+    pub base_address: u64,
+    pub samples: u64,
+}
+
+/// One drained sampled-code window of one exact process.
+///
+/// Mirrors the platform window: `events_lost` is `null` when the window is not
+/// an exact measurement (a throttled event), and a zero `events_seen` or
+/// `events_decoded` means "not measured yet", never a measured zero.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireCodeSamples {
+    pub window_ms: u64,
+    pub events_seen: u64,
+    pub events_decoded: u64,
+    pub events_lost: Option<u64>,
+    pub target_samples: u64,
+    pub attributed_samples: u64,
+    pub tracked_threads: u32,
+    pub modules: Vec<WireModuleSamples>,
+}
+
 /// Thread list of one process, with its base priority.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireThreads {
@@ -710,6 +786,8 @@ pub enum WireThreadState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireThread {
     pub tid: u32,
+    #[serde(default)]
+    pub name: Option<String>,
     pub priority: i32,
     /// Raw nice value; `None` where the kernel does not expose one.
     pub nice: Option<i32>,
@@ -719,6 +797,8 @@ pub struct WireThread {
     pub user_time_100ns: u64,
     pub created_epoch_s: Option<i64>,
     pub state: WireThreadState,
+    #[serde(default)]
+    pub wait_channel: Option<String>,
     /// Cumulative CPU cycles where the kernel reports them.
     pub cycles: Option<u64>,
 }
@@ -799,6 +879,11 @@ pub struct WireFileIoEntry {
     pub is_read: bool,
     pub is_write: bool,
     pub open_handles: u32,
+    /// Milliseconds from the process's last measured transfer on this file to
+    /// the moment the snapshot was taken; `None` when no transfer was measured,
+    /// never a guess.
+    #[serde(default)]
+    pub idle_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -833,6 +918,73 @@ pub struct ProcessTelemetryEntry {
     pub private_working_set_bytes: Option<u64>,
 }
 
+/// Standard Linux capability names indexed by bit (0..=40).
+const LINUX_CAP_NAMES: [&str; 41] = [
+    "CAP_CHOWN",
+    "CAP_DAC_OVERRIDE",
+    "CAP_DAC_READ_SEARCH",
+    "CAP_FOWNER",
+    "CAP_FSETID",
+    "CAP_KILL",
+    "CAP_SETGID",
+    "CAP_SETUID",
+    "CAP_SETPCAP",
+    "CAP_LINUX_IMMUTABLE",
+    "CAP_NET_BIND_SERVICE",
+    "CAP_NET_BROADCAST",
+    "CAP_NET_ADMIN",
+    "CAP_NET_RAW",
+    "CAP_IPC_LOCK",
+    "CAP_IPC_OWNER",
+    "CAP_SYS_MODULE",
+    "CAP_SYS_RAWIO",
+    "CAP_SYS_CHROOT",
+    "CAP_SYS_PTRACE",
+    "CAP_SYS_PACCT",
+    "CAP_SYS_ADMIN",
+    "CAP_SYS_BOOT",
+    "CAP_SYS_NICE",
+    "CAP_SYS_RESOURCE",
+    "CAP_SYS_TIME",
+    "CAP_SYS_TTY_CONFIG",
+    "CAP_MKNOD",
+    "CAP_LEASE",
+    "CAP_AUDIT_WRITE",
+    "CAP_AUDIT_CONTROL",
+    "CAP_SETFCAP",
+    "CAP_MAC_OVERRIDE",
+    "CAP_MAC_ADMIN",
+    "CAP_SYSLOG",
+    "CAP_WAKE_ALARM",
+    "CAP_BLOCK_SUSPEND",
+    "CAP_AUDIT_READ",
+    "CAP_PERFMON",
+    "CAP_BPF",
+    "CAP_CHECKPOINT_RESTORE",
+];
+
+/// Decode a Linux capability bitmask (`CapEff`/`CapPrm`/`CapBnd`) into a
+/// human-readable summary.
+pub fn decode_linux_capabilities(mask: u64) -> String {
+    if mask == 0 {
+        return "None".to_string();
+    }
+    let full_std_mask: u64 = (1u64 << LINUX_CAP_NAMES.len()) - 1;
+    if (mask & full_std_mask) == full_std_mask && (mask & !full_std_mask) == 0 {
+        return "All (root)".to_string();
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for (bit, name) in LINUX_CAP_NAMES.iter().enumerate() {
+        if (mask & (1u64 << bit)) != 0 {
+            parts.push((*name).to_string());
+        }
+    }
+    let unknown = mask & !full_std_mask;
+    if unknown != 0 {
+        parts.push(format!("0x{unknown:x}"));
+    }
+    parts.join(", ")
+}
 /// Root-only process evidence that `/proc` withholds from other users.
 ///
 /// Every field is optional: the service reports what the kernel actually made
@@ -1349,6 +1501,7 @@ mod tests {
                 process_base_priority: 0,
                 threads: vec![WireThread {
                     tid: 5,
+                    name: None,
                     priority: 0,
                     nice: Some(0),
                     context_switches: Some(12),
@@ -1356,6 +1509,7 @@ mod tests {
                     user_time_100ns: 4,
                     created_epoch_s: None,
                     state: WireThreadState::Sleeping,
+                    wait_channel: None,
                     cycles: None,
                 }],
             }),
@@ -1372,6 +1526,7 @@ mod tests {
                     is_read: true,
                     is_write: false,
                     open_handles: 1,
+                    idle_ms: Some(1_500),
                 }],
                 accounting: Some(WireFileIoAccounting {
                     state: WireFileIoState::Measured,
@@ -1396,6 +1551,20 @@ mod tests {
                     counter_window_write_bytes: Some(0),
                 }),
             })),
+            Response::CodeSamples(Some(Box::new(WireCodeSamples {
+                window_ms: 2_000,
+                events_seen: 40,
+                events_decoded: 40,
+                events_lost: Some(0),
+                target_samples: 39,
+                attributed_samples: 37,
+                tracked_threads: 3,
+                modules: vec![WireModuleSamples {
+                    base_address: 0x7f00_0000,
+                    samples: 21,
+                }],
+            }))),
+            Response::CodeSamples(None),
             Response::Telemetry(vec![ProcessTelemetryEntry {
                 pid: 42,
                 start_ticks: 1234,
@@ -1421,6 +1590,50 @@ mod tests {
     }
 
     #[test]
+    fn a_file_row_carries_its_idle_time_and_defaults_its_absence() {
+        let entry = WireFileIoEntry {
+            path: "/var/log/syslog".into(),
+            read_bytes: Some(4096),
+            write_bytes: None,
+            read_ops: Some(2),
+            write_ops: None,
+            file_size: Some(8192),
+            offset: Some(4096),
+            access_known: true,
+            is_read: true,
+            is_write: false,
+            open_handles: 1,
+            idle_ms: Some(1_500),
+        };
+        let frame = encode_frame(&entry, MAX_RESPONSE_BYTES).expect("encode");
+        let decoded: WireFileIoEntry = decode_frame(&frame[4..]).expect("decode");
+        assert_eq!(decoded.idle_ms, Some(1_500));
+        assert_eq!(decoded, entry);
+
+        // A row written before the field existed decodes as unmeasured, so a
+        // service that does not timestamp transfers never reads as "idle 0".
+        let frame = encode_frame(
+            &serde_json::json!({
+                "path": "/tmp/scratch",
+                "read_bytes": null,
+                "write_bytes": null,
+                "read_ops": null,
+                "write_ops": null,
+                "file_size": null,
+                "offset": null,
+                "access_known": false,
+                "is_read": false,
+                "is_write": false,
+                "open_handles": 0,
+            }),
+            MAX_RESPONSE_BYTES,
+        )
+        .expect("encode");
+        let decoded: WireFileIoEntry = decode_frame(&frame[4..]).expect("decode");
+        assert_eq!(decoded.idle_ms, None);
+    }
+
+    #[test]
     fn requests_round_trip_with_their_identity_and_raw_state() {
         for request in [
             Request::ProcessConnections {
@@ -1428,6 +1641,10 @@ mod tests {
                 start_ticks: 1234,
             },
             Request::ProcessFileIo {
+                pid: 42,
+                start_ticks: 1234,
+            },
+            Request::ProcessCodeSamples {
                 pid: 42,
                 start_ticks: 1234,
             },
@@ -1511,6 +1728,23 @@ mod tests {
         assert_eq!(
             parsed, PROTOCOL_VERSION,
             "packaging/linux/install-linux.sh PROTOCOL_VERSION ({parsed}) must match linux_core_service::PROTOCOL_VERSION ({PROTOCOL_VERSION})"
+        );
+    }
+
+    #[test]
+    fn decode_linux_capabilities_handles_empty_full_named_and_unknown_bits() {
+        assert_eq!(decode_linux_capabilities(0), "None");
+        assert_eq!(
+            decode_linux_capabilities(0x0000_01ff_ffff_ffff),
+            "All (root)"
+        );
+        assert_eq!(
+            decode_linux_capabilities((1u64 << 12) | (1u64 << 21)),
+            "CAP_NET_ADMIN, CAP_SYS_ADMIN"
+        );
+        assert_eq!(
+            decode_linux_capabilities((1u64 << 38) | (1u64 << 50)),
+            "CAP_PERFMON, 0x4000000000000"
         );
     }
 }

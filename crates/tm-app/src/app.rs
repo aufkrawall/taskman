@@ -1908,10 +1908,13 @@ impl TaskManApp {
 /// column whose provider it forgot to request renders "—" at best and a
 /// measured-looking zero at worst, and neither is visible from the caller.
 /// The `details_*` flags say whether the Details page's VISIBLE columns want
-/// a source; they are ignored while another page is on screen. Likewise
-/// `wifi_details` says the Performance network card's SSID/signal rows are
-/// on screen AND the user opted into that collection — the one demand bit
-/// backed by a Windows location-gated API, so it is never assumed.
+/// a source; they are ignored while another page is on screen. `proc_props_open`
+/// says the Process Properties inspector is up: it paints per-process network,
+/// GPU and disk rows over whatever page sits behind it, so those sources stay
+/// wanted while it is open. Likewise `wifi_details` says the Performance
+/// network card's SSID/signal rows are on screen AND the user opted into that
+/// collection — the one demand bit backed by a Windows location-gated API, so
+/// it is never assumed.
 fn demand_for(
     tab: Tab,
     details_network: bool,
@@ -1959,6 +1962,19 @@ fn demand_for(
         // total decayed to a flat, measured-looking "0 %" one PDH keep-alive
         // after that page was last visited.
         d = d.union(TelemetryDemand::DISK_RATE);
+    }
+    // The Process Properties inspector paints the same rows the Processes page
+    // does, over whatever page is behind it: GPU percentage and its engine
+    // label, dedicated and shared GPU memory, and disk active time all sit on
+    // its Statistics page. Asking only for the network statistics left every
+    // one of them reading "—" for every process, because the counters behind
+    // them had been left to cool.
+    if proc_props_open {
+        d = d
+            .union(TelemetryDemand::PROCESS_GPU)
+            .union(TelemetryDemand::PROCESS_GPU_MEMORY)
+            .union(TelemetryDemand::PROCESS_DISK)
+            .union(TelemetryDemand::DISK_RATE);
     }
     match tab {
         Tab::Performance => {
@@ -2300,8 +2316,13 @@ impl eframe::App for TaskManApp {
             }
             tracing::debug!(cap = want_cap, "graph window changed; history resized");
         }
+        let history_save_interval = if !self.surface_visible {
+            std::time::Duration::from_secs(300)
+        } else {
+            std::time::Duration::from_secs(60)
+        };
         if self.poll_engine(ctx).is_some()
-            && self.last_app_history_save.elapsed() >= std::time::Duration::from_secs(30)
+            && self.last_app_history_save.elapsed() >= history_save_interval
         {
             self.app_history_db.save_async();
             self.last_app_history_save = std::time::Instant::now();
@@ -3739,6 +3760,40 @@ mod tests {
         assert!(
             !demand_for(Tab::Services, false, false, false, false, true, false)
                 .wants(TelemetryDemand::DISK_RATE)
+        );
+    }
+
+    /// Regression: the Process Properties inspector renders live per-process
+    /// GPU % and engine label, dedicated and shared GPU memory, and disk active
+    /// time with the disk rates behind it — yet its demand unioned only
+    /// `PROCESS_NET`. Opened over a page other than Processes or Users, every
+    /// one of those rows read "—" for every process: the counters behind them
+    /// were never running.
+    #[test]
+    fn an_open_properties_dialog_demands_the_rows_it_shows() {
+        let bits = [
+            ("PROCESS_GPU", TelemetryDemand::PROCESS_GPU),
+            ("PROCESS_GPU_MEMORY", TelemetryDemand::PROCESS_GPU_MEMORY),
+            ("PROCESS_DISK", TelemetryDemand::PROCESS_DISK),
+            ("DISK_RATE", TelemetryDemand::DISK_RATE),
+        ];
+        // Pages whose own demand covers none of these bits: the inspector is
+        // the only thing that may ask for them, and only while it is open.
+        for tab in [Tab::Services, Tab::Startup] {
+            let closed = demand_for(tab, false, false, false, false, true, false);
+            let open = demand_for(tab, false, false, false, true, true, false);
+            for (name, bit) in bits {
+                assert!(!closed.wants(bit), "{tab:?} alone must not demand {name}");
+                assert!(
+                    open.wants(bit),
+                    "{tab:?} with the inspector must demand {name}"
+                );
+            }
+        }
+        // Closing to the tray still releases every one of them.
+        assert_eq!(
+            demand_for(Tab::Processes, true, true, true, true, false, false),
+            TelemetryDemand::hidden()
         );
     }
 

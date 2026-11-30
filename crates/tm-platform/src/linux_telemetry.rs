@@ -133,6 +133,12 @@ pub fn parse_proc_stat_num_threads(stat: &[u8]) -> Option<u32> {
     proc_stat_field(stat, 20)
 }
 
+/// Scheduling policy (stat field 41, e.g. `0` = `SCHED_NORMAL`, `5` = `SCHED_IDLE`)
+/// of a `/proc/<pid>/stat` record.
+pub fn parse_proc_stat_policy(stat: &[u8]) -> Option<u32> {
+    proc_stat_field(stat, 41)
+}
+
 /// Numeric field `field` (1-based, as in proc(5)) of a `/proc/<pid>/stat`
 /// record; fields are counted from the record's final `')'`, past `comm`.
 fn proc_stat_field<T: std::str::FromStr>(stat: &[u8], field: usize) -> Option<T> {
@@ -300,6 +306,27 @@ pub fn parse_smaps_rollup_private_bytes(text: &str) -> Option<u64> {
     }
 }
 
+/// One `kB`-valued field of a `/proc/<pid>/status` record, in bytes.
+///
+/// The field list is not fixed: a kernel thread has no address space and so no
+/// `Vm*` line at all, and a field can be absent from the kernel that produced
+/// the file. A missing line, an unparsable value and an empty record (a read
+/// that failed) are all `None`, so the caller leaves its column unknown
+/// instead of publishing a zero nobody measured.
+pub fn parse_proc_status_bytes(text: &str, field: &str) -> Option<u64> {
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        if key != field {
+            continue;
+        }
+        let kb = value.split_whitespace().next()?.parse::<u64>().ok()?;
+        return Some(kb.saturating_mul(1024));
+    }
+    None
+}
+
 /// `TASK_COMM_LEN - 1`: the longest name `/proc/<pid>/stat` can carry.
 const COMM_MAX: usize = 15;
 
@@ -463,14 +490,21 @@ pub fn disk_time_shares(
 ///
 /// Per-process providers follow their Windows bits: `PROCESS_NET` runs the
 /// `sock_diag` TCP accountant, `PROCESS_GPU`/`PROCESS_GPU_MEMORY` the per-process
-/// GPU readers (DRM fdinfo, NVML), and `PROCESS_DISK` the per-process physical
-/// I/O read and its disk-time attribution.
+/// GPU columns, and `PROCESS_DISK` the per-process physical I/O read and its
+/// disk-time attribution. The GPU readers themselves (DRM fdinfo, NVML) follow
+/// every GPU bit, not just the process ones: Windows' "GPU Engine" PDH group
+/// serves both the adapter engines and the per-process shares, and Linux folds
+/// the adapter engine lists out of the same per-process samples — gating the
+/// readers on `PROCESS_GPU` alone would leave every engine slot on the
+/// Performance page with nothing to chart.
 ///
 /// Bits whose provider Linux does not have (WLAN details, token security)
 /// select nothing, and the columns they would fill stay unavailable.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Providers {
-    /// Measure GPU utilization, VRAM use and temperature.
+    /// Measure GPU utilization, VRAM use and temperature. The DRM/NVML readers
+    /// run for this bit alone as well, because the adapters' engine lists are
+    /// folded from the per-process samples.
     pub measure_gpus: bool,
     /// Read `/proc/diskstats` and publish disk rates and active time.
     pub disk_rates: bool,
@@ -478,7 +512,9 @@ pub struct Providers {
     pub cpu_speed: bool,
     /// Per-process TCP throughput (`sock_diag`).
     pub process_net: bool,
-    /// Per-process GPU engine time and memory.
+    /// The per-process GPU columns. The readers run whenever
+    /// [`Providers::measure_gpus`] does; this bit decides whether their samples
+    /// are written to the process rows.
     pub process_gpu: bool,
     /// Per-process physical disk I/O and disk-time share.
     pub process_disk: bool,
@@ -676,6 +712,16 @@ Committed_AS:   12345 kB
             None
         );
         assert_eq!(parse_proc_stat_nice(b""), None);
+    }
+
+    #[test]
+    fn proc_stat_policy_reads_field_41_after_parens_comm() {
+        let mut fields: Vec<String> = vec!["0".into(); 39];
+        fields[0] = "S".into();
+        fields[38] = "5".into(); // field 41 = SCHED_IDLE
+        let line = format!("123 (worker (1)) {}", fields.join(" "));
+        assert_eq!(parse_proc_stat_policy(line.as_bytes()), Some(5));
+        assert_eq!(parse_proc_stat_policy(b"123 (a) S 1 2 3"), None);
     }
 
     #[test]
@@ -927,5 +973,43 @@ Private_Dirty:     16384 kB
             Some((4096 + 16384) * 1024)
         );
         assert_eq!(parse_smaps_rollup_private_bytes("Rss: 12 kB\n"), None);
+    }
+
+    /// `VmData` is the Commit size source: private writable mappings, not the
+    /// `VmSize` that also counts reserved-but-untouched address space (a JVM
+    /// reads multi-GB there).
+    #[test]
+    fn status_vm_data_is_read_in_bytes_and_absent_fields_stay_unknown() {
+        let sample = "\
+Name:\tjava
+State:\tS (sleeping)
+VmPeak:\t 9437184 kB
+VmSize:\t 9216000 kB
+VmHWM:\t  412345 kB
+VmRSS:\t  402345 kB
+VmData:\t  300000 kB
+VmStk:\t     132 kB
+";
+        assert_eq!(
+            parse_proc_status_bytes(sample, "VmData"),
+            Some(300_000 * 1024)
+        );
+        // Each key answers with its own value — asking for `VmSize` never
+        // reports the `VmData` line — and a field the kernel does not publish
+        // is unknown rather than borrowed from its neighbour.
+        assert_eq!(
+            parse_proc_status_bytes(sample, "VmSize"),
+            Some(9_216_000 * 1024)
+        );
+        assert_eq!(parse_proc_status_bytes(sample, "VmSwap"), None);
+        // A kernel thread has no `Vm*` lines at all, and a failed read leaves
+        // no text: both must stay unknown rather than report 0 bytes.
+        let kthread = "Name:\tkworker/0:0\nState:\tI (idle)\nThreads:\t1\n";
+        assert_eq!(parse_proc_status_bytes(kthread, "VmData"), None);
+        assert_eq!(parse_proc_status_bytes("", "VmData"), None);
+        assert_eq!(
+            parse_proc_status_bytes("VmData: not-a-number kB\n", "VmData"),
+            None
+        );
     }
 }

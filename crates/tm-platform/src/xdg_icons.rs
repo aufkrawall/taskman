@@ -1188,6 +1188,34 @@ fn build_desktop_index(data_dirs: &[PathBuf]) -> HashMap<String, String> {
     index
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn build_app_name_index(data_dirs: &[PathBuf]) -> HashMap<String, String> {
+    let mut best: HashMap<String, (String, bool)> = HashMap::new();
+    scan_desktop_applications(data_dirs, |_file_name, entry| {
+        if entry.hidden || entry.entry_type.as_deref() != Some("Application") {
+            return;
+        }
+        let Some(name) = entry.name.as_deref().filter(|n| !n.is_empty()) else {
+            return;
+        };
+        let visible = entry.is_visible_gui_app();
+        for exe_base in entry.executable_names() {
+            match best.get_mut(&exe_base) {
+                Some((existing_name, existing_visible)) => {
+                    if visible && !*existing_visible {
+                        *existing_name = name.to_string();
+                        *existing_visible = true;
+                    }
+                }
+                None => {
+                    best.insert(exe_base, (name.to_string(), visible));
+                }
+            }
+        }
+    });
+    best.into_iter().map(|(k, (v, _))| (k, v)).collect()
+}
+
 /// Index user-visible GUI `.desktop` entries (`Type=Application`, not
 /// `NoDisplay=true`, not `Hidden=true`, not `Terminal=true`) by their declared
 /// non-wrapper executable basename → `.desktop` file name.
@@ -1239,6 +1267,7 @@ fn desktop_file_icon(path: &Path) -> Option<String> {
 /// The parts of a `.desktop` file's `[Desktop Entry]` the icon index needs.
 struct DesktopEntry {
     entry_type: Option<String>,
+    name: Option<String>,
     exec: Option<String>,
     try_exec: Option<String>,
     icon: Option<String>,
@@ -1308,8 +1337,10 @@ fn push_try_exec(names: &mut Vec<String>, try_exec: Option<&str>) {
 fn desktop_file_entry(path: &Path) -> Option<DesktopEntry> {
     let text = read_text_capped(path)?;
     let mut in_entry = false;
+    let mut localized_name: Option<String> = None;
     let mut entry = DesktopEntry {
         entry_type: None,
+        name: None,
         exec: None,
         try_exec: None,
         icon: None,
@@ -1328,6 +1359,18 @@ fn desktop_file_entry(path: &Path) -> Option<DesktopEntry> {
         }
         if let Some(v) = line.strip_prefix("Type=") {
             entry.entry_type.get_or_insert_with(|| v.trim().to_string());
+        } else if let Some(v) = line.strip_prefix("Name=") {
+            let name = v.trim();
+            if !name.is_empty() {
+                entry.name.get_or_insert_with(|| name.to_string());
+            }
+        } else if line.starts_with("Name[") {
+            if let Some((_, v)) = line.split_once('=') {
+                let name = v.trim();
+                if !name.is_empty() {
+                    localized_name.get_or_insert_with(|| name.to_string());
+                }
+            }
         } else if let Some(v) = line.strip_prefix("Exec=") {
             entry.exec.get_or_insert_with(|| v.trim().to_string());
         } else if let Some(v) = line.strip_prefix("TryExec=") {
@@ -1347,6 +1390,9 @@ fn desktop_file_entry(path: &Path) -> Option<DesktopEntry> {
         } else if let Some(v) = line.strip_prefix("Terminal=") {
             entry.terminal |= v.trim().eq_ignore_ascii_case("true");
         }
+    }
+    if entry.name.is_none() {
+        entry.name = localized_name;
     }
     Some(entry)
 }
@@ -1963,6 +2009,16 @@ pub fn default_app_icon_rgba() -> Option<(u32, u32, Vec<u8>)> {
 pub(crate) fn visible_gui_desktop_id(exe_path: &Path) -> Option<&'static str> {
     static INDEX: OnceLock<HashMap<String, String>> = OnceLock::new();
     let index = INDEX.get_or_init(|| build_gui_desktop_index(&IconLookup::from_env().data_dirs));
+    let base = exe_path.file_name()?.to_str()?.to_ascii_lowercase();
+    index.get(&base).map(String::as_str)
+}
+
+/// Match an executable path to its friendly `.desktop` `Name=` for process
+/// descriptions, preferring visible GUI entries over `NoDisplay=true` entries.
+#[cfg(target_os = "linux")]
+pub(crate) fn app_display_name(exe_path: &Path) -> Option<&'static str> {
+    static INDEX: OnceLock<HashMap<String, String>> = OnceLock::new();
+    let index = INDEX.get_or_init(|| build_app_name_index(&IconLookup::from_env().data_dirs));
     let base = exe_path.file_name()?.to_str()?.to_ascii_lowercase();
     index.get(&base).map(String::as_str)
 }
@@ -3845,5 +3901,36 @@ mod tests {
             "residency: {resident} directory listings ({} file names) of {LISTING_CACHE_CAP}",
             cached_names
         );
+    }
+
+    #[test]
+    fn app_name_index_resolves_friendly_names_and_prefers_visible_entries() {
+        let dir = std::env::temp_dir().join(format!("tm-app-names-{}", std::process::id()));
+        let apps = dir.join("applications");
+        std::fs::create_dir_all(&apps).unwrap();
+        std::fs::write(
+            apps.join("00-hidden-helper.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Firefox Handler\nExec=/usr/lib/firefox/firefox %u\nNoDisplay=true\n",
+        )
+        .unwrap();
+        std::fs::write(
+            apps.join("10-firefox.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Mozilla Firefox\nExec=/usr/lib/firefox/firefox %u\nIcon=firefox\n",
+        )
+        .unwrap();
+        std::fs::write(
+            apps.join("20-ignored.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Hidden App\nExec=hiddenapp\nHidden=true\n",
+        )
+        .unwrap();
+
+        let index = build_app_name_index(std::slice::from_ref(&dir));
+        assert_eq!(
+            index.get("firefox").map(String::as_str),
+            Some("Mozilla Firefox")
+        );
+        assert_eq!(index.get("hiddenapp"), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

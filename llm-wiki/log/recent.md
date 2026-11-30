@@ -1,3 +1,98 @@
+## 2026-11-29 - Linux Processes: TaskMan and terminal-launched GUIs as own App rows
+
+- Symptom: TaskMan started from a Konsole tab did not show as an app; its row
+  was nested in the collapsed "Konsole" group (only search found it).
+- Root cause (verified live): TaskMan sat in
+  `app-org.kde.konsole-<pid>.scope/tab(<shell>).scope`, reparented to
+  `systemd --user`; native Wayland gave it no window evidence, so it carried
+  Konsole's app family as a non-root member. With a window fact alone it would
+  instead have become the head of the Konsole family (windowed members win).
+- Fix: GUI publishes its own window state (`linux::publish_own_window`);
+  `split_launched_windows` splits windowed members launched from another
+  sub-cgroup or a non-primary interactive shell. Verified with a scratch
+  collector dump on this host (own process split into
+  `#launched:shell-<pid>:<image>`, root, shell kept in the host family).
+- Not changed (open question for the user): XDG autostart units
+  (`app-*@autostart.service`: dropbox, geoclue agent, DiscoverNotifier) are
+  Apps on Wayland though most are tray agents.
+
+## 2026-11-29 - Linux I/O page: file rows no longer sum short of the written total
+
+- Symptom: on `taskman` itself the title read "Written: 1,9 MB" over a share
+  line saying 3,0 MB went to files, 1,1 MB of it "without a name", with
+  "File information unavailable" above a populated table.
+- Root cause: `build_measured_snapshot` capped rows at
+  `MAX_TRACKED_FILES_PER_PID` (2048) WHILE iterating the kernel map, so the
+  rows kept were whichever paths the map yielded first. The GUI reads several
+  /proc files of every process it ever sampled, so it passes the cap within
+  minutes and its biggest writers (`app-history.json` temp saves) fell into the
+  omitted remainder. The page's `MAX_RETAINED_IO_ROWS` trim had the same
+  arrival-order bias, and the note's remainder (the answer's unnamed + omitted)
+  did not describe the page's retained rows, so title + remainder never met.
+- Fix: aggregate every closed entry first, then keep open rows plus the largest
+  closed rows; the page trim keeps the largest closed rows; the note's remainder
+  is the file total minus the title's row sums. Regression tests in
+  `linux/file_trace.rs` and `tabs/process_io.rs` fail on the old code.
+- Follow-up (same day): ext4 recycles inode numbers (verified: an atomic save
+  alternates two inode numbers), and the tracer names a key only on its first
+  insert, so a reused inode inherited the earlier name (`app-history.json`
+  "written" 740 KB; every temp save on one temp row). `IoKey` now carries
+  `inode.i_generation` (+ explicit pad, 32 bytes, stack moved to
+  `STACK_KEY`/`STACK_VAL` = -40/-80), `PathEvent` carries it too (parts at 40),
+  and `live_generations` picks the incarnation an open handle holds; a dead
+  incarnation named like an open handle joins that row. Verified live by the
+  user: the installed service started the tracer without a fallback warning
+  (Linux 7.3) and the I/O page's written values no longer contradict.
+- Diagnosis note: the agent sandbox has its own PID namespace, so `ps`/`/proc`
+  show neither the GUI nor the service; the service log is
+  `/var/log/taskman/taskman-service.log.*`.
+
+## 2026-11-29 - Linux per-file path capture, parity suite & ELF64 core dumps (protocol 7)
+
+- Fixed Linux 6.14+/7.x `unnamed_creates` gap (`filp_close` -> `filp_close_sync`)
+  by walking `dentry` + `vfsmount` inline in `vfs_*` `fexit` eBPF programs
+  (`linux/btf.rs`, `linux/file_trace.rs`), updated `PropIoFileShareUnnamed`
+  wording, and throttled `app-history.json` background saves (60 s visible /
+  300 s hidden).
+- Added Linux Process Properties `Security` tab (`linux/process_evidence.rs`),
+  native Efficiency Mode (`SCHED_IDLE` + `IOPRIO_CLASS_IDLE`), `FileManager1`
+  D-Bus (`ShowItems` / `ShowItemProperties`) + `Go to services`, thread `comm`
+  names + `wchan` wait channels, shared `smbios.rs` RAM hardware details, XDG
+  `.desktop` friendly descriptions, and pure-Rust ELF64 `ET_CORE` process dumps
+  (`linux/process_dump.rs` + same-UID `SCM_RIGHTS` broker path in protocol v7).
+
+## 2026-11-29 - Per-file "Last I/O" reaches Linux (core-service protocol 6)
+
+- Symptom: the I/O page's per-file "Last I/O" column read "—" on every Linux
+  row with `taskman-core.service` running and the file table fully populated.
+- Root cause: the eBPF tracer's `IoVal` carried byte and operation counters and
+  nothing else, so `linux/process_io.rs`, `linux/file_trace.rs` and the bridge
+  all set `ProcessFileIo::idle_ms: None` — the column had no source at all, and
+  `WireFileIoEntry` had no field to carry one even if it had.
+- Fix: `IoVal` grew a fifth `u64`, `last_ns` (offset 32; the scratch value moved
+  from `r10-64` to `r10-72` so the key at `-32..-8` stays put). The four
+  `vfs_*` `fexit` programs call `bpf_ktime_get_boot_ns` once after the key is
+  populated, keep it in `r9` (callee-saved across the map helpers) and store it
+  on the hit, insert and concurrent-retry paths; `build_measured_snapshot` turns
+  it into `idle_ms` against one CLOCK_BOOTTIME read per answer, keeps the
+  smallest idle when entries aggregate, and leaves `None` for a zero stamp.
+  `start` attaches the stamped set first and, on refusal, warns once and
+  reattaches without the stamp (Linux < 5.8), so the fallback costs the column
+  and not per-file accounting. `WireFileIoEntry::idle_ms` carries it over
+  protocol v6 (`packaging/linux/install-linux.sh` follows).
+- Rejected: deriving idle time from `/proc/<pid>/fdinfo` or `stat` mtime (neither
+  reports per-process transfers), and stamping at consumption time as Windows
+  does (a userspace reader would have to age every entry, and the kernel already
+  has an exact clock).
+- Also: the "Other (IPC)" cells now explain that the counter does not exist on
+  every kernel instead of just reading "—" (`i18n::PropIoOtherUnavailable`),
+  and the "Last I/O" header explains what its age is measured from.
+- Not verified by execution: the emitted instruction arrays and the widened map
+  value are pinned by unit tests that read the builder's output and by the
+  snapshot tests, but no live verifier or elevated tracer run was possible here.
+  The first run on an older kernel should show the fallback warning if the
+  helper is missing.
+
 ## 2026-11-28 - Persistence write volume: app history, settings, temp sweeps
 
 - Question: can the GUI and the elevation service cut disk reads/writes without

@@ -1,4 +1,5 @@
-//! Linux shell integration through `xdg-open`, without command interpolation.
+//! Linux shell integration through `org.freedesktop.FileManager1` (when
+//! available) with `xdg-open` fallback, without command interpolation.
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -9,17 +10,81 @@ use super::launch;
 
 pub(super) fn open_file_location(path: &str) -> Result<()> {
     let path = existing_absolute_path(path, "open file location")?;
+    #[cfg(feature = "dbus")]
+    if call_file_manager1("ShowItems", &path).is_ok() {
+        return Ok(());
+    }
     let target = containing_directory(&path);
     spawn_xdg_open(target.as_os_str())
 }
 
-/// `xdg-open` has no standard "show properties" request. Open the containing
-/// directory instead of opening the file itself with an unrelated default
-/// application; the desktop file manager can then show the item's details.
+/// Ask `org.freedesktop.FileManager1` to open the item's properties dialog;
+/// if D-Bus is unavailable or the desktop file manager does not implement it,
+/// fall back to opening the containing directory via `xdg-open`.
 pub(super) fn open_properties(path: &str) -> Result<()> {
     let path = existing_absolute_path(path, "open properties")?;
+    #[cfg(feature = "dbus")]
+    if call_file_manager1("ShowItemProperties", &path).is_ok() {
+        return Ok(());
+    }
     let target = containing_directory(&path);
     spawn_xdg_open(target.as_os_str())
+}
+
+#[cfg(any(feature = "dbus", test))]
+fn file_path_to_uri(path: &Path) -> Option<String> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if bytes.contains(&0) {
+        return None;
+    }
+    let mut uri = String::with_capacity("file://".len() + bytes.len());
+    uri.push_str("file://");
+    for &b in bytes {
+        let unreserved = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/');
+        if unreserved {
+            uri.push(b as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(uri, "%{b:02X}");
+        }
+    }
+    Some(uri)
+}
+
+#[cfg(feature = "dbus")]
+fn call_file_manager1(method: &str, path: &Path) -> std::result::Result<(), ()> {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let uri = file_path_to_uri(path).ok_or(())?;
+    let method = method.to_owned();
+    let (tx, rx) = mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("tm-filemanager1".into())
+        .spawn(move || {
+            let res = (|| -> zbus::Result<()> {
+                let conn = zbus::blocking::Connection::session()?;
+                conn.call_method(
+                    Some("org.freedesktop.FileManager1"),
+                    "/org/freedesktop/FileManager1",
+                    Some("org.freedesktop.FileManager1"),
+                    method.as_str(),
+                    &(vec![uri], ""),
+                )?;
+                Ok(())
+            })();
+            let _ = tx.send(res.is_ok());
+        });
+    if spawned.is_err() {
+        return Err(());
+    }
+    match rx.recv_timeout(Duration::from_secs(2)) {
+        Ok(true) => Ok(()),
+        _ => Err(()),
+    }
 }
 
 pub(super) fn open_url(url: &str) -> Result<()> {
@@ -86,5 +151,18 @@ mod tests {
         assert!(validate_http_url("file:///tmp/secret").is_err());
         assert!(validate_http_url("custom-scheme:payload").is_err());
         assert!(validate_http_url("https://bad\0url").is_err());
+    }
+
+    #[test]
+    fn file_path_to_uri_encodes_special_bytes_and_rejects_relative() {
+        assert_eq!(file_path_to_uri(Path::new("relative/file")), None);
+        assert_eq!(
+            file_path_to_uri(Path::new("/usr/bin/taskman")).as_deref(),
+            Some("file:///usr/bin/taskman")
+        );
+        assert_eq!(
+            file_path_to_uri(Path::new("/tmp/My App #1%20/bin")).as_deref(),
+            Some("file:///tmp/My%20App%20%231%2520/bin")
+        );
     }
 }

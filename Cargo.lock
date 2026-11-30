@@ -3685,6 +3685,7 @@ dependencies = [
  "windows-service",
  "x11rb",
  "x11rb-protocol",
+ "zbus",
 ]
 
 [[package]]

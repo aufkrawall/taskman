@@ -344,10 +344,26 @@ impl State {
             }
             open.truncate(MAX_RETAINED_IO_ROWS);
             let remaining = MAX_RETAINED_IO_ROWS.saturating_sub(open.len());
+            // The largest closed rows stay, so what the cap drops is the
+            // smallest tail, not whichever rows happened to arrive last.
+            closed.sort_by(|a, b| {
+                cmp_known_last(a.total_bytes, b.total_bytes, false)
+                    .then_with(|| a.path.cmp(&b.path))
+            });
             closed.truncate(remaining);
             open.extend(closed);
             self.files = open;
         }
+    }
+
+    /// Read and written bytes summed over every row the page holds, whatever
+    /// the filter shows: the pair the file-list title prints and the share
+    /// note measures its remainder against.
+    fn table_sums(&self) -> (Option<u64>, Option<u64>) {
+        (
+            measured_sum(self.files.iter().map(|f| f.read_bytes)),
+            measured_sum(self.files.iter().map(|f| f.write_bytes)),
+        )
     }
 
     pub fn sorted_and_filtered_files(&self) -> Vec<&TrackedFileIo> {
@@ -554,13 +570,46 @@ fn empty_file_list_message(
 /// Only for a measured answer whose counter window is known; a count larger
 /// than the counter (records of a request still in flight) is shown as all of
 /// it rather than as more than everything.
-fn file_share_note(accounting: Option<&FileIoAccounting>, lang: i18n::Lang) -> Option<String> {
+///
+/// The totals include bytes the tracer counted against something it could not
+/// name — a pipe, a device, an unlinked inode — and rows a capacity limit
+/// dropped. Those can never appear in the table, so the note states how much
+/// of the total that is: without it the table's own sum sat beside a total
+/// thousands of times larger and read as a broken column (a process with
+/// 4,9 MB written whose largest visible writer showed 4,9 KB).
+///
+/// `process_totals` is the process's own lifetime read/written byte count, the
+/// same pair the Disk I/O block above the table prints. When the trace covered
+/// the process's whole life both sides measure the same span, and using the
+/// accounting's own copy of the counter printed "of 66,6 MB" directly under a
+/// "Read bytes 67,2 MB" that was one sampling tick fresher — a contradiction
+/// the reader has no way to resolve.
+///
+/// `table_sums` is the read/written pair the file-list title prints, summed
+/// over every row the page holds. When a side is known, the part without a row
+/// is the file total minus it, so the title and this note add up to the file
+/// total by construction. The answer's own unnamed and omitted counts describe
+/// the rows of ONE answer, while the page keeps rows across answers (a closed
+/// row an answer no longer carries stays, and the page's own retention cap
+/// drops rows the answer did carry): adding those counts to the title double
+/// counted the first kind and lost the second, and the two numbers never met.
+fn file_share_note(
+    accounting: Option<&FileIoAccounting>,
+    process_totals: Option<(u64, u64)>,
+    table_sums: (Option<u64>, Option<u64>),
+    lang: i18n::Lang,
+) -> Option<String> {
     let accounting = accounting?;
     if accounting.state != FileIoAccountingState::Measured {
         return None;
     }
-    let read_total = accounting.counter_window_read_bytes?;
-    let write_total = accounting.counter_window_write_bytes?;
+    let (read_total, write_total) = match (accounting.traced_since_process_start, process_totals) {
+        (true, Some((read, write))) => (read, write),
+        _ => (
+            accounting.counter_window_read_bytes?,
+            accounting.counter_window_write_bytes?,
+        ),
+    };
     let scope = if accounting.traced_since_process_start {
         i18n::tr_in(lang, K::PropIoCoverageSinceStart).to_string()
     } else {
@@ -578,6 +627,34 @@ fn file_share_note(accounting: Option<&FileIoAccounting>, lang: i18n::Lang) -> O
         write_total,
     ] {
         share = share.replacen("{}", &format::format_bytes_loc(value), 1);
+    }
+    let without_row = |total: u64, on_rows: Option<u64>, unnamed: u64, omitted: u64| {
+        on_rows
+            .map_or_else(
+                || unnamed.saturating_add(omitted),
+                |on_rows| total.saturating_sub(on_rows),
+            )
+            .min(total)
+    };
+    let unnamed_read = without_row(
+        accounting.read_bytes,
+        table_sums.0,
+        accounting.unnamed_read_bytes,
+        accounting.omitted_read_bytes,
+    );
+    let unnamed_write = without_row(
+        accounting.write_bytes,
+        table_sums.1,
+        accounting.unnamed_write_bytes,
+        accounting.omitted_write_bytes,
+    );
+    if unnamed_read > 0 || unnamed_write > 0 {
+        let mut clause = i18n::tr_in(lang, K::PropIoFileShareUnnamed).to_string();
+        for value in [unnamed_read, unnamed_write] {
+            clause = clause.replacen("{}", &format::format_bytes_loc(value), 1);
+        }
+        share.push(' ');
+        share.push_str(&clause);
     }
     Some(format!("{scope}: {share}"))
 }
@@ -665,6 +742,20 @@ fn fmt_optional_count(value: Option<u64>) -> String {
 
 fn fmt_optional_bytes(value: Option<u64>) -> String {
     value.map_or_else(|| "\u{2014}".into(), format::format_bytes_loc)
+}
+
+/// Why the "Other (IPC)" counter behind `label` reads "\u{2014}" instead of a
+/// number. The two cumulative counters are unknown exactly when the kernel has
+/// none; the delta is also unknown on a process's first sample, where the
+/// counter does exist, so a tip there would blame the platform for a value it
+/// does report.
+fn other_counter_tip(label: K, measured: Option<u64>) -> Option<&'static str> {
+    match label {
+        K::PropIoOther | K::PropIoOtherBytes if measured.is_none() => {
+            Some(i18n::tr(K::PropIoOtherUnavailable))
+        }
+        _ => None,
+    }
 }
 
 /// Summary totals beside the file-list title, or `None` while nothing was
@@ -908,6 +999,12 @@ pub fn show(
             let other_bytes_str = fmt_optional_bytes(process.io_other_total);
             let other_delta_str = fmt_optional_bytes(process.io_other_bytes_delta);
 
+            // The two cumulative counters are absent only when the kernel has
+            // none; the delta is also absent on a process's first sample, so
+            // it stays unexplained.
+            let other_ops_tip = other_counter_tip(K::PropIoOther, process.io_other_ops);
+            let other_bytes_tip = other_counter_tip(K::PropIoOtherBytes, process.io_other_total);
+
             let font = egui::FontId::proportional(13.0);
             let text_w = |s: &str| {
                 ui.painter()
@@ -950,7 +1047,10 @@ pub fn show(
                     ui.weak(i18n::tr(K::PropIoWrites));
                     show_val(ui, &write_ops_str, write_val_w);
 
-                    ui.weak(i18n::tr(K::PropIoOther));
+                    let other_ops_label = ui.weak(i18n::tr(K::PropIoOther));
+                    if let Some(tip) = other_ops_tip {
+                        other_ops_label.on_hover_text(tip);
+                    }
                     show_val(ui, &other_ops_str, other_val_w);
                     ui.end_row();
 
@@ -961,7 +1061,10 @@ pub fn show(
                     ui.weak(i18n::tr(K::PropIoWriteBytes));
                     show_val(ui, &write_bytes_str, write_val_w);
 
-                    ui.weak(i18n::tr(K::PropIoOtherBytes));
+                    let other_bytes_label = ui.weak(i18n::tr(K::PropIoOtherBytes));
+                    if let Some(tip) = other_bytes_tip {
+                        other_bytes_label.on_hover_text(tip);
+                    }
                     show_val(ui, &other_bytes_str, other_val_w);
                     ui.end_row();
 
@@ -994,8 +1097,7 @@ pub fn show(
         ui.strong(title)
             .on_hover_text(i18n::tr(K::PropIoFilesTooltip));
 
-        let total_read = measured_sum(state.files.iter().map(|f| f.read_bytes));
-        let total_written = measured_sum(state.files.iter().map(|f| f.write_bytes));
+        let (total_read, total_written) = state.table_sums();
         if let Some(summary) = files_summary(total_read, total_written) {
             ui.add_space(8.0);
             ui.label(egui::RichText::new(summary).color(pal.text_dim).size(12.0));
@@ -1109,7 +1211,12 @@ pub fn show(
         ui.add_space(4.0);
         ui.label(egui::RichText::new(note).small().color(pal.text_dim));
     }
-    if let Some(note) = file_share_note(state.accounting.as_ref(), i18n::lang()) {
+    if let Some(note) = file_share_note(
+        state.accounting.as_ref(),
+        Some((process.disk_read_total, process.disk_write_total)),
+        state.table_sums(),
+        i18n::lang(),
+    ) {
         ui.add_space(4.0);
         ui.label(egui::RichText::new(note).small().color(pal.text_dim));
     }
@@ -1456,10 +1563,13 @@ fn show_file_header_cell(
             );
         }
     }
-    if resp
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .clicked()
-    {
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let resp = if col == FileSortColumn::LastIo {
+        resp.on_hover_text(i18n::tr(K::PropIoLastIoTooltip))
+    } else {
+        resp
+    };
+    if resp.clicked() {
         *sort_change = Some(col);
     }
 }
@@ -1630,7 +1740,7 @@ mod tests {
             counter_window_write_bytes: Some(98_480),
             ..Default::default()
         };
-        let line = file_share_note(Some(&measured), Lang::En).expect("a line");
+        let line = file_share_note(Some(&measured), None, (None, None), Lang::En).expect("a line");
         assert_eq!(
             line,
             format!(
@@ -1647,17 +1757,94 @@ mod tests {
             ..measured.clone()
         };
         assert!(
-            file_share_note(Some(&lifetime), Lang::En)
+            file_share_note(Some(&lifetime), None, (None, None), Lang::En)
                 .expect("a line")
                 .starts_with("Since process start: ")
         );
+        // A trace that covered the process's whole life compares against the
+        // process's own lifetime counters - the pair the Disk I/O block above
+        // the table prints. Using the accounting's older copy printed "of
+        // 66,6 MB" under a "Read bytes 67,2 MB" that was one tick fresher.
+        let skewed = file_share_note(
+            Some(&lifetime),
+            Some((8_000_000, 900_000)),
+            (None, None),
+            Lang::En,
+        )
+        .expect("a line");
+        assert!(
+            skewed.contains(&format!("of {} read", format::format_bytes_loc(8_000_000))),
+            "the denominator must be the block's own counter: {skewed}"
+        );
+        // A trace that began after the process did keeps its own window: those
+        // bytes are all it has counted, and the scope says so.
+        let windowed = file_share_note(
+            Some(&measured),
+            Some((8_000_000, 900_000)),
+            (None, None),
+            Lang::En,
+        )
+        .expect("a line");
+        assert!(
+            windowed.contains(&format!("of {} read", format::format_bytes_loc(4_000))),
+            "a late trace compares against its own window: {windowed}"
+        );
+        // Bytes the tracer counted but cannot name are inside the total and can
+        // never be a row: the note has to say so, or the table's own sum beside
+        // it reads as a broken column. Regression: a process with 4,9 MB
+        // written whose largest visible writer showed 4,9 KB, explained away as
+        // "the rest went to pipes" while the pipes were inside the total.
+        let unnamed = FileIoAccounting {
+            write_bytes: 4_900_000,
+            unnamed_write_bytes: 4_800_000,
+            omitted_write_bytes: 50_000,
+            ..measured.clone()
+        };
+        let unnamed_line =
+            file_share_note(Some(&unnamed), None, (None, None), Lang::En).expect("a line");
+        assert!(
+            unnamed_line.contains(&format!(
+                "{} written of it have no name",
+                format::format_bytes_loc(4_850_000)
+            )),
+            "the unnamed part must be stated: {unnamed_line}"
+        );
+        // The German line carries the same two facts.
+        let unnamed_de =
+            file_share_note(Some(&unnamed), None, (None, None), Lang::De).expect("a line");
+        assert!(
+            unnamed_de.contains("ohne Dateinamen") && unnamed_de.contains("gelöschte"),
+            "the German clause does not name the gap: {unnamed_de}"
+        );
+        // Named-only traffic states nothing extra: that is the line above.
+        assert!(
+            !file_share_note(Some(&measured), None, (None, None), Lang::En)
+                .expect("a line")
+                .contains("have no name")
+        );
+        // A portion larger than its own total (a row dropped twice, a stale
+        // field) never exceeds the total it belongs to.
+        let over = FileIoAccounting {
+            unnamed_write_bytes: u64::MAX,
+            ..unnamed.clone()
+        };
+        let over_line = file_share_note(Some(&over), None, (None, None), Lang::En).expect("a line");
+        assert!(
+            over_line.contains(&format!(
+                "{} written of it have no name",
+                format::format_bytes_loc(4_900_000)
+            )),
+            "the unnamed part is clamped to the total: {over_line}"
+        );
+
         // More file bytes than the counter says (a request still in flight)
         // reads as all of it, never as more than everything.
         let ahead = FileIoAccounting {
             read_bytes: 9_000,
             ..measured.clone()
         };
-        let ahead_line = file_share_note(Some(&ahead), Lang::En).expect("a line");
+        let ahead_line =
+            file_share_note(Some(&ahead), None, (None, None), Lang::En).expect("a line");
         assert!(ahead_line.contains(&format!(
             "{} of {} read",
             format::format_bytes_loc(4_000),
@@ -1674,9 +1861,12 @@ mod tests {
                 ..measured.clone()
             },
         ] {
-            assert_eq!(file_share_note(Some(&unknown), Lang::En), None);
+            assert_eq!(
+                file_share_note(Some(&unknown), None, (None, None), Lang::En),
+                None
+            );
         }
-        assert_eq!(file_share_note(None, Lang::En), None);
+        assert_eq!(file_share_note(None, None, (None, None), Lang::En), None);
     }
 
     /// Every accounting state the file table can be in renders one exact line,
@@ -2191,6 +2381,30 @@ mod tests {
         );
     }
 
+    /// The explanation of an "Other (IPC)" dash belongs to the two cumulative
+    /// counters, whose `None` is the missing-counter signal. The delta is also
+    /// unknown on a process's first sample, where Windows does report the
+    /// counter, so it carries no platform explanation; a measured value, zero
+    /// included, carries none either.
+    #[test]
+    fn only_the_cumulative_other_counters_explain_a_dash() {
+        let tip = i18n::tr(K::PropIoOtherUnavailable);
+        assert_eq!(other_counter_tip(K::PropIoOther, None), Some(tip));
+        assert_eq!(other_counter_tip(K::PropIoOtherBytes, None), Some(tip));
+        assert_eq!(
+            other_counter_tip(K::PropIoOtherDelta, None),
+            None,
+            "an absent previous sample is not a missing counter"
+        );
+        assert_eq!(
+            other_counter_tip(K::PropIoOther, Some(0)),
+            None,
+            "a measured zero is a number"
+        );
+        assert_eq!(other_counter_tip(K::PropIoOtherBytes, Some(0)), None);
+        assert_eq!(other_counter_tip(K::PropIoOtherDelta, Some(0)), None);
+    }
+
     #[test]
     fn file_sorting_and_filtering() {
         let mut state = State {
@@ -2626,6 +2840,81 @@ mod tests {
         assert_eq!(
             state.accounting.as_ref().map(|a| a.handles_complete),
             Some(false)
+        );
+    }
+
+    /// A process past the page's retention cap: the rows dropped must be the
+    /// smallest, and the "no name" remainder beside the title must be exactly
+    /// what the title's sum is short of the file total. Regression: the cap
+    /// kept whichever closed rows arrived first (a 1,1 MB writer arriving after
+    /// thousands of tiny /proc reads vanished), and the remainder was the
+    /// answer's own count, so title + remainder did not add up to the total.
+    #[test]
+    fn retention_keeps_the_largest_rows_and_the_remainder_closes_the_sum() {
+        use tm_core::i18n::Lang;
+
+        let closed = |path: String, write_bytes: u64| tm_platform::actions::ProcessFileIo {
+            path,
+            read_bytes: Some(0),
+            write_bytes: Some(write_bytes),
+            read_ops: Some(0),
+            write_ops: Some(1),
+            file_size: None,
+            offset: None,
+            access_known: true,
+            is_read: false,
+            is_write: false,
+            open_handles: 0,
+            idle_ms: None,
+        };
+        let small_total = MAX_RETAINED_IO_ROWS as u64 * 15;
+        let big = 1_100_000u64;
+        let accounting = FileIoAccounting {
+            state: FileIoAccountingState::Measured,
+            write_bytes: small_total + big,
+            counter_window_read_bytes: Some(0),
+            counter_window_write_bytes: Some(small_total + big),
+            handles_complete: true,
+            ..Default::default()
+        };
+        let mut state = State::default();
+        state.merge_files(ProcessFileIoSnapshot {
+            files: (0..MAX_RETAINED_IO_ROWS)
+                .map(|index| closed(format!("/proc/{index}/comm"), 15))
+                .collect(),
+            accounting: accounting.clone(),
+        });
+        state.merge_files(ProcessFileIoSnapshot {
+            files: vec![closed("/data/history.json.tmp".into(), big)],
+            accounting: accounting.clone(),
+        });
+
+        assert_eq!(state.files.len(), MAX_RETAINED_IO_ROWS);
+        assert!(
+            state
+                .files
+                .iter()
+                .any(|f| f.path == "/data/history.json.tmp"),
+            "the largest closed row must survive the retention cap"
+        );
+
+        let (_, table_written) = state.table_sums();
+        assert_eq!(table_written, Some(small_total - 15 + big));
+        // The answer itself claims nothing is missing; the page dropped one
+        // 15 B row, and the note must say exactly that much.
+        let line = file_share_note(
+            state.accounting.as_ref(),
+            None,
+            state.table_sums(),
+            Lang::En,
+        )
+        .expect("a line");
+        assert!(
+            line.contains(&format!(
+                "{} written of it have no name",
+                format::format_bytes_loc(15)
+            )),
+            "the remainder must close the title's sum to the total: {line}"
         );
     }
 

@@ -390,6 +390,7 @@ impl PlatformActions for MacActions {
             process_threads: false,
             process_connections: false,
             process_file_io: false,
+            code_samples: false,
             unload_module: false,
             start_with_system: false,
             elevation_status: true,

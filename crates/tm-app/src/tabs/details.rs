@@ -18,6 +18,7 @@ use tm_core::model::{
 use crate::app::TaskManApp;
 use crate::icons::Icon;
 use crate::search;
+use crate::tabs::value_columns;
 use crate::theme;
 use crate::widgets::menu;
 use crate::widgets::tablekit::{self, TmColumn};
@@ -26,6 +27,10 @@ type AffinityLoadResult = Arc<Mutex<Option<std::result::Result<(u64, u64), Strin
 #[cfg(target_os = "windows")]
 type ProcessSecurityLoadResult =
     Arc<Mutex<Option<std::result::Result<tm_platform::win::ProcessSecurityInfo, String>>>>;
+#[cfg(target_os = "linux")]
+type ProcessEvidenceLoadResult = Arc<
+    Mutex<Option<std::result::Result<tm_platform::linux_core_service::ProcessEvidence, String>>>,
+>;
 
 #[derive(Debug, Clone)]
 pub struct AffinityDialog {
@@ -70,6 +75,14 @@ pub struct ProcessPropertiesDialog {
     security_load_result: ProcessSecurityLoadResult,
     #[cfg(target_os = "windows")]
     security_started: bool,
+    #[cfg(target_os = "linux")]
+    evidence: Option<tm_platform::linux_core_service::ProcessEvidence>,
+    #[cfg(target_os = "linux")]
+    evidence_error: Option<String>,
+    #[cfg(target_os = "linux")]
+    evidence_load_result: ProcessEvidenceLoadResult,
+    #[cfg(target_os = "linux")]
+    evidence_started: bool,
 }
 
 pub fn open_process_properties(app: &mut TaskManApp, identity: crate::app::ProcessIdentity) {
@@ -98,6 +111,14 @@ pub fn open_process_properties(app: &mut TaskManApp, identity: crate::app::Proce
         security_load_result: Arc::new(Mutex::new(None)),
         #[cfg(target_os = "windows")]
         security_started: false,
+        #[cfg(target_os = "linux")]
+        evidence: None,
+        #[cfg(target_os = "linux")]
+        evidence_error: None,
+        #[cfg(target_os = "linux")]
+        evidence_load_result: Arc::new(Mutex::new(None)),
+        #[cfg(target_os = "linux")]
+        evidence_started: false,
     });
 }
 
@@ -350,6 +371,17 @@ impl ColSpec {
     }
 }
 
+/// Attach a measurement note the platform alone can justify: the Linux data
+/// behind a column means something else than the Windows data, so the header
+/// says so only there and a Windows user reads no disclaimer.
+fn with_linux_note(col: TmColumn, note: K) -> TmColumn {
+    if cfg!(target_os = "linux") {
+        col.with_tooltip(i18n::tr(note))
+    } else {
+        col
+    }
+}
+
 const COLUMNS: &[ColSpec] = &[
     ColSpec {
         cid: ColumnId::Name,
@@ -387,7 +419,11 @@ const COLUMNS: &[ColSpec] = &[
     ColSpec {
         cid: ColumnId::Memory,
         col: || {
-            let (label, tip) = if cfg!(any(target_os = "windows", target_os = "linux")) {
+            // Linux reads the private working set from smaps_rollup and falls
+            // back to RSS where it cannot, so the header names both.
+            let (label, tip) = if cfg!(target_os = "linux") {
+                (K::ColMemoryPrivateWs, K::TipMemoryLinuxFallback)
+            } else if cfg!(target_os = "windows") {
                 (K::ColMemoryPrivateWs, K::TipMemoryWsPrivate)
             } else {
                 (K::ColMemoryRss, K::TipMemoryRss)
@@ -398,17 +434,32 @@ const COLUMNS: &[ColSpec] = &[
     },
     ColSpec {
         cid: ColumnId::Network,
-        col: || TmColumn::num("net", i18n::tr(K::ColNetwork), 115.0),
+        col: || {
+            with_linux_note(
+                TmColumn::num("net", i18n::tr(K::ColNetwork), 115.0),
+                K::TipNetLinuxTcpOnly,
+            )
+        },
         default_visible: false,
     },
     ColSpec {
         cid: ColumnId::NetworkReceive,
-        col: || TmColumn::num("netrecv", i18n::tr(K::PropNetworkReceive), 140.0),
+        col: || {
+            with_linux_note(
+                TmColumn::num("netrecv", i18n::tr(K::PropNetworkReceive), 140.0),
+                K::TipNetLinuxTcpOnly,
+            )
+        },
         default_visible: false,
     },
     ColSpec {
         cid: ColumnId::NetworkSend,
-        col: || TmColumn::num("netsend", i18n::tr(K::PropNetworkSend), 130.0),
+        col: || {
+            with_linux_note(
+                TmColumn::num("netsend", i18n::tr(K::PropNetworkSend), 130.0),
+                K::TipNetLinuxTcpOnly,
+            )
+        },
         default_visible: false,
     },
     ColSpec {
@@ -450,7 +501,14 @@ const COLUMNS: &[ColSpec] = &[
     },
     ColSpec {
         cid: ColumnId::Handles,
-        col: || TmColumn::num("handles", i18n::tr(K::StatHandles), 90.0),
+        // Linux counts open file descriptors here, not the kernel handles the
+        // column is named after; the id and label stay shared.
+        col: || {
+            with_linux_note(
+                TmColumn::num("handles", i18n::tr(K::StatHandles), 90.0),
+                K::TipHandlesLinuxFds,
+            )
+        },
         default_visible: false,
     },
     ColSpec {
@@ -547,7 +605,12 @@ const COLUMNS: &[ColSpec] = &[
     },
     ColSpec {
         cid: ColumnId::DiskActivity,
-        col: || TmColumn::num("diskactivity", i18n::tr(K::ColDiskActivity), 150.0),
+        col: || {
+            with_linux_note(
+                TmColumn::num("diskactivity", i18n::tr(K::ColDiskActivity), 150.0),
+                K::TipDiskActiveLinuxEstimate,
+            )
+        },
         default_visible: false,
     },
     ColSpec {
@@ -941,6 +1004,10 @@ pub struct Row {
     pub disk_activity_unknown: bool,
     /// Same for the GPU utilization/memory sources.
     pub gpu_unknown: bool,
+    /// True when the Memory cell is the RSS fallback rather than the private
+    /// working set, so the cell can say which of the two it is showing (see
+    /// [`value_columns::mem_is_rss`]).
+    pub mem_rss_fallback: bool,
 }
 
 impl Row {
@@ -1356,11 +1423,12 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
                     }
                 }
 
-                // A cell whose "—" comes from a stopped source explains itself
-                // under the pointer; then a clipped cell shows its full value.
+                // A cell whose "—" comes from a stopped source — and one whose
+                // Memory number is the RSS fallback — explains itself under the
+                // pointer; then a clipped cell shows its full value.
                 // on_hover_text consumes the response, so both attach before
                 // the context menu does.
-                let unknown_tip = unknown_cell_tip(ui, table, rect, &visible_cols, row);
+                let unknown_tip = cell_note_tip(ui, table, rect, &visible_cols, row);
                 let hovering_cmd_target = pointer.is_some_and(|pt| {
                     visible_cols.iter().enumerate().any(|(pos, col)| {
                         matches!(col.cid, ColumnId::Name | ColumnId::CommandLine)
@@ -2243,6 +2311,7 @@ fn row_from_process(p: &ProcessEntry, depth: usize, children: bool) -> Row {
             && process_network_rate(p).is_none(),
         disk_activity_unknown: p.disk_active_pct.is_none(),
         gpu_unknown: p.gpu_util_pct.is_none(),
+        mem_rss_fallback: value_columns::mem_is_rss(p),
     }
 }
 
@@ -2677,8 +2746,7 @@ pub fn context_menu(app: &mut TaskManApp, ui: &mut egui::Ui, p: &ProcessEntry, h
 
     menu::separator(ui);
 
-    #[cfg(target_os = "windows")]
-    {
+    if app.actions.capabilities().efficiency_mode {
         let eco_on = p.power_throttled == Some(true);
         // A tick on one "Efficiency mode" entry, not two opposite verbs:
         // the menu shows the process's CURRENT state, the way Task Manager
@@ -2702,6 +2770,10 @@ pub fn context_menu(app: &mut TaskManApp, ui: &mut egui::Ui, p: &ProcessEntry, h
             );
             ui.close();
         }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
         let uac_enabled = p.uac_virtualization == Some(UacVirtualization::Enabled);
         let uac_changeable = matches!(
             p.uac_virtualization,
@@ -2730,10 +2802,12 @@ pub fn context_menu(app: &mut TaskManApp, ui: &mut egui::Ui, p: &ProcessEntry, h
             }
             ui.close();
         }
-        if menu::item(ui, i18n::tr(K::GoToServices)).clicked() {
-            app.goto_services_for_pid(p.pid, &ctx);
-            ui.close();
-        }
+    }
+    if app.actions.capabilities().services_list
+        && menu::item(ui, i18n::tr(K::GoToServices)).clicked()
+    {
+        app.goto_services_for_pid(p.pid, &ctx);
+        ui.close();
     }
 
     // A kernel pseudo-process's `exe_path` is a bare name ("Registry",
@@ -2751,7 +2825,7 @@ pub fn context_menu(app: &mut TaskManApp, ui: &mut egui::Ui, p: &ProcessEntry, h
         });
         ui.close();
     }
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     menu::submenu(ui, &batch_label(i18n::tr(K::CreateDumpFile)), |ui| {
         for (dump_type, key, tip_key) in [
             (DumpType::Minimal, K::DumpMinimal, K::DumpMinimalTip),
@@ -2788,7 +2862,7 @@ pub fn context_menu(app: &mut TaskManApp, ui: &mut egui::Ui, p: &ProcessEntry, h
     });
 
     menu::separator(ui);
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     {
         let file_properties =
             menu::item_enabled(ui, i18n::tr(K::FileProperties), image_path.is_some())
@@ -2980,7 +3054,11 @@ pub(crate) fn dump_filename_for_process(p: &ProcessEntry, timestamp: &str) -> St
         })
         .collect();
     let stem = if stem.is_empty() { "process" } else { &stem };
-    format!("{stem}_{}_{timestamp}.dmp", p.pid)
+    #[cfg(target_os = "linux")]
+    let ext = "core";
+    #[cfg(not(target_os = "linux"))]
+    let ext = "dmp";
+    format!("{stem}_{}_{timestamp}.{ext}", p.pid)
 }
 
 #[allow(dead_code)]
@@ -2993,7 +3071,7 @@ pub(crate) fn create_dump(
     create_dumps(app, ctx, vec![p.clone()], dump_type);
 }
 
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
 pub(crate) fn create_dumps(
     app: &mut TaskManApp,
     ctx: &egui::Context,
@@ -3688,7 +3766,14 @@ fn selectable_text_context_menu(resp: &egui::Response, fallback_text: &str) {
     });
 }
 
-fn property_row(ui: &mut egui::Ui, label: &str, value: impl Into<String>, monospace: bool) {
+/// One "label: value" row of the properties grid. The returned response is the
+/// value label, so a caller can explain a value the platform could not measure.
+fn property_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: impl Into<String>,
+    monospace: bool,
+) -> egui::Response {
     let lbl_resp = ui.weak(format!("{label}:"));
     selectable_text_context_menu(&lbl_resp, label);
     let value = value.into();
@@ -3700,6 +3785,16 @@ fn property_row(ui: &mut egui::Ui, label: &str, value: impl Into<String>, monosp
     let val_resp = ui.add(egui::Label::new(text).wrap());
     selectable_text_context_menu(&val_resp, &value);
     ui.end_row();
+    val_resp
+}
+
+/// Attach a platform note to a property row: Linux publishes a different kind
+/// of number for this field, so the row is the only place that can say so. A
+/// no-op elsewhere, where the plain value is the whole truth.
+fn linux_hover(resp: egui::Response, note: K) {
+    if cfg!(target_os = "linux") {
+        resp.on_hover_text(i18n::tr(note));
+    }
 }
 
 fn option_bytes(value: Option<u64>) -> String {
@@ -3742,11 +3837,24 @@ fn column_value_unknown(row: &Row, cid: ColumnId) -> bool {
     }
 }
 
-/// The hover tip for the cell under the pointer, if it is one whose "—" has
-/// an explanation. Cells are painted, not widgets, so the row response is the
-/// only handle: the pointer is tested against each column's rect, exactly
-/// like the Processes page does.
-fn unknown_cell_tip(
+/// Why this row's cell for `cid` needs explaining: a "—" from a source that is
+/// down, or a Memory number that is the RSS fallback instead of the private
+/// working set its header names. `None` where the cell is exactly what the
+/// header promises.
+fn cell_note(row: &Row, cid: ColumnId) -> Option<&'static str> {
+    if cid == ColumnId::Memory {
+        return row
+            .mem_rss_fallback
+            .then_some(i18n::tr(K::TipMemoryRssFallback));
+    }
+    unavailable_column_tip(cid).filter(|_| column_value_unknown(row, cid))
+}
+
+/// The hover tip for the cell under the pointer, if it is one that needs
+/// explaining. Cells are painted, not widgets, so the row response is the only
+/// handle: the pointer is tested against each column's rect, exactly like the
+/// Processes page does.
+fn cell_note_tip(
     ui: &egui::Ui,
     table: &tablekit::TmTable,
     rect: egui::Rect,
@@ -3755,9 +3863,8 @@ fn unknown_cell_tip(
 ) -> Option<&'static str> {
     let pointer = ui.ctx().pointer_latest_pos()?;
     visible_cols.iter().enumerate().find_map(|(pos, spec)| {
-        (column_value_unknown(row, spec.cid) && table.col_rect(pos, rect).contains(pointer))
-            .then(|| unavailable_column_tip(spec.cid))
-            .flatten()
+        let note = cell_note(row, spec.cid)?;
+        table.col_rect(pos, rect).contains(pointer).then_some(note)
     })
 }
 
@@ -3944,13 +4051,298 @@ fn process_security_summary(dialog: &ProcessPropertiesDialog) -> ProcessSecurity
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "linux")]
+fn process_security_summary(
+    dialog: &ProcessPropertiesDialog,
+    process: Option<&ProcessEntry>,
+) -> ProcessSecuritySummary {
+    let image_type = process
+        .and_then(|p| p.exe_path.as_deref())
+        .and_then(tm_platform::linux::elf_machine_label)
+        .or_else(|| {
+            process.and_then(|p| match p.wow64 {
+                Some(true) => Some("32-bit".to_string()),
+                Some(false) => Some("64-bit".to_string()),
+                None => None,
+            })
+        })
+        .unwrap_or_else(|| "—".into());
+    if let Some(ev) = dialog.evidence.as_ref() {
+        let protection = ev
+            .security_label
+            .clone()
+            .filter(|label| label != "unconfined")
+            .unwrap_or_else(|| {
+                if ev.no_new_privs == Some(true) {
+                    "NoNewPrivs".into()
+                } else {
+                    i18n::tr(K::NoneWord).to_string()
+                }
+            });
+        let critical = match ev.oom_score_adj {
+            Some(adj) if adj <= -1000 => format!("{} (OOM {adj})", i18n::tr(K::Yes)),
+            Some(_) => i18n::tr(K::No).to_string(),
+            None => i18n::tr(K::UacUnknown).to_string(),
+        };
+        let mut mits = Vec::new();
+        match ev.seccomp_mode {
+            Some(1) => mits.push("Seccomp (strict)".to_string()),
+            Some(2) => mits.push("Seccomp (filter)".to_string()),
+            _ => {}
+        }
+        if ev.no_new_privs == Some(true) {
+            mits.push("NoNewPrivs".to_string());
+        }
+        if ev.dumpable == Some(false) {
+            mits.push("Non-dumpable".to_string());
+        }
+        if let Some(label) = ev
+            .security_label
+            .as_deref()
+            .filter(|l| !l.is_empty() && *l != "unconfined")
+        {
+            mits.push(format!("LSM ({label})"));
+        }
+        let mitigations = if mits.is_empty() {
+            i18n::tr(K::NoneWord).to_string()
+        } else {
+            mits.join("; ")
+        };
+        return ProcessSecuritySummary {
+            image_type,
+            protection,
+            critical,
+            mitigations,
+        };
+    }
+    let pending = if dialog.evidence_error.is_some() {
+        i18n::tr(K::SecurityUnavailable)
+    } else {
+        i18n::tr(K::GatheringData)
+    };
+    ProcessSecuritySummary {
+        image_type,
+        protection: pending.into(),
+        critical: pending.into(),
+        mitigations: pending.into(),
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 fn process_security_summary(_dialog: &ProcessPropertiesDialog) -> ProcessSecuritySummary {
     ProcessSecuritySummary {
         image_type: "—".into(),
         protection: "—".into(),
         critical: "—".into(),
         mitigations: "—".into(),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn process_properties_security_linux(
+    ui: &mut egui::Ui,
+    ev: Option<&tm_platform::linux_core_service::ProcessEvidence>,
+    error: Option<&str>,
+    process: &ProcessEntry,
+) {
+    let Some(ev) = ev else {
+        ui.add_space(8.0);
+        if let Some(error) = error {
+            ui.label(
+                egui::RichText::new(i18n::tr(K::SecurityUnavailable))
+                    .font(crate::theme::font_semibold_in(ui, 13.0)),
+            );
+            ui.weak(error);
+        } else {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(i18n::tr(K::GatheringData));
+            });
+        }
+        return;
+    };
+
+    let image_type = process
+        .exe_path
+        .as_deref()
+        .and_then(tm_platform::linux::elf_machine_label)
+        .unwrap_or_else(|| "—".into());
+    let uid_euid = match (ev.uid, ev.euid) {
+        (Some(u), Some(e)) if u == e => format!("{u}"),
+        (Some(u), Some(e)) => format!("{u} / {e}"),
+        _ => "—".into(),
+    };
+    let gid_egid = match (ev.gid, ev.egid) {
+        (Some(g), Some(e)) if g == e => format!("{g}"),
+        (Some(g), Some(e)) => format!("{g} / {e}"),
+        _ => "—".into(),
+    };
+    let dumpable = match ev.dumpable {
+        Some(true) => i18n::tr(K::Yes).to_string(),
+        Some(false) => i18n::tr(K::No).to_string(),
+        None => i18n::tr(K::UacUnknown).to_string(),
+    };
+    let oom = match (ev.oom_score, ev.oom_score_adj) {
+        (Some(score), Some(adj)) => format!("{score} / {adj}"),
+        (Some(score), None) => format!("{score} / —"),
+        (None, Some(adj)) => format!("— / {adj}"),
+        (None, None) => "—".into(),
+    };
+    let seccomp = match ev.seccomp_mode {
+        Some(0) => i18n::tr(K::DisabledWord).to_string(),
+        Some(1) => "Strict (1)".into(),
+        Some(2) => "Filter (2)".into(),
+        Some(other) => format!("{other}"),
+        None => i18n::tr(K::UacUnknown).to_string(),
+    };
+    let no_new_privs = match ev.no_new_privs {
+        Some(true) => i18n::tr(K::Yes).to_string(),
+        Some(false) => i18n::tr(K::No).to_string(),
+        None => i18n::tr(K::UacUnknown).to_string(),
+    };
+
+    ui.label(
+        egui::RichText::new(i18n::tr(K::SecCredentials))
+            .font(crate::theme::font_semibold_in(ui, 13.0)),
+    );
+    ui.add_space(4.0);
+    egui::Grid::new("process-properties-security-linux-creds")
+        .num_columns(2)
+        .min_col_width(220.0)
+        .spacing([18.0, 6.0])
+        .striped(true)
+        .show(ui, |ui| {
+            property_row(ui, i18n::tr(K::PropImageType), image_type, false);
+            property_row(ui, i18n::tr(K::SecUidEuid), uid_euid, false);
+            property_row(ui, i18n::tr(K::SecGidEgid), gid_egid, false);
+            property_row(ui, i18n::tr(K::SecDumpable), dumpable, false);
+            property_row(ui, i18n::tr(K::SecOomScore), oom, false);
+        });
+
+    ui.add_space(12.0);
+    ui.label(
+        egui::RichText::new(i18n::tr(K::SecSandboxing))
+            .font(crate::theme::font_semibold_in(ui, 13.0)),
+    );
+    ui.add_space(4.0);
+    egui::Grid::new("process-properties-security-linux-sandbox")
+        .num_columns(2)
+        .min_col_width(220.0)
+        .spacing([18.0, 6.0])
+        .striped(true)
+        .show(ui, |ui| {
+            property_row(
+                ui,
+                i18n::tr(K::SecSecurityLabel),
+                ev.security_label.clone().unwrap_or_else(|| "—".into()),
+                true,
+            );
+            property_row(ui, i18n::tr(K::SecSeccomp), seccomp, false);
+            property_row(ui, i18n::tr(K::SecNoNewPrivs), no_new_privs, false);
+            property_row(
+                ui,
+                i18n::tr(K::SecCgroup),
+                ev.cgroup.clone().unwrap_or_else(|| "—".into()),
+                true,
+            );
+            property_row(
+                ui,
+                i18n::tr(K::SecCwd),
+                ev.cwd.clone().unwrap_or_else(|| "—".into()),
+                true,
+            );
+            property_row(
+                ui,
+                i18n::tr(K::SecRootDir),
+                ev.root.clone().unwrap_or_else(|| "—".into()),
+                true,
+            );
+        });
+
+    ui.add_space(12.0);
+    ui.label(
+        egui::RichText::new(i18n::tr(K::SecCapabilities))
+            .font(crate::theme::font_semibold_in(ui, 13.0)),
+    );
+    ui.add_space(4.0);
+    let cap_str = |mask: Option<u64>| {
+        mask.map(tm_platform::linux_core_service::decode_linux_capabilities)
+            .unwrap_or_else(|| "—".into())
+    };
+    egui::Grid::new("process-properties-security-linux-caps")
+        .num_columns(2)
+        .min_col_width(220.0)
+        .spacing([18.0, 6.0])
+        .striped(true)
+        .show(ui, |ui| {
+            property_row(
+                ui,
+                i18n::tr(K::SecCapEffective),
+                cap_str(ev.capability_effective),
+                true,
+            );
+            property_row(
+                ui,
+                i18n::tr(K::SecCapPermitted),
+                cap_str(ev.capability_permitted),
+                true,
+            );
+            property_row(
+                ui,
+                i18n::tr(K::SecCapBounding),
+                cap_str(ev.capability_bounding),
+                true,
+            );
+        });
+
+    if !ev.namespaces.is_empty() {
+        ui.add_space(12.0);
+        ui.label(
+            egui::RichText::new(i18n::tr(K::SecNamespaces))
+                .font(crate::theme::font_semibold_in(ui, 13.0)),
+        );
+        ui.add_space(4.0);
+        egui::Grid::new("process-properties-security-linux-ns")
+            .num_columns(2)
+            .min_col_width(220.0)
+            .spacing([18.0, 5.0])
+            .striped(true)
+            .show(ui, |ui| {
+                for ns in &ev.namespaces {
+                    property_row(ui, &ns.kind, ns.inode.to_string(), false);
+                }
+            });
+    }
+
+    if !ev.limits.is_empty() {
+        ui.add_space(12.0);
+        ui.label(
+            egui::RichText::new(i18n::tr(K::SecResourceLimits))
+                .font(crate::theme::font_semibold_in(ui, 13.0)),
+        );
+        ui.add_space(4.0);
+        let fmt_lim = |v: u64| {
+            if v == u64::MAX {
+                i18n::tr(K::SecUnlimited).to_string()
+            } else {
+                format::format_thousands(v)
+            }
+        };
+        egui::Grid::new("process-properties-security-linux-limits")
+            .num_columns(2)
+            .min_col_width(220.0)
+            .spacing([18.0, 5.0])
+            .striped(true)
+            .show(ui, |ui| {
+                for lim in &ev.limits {
+                    property_row(
+                        ui,
+                        &lim.name,
+                        format!("{} / {}", fmt_lim(lim.soft), fmt_lim(lim.hard)),
+                        false,
+                    );
+                }
+            });
     }
 }
 
@@ -4466,21 +4858,30 @@ fn process_properties_statistics(ui: &mut egui::Ui, process: &ProcessEntry) {
                 format::format_bytes_loc(process.disk_write_total),
                 false,
             );
-            property_row(
+            // No kernel counts per-process control operations or the bytes
+            // they move on Linux or macOS, so an unknown value says why
+            // instead of reading as a bug.
+            let other_bytes_row = property_row(
                 ui,
                 i18n::tr(K::PropIoOtherBytes),
                 option_bytes(process.io_other_total),
                 false,
             );
-            property_row(
+            if process.io_other_total.is_none() {
+                other_bytes_row.on_hover_text(i18n::tr(K::PropIoOtherUnavailable));
+            }
+            let other_ops_row = property_row(
                 ui,
                 i18n::tr(K::PropIoOther),
                 option_count_u64(process.io_other_ops),
                 false,
             );
+            if process.io_other_ops.is_none() {
+                other_ops_row.on_hover_text(i18n::tr(K::PropIoOtherUnavailable));
+            }
             // What the process actually costs the DISKS, next to the byte
             // counters above that count cache hits too.
-            property_row(
+            let disk_activity_row = property_row(
                 ui,
                 i18n::tr(K::ColDiskActivity),
                 process
@@ -4489,6 +4890,9 @@ fn process_properties_statistics(ui: &mut egui::Ui, process: &ProcessEntry) {
                     .unwrap_or_else(|| "\u{2014}".into()),
                 false,
             );
+            // Linux derives this share from block bytes instead of measuring
+            // service time; the row says which kind of number it holds.
+            linux_hover(disk_activity_row, K::TipDiskActiveLinuxEstimate);
             property_row(
                 ui,
                 i18n::tr(K::ColIoOps),
@@ -4501,30 +4905,36 @@ fn process_properties_statistics(ui: &mut egui::Ui, process: &ProcessEntry) {
                 opt_per_second(process.hard_faults_per_s),
                 false,
             );
-            property_row(
+            // The Linux accountant reads TCP socket counters only, so both the
+            // rates and the totals below it are TCP-only measurements.
+            let net_recv_row = property_row(
                 ui,
                 i18n::tr(K::PropNetworkReceive),
                 option_rate(process.net_recv_bps),
                 false,
             );
-            property_row(
+            linux_hover(net_recv_row, K::TipNetLinuxTcpOnly);
+            let net_send_row = property_row(
                 ui,
                 i18n::tr(K::PropNetworkSend),
                 option_rate(process.net_sent_bps),
                 false,
             );
-            property_row(
+            linux_hover(net_send_row, K::TipNetLinuxTcpOnly);
+            let net_recv_total_row = property_row(
                 ui,
                 i18n::tr(K::PropNetworkReceivedTotal),
                 option_bytes(process.net_recv_total),
                 false,
             );
-            property_row(
+            linux_hover(net_recv_total_row, K::TipNetLinuxTcpOnly);
+            let net_sent_total_row = property_row(
                 ui,
                 i18n::tr(K::PropNetworkSentTotal),
                 option_bytes(process.net_sent_total),
                 false,
             );
+            linux_hover(net_sent_total_row, K::TipNetLinuxTcpOnly);
             property_row(
                 ui,
                 i18n::tr(K::ColGpu),
@@ -4582,13 +4992,61 @@ pub fn process_properties_dialog(app: &mut TaskManApp, ctx: &egui::Context) {
             ProcessPropertiesTab::Network => dialog.network.request_refresh(),
             ProcessPropertiesTab::Services => dialog.services.request_refresh(),
             ProcessPropertiesTab::Io => dialog.io.request_refresh(),
-            #[cfg(target_os = "windows")]
             ProcessPropertiesTab::Security => {
-                dialog.security = None;
-                dialog.security_error = None;
-                dialog.security_started = false;
+                #[cfg(target_os = "windows")]
+                {
+                    dialog.security = None;
+                    dialog.security_error = None;
+                    dialog.security_started = false;
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    dialog.evidence = None;
+                    dialog.evidence_error = None;
+                    dialog.evidence_started = false;
+                }
             }
             _ => {}
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if dialog.evidence.is_none()
+            && dialog.evidence_error.is_none()
+            && let Some(result) = tm_core::sync::lock(&dialog.evidence_load_result).take()
+        {
+            match result {
+                Ok(ev) => dialog.evidence = Some(ev),
+                Err(error) => dialog.evidence_error = Some(error),
+            }
+        }
+        if !dialog.evidence_started && dialog.evidence.is_none() && dialog.evidence_error.is_none()
+        {
+            dialog.evidence_started = true;
+            let result = dialog.evidence_load_result.clone();
+            let identity = dialog.identity.clone();
+            let actions = app.actions.clone();
+            let job = move || {
+                let value = actions
+                    .process_evidence_checked(identity.pid, identity.start_epoch_s)
+                    .map_err(|error| error.to_string());
+                *tm_core::sync::lock(&result) = Some(value);
+            };
+            let wake = {
+                let ctx = ctx.clone();
+                move || ctx.request_repaint()
+            };
+            match &app.shared.executor {
+                Some(executor) => {
+                    if !executor.run_quiet(wake, job) {
+                        dialog.evidence_error = Some(i18n::tr(K::ActionQueueFull).to_string());
+                    }
+                }
+                None => {
+                    drop(job);
+                    dialog.evidence_error = Some(i18n::tr(K::ActionFailed).to_string());
+                }
+            }
         }
     }
     #[cfg(target_os = "windows")]
@@ -4749,7 +5207,7 @@ pub fn process_properties_dialog(app: &mut TaskManApp, ctx: &egui::Context) {
                 (
                     ProcessPropertiesTab::Security,
                     K::Security,
-                    cfg!(target_os = "windows"),
+                    cfg!(any(target_os = "windows", target_os = "linux")),
                 ),
             ];
             ui.horizontal_wrapped(|ui| {
@@ -4795,6 +5253,9 @@ pub fn process_properties_dialog(app: &mut TaskManApp, ctx: &egui::Context) {
             // overflow belongs to the scroll bar, not to the outer window.
             let body_height =
                 process_properties_body_height(ui.available_height(), ctx.content_rect().height());
+            #[cfg(target_os = "linux")]
+            let security = process_security_summary(&dialog, Some(process));
+            #[cfg(not(target_os = "linux"))]
             let security = process_security_summary(&dialog);
             match dialog.tab {
                 // The list pages bring their own virtualized scrolling; they
@@ -4888,7 +5349,14 @@ pub fn process_properties_dialog(app: &mut TaskManApp, ctx: &egui::Context) {
                                     dialog.security.as_ref(),
                                     dialog.security_error.as_deref(),
                                 );
-                                #[cfg(not(target_os = "windows"))]
+                                #[cfg(target_os = "linux")]
+                                process_properties_security_linux(
+                                    ui,
+                                    dialog.evidence.as_ref(),
+                                    dialog.evidence_error.as_deref(),
+                                    process,
+                                );
+                                #[cfg(not(any(target_os = "windows", target_os = "linux")))]
                                 ui.label("—");
                             }
                             _ => process_properties_general(
@@ -4907,7 +5375,7 @@ pub fn process_properties_dialog(app: &mut TaskManApp, ctx: &egui::Context) {
             // kernel names, so they must not enable file actions.
             let path = crate::icon_cache::row_icon_key(process.exe_path.as_deref());
             ui.horizontal(|ui| {
-                #[cfg(target_os = "windows")]
+                #[cfg(any(target_os = "windows", target_os = "linux"))]
                 if ui
                     .add_enabled(
                         path.is_some(),
@@ -5234,30 +5702,35 @@ mod tests {
 
     #[test]
     fn dump_filename_for_process_formats_and_sanitizes() {
+        #[cfg(target_os = "linux")]
+        let ext = "core";
+        #[cfg(not(target_os = "linux"))]
+        let ext = "dmp";
+
         let p1 = ProcessEntry::new(1234, "notepad.exe");
         assert_eq!(
             dump_filename_for_process(&p1, "20261102-153000"),
-            "notepad_1234_20261102-153000.dmp"
+            format!("notepad_1234_20261102-153000.{ext}")
         );
 
         let p2 = ProcessEntry::new(5678, "CHROME.EXE");
         assert_eq!(
             dump_filename_for_process(&p2, "20261102-153000"),
-            "CHROME_5678_20261102-153000.dmp"
+            format!("CHROME_5678_20261102-153000.{ext}")
         );
 
         // Tests invalid characters in filename
         let p3 = ProcessEntry::new(999, "bad:name*<test>?/\\.exe");
         assert_eq!(
             dump_filename_for_process(&p3, "20261102-153000"),
-            "bad_name__test_____999_20261102-153000.dmp"
+            format!("bad_name__test_____999_20261102-153000.{ext}")
         );
 
         // Tests empty stem fallback
         let p4 = ProcessEntry::new(1, ".exe");
         assert_eq!(
             dump_filename_for_process(&p4, "20261102-153000"),
-            "process_1_20261102-153000.dmp"
+            format!("process_1_20261102-153000.{ext}")
         );
     }
 

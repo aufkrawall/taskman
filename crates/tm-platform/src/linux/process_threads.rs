@@ -8,9 +8,10 @@
 use crate::actions::{ProcessThread, ProcessThreads, ThreadState};
 use tm_core::error::{Result, TmError};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct TaskStat {
     tid: u32,
+    name: Option<String>,
     state: u8,
     user_ticks: u64,
     kernel_ticks: u64,
@@ -48,6 +49,8 @@ fn parse_task_stat(input: &[u8]) -> Option<TaskStat> {
         .trim()
         .parse()
         .ok()?;
+    let raw_comm = &input[open + 1..close];
+    let name = (!raw_comm.is_empty()).then(|| String::from_utf8_lossy(raw_comm).into_owned());
     let fields = input[close + 1..]
         .split(|byte| byte.is_ascii_whitespace())
         .filter(|field| !field.is_empty())
@@ -66,6 +69,7 @@ fn parse_task_stat(input: &[u8]) -> Option<TaskStat> {
     };
     Some(TaskStat {
         tid,
+        name,
         state: *fields.first()?.first()?,
         // Field 14 (utime) and field 15 (stime); index zero is field 3.
         user_ticks: parse_u64(11)?,
@@ -139,7 +143,22 @@ fn read_task_status(pid: u32, tid: u32) -> Option<TaskStatus> {
         .map(|text| parse_task_status(&text))
 }
 
-fn check_root_identity(pid: u32, expected_start_ticks: Option<i64>, root: TaskStat) -> Result<()> {
+fn parse_task_wchan(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed == "0" {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn read_task_wchan(pid: u32, tid: u32) -> Option<String> {
+    std::fs::read_to_string(format!("/proc/{pid}/task/{tid}/wchan"))
+        .ok()
+        .and_then(|text| parse_task_wchan(&text))
+}
+
+fn check_root_identity(pid: u32, expected_start_ticks: Option<i64>, root: &TaskStat) -> Result<()> {
     if root.tid != pid || expected_start_ticks.is_some_and(|expected| root.start_ticks != expected)
     {
         return Err(TmError::ProcessNotFound { pid });
@@ -152,7 +171,7 @@ pub(super) fn list_process_threads(
     expected_start_ticks: Option<i64>,
 ) -> Result<ProcessThreads> {
     let root = read_task_stat(pid, pid)?.ok_or(TmError::ProcessNotFound { pid })?;
-    check_root_identity(pid, expected_start_ticks, root)?;
+    check_root_identity(pid, expected_start_ticks, &root)?;
 
     let task_path = format!("/proc/{pid}/task");
     let entries = std::fs::read_dir(&task_path).map_err(|error| {
@@ -207,15 +226,17 @@ pub(super) fn list_process_threads(
             // nothing read through this path may be attributed to our process.
             continue;
         }
-        // The second read exists only to prove that the status record belongs to
-        // the same generation as the stat. A changed or vanished generation
-        // therefore invalidates the status-derived counter alone: the first stat
-        // is one self-consistent record of this process' thread, so its own facts
-        // still stand instead of dropping the row from a list that has no way to
-        // say it is incomplete.
+        let wchan = read_task_wchan(pid, tid);
+        // The second read exists only to prove that the status/wchan records
+        // belong to the same generation as the stat. A changed or vanished
+        // generation therefore invalidates those secondary reads alone: the
+        // first stat is one self-consistent record of this process' thread, so
+        // its own facts still stand instead of dropping the row from a list
+        // that has no way to say it is incomplete.
         let revalidated = read_task_stat(pid, tid)?
             .is_some_and(|after| after.tid == stat.tid && after.start_ticks == stat.start_ticks);
         let status = if revalidated { status } else { None };
+        let wait_channel = if revalidated { wchan } else { None };
         let context_switches = status.and_then(TaskStatus::context_switches);
         let kernel_time_100ns = ticks_to_100ns(stat.kernel_ticks, clk_tck).ok_or_else(|| {
             TmError::platform(
@@ -231,6 +252,7 @@ pub(super) fn list_process_threads(
         })?;
         threads.push(ProcessThread {
             tid,
+            name: stat.name,
             // Procfs exposes neither the entry routine nor cumulative CPU
             // cycles. The module and thread inventories still provide state,
             // priority, CPU time and context-switch evidence.
@@ -247,6 +269,7 @@ pub(super) fn list_process_threads(
             // Linux wait channels are names/addresses, not Windows
             // KWAIT_REASON identifiers.
             wait_reason: None,
+            wait_channel,
             cycles: None,
         });
     }
@@ -271,6 +294,10 @@ mod tests {
         let stat = b"4242 (worker (with) \xff parens) S 41 4242 4242 0 -1 4194304 10 0 2 0 123 456 0 0 20 -5 7 0 98765 1000 50 0 0 0 0 0 0 0 0 0 0 77";
         let parsed = parse_task_stat(stat).expect("task stat");
         assert_eq!(parsed.tid, 4242);
+        assert_eq!(
+            parsed.name.as_deref(),
+            Some("worker (with) \u{fffd} parens")
+        );
         assert_eq!(parsed.state, b'S');
         assert_eq!(parsed.user_ticks, 123);
         assert_eq!(parsed.kernel_ticks, 456);
@@ -316,6 +343,7 @@ mod tests {
     fn root_identity_rejects_a_recycled_pid_and_never_accepts_a_different_tid() {
         let root = TaskStat {
             tid: 42,
+            name: Some("worker".into()),
             state: b'S',
             user_ticks: 0,
             kernel_ticks: 0,
@@ -323,9 +351,21 @@ mod tests {
             nice: 0,
             start_ticks: 100,
         };
-        assert!(check_root_identity(42, Some(100), root).is_ok());
-        assert!(check_root_identity(42, Some(99), root).is_err());
-        assert!(check_root_identity(7, None, root).is_err());
+        assert!(check_root_identity(42, Some(100), &root).is_ok());
+        assert!(check_root_identity(42, Some(99), &root).is_err());
+        assert!(check_root_identity(7, None, &root).is_err());
+    }
+
+    #[test]
+    fn parse_task_wchan_filters_empty_and_zero() {
+        assert_eq!(parse_task_wchan(""), None);
+        assert_eq!(parse_task_wchan("   \n"), None);
+        assert_eq!(parse_task_wchan("0"), None);
+        assert_eq!(parse_task_wchan("0\n"), None);
+        assert_eq!(
+            parse_task_wchan("futex_wait_queue\n").as_deref(),
+            Some("futex_wait_queue")
+        );
     }
 
     #[test]

@@ -2,8 +2,15 @@
 //! autostart + X11/EWMH window evidence.
 
 pub mod activation;
+
+/// Format the ELF architecture label of an executable for the Process Properties
+/// General/Security pages (`"x86_64 (64-bit)"`, etc.).
+pub fn elf_machine_label(exe_path: &Path) -> Option<String> {
+    process_evidence::elf_machine_label(exe_path)
+}
 mod autostart;
 mod btf;
+mod code_samples;
 pub mod core_service;
 mod cpu_stat;
 mod desktop_session;
@@ -17,6 +24,8 @@ mod nvml;
 pub mod polkit;
 mod process_connections;
 mod process_cpu;
+mod process_dump;
+mod process_evidence;
 mod process_gpu;
 mod process_io;
 mod process_modules;
@@ -34,8 +43,9 @@ use self::core_service::client::{self, ClientError};
 use crate::actions::*;
 use crate::linux_action_support::PrivilegedAction;
 use crate::linux_core_bridge::{
-    StatusProbe, client_error, connections_from_wire, core_service_state, file_io_from_wire,
-    merge_file_io, module_from_wire, response_label, service_verb, threads_from_wire,
+    StatusProbe, client_error, code_window_from_wire, connections_from_wire, core_service_state,
+    file_io_from_wire, merge_file_io, module_from_wire, response_label, service_verb,
+    threads_from_wire,
 };
 use crate::linux_core_service::{
     ActionRequest, MANIFEST_PATH, MAX_TELEMETRY_TARGETS, MAX_WANTED_SOCKET_INODES,
@@ -45,6 +55,7 @@ use crate::linux_telemetry;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use sysinfo::{
     Disks, MemoryRefreshKind, Networks, ProcessRefreshKind, ProcessesToUpdate, RefreshKind, System,
@@ -69,6 +80,37 @@ pub fn prioritize_control_plane() {
     if rc != 0 {
         let error = std::io::Error::last_os_error();
         tracing::debug!(%error, "could not adjust Linux control-plane nice value");
+    }
+}
+
+/// The GUI's own main window as its shell last reported it: 0 = no report
+/// (a headless `--selfcheck`, or before the first frame), 1 = mapped, 2 =
+/// hidden to the tray.
+static OWN_WINDOW: AtomicU8 = AtomicU8::new(0);
+
+/// Report whether this process's main window is on screen (mapped, including
+/// minimized) or hidden to the tray.
+///
+/// Native Wayland has no window inventory a client can read, so without this
+/// the collector could not tell that TaskMan itself has a window: its own row
+/// fell back to launcher metadata and joined whatever app launched it. The
+/// shell knows the answer exactly, the same fact Windows reads from the window
+/// list: a mapped window makes an App, a window hidden to the tray a
+/// Background process.
+pub fn publish_own_window(mapped: bool) {
+    OWN_WINDOW.store(if mapped { 1 } else { 2 }, Ordering::Relaxed);
+}
+
+/// The observed window evidence for `pid`, with this process's own window
+/// state taking precedence: it is first-hand knowledge, not an observation.
+fn with_own_window(pid: u32, observed: Option<bool>) -> Option<bool> {
+    if pid != std::process::id() {
+        return observed;
+    }
+    match OWN_WINDOW.load(Ordering::Relaxed) {
+        1 => Some(true),
+        2 => Some(false),
+        _ => observed,
     }
 }
 
@@ -105,9 +147,10 @@ pub struct LinuxCollector {
     /// Cached Private Working Set (`smaps_rollup`) per process generation,
     /// refreshed when RSS moves materially or on a staggered TTL.
     private_ws: HashMap<u32, PrivateWsEntry>,
-    /// Cached `VmHWM` (`status`) per process generation, refreshed when RSS
-    /// exceeds the high-water mark or on a staggered TTL.
-    peak_mem: HashMap<u32, PeakMemEntry>,
+    /// Cached `/proc/<pid>/status` memory facts (`VmHWM`, `VmData`) per
+    /// process generation, refreshed when RSS exceeds the high-water mark or
+    /// on a staggered TTL.
+    status_mem: HashMap<u32, StatusMemEntry>,
     /// Whether each process generation's image is a 32-bit ELF (the Details
     /// Platform column); the header is read once per generation.
     elf_classes: HashMap<u32, (Option<i64>, Option<bool>)>,
@@ -147,7 +190,7 @@ const PRIVATE_WS_SLOW_READ_THRESHOLD: std::time::Duration = std::time::Duration:
 /// stale PIDs keep their clamped cached PWS (or live RSS) and refresh on
 /// subsequent ticks instead of stalling the sampling engine.
 const PRIVATE_WS_TICK_BUDGET: std::time::Duration = std::time::Duration::from_millis(25);
-const PEAK_MEM_BASE_TTL_SECS: u64 = 5;
+const STATUS_MEM_BASE_TTL_SECS: u64 = 5;
 const CMDLINE_NONE_RETRY_TTL: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[derive(Clone)]
@@ -166,11 +209,21 @@ struct PrivateWsEntry {
     slow_read: bool,
 }
 
+/// One process generation's `/proc/<pid>/status` memory facts, as last read.
 #[derive(Clone, Copy)]
-struct PeakMemEntry {
+struct StatusMemEntry {
     start_ticks: i64,
     peak_bytes: Option<u64>,
+    commit_bytes: Option<u64>,
     sampled_at: Instant,
+}
+
+/// The two memory facts one `status` read answers. Both are `None` when the
+/// file could not be read at all.
+#[derive(Clone, Copy, Default)]
+struct StatusMem {
+    peak_bytes: Option<u64>,
+    commit_bytes: Option<u64>,
 }
 
 fn staggered_ttl(base_secs: u64, pid: u32, spread: u64) -> std::time::Duration {
@@ -415,10 +468,13 @@ impl SystemCollector for LinuxCollector {
             } else {
                 boot_start_ticks.map(|_| desktop_evidence.role_marker())
             };
-            let has_window = window_evidence(
-                window_observation.owners.get(&pid_u).copied(),
-                boot_start_ticks,
-                window_observation.coverage,
+            let has_window = with_own_window(
+                pid_u,
+                window_evidence(
+                    window_observation.owners.get(&pid_u).copied(),
+                    boot_start_ticks,
+                    window_observation.coverage,
+                ),
             );
             let category = classify_collected_process(pid_u, &name, has_window, desktop_role);
 
@@ -538,12 +594,16 @@ impl SystemCollector for LinuxCollector {
             } else {
                 entry.mem_bytes = rss;
             }
-            entry.commit_bytes = Some(p.virtual_memory());
-            entry.peak_mem_bytes = if is_kthread {
-                None
+            // One `status` read answers both of these. `Commit size` is the
+            // private writable mapping size, not the virtual size a `statm`
+            // read would give; `proc_status_mem` documents the mapping and why
+            // an absent `VmData` stays unknown. A kernel thread has no address
+            // space, so it gets neither fact and costs no read.
+            let status_mem = if is_kthread {
+                StatusMem::default()
             } else {
-                cached_peak_mem(
-                    &mut self.peak_mem,
+                cached_status_mem(
+                    &mut self.status_mem,
                     pid_u,
                     boot_start_ticks,
                     rss,
@@ -552,6 +612,8 @@ impl SystemCollector for LinuxCollector {
                     &mut text_buf,
                 )
             };
+            entry.commit_bytes = status_mem.commit_bytes;
+            entry.peak_mem_bytes = status_mem.peak_bytes;
             entry.boot_start_ticks = boot_start_ticks;
             entry.start_epoch_s =
                 entry
@@ -603,6 +665,11 @@ impl SystemCollector for LinuxCollector {
                 None
             };
             entry.exe_path = p.exe().map(|e| e.to_path_buf());
+            entry.description = entry
+                .exe_path
+                .as_deref()
+                .and_then(crate::xdg_icons::app_display_name)
+                .map(str::to_owned);
             entry.wow64 = if is_kthread || entry.exe_path.is_none() {
                 None
             } else {
@@ -634,6 +701,13 @@ impl SystemCollector for LinuxCollector {
             entry.handles = fd_count(pid_u);
             entry.command_line = command_line;
             entry.priority = proc_priority(stat_slice);
+            entry.power_throttled = if is_kthread {
+                None
+            } else {
+                stat_slice
+                    .and_then(linux_telemetry::parse_proc_stat_policy)
+                    .map(|pol| pol == libc::SCHED_IDLE as u32)
+            };
             entry.elevated = entry.user.as_deref().map(|u| u == "root");
             classification_ctx.push((name, has_window, desktop_evidence));
             processes.push(entry);
@@ -642,7 +716,7 @@ impl SystemCollector for LinuxCollector {
         self.process_cpu.retain_live(&live_pids);
         self.cmdlines.retain(|pid, _| live_pids.contains(pid));
         self.private_ws.retain(|pid, _| live_pids.contains(pid));
-        self.peak_mem.retain(|pid, _| live_pids.contains(pid));
+        self.status_mem.retain(|pid, _| live_pids.contains(pid));
         self.activity.retain(|pid, _| live_pids.contains(pid));
         self.elf_classes.retain(|pid, _| live_pids.contains(pid));
         let mut graphical_uids: HashSet<u32> = HashSet::new();
@@ -664,6 +738,7 @@ impl SystemCollector for LinuxCollector {
             &graphical_uids,
             crate::xdg_icons::visible_gui_desktop_id,
         );
+        split_launched_windows(&mut processes, &classification_ctx);
         merge_child_app_groups(&mut processes);
         mark_desktop_app_roots(&mut processes);
 
@@ -813,12 +888,20 @@ impl SystemCollector for LinuxCollector {
             .unwrap_or_default();
         let page_lists = linux_telemetry::page_lists(&meminfo);
         // Device-level DRM/NVML stats are cheap to query and keep Performance
-        // GPU graphs continuous while hidden to tray; per-process GPU fdinfo
-        // walks below still follow `providers.process_gpu`.
+        // GPU graphs continuous while hidden to tray. The GPU readers follow
+        // any GPU demand too: the adapters' engine lists are folded from the
+        // per-process samples, and the Performance page charts them from the
+        // adapter surface alone. Only the per-process columns wait for
+        // `providers.process_gpu`, and the fd walk stays cached between ticks.
         let mut gpus = drm::gpus(true);
-        if providers.process_gpu {
-            self.process_gpu
-                .apply(&mut processes, &mut gpus, interval_s, started);
+        if providers.measure_gpus {
+            self.process_gpu.apply(
+                &mut processes,
+                &mut gpus,
+                interval_s,
+                started,
+                providers.process_gpu,
+            );
         } else {
             self.process_gpu.forget();
         }
@@ -857,25 +940,38 @@ impl SystemCollector for LinuxCollector {
                 l3_kb: self.cache_kb[2],
                 virtualization: cpu_virtualization().into(),
             },
-            memory: MemoryInfo {
-                total_bytes: self.sys.total_memory(),
-                used_bytes: self.sys.used_memory(),
-                available_bytes: self.sys.available_memory(),
-                cached_bytes: meminfo
-                    .cached_bytes
-                    .unwrap_or(0)
-                    .saturating_add(meminfo.buffers_bytes.unwrap_or(0))
-                    .saturating_add(meminfo.sreclaimable_bytes.unwrap_or(0)),
-                commit_total_bytes: meminfo.commit_limit_bytes.unwrap_or(0),
-                commit_used_bytes: meminfo.committed_as_bytes.unwrap_or(0),
-                paged_pool_bytes: 0,
-                non_paged_pool_bytes: 0,
-                swap_total_bytes: self.sys.total_swap(),
-                swap_used_bytes: self.sys.used_swap(),
-                modified_bytes: page_lists.map_or(0, |(modified, _, _)| modified),
-                standby_bytes: page_lists.map_or(0, |(_, standby, _)| standby),
-                free_bytes: page_lists.map_or(0, |(_, _, free)| free),
-                ..Default::default()
+            memory: {
+                let ram = sensors::ram_static().unwrap_or_default();
+                let total_bytes = self.sys.total_memory();
+                let hardware_reserved_bytes = ram.installed_bytes.saturating_sub(total_bytes);
+                MemoryInfo {
+                    total_bytes,
+                    used_bytes: self.sys.used_memory(),
+                    available_bytes: self.sys.available_memory(),
+                    cached_bytes: meminfo
+                        .cached_bytes
+                        .unwrap_or(0)
+                        .saturating_add(meminfo.buffers_bytes.unwrap_or(0))
+                        .saturating_add(meminfo.sreclaimable_bytes.unwrap_or(0)),
+                    commit_total_bytes: meminfo.commit_limit_bytes.unwrap_or(0),
+                    commit_used_bytes: meminfo.committed_as_bytes.unwrap_or(0),
+                    paged_pool_bytes: 0,
+                    non_paged_pool_bytes: 0,
+                    swap_total_bytes: self.sys.total_swap(),
+                    swap_used_bytes: self.sys.used_swap(),
+                    modified_bytes: page_lists.map_or(0, |(modified, _, _)| modified),
+                    standby_bytes: page_lists.map_or(0, |(_, standby, _)| standby),
+                    free_bytes: page_lists.map_or(0, |(_, _, free)| free),
+                    installed_bytes: ram.installed_bytes,
+                    speed_mts: ram.speed_mts,
+                    speed_max_mts: ram.speed_max_mts,
+                    slots_used: ram.slots_used,
+                    slots_total: ram.slots_total,
+                    form_factor: ram.form_factor,
+                    hw_reserved_bytes: hardware_reserved_bytes,
+                    manufacturer: ram.manufacturer,
+                    part_number: ram.part_number,
+                }
             },
             disks,
             networks: nets,
@@ -1141,6 +1237,26 @@ struct Activity {
 /// Fill a row's I/O and fault columns from `/proc/<pid>/io` and its stat
 /// record, differenced against the previous tick of the same generation.
 ///
+/// `/proc/<pid>/io` publishes two byte families that answer different
+/// questions, so this function carries both instead of letting one column
+/// silently change meaning:
+///
+/// * `rchar`/`wchar` count every byte the file API moved — cached reads, pipes,
+///   sockets, tmpfs included, paging I/O excluded. That is what Windows'
+///   `IO_COUNTERS` reports, so it feeds the Disk column (`disk_read_bps` /
+///   `disk_write_bps`), their totals and the read/write byte deltas: a cached
+///   `grep` moves MB/s on both platforms instead of reading 0 B/s here.
+/// * `read_bytes`/`write_bytes` count only the bytes that reached the block
+///   layer, i.e. the I/O a drive actually served. The disk-time share
+///   ([`linux_telemetry::disk_time_shares`]) is built on exactly those bytes
+///   and must not be fed the logical ones, or reading a cached tree would claim
+///   disk time the drive never spent.
+///
+/// The physical pair (`disk_phys_read_bps`/`disk_phys_write_bps`) keeps the
+/// block bytes, which is the closest Linux gets to "measured at the disk";
+/// writes are charged when dirtied, not when written back, as
+/// [`linux_telemetry::disk_time_shares`] documents.
+///
 /// Returns the block-layer bytes the process caused this window, when that
 /// was measured. A process whose `io` file this token cannot read (another
 /// user's, without root) keeps every I/O column unknown; the byte columns,
@@ -1158,25 +1274,30 @@ fn apply_activity(
     let rate = |delta: u64| delta as f64 / interval_s;
     let mut block = None;
     if let Some(io) = io {
-        entry.disk_read_total = io.read_bytes;
-        entry.disk_write_total = io.write_bytes;
+        // Totals come from the same family as the rates built below: a logical
+        // rate under a block-layer total would make the column's own history
+        // disagree with its current value.
+        entry.disk_read_total = io.rchar;
+        entry.disk_write_total = io.wchar;
         entry.io_read_ops = Some(io.syscr);
         entry.io_write_ops = Some(io.syscw);
         if let Some(before) = previous.and_then(|previous| previous.io) {
-            let read = io.read_bytes.saturating_sub(before.read_bytes);
-            let write = io.write_bytes.saturating_sub(before.write_bytes);
+            let read = io.rchar.saturating_sub(before.rchar);
+            let write = io.wchar.saturating_sub(before.wchar);
+            let block_read = io.read_bytes.saturating_sub(before.read_bytes);
+            let block_write = io.write_bytes.saturating_sub(before.write_bytes);
             let reads = io.syscr.saturating_sub(before.syscr);
             let writes = io.syscw.saturating_sub(before.syscw);
             entry.disk_read_bps = rate(read);
             entry.disk_write_bps = rate(write);
-            entry.disk_phys_read_bps = Some(rate(read));
-            entry.disk_phys_write_bps = Some(rate(write));
+            entry.disk_phys_read_bps = Some(rate(block_read));
+            entry.disk_phys_write_bps = Some(rate(block_write));
             entry.io_read_ops_delta = Some(reads);
             entry.io_write_ops_delta = Some(writes);
-            entry.io_read_bytes_delta = Some(io.rchar.saturating_sub(before.rchar));
-            entry.io_write_bytes_delta = Some(io.wchar.saturating_sub(before.wchar));
+            entry.io_read_bytes_delta = Some(read);
+            entry.io_write_bytes_delta = Some(write);
             entry.io_ops_per_s = Some(rate(reads.saturating_add(writes)));
-            block = Some(read.saturating_add(write));
+            block = Some(block_read.saturating_add(block_write));
         }
     }
     if let (Some((minor, major)), Some((minor_before, major_before))) =
@@ -1516,6 +1637,148 @@ fn refine_linux_classification<'a>(
     }
 }
 
+/// Interactive shells. A program one of them starts is something the user
+/// launched, not part of the application hosting the shell — the Unix
+/// counterpart of the console shells the Processes page treats as Windows
+/// launch boundaries.
+const UNIX_INTERACTIVE_SHELLS: &[&str] = &[
+    "bash", "zsh", "fish", "sh", "dash", "ksh", "mksh", "yash", "tcsh", "csh", "nu", "xonsh",
+    "elvish", "pwsh",
+];
+
+fn is_interactive_shell(name: &str) -> bool {
+    UNIX_INTERACTIVE_SHELLS.contains(&name)
+}
+
+/// Give a windowed program launched from inside another application's unit
+/// its own app family.
+///
+/// A terminal's systemd unit also holds everything started from its shells,
+/// so without this a GUI started from Konsole joined the Konsole family — and,
+/// being the family's only windowed member, became its head. A windowed
+/// member is a launched program, not part of the unit's application, when
+///
+/// - it sits in a delegated sub-cgroup other than the one the unit's oldest
+///   member (the application itself) runs in: Konsole runs in `main.scope`
+///   and puts every tab in `tab(<pid>).scope`. This survives the launched
+///   program being reparented to `systemd --user`; or
+/// - walking up its own image's ancestors, the first different image is an
+///   interactive shell that is not the unit's oldest member. A wrapper
+///   script that IS the unit's first process (`sh` exec'ing a Java UI) keeps
+///   its window in the family.
+///
+/// The members below a split window (its helpers) follow it. Windowless
+/// members — shells and the console programs run in them — stay in the
+/// terminal's family, as on Windows.
+fn split_launched_windows(
+    processes: &mut [ProcessEntry],
+    ctx: &[(String, Option<bool>, desktop_session::DesktopEvidence)],
+) {
+    let by_pid: HashMap<u32, usize> = processes
+        .iter()
+        .enumerate()
+        .map(|(index, process)| (process.pid, index))
+        .collect();
+    let mut families: HashMap<String, Vec<usize>> = HashMap::new();
+    for (index, process) in processes.iter().enumerate() {
+        if process.category != ProcCategory::App {
+            continue;
+        }
+        if let Some(group) = process.app_group.as_deref().filter(|g| !g.is_empty()) {
+            families.entry(group.to_owned()).or_default().push(index);
+        }
+    }
+    let subpath = |index: usize| {
+        ctx.get(index)
+            .and_then(|(_, _, evidence)| evidence.app_subpath.as_deref())
+    };
+
+    let mut new_group: HashMap<usize, String> = HashMap::new();
+    for (group, members) in &families {
+        if !members.iter().any(|&index| processes[index].has_window) {
+            continue;
+        }
+        let Some(&primary) = members.iter().min_by_key(|&&index| {
+            let process = &processes[index];
+            (process.creation_identity().unwrap_or(i64::MAX), process.pid)
+        }) else {
+            continue;
+        };
+        let in_family = |index: usize| processes[index].app_group.as_deref() == Some(group);
+
+        let mut launched: HashMap<usize, String> = HashMap::new();
+        for &member in members {
+            let window = &processes[member];
+            if member == primary || !window.has_window {
+                continue;
+            }
+            let context = match subpath(member) {
+                Some(sub) if subpath(primary) != Some(sub) => Some(sub.to_owned()),
+                _ => {
+                    // The launching shell, if the first different image up
+                    // this window's own chain is one.
+                    let mut cur = member;
+                    let mut seen = HashSet::from([window.pid]);
+                    let mut shell = None;
+                    while let Some(&parent) = processes[cur].ppid.and_then(|p| by_pid.get(&p)) {
+                        let (child, up) = (&processes[cur], &processes[parent]);
+                        if !seen.insert(up.pid)
+                            || !in_family(parent)
+                            || !tm_core::model::is_plausible_parent(up, child)
+                        {
+                            break;
+                        }
+                        if up.name != window.name {
+                            if parent != primary && is_interactive_shell(&up.name) {
+                                shell = Some(format!("shell-{}", up.pid));
+                            }
+                            break;
+                        }
+                        cur = parent;
+                    }
+                    shell
+                }
+            };
+            if let Some(context) = context {
+                launched.insert(
+                    member,
+                    format!("{group}#launched:{context}:{}", window.name),
+                );
+            }
+        }
+        if launched.is_empty() {
+            continue;
+        }
+
+        // Helpers follow the nearest split window above them in the family.
+        for &member in members {
+            if let Some(key) = launched.get(&member) {
+                new_group.insert(member, key.clone());
+                continue;
+            }
+            let mut cur = member;
+            let mut seen = HashSet::from([processes[member].pid]);
+            while let Some(&parent) = processes[cur].ppid.and_then(|p| by_pid.get(&p)) {
+                if parent == primary
+                    || !seen.insert(processes[parent].pid)
+                    || !in_family(parent)
+                    || !tm_core::model::is_plausible_parent(&processes[parent], &processes[cur])
+                {
+                    break;
+                }
+                if let Some(key) = launched.get(&parent) {
+                    new_group.insert(member, key.clone());
+                    break;
+                }
+                cur = parent;
+            }
+        }
+    }
+    for (index, group) in new_group {
+        processes[index].app_group = Some(group);
+    }
+}
+
 fn app_root_key(process: &ProcessEntry) -> (bool, i64, u32) {
     (
         !process.has_window,
@@ -1549,21 +1812,35 @@ fn mark_desktop_app_roots(processes: &mut [ProcessEntry]) {
     }
 }
 
-fn proc_status_kb_into(pid: u32, field: &str, buf: &mut String) -> Option<u64> {
-    read_proc_string(pid, "status", buf).ok()?;
-    for line in buf.lines() {
-        if line.split(':').next() == Some(field) {
-            let kb = line
-                .split_whitespace()
-                .find_map(|part| part.parse::<u64>().ok())?;
-            return Some(kb * 1024);
-        }
+/// Read the memory facts this collector takes from `/proc/<pid>/status`, in
+/// one file read.
+///
+/// `VmHWM` is the resident high-water mark. `VmData` is the size of the
+/// process' private writable mappings, which is the closest Linux analogue of
+/// Windows' private COMMIT charge (`win/cpu_load.rs` `commit_of`, the kernel
+/// table's `PagefileUsage`): the memory this process may grow into without
+/// sharing it with anyone. It is deliberately not `statm`'s `size`: that is
+/// `VmSize`, which also counts reserved-but-untouched mappings — a JVM or a
+/// browser reads multi-GB there and a few hundred MB in `VmData`, which is the
+/// order Windows shows for the same program. Nothing falls back to the virtual
+/// size when `VmData` is missing (a kernel thread has no address space to
+/// report), so the column stays unknown instead of silently reverting to the
+/// 10x figure.
+fn proc_status_mem(pid: u32, buf: &mut String) -> StatusMem {
+    if read_proc_string(pid, "status", buf).is_err() {
+        return StatusMem::default();
     }
-    None
+    StatusMem {
+        peak_bytes: linux_telemetry::parse_proc_status_bytes(buf, "VmHWM"),
+        commit_bytes: linux_telemetry::parse_proc_status_bytes(buf, "VmData"),
+    }
 }
 
-fn peak_mem_refresh_needed(
-    entry: &PeakMemEntry,
+/// Whether the cached pair must be re-read: a new process generation, an RSS
+/// above the recorded peak (which is exactly what raises `VmHWM`), or the
+/// staggered TTL that bounds how stale `VmData` may get.
+fn status_mem_refresh_needed(
+    entry: &StatusMemEntry,
     pid: u32,
     start_ticks: i64,
     rss: u64,
@@ -1571,41 +1848,58 @@ fn peak_mem_refresh_needed(
 ) -> bool {
     entry.start_ticks != start_ticks
         || entry.peak_bytes.is_some_and(|peak| rss > peak)
-        || now.duration_since(entry.sampled_at) >= staggered_ttl(PEAK_MEM_BASE_TTL_SECS, pid, 5)
+        || now.duration_since(entry.sampled_at) >= staggered_ttl(STATUS_MEM_BASE_TTL_SECS, pid, 5)
 }
 
-fn cached_peak_mem(
-    cache: &mut HashMap<u32, PeakMemEntry>,
+/// Both `status` facts of one process generation, cached together because one
+/// read produces them together.
+///
+/// A hit serves the cached pair: the peak is clamped up to a live RSS above it
+/// (`VmHWM` only grows, so a newer RSS is already the high-water mark) and
+/// `VmData` is the value the last read measured. That is what keeps the two
+/// columns to ONE file read per generation instead of two, at the cost of a
+/// `VmData` up to [`STATUS_MEM_BASE_TTL_SECS`] (plus the pid stagger) old on a
+/// process whose RSS is not moving. A row this token cannot sample — a hidden
+/// window, a kernel thread, an unreadable `status` — gets `None` for both, and
+/// the columns render as unavailable.
+fn cached_status_mem(
+    cache: &mut HashMap<u32, StatusMemEntry>,
     pid: u32,
     start_ticks: Option<i64>,
     rss: u64,
     now: Instant,
     background: bool,
     buf: &mut String,
-) -> Option<u64> {
+) -> StatusMem {
     let Some(ticks) = start_ticks else {
-        return (!background)
-            .then(|| proc_status_kb_into(pid, "VmHWM", buf))
-            .flatten();
+        return if background {
+            StatusMem::default()
+        } else {
+            proc_status_mem(pid, buf)
+        };
     };
     if let Some(cached) = cache.get(&pid).copied().filter(|c| c.start_ticks == ticks)
-        && (background || !peak_mem_refresh_needed(&cached, pid, ticks, rss, now))
+        && (background || !status_mem_refresh_needed(&cached, pid, ticks, rss, now))
     {
-        return cached.peak_bytes.map(|peak| peak.max(rss));
+        return StatusMem {
+            peak_bytes: cached.peak_bytes.map(|peak| peak.max(rss)),
+            commit_bytes: cached.commit_bytes,
+        };
     }
     if background {
-        return None;
+        return StatusMem::default();
     }
-    let peak = proc_status_kb_into(pid, "VmHWM", buf);
+    let measured = proc_status_mem(pid, buf);
     cache.insert(
         pid,
-        PeakMemEntry {
+        StatusMemEntry {
             start_ticks: ticks,
-            peak_bytes: peak,
+            peak_bytes: measured.peak_bytes,
+            commit_bytes: measured.commit_bytes,
             sampled_at: now,
         },
     );
-    peak
+    measured
 }
 
 /// Whether this token may list `/proc/<pid>/fd` -- the access the socket and
@@ -1995,7 +2289,11 @@ fn parse_file_nr(text: &str) -> Option<usize> {
 
 // ------------------------------------------------------------------ actions
 
-pub struct LinuxActions;
+pub struct LinuxActions {
+    /// Sampler used only when no broker answers: the GUI's own token can
+    /// sample the processes the kernel already lets it inspect.
+    code_samples: code_samples::LinuxCodeSamples,
+}
 
 impl PlatformActions for LinuxActions {
     fn capabilities(&self) -> Capabilities {
@@ -2019,7 +2317,7 @@ impl PlatformActions for LinuxActions {
             suspend_resume: true,
             set_priority: true,
             set_affinity: true,
-            efficiency_mode: false,
+            efficiency_mode: true,
             run_new_task: true,
             run_elevated: false,
             // TCP throughput per process through `sock_diag` (UDP is not
@@ -2029,6 +2327,12 @@ impl PlatformActions for LinuxActions {
             process_threads: true,
             process_connections: true,
             process_file_io: true,
+            // `perf_event_open` gives real instruction-pointer samples. It is
+            // a platform capability either way: the kernel's own
+            // `kernel.perf_event_paranoid` decides who may ask, and the service
+            // holds CAP_PERFMON. A refusal is reported as an error naming that
+            // knob, not as an empty column.
+            code_samples: true,
             unload_module: false,
             start_with_system: autostart::supported(),
             elevation_status: true,
@@ -2272,6 +2576,26 @@ impl PlatformActions for LinuxActions {
         }
     }
 
+    fn set_efficiency_mode_checked(
+        &self,
+        pid: u32,
+        expected_start_epoch_s: Option<i64>,
+        on: bool,
+    ) -> Result<()> {
+        validate_mutation_target(pid)?;
+        let direct = set_efficiency_mode_direct(pid, expected_start_epoch_s, on);
+        if let Some(result) = brokered_action(&direct, expected_start_epoch_s, |start_ticks| {
+            ActionRequest::SetEfficiencyMode {
+                pid,
+                start_ticks,
+                enabled: on,
+            }
+        }) {
+            return result;
+        }
+        direct
+    }
+
     fn run_new_task(&self, command_line: &str, elevate: bool) -> Result<()> {
         polkit::run_new_task(command_line, elevate)
     }
@@ -2284,6 +2608,75 @@ impl PlatformActions for LinuxActions {
 
     fn relaunch_elevated(&self) -> Result<()> {
         polkit::relaunch_elevated()
+    }
+
+    fn create_dump_file_with_progress(
+        &self,
+        pid: u32,
+        expected_start_epoch_s: Option<i64>,
+        path: &std::path::Path,
+        dump_type: tm_core::model::DumpType,
+        progress: Option<std::sync::Arc<tm_core::model::DumpProgressTracker>>,
+    ) -> Result<()> {
+        use std::os::fd::AsFd as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        validate_mutation_target(pid)?;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|error| tm_core::TmError::platform("create dump file", error.to_string()))?;
+
+        let cb = |written: u64, _total: u64| {
+            if let Some(tracker) = &progress {
+                tracker.set_bytes_written(written);
+            }
+        };
+        let direct = process_dump::write_core_dump(
+            pid,
+            expected_start_epoch_s,
+            dump_type,
+            &mut file,
+            progress.as_ref().map(|_| &cb as &dyn Fn(u64, u64)),
+        );
+        if may_escalate(&direct, expected_start_epoch_s)
+            && let Some(start_ticks) = expected_start_epoch_s
+            && manifest_installed()
+        {
+            let wire_dump_type = match dump_type {
+                tm_core::model::DumpType::Minimal => {
+                    crate::linux_core_service::WireDumpType::Minimal
+                }
+                tm_core::model::DumpType::Limited => {
+                    crate::linux_core_service::WireDumpType::Limited
+                }
+                tm_core::model::DumpType::Normal => crate::linux_core_service::WireDumpType::Normal,
+                tm_core::model::DumpType::Full => crate::linux_core_service::WireDumpType::Full,
+            };
+            let req = crate::linux_core_service::Request::CreateProcessDump {
+                pid,
+                start_ticks,
+                dump_type: wire_dump_type,
+            };
+            let res = match client::request_with_fd(&req, file.as_fd()) {
+                Ok(Response::Done) => Ok(()),
+                Ok(other) => Err(unexpected_response(req.label(), &other)),
+                Err(error) if error.may_fall_back() => direct,
+                Err(error) => Err(client_error(req.label(), &error)),
+            };
+            if res.is_err() {
+                drop(file);
+                let _ = std::fs::remove_file(path);
+            }
+            return res;
+        }
+        if direct.is_err() {
+            drop(file);
+            let _ = std::fs::remove_file(path);
+        }
+        direct
     }
 
     fn core_service_state(&self) -> CoreServiceState {
@@ -2342,6 +2735,46 @@ impl PlatformActions for LinuxActions {
                 Ok(modules)
             }
             Err(error) => Err(error),
+        }
+    }
+
+    /// Drain one sampled-code window for the exact process shown by a Modules
+    /// page.
+    ///
+    /// The root service samples, because `perf_event_open` needs CAP_PERFMON
+    /// for another user's process and for the default
+    /// `kernel.perf_event_paranoid=4` even for one's own. Without a broker the
+    /// GUI tries its own token, which the kernel permits only where it already
+    /// allows inspection; either refusal is returned with its real reason
+    /// rather than collapsed into "no samples".
+    fn process_module_code_samples(
+        &self,
+        pid: u32,
+        expected_start_epoch_s: Option<i64>,
+    ) -> Result<Option<ProcessModuleCodeWindow>> {
+        let Some(start_ticks) = expected_start_epoch_s.filter(|value| *value > 0) else {
+            return Err(tm_core::TmError::platform(
+                "module code samples",
+                "a valid sampled process creation time is required",
+            ));
+        };
+        let before = process_start_for_read(pid, Some(start_ticks))?;
+        let request = Request::ProcessCodeSamples { pid, start_ticks };
+        match client::request(&request) {
+            Ok(Response::CodeSamples(window)) => {
+                ensure_process_generation(pid, before)?;
+                Ok(window.map(|window| code_window_from_wire(*window)))
+            }
+            Ok(other) => Err(unexpected_response(request.label(), &other)),
+            Err(ClientError::Unavailable(_)) => {
+                let modules = process_modules::list_process_modules(pid)?;
+                let window = self
+                    .code_samples
+                    .drain(pid, start_ticks.max(0) as u64, &modules)?;
+                ensure_process_generation(pid, before)?;
+                Ok(Some(window))
+            }
+            Err(error) => Err(client_error(request.label(), &error)),
         }
     }
 
@@ -2458,6 +2891,35 @@ impl PlatformActions for LinuxActions {
             });
         }
         process_io::list_process_file_io(pid, Some(before)).map(|read| read.snapshot)
+    }
+
+    fn process_evidence_checked(
+        &self,
+        pid: u32,
+        expected_start_epoch_s: Option<i64>,
+    ) -> Result<crate::linux_core_service::ProcessEvidence> {
+        let before = process_start_for_read(pid, expected_start_epoch_s)?;
+        let local = process_evidence::collect_evidence(pid, Some(before));
+        let needs_broker = match &local {
+            Ok(ev) => ev.cwd.is_none() || ev.namespaces.is_empty() || ev.oom_score.is_none(),
+            Err(err) => polkit::is_permission_denied(err),
+        };
+        if !needs_broker {
+            return local;
+        }
+        let request = Request::ProcessEvidence {
+            pid,
+            start_ticks: before,
+        };
+        match client::request(&request) {
+            Ok(Response::Evidence(ev)) => {
+                ensure_process_generation(pid, before)?;
+                Ok(*ev)
+            }
+            Ok(other) => Err(unexpected_response(request.label(), &other)),
+            Err(ClientError::Unavailable(_)) => local,
+            Err(error) => Err(client_error(request.label(), &error)),
+        }
     }
 }
 
@@ -2640,6 +3102,42 @@ fn set_affinity_direct(pid: u32, expected_start_epoch_s: Option<i64>, mask: u64)
             )
         };
         if rc == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    })
+}
+
+pub(super) fn set_efficiency_mode_direct(
+    pid: u32,
+    expected_start_epoch_s: Option<i64>,
+    enabled: bool,
+) -> Result<()> {
+    verify_process_identity(pid, expected_start_epoch_s)?;
+    let policy = if enabled {
+        libc::SCHED_IDLE
+    } else {
+        libc::SCHED_OTHER
+    };
+    let param = libc::sched_param { sched_priority: 0 };
+    // `IOPRIO_WHO_PROCESS = 1`, `IOPRIO_CLASS_IDLE = 3` (encoded as `3 << 13`),
+    // `0` resets to `IOPRIO_CLASS_NONE`.
+    let ioprio: libc::c_long = if enabled { 3 << 13 } else { 0 };
+    let tids = process_tids(pid);
+    verify_process_identity(pid, expected_start_epoch_s)?;
+    apply_to_threads("sched_setscheduler", &tids, |tid| {
+        let rc = unsafe { libc::sched_setscheduler(tid as libc::pid_t, policy, &param) };
+        if rc == 0 {
+            // I/O priority is best-effort alongside the CPU scheduling policy.
+            let _ = unsafe {
+                libc::syscall(
+                    libc::SYS_ioprio_set,
+                    1 as libc::c_long,
+                    tid as libc::c_long,
+                    ioprio,
+                )
+            };
             Ok(())
         } else {
             Err(std::io::Error::last_os_error())
@@ -2952,7 +3450,7 @@ pub fn create_collector() -> LinuxCollector {
         process_net: process_net::ProcessNet::default(),
         process_gpu: process_gpu::ProcessGpu::default(),
         private_ws: HashMap::new(),
-        peak_mem: HashMap::new(),
+        status_mem: HashMap::new(),
         activity: HashMap::new(),
         elf_classes: HashMap::new(),
         net_totals: HashMap::new(),
@@ -2965,7 +3463,9 @@ pub fn create_collector() -> LinuxCollector {
 }
 
 pub fn create_actions() -> LinuxActions {
-    LinuxActions
+    LinuxActions {
+        code_samples: code_samples::LinuxCodeSamples::new(),
+    }
 }
 
 /// Whether this Linux process has effective uid 0.
@@ -2985,6 +3485,9 @@ mod tests {
         assert!(capabilities.process_connections);
         assert!(capabilities.end_process_tree);
         assert!(!capabilities.unload_module);
+        // Instruction-pointer sampling exists on this platform; whether the
+        // kernel permits it is a runtime answer, not a capability.
+        assert!(capabilities.code_samples);
         assert!(capabilities.run_new_task);
         assert!(!capabilities.run_elevated);
         assert!(capabilities.elevation_status);
@@ -3477,6 +3980,135 @@ mod tests {
         assert_eq!(processes[4].category, ProcCategory::Background);
     }
 
+    fn family_member(
+        pid: u32,
+        ppid: Option<u32>,
+        name: &str,
+        started: i64,
+        group: &str,
+        window: bool,
+    ) -> ProcessEntry {
+        let mut process = ProcessEntry::new(pid, name);
+        process.ppid = ppid;
+        process.category = ProcCategory::App;
+        process.boot_start_ticks = Some(started);
+        process.exe_path = Some(std::path::PathBuf::from(format!("/usr/bin/{name}")));
+        process.app_group = Some(group.into());
+        process.has_window = window;
+        process
+    }
+
+    fn launch_ctx(
+        processes: &[ProcessEntry],
+        subpaths: &[Option<&str>],
+    ) -> Vec<(String, Option<bool>, desktop_session::DesktopEvidence)> {
+        processes
+            .iter()
+            .zip(subpaths)
+            .map(|(process, sub)| {
+                let mut evidence = desktop_session::DesktopEvidence::default();
+                evidence.app_subpath = sub.map(str::to_owned);
+                (
+                    process.name.clone(),
+                    Some(process.has_window).filter(|w| *w),
+                    evidence,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_window_in_another_konsole_tab_scope_is_its_own_app_even_when_reparented() {
+        // Live layout: Konsole in `main.scope`, the tab's shell and the GUI
+        // started from it in `tab(<shell pid>).scope`, the GUI reparented to
+        // `systemd --user` (not an App, so absent from the family).
+        let konsole_unit = "systemd:/user/app.slice/app-org.kde.konsole-10.scope";
+        let mut processes = vec![
+            family_member(10, Some(1), "konsole", 100, konsole_unit, false),
+            family_member(11, Some(10), "bash", 110, konsole_unit, false),
+            family_member(12, Some(11), "cargo", 120, konsole_unit, false),
+            family_member(20, Some(2), "taskman", 200, konsole_unit, true),
+        ];
+        let tab = Some("tab(11).scope");
+        let ctx = launch_ctx(&processes, &[Some("main.scope"), tab, tab, tab]);
+
+        split_launched_windows(&mut processes, &ctx);
+        merge_child_app_groups(&mut processes);
+        mark_desktop_app_roots(&mut processes);
+
+        for process in &processes[..3] {
+            assert_eq!(
+                process.app_group.as_deref(),
+                Some(konsole_unit),
+                "windowless {} stays in the terminal's family",
+                process.name
+            );
+        }
+        assert_ne!(processes[3].app_group.as_deref(), Some(konsole_unit));
+        assert!(processes[0].app_root, "Konsole still heads its family");
+        assert!(processes[3].app_root, "the launched GUI heads its own");
+    }
+
+    #[test]
+    fn a_window_started_from_a_terminal_shell_takes_its_helpers_but_not_the_shell() {
+        // Terminals that create no sub-cgroups (kitty, Alacritty, foot).
+        let unit = "systemd:/user/app.slice/app-kitty-10.scope";
+        let mut processes = vec![
+            family_member(10, Some(1), "kitty", 100, unit, false),
+            family_member(11, Some(10), "bash", 110, unit, false),
+            family_member(12, Some(11), "gimp", 120, unit, true),
+            family_member(13, Some(12), "script-fu", 130, unit, false),
+        ];
+        let ctx = launch_ctx(&processes, &[None, None, None, None]);
+
+        split_launched_windows(&mut processes, &ctx);
+        mark_desktop_app_roots(&mut processes);
+
+        assert_eq!(processes[1].app_group.as_deref(), Some(unit));
+        assert_ne!(processes[2].app_group.as_deref(), Some(unit));
+        assert_eq!(processes[3].app_group, processes[2].app_group);
+        assert!(processes[0].app_root);
+        assert!(processes[2].app_root);
+        assert!(!processes[3].app_root);
+    }
+
+    #[test]
+    fn a_wrapper_script_that_is_the_unit_keeps_its_window_in_the_family() {
+        let unit = "systemd:/user/app.slice/app-foo-10.scope";
+        let mut processes = vec![
+            family_member(10, Some(1), "sh", 100, unit, false),
+            family_member(11, Some(10), "java", 110, unit, true),
+        ];
+        let ctx = launch_ctx(&processes, &[None, None]);
+
+        split_launched_windows(&mut processes, &ctx);
+        mark_desktop_app_roots(&mut processes);
+
+        assert_eq!(processes[0].app_group, processes[1].app_group);
+        assert!(
+            processes[1].app_root,
+            "the windowed member heads the family"
+        );
+    }
+
+    #[test]
+    fn the_own_window_report_overrides_only_this_process() {
+        let me = std::process::id();
+        let other = me.wrapping_add(1);
+        assert_eq!(with_own_window(other, None), None);
+        publish_own_window(true);
+        assert_eq!(with_own_window(me, None), Some(true));
+        assert_eq!(with_own_window(other, Some(false)), Some(false));
+        publish_own_window(false);
+        assert_eq!(
+            with_own_window(me, Some(true)),
+            Some(false),
+            "a window hidden to the tray is a Background process, as on Windows"
+        );
+        OWN_WINDOW.store(0, Ordering::Relaxed);
+        assert_eq!(with_own_window(me, None), None, "no report, no fact");
+    }
+
     #[test]
     fn independent_konsole_instances_separated_by_shell_do_not_merge() {
         let mut k1 = ProcessEntry::new(10, "konsole");
@@ -3695,29 +4327,96 @@ mod tests {
     }
 
     #[test]
-    fn peak_mem_refresh_triggers_only_when_rss_exceeds_peak_or_ttl_expires() {
+    fn status_mem_refresh_triggers_only_when_rss_exceeds_peak_or_ttl_expires() {
         let base = Instant::now();
-        let entry = PeakMemEntry {
+        let entry = StatusMemEntry {
             start_ticks: 77,
             peak_bytes: Some(2048),
+            commit_bytes: Some(1024),
             sampled_at: base,
         };
-        assert!(!peak_mem_refresh_needed(
+        assert!(!status_mem_refresh_needed(
             &entry,
             10,
             77,
             2048,
             base + std::time::Duration::from_secs(1),
         ));
-        assert!(peak_mem_refresh_needed(
+        assert!(status_mem_refresh_needed(
             &entry,
             10,
             77,
             2049,
             base + std::time::Duration::from_secs(1),
         ));
-        let ttl = staggered_ttl(PEAK_MEM_BASE_TTL_SECS, 10, 5);
-        assert!(peak_mem_refresh_needed(&entry, 10, 77, 1024, base + ttl,));
+        let ttl = staggered_ttl(STATUS_MEM_BASE_TTL_SECS, 10, 5);
+        assert!(status_mem_refresh_needed(&entry, 10, 77, 1024, base + ttl,));
+    }
+
+    /// Regression: the Disk column and its totals are the logical (file-API)
+    /// family, the one Windows' `IO_COUNTERS` reports. Reading `read_bytes`
+    /// there showed 0 B/s for every cached read and every tmpfs write; only
+    /// the physical pair and the disk-time share keep the block bytes.
+    #[test]
+    fn io_columns_are_logical_and_the_drive_share_keeps_the_block_bytes() {
+        let mut activity = HashMap::new();
+        let mut entry = ProcessEntry::new(4242, "grep");
+        entry.boot_start_ticks = Some(100);
+        let baseline = linux_telemetry::ProcIo {
+            rchar: 1_000,
+            wchar: 2_000,
+            syscr: 10,
+            syscw: 20,
+            read_bytes: 0,
+            write_bytes: 0,
+        };
+        // A cache-hit read: a megabyte through the file API, nothing at the
+        // block layer.
+        let cached_read = linux_telemetry::ProcIo {
+            rchar: 1_000_000,
+            wchar: 2_000,
+            syscr: 110,
+            syscw: 20,
+            read_bytes: 0,
+            write_bytes: 0,
+        };
+        assert_eq!(
+            apply_activity(&mut activity, &mut entry, None, Some(baseline), 2.0),
+            None,
+            "a first tick has no previous counters to difference"
+        );
+        assert_eq!(
+            apply_activity(&mut activity, &mut entry, None, Some(cached_read), 2.0),
+            Some(0)
+        );
+        assert_eq!(entry.disk_read_total, 1_000_000);
+        assert_eq!(entry.disk_write_total, 2_000);
+        assert_eq!(entry.disk_read_bps, 499_500.0);
+        assert_eq!(entry.disk_write_bps, 0.0);
+        assert_eq!(entry.io_read_bytes_delta, Some(999_000));
+        assert_eq!(entry.io_write_bytes_delta, Some(0));
+        // Nothing reached a drive, so the physical pair is a measured zero and
+        // the disk-time share is handed no bytes at all.
+        assert_eq!(entry.disk_phys_read_bps, Some(0.0));
+        assert_eq!(entry.disk_phys_write_bps, Some(0.0));
+
+        // A write that does reach the block layer: both families move, and the
+        // drive share is charged its block bytes, not the larger logical ones.
+        let block_write = linux_telemetry::ProcIo {
+            rchar: 1_000_000,
+            wchar: 4_002_000,
+            syscr: 110,
+            syscw: 21,
+            read_bytes: 0,
+            write_bytes: 4_096,
+        };
+        assert_eq!(
+            apply_activity(&mut activity, &mut entry, None, Some(block_write), 2.0),
+            Some(4_096)
+        );
+        assert_eq!(entry.disk_write_total, 4_002_000);
+        assert_eq!(entry.disk_write_bps, 2_000_000.0);
+        assert_eq!(entry.disk_phys_write_bps, Some(2_048.0));
     }
 
     #[test]
@@ -3759,5 +4458,32 @@ mod tests {
         );
         let _ = std::fs::remove_file(&bin);
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn efficiency_mode_toggles_sched_idle_on_child() {
+        let Ok(mut child) = std::process::Command::new("/bin/sleep").arg("10").spawn() else {
+            return;
+        };
+        let pid = child.id();
+        let start_ticks = read_proc_start_ticks(pid).expect("child start ticks");
+        let stat_path = format!("/proc/{pid}/stat");
+
+        set_efficiency_mode_direct(pid, Some(start_ticks), true).expect("enable efficiency mode");
+        let stat_on = std::fs::read(&stat_path).expect("read stat after enable");
+        assert_eq!(
+            linux_telemetry::parse_proc_stat_policy(&stat_on),
+            Some(libc::SCHED_IDLE as u32)
+        );
+
+        set_efficiency_mode_direct(pid, Some(start_ticks), false).expect("disable efficiency mode");
+        let stat_off = std::fs::read(&stat_path).expect("read stat after disable");
+        assert_eq!(
+            linux_telemetry::parse_proc_stat_policy(&stat_off),
+            Some(libc::SCHED_OTHER as u32)
+        );
+
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }

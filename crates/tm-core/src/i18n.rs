@@ -264,6 +264,10 @@ keys! {
         "Startadresse oder Zyklen sind auf dieser Plattform nicht verfügbar. Linux-procfs stellt weder die Einstiegsroutine eines Threads noch seine CPU-Zyklen bereit; auf Windows kann der Zugriff auf geschützte Threads verweigert werden",
         "The entry routine or CPU cycles are unavailable on this platform. Linux procfs exposes neither a thread entry routine nor per-thread CPU cycles; Windows can deny access to protected threads"
     ],
+    ThreadNameTip => [
+        "Thread-Name (comm) aus /proc/<pid>/task/<tid>/stat; Linux-procfs stellt keine Einstiegsroutine bereit",
+        "Thread name (comm) from /proc/<pid>/task/<tid>/stat; Linux procfs does not expose a thread entry routine"
+    ],
     ThreadCpuPercentTip => [
         "Anteil an allen logischen Prozessoren.\nAktuelle Messung: {}\nDurchschnitt seit Öffnen der Seite: {}",
         "Share of all logical processors.\nCurrent sample: {}\nAverage since the page opened: {}"
@@ -302,6 +306,10 @@ keys! {
         "Code-Stichproben nicht verfügbar",
         "Code samples unavailable"
     ],
+    CodeSamplesPlatformUnsupported => [
+        "Code-Stichproben benötigen eine Stichprobenquelle der Plattform (Windows-ETW-Systemprofil-Ereignisse oder die Linux-perf-Uhr); diese Plattform hat keine",
+        "Code samples need a platform sampling source (Windows ETW system-profile events or the Linux perf clock); this platform has none"
+    ],
     CodeSamplesDecodeFailed => [
         "Code-Stichproben erhalten, aber das Ereignisformat konnte nicht gelesen werden",
         "Code-sample records arrived, but their event format could not be decoded"
@@ -315,20 +323,20 @@ keys! {
         "Code samples: {} process samples in {} s · {} outside known modules"
     ],
     CodeSamplesSummaryLost => [
-        "Code-Stichproben: mindestens {} Prozess-Stichproben in {} s · {} ohne bekannte Modulzuordnung · ETW meldet {} verlorene Ereignisse",
-        "Code samples: at least {} process samples in {} s · {} outside known modules · ETW reported {} lost events"
+        "Code-Stichproben: mindestens {} Prozess-Stichproben in {} s · {} ohne bekannte Modulzuordnung · Erfassung meldet {} verlorene Ereignisse",
+        "Code samples: at least {} process samples in {} s · {} outside known modules · the sampler reported {} lost events"
     ],
     CodeSamplesSummaryLossUnknown => [
-        "Code-Stichproben: mindestens {} Prozess-Stichproben in {} s · {} ohne bekannte Modulzuordnung · ETW-Verluste unbekannt",
-        "Code samples: at least {} process samples in {} s · {} outside known modules · ETW loss unknown"
+        "Code-Stichproben: mindestens {} Prozess-Stichproben in {} s · {} ohne bekannte Modulzuordnung · Verlustzahl der Erfassung unbekannt",
+        "Code samples: at least {} process samples in {} s · {} outside known modules · the sampler's loss count is unknown"
     ],
     CodeSamplesColumnTip => [
-        "Anzahl der Windows-Ausführungsstichproben, deren Befehlszeiger in diesem Modul lag. Ein Messwert von 0 bedeutet nicht, dass das Modul dauerhaft inaktiv ist",
-        "Number of Windows execution samples whose instruction pointer fell in this module. A measured 0 does not mean the module stays inactive"
+        "Anzahl der Ausführungsstichproben, deren Befehlszeiger in diesem Modul lag. Ein Messwert von 0 bedeutet nicht, dass das Modul dauerhaft inaktiv ist",
+        "Number of execution samples whose instruction pointer fell in this module. A measured 0 does not mean the module stays inactive"
     ],
     CodeSamplesApproximateTip => [
-        "ETW hat Ereignisse verworfen oder die Verlustzahl ist unbekannt. Angezeigte Stichprobenzahlen sind daher Untergrenzen; Anteile sind Näherungswerte",
-        "ETW dropped events or the loss count is unknown, so displayed sample counts are lower bounds and shares are approximate"
+        "Die Erfassung hat Ereignisse verworfen oder die Verlustzahl ist unbekannt. Angezeigte Stichprobenzahlen sind daher Untergrenzen; Anteile sind Näherungswerte",
+        "The sampler dropped events or the loss count is unknown, so displayed sample counts are lower bounds and shares are approximate"
     ],
     CodeSamplesZeroTip => [
         "In diesem Messfenster traf keine Stichprobe dieses Modul. Wegen der Stichprobenfrequenz kann seltener Code zwischen den Messpunkten liegen",
@@ -458,6 +466,14 @@ keys! {
         "Inter-Prozess-E/A umfasst Vorgänge und Übertragungen ohne physische Datenträger (Named Pipes, ALPC, Socket-Steuerung, IOCTLs).",
         "Inter-process I/O includes operations and transfers that do not target physical disks (named pipes, ALPC, socket controls, and IOCTLs)."
     ],
+    PropIoOtherUnavailable => [
+        "Nicht jeder Kernel meldet Steuervorgänge pro Prozess und die dabei bewegten Bytes. Wo der Zähler fehlt (Linux, macOS), bleibt der Wert unbekannt (—), statt eine erfundene Null zu zeigen.",
+        "Not every kernel reports per-process control operations and the bytes they move. Where the counter does not exist (Linux, macOS), this stays unknown (—) instead of showing a fabricated zero."
+    ],
+    PropIoLastIoTooltip => [
+        "Alter des letzten gemessenen Lese- oder Schreibzugriffs dieses Prozesses auf die Datei, gezählt ab dem Start der Dateiaufzeichnung. Eine Datei, die seither nicht gelesen oder geschrieben wurde, und eine Aufzeichnung, die Vorgänge nicht zeitlich einordnen kann, bleiben unbekannt (—).",
+        "Age of this process's most recent measured read or write on this file, counted from when the file trace started. A file it has not touched since then, and a trace that cannot time transfers, both stay unknown (—)."
+    ],
     PropIoFiles => ["Dateien", "Files"],
     PropIoFilesTooltip => [
         "Dateiliste erfasst offene Datei-Handles des Prozesses und deren Position. Prozess-E/A-Graphen oben erfassen alle E/A-Vorgänge (inklusive Netzwerk-Sockets, Pipes, IPC und kurzlebiger geschlossener Dateien).",
@@ -510,6 +526,13 @@ keys! {
         "an Dateien {} von {} gelesen und {} von {} geschrieben, der Rest ging an Pipes, Geräte oder das Netzwerk",
         "files got {} of {} read and {} of {} written, the rest went to pipes, devices or the network"
     ],
+    // Part of a file total the table can never show as a row: the tracer
+    // counted the bytes but could not name the target, so the row sum beside
+    // it looks broken unless the note says how much that is.
+    PropIoFileShareUnnamed => [
+        "Davon {} gelesen und {} geschrieben ohne Dateinamen (gelöschte oder unbenannte Datei oder durch ein Kapazitätslimit verworfen).",
+        "{} read and {} written of it have no name (an unlinked or unnamed file, or a row a capacity limit dropped)."
+    ],
     PropIoPathsDropped => ["Pfade verworfen", "paths dropped"],
     PropIoFileNamesCleared => ["Dateinamen verworfen", "file names cleared"],
     PropNetworkReceive => ["Netzwerk empfangen", "Network receive"],
@@ -551,6 +574,26 @@ keys! {
     MitSehop => ["SEHOP", "SEHOP"],
     MitSideChannel => ["Seitenkanalisolierung", "Side-channel isolation"],
     MitPayload => ["Exploit-Nutzlastbeschränkungen", "Exploit payload restrictions"],
+    SecCredentials => ["Anmeldeinformationen", "Credentials"],
+    SecUidEuid => ["UID / Effektive UID", "UID / Effective UID"],
+    SecGidEgid => ["GID / Effektive GID", "GID / Effective GID"],
+    SecDumpable => ["Dumpable (ptrace)", "Dumpable (ptrace)"],
+    SecOomScore => ["OOM-Score / Anpassung", "OOM score / adj"],
+    SecSandboxing => ["Sandboxing & Isolierung", "Sandboxing & isolation"],
+    SecSecurityLabel => ["Sicherheitslabel (LSM)", "Security label (LSM)"],
+    SecSeccomp => ["Seccomp-Modus", "Seccomp mode"],
+    SecNoNewPrivs => ["Keine neuen Privilegien (NoNewPrivs)", "No new privileges (NoNewPrivs)"],
+    SecCgroup => ["Kontrollgruppe (cgroup)", "Control group (cgroup)"],
+    SecCwd => ["Arbeitsverzeichnis", "Working directory"],
+    SecRootDir => ["Wurzelverzeichnis", "Root directory"],
+    SecCapabilities => ["Linux-Capabilities", "Linux capabilities"],
+    SecCapEffective => ["Effektiv (CapEff)", "Effective (CapEff)"],
+    SecCapPermitted => ["Erlaubt (CapPrm)", "Permitted (CapPrm)"],
+    SecCapBounding => ["Begrenzung (CapBnd)", "Bounding (CapBnd)"],
+    SecNamespaces => ["Namensräume", "Namespaces"],
+    SecResourceLimits => ["Ressourcenlimits", "Resource limits"],
+    SecSoftHardLimit => ["Soft / Hard", "Soft / Hard"],
+    SecUnlimited => ["Unbegrenzt", "Unlimited"],
     OnlineSearch => ["Online suchen", "Search online"],
     CopyName => ["Namen kopieren", "Copy name"],
     Copied => ["Kopiert", "Copied"],
@@ -770,6 +813,13 @@ keys! {
     ChangeGraphTo => ["Diagramm ändern zu", "Change graph to"],
     GpuAllEngines => ["Alle Engines", "All engines"],
     GpuMultiEngine => ["Mehrere Engines (2×2)", "Multiple engines (2×2)"],
+    // A graph slot for an engine this adapter never reported charts the
+    // overall view instead of a fabricated zero; the caption is the only
+    // place that says so.
+    GpuEngineNotReported => [
+        "{} — nicht gemeldet, zeigt die Gesamtauslastung",
+        "{} — not reported, showing overall utilization",
+    ],
     CpuGraphLogical => ["Logische Prozessoren", "Logical processors"],
     ShowKernelTimes => ["Kernelzeiten anzeigen", "Show kernel times"],
     MinShort => ["Min.", "min"],
@@ -974,6 +1024,10 @@ keys! {
     UserControlUnavailable => [
         "Sitzungsverwaltung auf dieser Plattform nicht verfügbar",
         "Session control is unavailable on this platform"
+    ],
+    SessionActionNeedsSession => [
+        "Für diese Zeile ist keine Anmeldesitzung gelistet: nichts zu trennen, nichts abzumelden.",
+        "No login session is listed for this row: there is nothing to disconnect or sign out."
     ],
 
     // ------------------------------------------------ app history
@@ -1196,6 +1250,29 @@ keys! {
         "Zugesicherter Speicher: Vom Betriebssystem für den Prozess reservierter virtueller Speicher.",
         "Commit size: virtual memory reserved by the operating system for the process.",
     ],
+    // Linux measures some of the same cells differently; these notes are
+    // attached only there, so Windows never reads a disclaimer for a
+    // measurement it actually takes.
+    TipNetLinuxTcpOnly => [
+        "Netzwerk pro Prozess zählt auf Linux nur TCP: UDP, QUIC und anderer Datagramm-Verkehr lassen sich ohne Ablaufverfolgung keinem Prozess zuordnen.",
+        "Per-process network counts TCP only on Linux: UDP, QUIC and other datagram traffic cannot be attributed to a process without tracing.",
+    ],
+    TipDiskActiveLinuxEstimate => [
+        "Auf Linux geschätzt: der Anteil des Prozesses an den Block-Bytes der Datenträger, verteilt auf deren gemessene aktive Zeit - keine gemessene Bedienzeit dieses Prozesses.",
+        "An estimate on Linux: the process's share of the disks' block-layer bytes spread over their measured active time - not this process's measured service time.",
+    ],
+    TipHandlesLinuxFds => [
+        "Auf Linux sind das die offenen Dateideskriptoren des Prozesses - eine andere Objektklasse als die Kernel-Handles von Windows.",
+        "On Linux this is the process's open file descriptors - a different object class than Windows kernel handles.",
+    ],
+    TipMemoryLinuxFallback => [
+        "Privater Arbeitssatz; wo smaps_rollup nicht lesbar ist, stattdessen der gesamte residente Speicher (RSS) des Prozesses.",
+        "Private working set; where smaps_rollup cannot be read, the process's total resident memory (RSS) instead.",
+    ],
+    TipMemoryRssFallback => [
+        "Ohne lesbares smaps_rollup zeigt diese Zelle den gesamten residenten Speicher (RSS) statt des privaten Arbeitssatzes.",
+        "Without a readable smaps_rollup this cell shows total resident memory (RSS) instead of the private working set.",
+    ],
 
     // ------------------------------------------------ misc words
     Bit32 => ["32 Bit", "32-bit"],
@@ -1355,6 +1432,24 @@ mod tests {
                 de.matches("{}").count(),
                 en.matches("{}").count(),
                 "{key:?} placeholder count differs between de/en: {de:?} vs {en:?}"
+            );
+        }
+    }
+
+    /// The hover texts that explain an unknown counter are the only place the
+    /// UI says WHY a cell reads "—", so they must exist in both languages and
+    /// name the dash the cell actually shows.
+    #[test]
+    fn io_unavailable_hover_texts_are_translated_and_name_the_dash() {
+        for key in [K::PropIoOtherUnavailable, K::PropIoLastIoTooltip] {
+            let de = tr_in(Lang::De, key);
+            let en = tr_in(Lang::En, key);
+            assert!(!de.trim().is_empty(), "{key:?} has no German text");
+            assert!(!en.trim().is_empty(), "{key:?} has no English text");
+            assert_ne!(de, en, "{key:?} was not translated: both say {de:?}");
+            assert!(
+                de.contains('\u{2014}') && en.contains('\u{2014}'),
+                "{key:?} does not name the dash the cell shows: {de:?} / {en:?}"
             );
         }
     }

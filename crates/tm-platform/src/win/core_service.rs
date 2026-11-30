@@ -5418,6 +5418,7 @@ mod tests {
 
         let thread = |tid, created_epoch_s, start_address, cycles| ProcessThread {
             tid,
+            name: None,
             start_address,
             priority: 8,
             base_priority: 8,
@@ -5428,6 +5429,7 @@ mod tests {
             created_epoch_s,
             state: ThreadState::Waiting,
             wait_reason: Some(6),
+            wait_channel: None,
             cycles,
         };
         let mut threads = ProcessThreads {
