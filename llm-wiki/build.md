@@ -105,19 +105,38 @@ Every artifact ships a `<artifact>.sha256` sidecar in `sha256sum` format
 A Windows host produces the Windows installers and the Linux tarballs itself.
 The three distribution packages need a Linux filesystem, so that half runs in
 the distro `arch_package_host()` already looks for, with the checkout still on
-the Windows side:
+the Windows side. The sequence is the same whether or not the agent sandbox is
+active — `wsl.exe` has to be its own command there (the sandbox refuses one a
+child process starts), so `build.py` logs a skip for the packages it cannot
+reach and the distro step is run directly:
 
     python build.py --all-targets            # host, Linux tarballs, Windows ARM64
     wsl.exe -d <distro> -- python3 /mnt/c/<checkout>/tools/linux_packages.py
-    # then attach dist/taskman-v<version>-* and their .sha256 sidecars
+    python build.py --finalize-dist          # .sha256 sidecars + completeness check
+
+`--finalize-dist` writes `<hex>  <name>` beside every `dist/taskman-v<version>-*`
+file and then fails, naming each one, when the set above is incomplete. It must
+be the last step that touches `dist/`: the staged manifest carries the install
+time, so rebuilding the same version changes the package bytes and invalidates
+every sidecar written before that run.
 
 `tools/linux_packages.py` stages the payload with the installer, writes the
 deb/rpm through `tools/distpkg.py` for every architecture whose cross-built
 binaries exist, and runs `makepkg` for the pacman package. `--no-distro` and
 `--no-arch-package` narrow it to one half; `--arch` narrows the deb/rpm to one
-release architecture. The staged manifest carries the install time, so two runs
-of the same version differ in that field — regenerate the `.sha256` sidecars
-after the last run that touches `dist/`.
+release architecture.
+
+Under Git Bash the `/mnt/c/...` argument is rewritten into a Windows path before
+`wsl.exe` sees it, and the distro then reports the script as missing; prefix the
+command with `MSYS_NO_PATHCONV=1`. PowerShell and cmd need nothing.
+
+The Linux cross builds link with zig. `build.py` uses a zig the host already has
+(a `ziglang` package, `PATH`, or `%ZIG%`) and otherwise unpacks the pinned
+release below `<checkout>/.zig`, gitignored like `.cross`; `--no-provision`
+turns that off. `cargo-zigbuild`'s linker wrappers and zig's own caches are
+redirected into `target/` (`CARGO_ZIGBUILD_CACHE_DIR`, `ZIG_GLOBAL_CACHE_DIR`,
+`ZIG_LOCAL_CACHE_DIR`), because both default to the user's cache directory while
+the agent sandbox only permits writes inside the checkout.
 
 ### Windows x86_64 from a Linux/macOS host
 
@@ -231,10 +250,11 @@ Flags: `--host-only`, `--linux-only`, `--all-targets`, `--debug`,
    `dist/taskman-vX.Y.Z-linux-x86_64[-musl].tar.gz` and
    `dist/taskman-vX.Y.Z-linux-arm64.tar.gz`, plus the Windows setup
    installers `dist/taskman-vX.Y.Z-windows-x86_64-setup.exe` and
-   `dist/taskman-vX.Y.Z-windows-arm64-setup.exe`. The same run writes the
-   `.pkg.tar.zst` (`-arch-`), `.deb` (`-debian-ubuntu-`) and `.rpm`
-   (`-fedora-`) packages into `dist/`; publish them too. Write
-   `<sha256>  <filename>` next to each archive, installer and package.
+   `dist/taskman-vX.Y.Z-windows-arm64-setup.exe`. The three distribution
+   packages (`.pkg.tar.zst`, `.deb`, `.rpm`) come from the distro step in
+   § Release artifact set; publish them too. Then
+   `python build.py --finalize-dist` writes the `.sha256` sidecars and fails
+   unless every one of them is present.
 4. Publish with the GitHub CLI:
    `gh release create vX.Y.Z --target <bump-sha> --title 'TaskMan vX.Y.Z'
    --notes-file <notes> --latest <archives + .sha256 files>`. This creates

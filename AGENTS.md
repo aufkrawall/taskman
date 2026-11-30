@@ -89,6 +89,15 @@
     and on Windows wrap the command as
     `python tools/offline-crates.py -- cargo test -p tm-app`; see
     `llm-wiki/build.md` § "Building where cargo cannot reach crates.io".
+  - The release artifact set builds under the sandbox in three steps: `python
+    build.py --all-targets`; then the distro half as its own command
+    (`wsl.exe -d <distro> -- python3 /mnt/c/<checkout>/tools/linux_packages.py`,
+    prefixed with `MSYS_NO_PATHCONV=1` in Git Bash, because a sandboxed child
+    cannot start `wsl.exe` and Git Bash rewrites the `/mnt/c` argument); then
+    `python build.py --finalize-dist` for the `.sha256` sidecars and the
+    completeness check. `build.py` unpacks zig into `.zig/` and keeps the
+    `cargo-zigbuild` and zig caches in `target/`, so nothing it runs writes
+    outside the checkout. See `llm-wiki/build.md` § "Release artifact set".
   - Write multi-line scripts with the Write tool and change them with Edit;
     avoid `sed -i` for replacements that contain backslashes or quotes
     (Git Bash escaping mangles them).

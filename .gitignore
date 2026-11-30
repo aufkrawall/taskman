@@ -28,3 +28,7 @@ debug-tool-availability.md
 # Project-local Windows cross toolchain (tools/setup-windows-cross.py): a
 # private rustup, cargo-xwin and the Microsoft CRT/SDK cache
 /.cross
+
+# Project-local zig build.py unpacks for the Linux cross builds (`ensure_zig`),
+# plus the one-time download it is unpacked from
+/.zig

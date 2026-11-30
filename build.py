@@ -37,7 +37,9 @@ from __future__ import annotations
 
 import argparse
 import difflib
+import hashlib
 import importlib.util
+import json
 import os
 import platform
 import re
@@ -47,6 +49,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import urllib.request
 import zipfile
 from functools import cache
 from pathlib import Path
@@ -191,6 +194,102 @@ def find_cargo_tool(name: str) -> str | None:
     return str(fallback) if fallback.is_file() else None
 
 
+# zig drives the Linux cross builds (`cargo zigbuild`). The release is pinned
+# because `cargo-zigbuild` only drives a range of zig versions, so a silent
+# major bump would change the linker under a release build.
+ZIG_VERSION = "0.15.2"
+ZIG_INDEX_URL = "https://ziglang.org/download/index.json"
+# Project-local zig, gitignored the same way `.cross` is (see .gitignore). It
+# lives in the checkout rather than in a user cache because the agent sandbox
+# may only write here, and both locations build the same artifact.
+ZIG_DIR = ROOT / ".zig"
+
+
+def _provisioned_zig() -> Path | None:
+    """The `zig` inside the checkout that `ensure_zig` unpacked, if any."""
+    exe_name = "zig.exe" if platform.system() == "Windows" else "zig"
+    try:
+        for candidate in sorted(ZIG_DIR.glob(f"*/{exe_name}"), reverse=True):
+            if candidate.is_file():
+                return candidate
+    except OSError:
+        pass
+    return None
+
+
+def zig_host_key() -> str | None:
+    """This host's key in zig's download index, or None when it has no build."""
+    arch = {
+        "amd64": "x86_64",
+        "x86_64": "x86_64",
+        "arm64": "aarch64",
+        "aarch64": "aarch64",
+    }.get(platform.machine().lower())
+    system = {
+        "Windows": "windows",
+        "Linux": "linux",
+        "Darwin": "macos",
+    }.get(platform.system())
+    if arch is None or system is None:
+        return None
+    return f"{arch}-{system}"
+
+
+def ensure_zig() -> Path | None:
+    """A `zig` for the Linux cross build, provisioned into the checkout.
+
+    `find_zig` already covers a zig the host has installed. When there is none
+    this unpacks the pinned official release below `<checkout>/.zig`, so a
+    release build does not depend on a hand-installed toolchain. The tree is
+    project-local because the agent sandbox may only write inside the checkout;
+    zig's own cache is redirected next to it for the same reason (see
+    `linux_cross_env`).
+    """
+    existing = find_zig()
+    if existing is not None:
+        return existing
+
+    key = zig_host_key()
+    if key is None:
+        log("no zig build for this host - skipping the linux cross build")
+        return None
+
+    try:
+        with urllib.request.urlopen(ZIG_INDEX_URL, timeout=60) as response:
+            index = json.load(response)
+    except (OSError, ValueError) as error:
+        log(f"cannot read the zig release index: {error}")
+        return None
+
+    tarball = index.get(ZIG_VERSION, {}).get(key, {}).get("tarball")
+    if not tarball:
+        log(f"zig {ZIG_VERSION} publishes no {key} build - skipping")
+        return None
+
+    archive = ZIG_DIR / Path(tarball).name
+    try:
+        ZIG_DIR.mkdir(parents=True, exist_ok=True)
+        if not archive.is_file():
+            log(f"provisioning zig {ZIG_VERSION} below {ZIG_DIR.name}/ (one-time, ~90 MB)")
+            urllib.request.urlretrieve(tarball, archive)
+        if archive.suffix == ".zip":
+            with zipfile.ZipFile(archive) as bundle:
+                bundle.extractall(ZIG_DIR)
+        else:
+            with tarfile.open(archive) as bundle:
+                bundle.extractall(ZIG_DIR)
+    except (OSError, ValueError, tarfile.TarError, zipfile.BadZipFile) as error:
+        log(f"cannot provision zig: {error}")
+        return None
+
+    provisioned = _provisioned_zig()
+    if provisioned is None:
+        log(f"zig unpacked but no binary found below {ZIG_DIR}")
+        return None
+    log(f"zig ready: {provisioned}")
+    return provisioned
+
+
 def find_zig() -> Path | None:
     """Locate ``zig`` on PATH, via the ``ziglang`` Python package, or Windows defaults."""
     env_zig = os.environ.get("ZIG", "").strip()
@@ -261,6 +360,12 @@ def find_zig() -> Path | None:
                         return candidate
             except OSError:
                 continue
+
+    # Last, so every location a host already offers keeps winning: the tree
+    # `ensure_zig` unpacks only exists when nothing else provided a zig.
+    provisioned = _provisioned_zig()
+    if provisioned is not None:
+        return provisioned
 
     return None
 
@@ -748,6 +853,12 @@ def linux_cross_env(command: list[str], profile: str) -> dict[str, str]:
 
     `cargo-zigbuild` invokes the `zig` binary itself; a package-installed
     ziglang is not on PATH, so point `ZIG` at it and prepend its directory.
+
+    Both caches are redirected into `target/`: `cargo-zigbuild` writes its
+    linker wrappers and zig writes its compilation cache under the user's cache
+    directory by default, and the agent sandbox refuses to write outside the
+    checkout. Moving them changes nothing about the artifact, and it keeps the
+    build working in both environments.
     """
     env = dict(release_rustflags(False) or {}) if profile != "dev" else {}
     if len(command) > 1 and command[1] == "zigbuild":
@@ -757,6 +868,11 @@ def linux_cross_env(command: list[str], profile: str) -> dict[str, str]:
             zig_dir = str(zig_path.parent)
             current_path = os.environ.get("PATH", "")
             env["PATH"] = f"{zig_dir}{os.pathsep}{current_path}" if current_path else zig_dir
+        # `CARGO_ZIGBUILD_CACHE_DIR` names a parent: the wrappers land in
+        # `target/cargo-zigbuild/<version>/wrappers`.
+        env["CARGO_ZIGBUILD_CACHE_DIR"] = str(ROOT / "target")
+        env["ZIG_GLOBAL_CACHE_DIR"] = str(ROOT / "target" / "zig-cache" / "global")
+        env["ZIG_LOCAL_CACHE_DIR"] = str(ROOT / "target" / "zig-cache" / "local")
     return env
 
 
@@ -1215,6 +1331,81 @@ def missing_release_packages(names: list[str], dist: Path) -> list[str]:
     return [name for name in names if not (dist / name).is_file()]
 
 
+def release_artifact_names(version: str) -> list[list[str]]:
+    """Every artifact a complete release ships, as accepted name alternatives.
+
+    Nearly every entry accepts exactly one name. The exception is the x86_64
+    Linux tarball: it is `-musl` when only the self-contained fallback was
+    available, which is a different (headless) artifact the release still ships.
+    """
+    names: list[list[str]] = [
+        [f"taskman-v{version}-windows-x86_64.zip"],
+        [f"taskman-v{version}-windows-x86_64-setup.exe"],
+        [f"taskman-v{version}-windows-arm64.zip"],
+        [f"taskman-v{version}-windows-arm64-setup.exe"],
+        [
+            f"taskman-v{version}-linux-x86_64.tar.gz",
+            f"taskman-v{version}-linux-x86_64-musl.tar.gz",
+        ],
+        [f"taskman-v{version}-linux-arm64.tar.gz"],
+    ]
+    for name in release_package_names(
+        version, ["x86_64", "arm64"], arch_package=True, distro_packages=True
+    ):
+        names.append([name])
+    return names
+
+
+def missing_release_artifacts(version: str, dist: Path) -> list[str]:
+    """What a complete release still lacks, by the name it would carry."""
+    missing: list[str] = []
+    for alternatives in release_artifact_names(version):
+        present = next((name for name in alternatives if (dist / name).is_file()), None)
+        if present is None:
+            missing.append(alternatives[0])
+        elif not (dist / f"{present}.sha256").is_file():
+            missing.append(f"{present}.sha256")
+    return missing
+
+
+def write_sidecar(path: Path) -> None:
+    """Write `<hex>  <name>` beside `path`, the format `sha256sum -c` reads."""
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    sidecar = path.with_name(f"{path.name}.sha256")
+    sidecar.write_text(f"{digest}  {path.name}\n", encoding="utf-8", newline="\n")
+
+
+def finalize_dist(version: str) -> bool:
+    """Write every `.sha256` sidecar and confirm the release is complete.
+
+    Sidecars are written last on purpose: the staged manifest carries the
+    install time, so rebuilding the same version changes the package bytes and
+    invalidates every sidecar written before that run.
+    """
+    DIST.mkdir(exist_ok=True)
+    prefix = f"taskman-v{version}-"
+    written = 0
+    for path in sorted(DIST.iterdir()):
+        if not path.is_file() or path.suffix == ".sha256":
+            continue
+        if not path.name.startswith(prefix):
+            continue
+        write_sidecar(path)
+        written += 1
+    log(f"wrote {written} .sha256 sidecars into dist/")
+
+    missing = missing_release_artifacts(version, DIST)
+    if missing:
+        log(
+            "release incomplete - not in dist/: "
+            + ", ".join(missing)
+            + " (build the missing half, then run this again)"
+        )
+        return False
+    log("release complete: archives, installers and distribution packages all present")
+    return True
+
+
 def load_distpkg():
     spec = importlib.util.spec_from_file_location(
         "taskman_distpkg", ROOT / "tools" / "distpkg.py"
@@ -1607,6 +1798,16 @@ def main() -> int:
         help="fail when a requested target has to be skipped for missing tooling",
     )
     ap.add_argument(
+        "--no-provision",
+        action="store_true",
+        help="do not unpack a project-local zig for the linux cross build",
+    )
+    ap.add_argument(
+        "--finalize-dist",
+        action="store_true",
+        help="write the .sha256 sidecars for dist/ and fail if the release is incomplete",
+    )
+    ap.add_argument(
         "--check",
         action="store_true",
         help="run the full quality gate first (fmt, clippy -D warnings, tests)",
@@ -1630,6 +1831,9 @@ def main() -> int:
 
     profile = "dev" if args.debug else "release"
     version = read_version()
+
+    if args.finalize_dist:
+        return 0 if finalize_dist(version) else 1
     log(f"taskman v{version} - profile={profile}")
 
     if args.live_tests:
@@ -1668,6 +1872,17 @@ def main() -> int:
     artifacts: list[tuple[str, list[tuple[Path, str]]]] = []
     host_requested = not args.linux_only
     linux_requested = not args.host_only
+
+    # Only when `cargo-zigbuild` is the backend that will be picked: it needs a
+    # zig binary, and a host without one would otherwise skip both Linux
+    # artifacts for want of a toolchain the driver can unpack itself.
+    if (
+        linux_requested
+        and not args.no_provision
+        and find_cargo_tool("cross") is None
+        and find_cargo_tool("cargo-zigbuild") is not None
+    ):
+        ensure_zig()
 
     if host_requested:
         exe = build_host(profile)
