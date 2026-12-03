@@ -20,6 +20,7 @@ pub mod memory_info;
 mod module_etw;
 mod net_etw;
 mod net_info;
+mod package;
 
 /// Test-only handles into the ETW network trace, so integration tests can
 /// tell "no events" apart from "pruned away" without exposing the module.
@@ -598,6 +599,7 @@ impl PlatformActions for WinActions {
             end_process: true,
             // TerminateProcess has no graceful phase to skip.
             force_kill: false,
+            switch_to_window: true,
             suspend_resume: true,
             set_priority: true,
             set_affinity: true,
@@ -649,6 +651,9 @@ impl PlatformActions for WinActions {
         tree: bool,
     ) -> Result<()> {
         process_ops::kill_process(pid, expected_start_epoch_s, tree)
+    }
+    fn switch_to_window(&self, pid: u32, handle: u64) -> Result<()> {
+        windows_enum::switch_to_window(pid, handle)
     }
     fn kill_single(&self, pid: u32) -> Result<()> {
         process_ops::kill_single(pid)

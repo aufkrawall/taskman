@@ -24,6 +24,9 @@ pub struct Capabilities {
     /// offered. Windows reports false: its termination is already forceful, and
     /// a second entry would do exactly what the first one does.
     pub force_kill: bool,
+    /// "Switch to": a process's window listed in `ProcessEntry::windows` can
+    /// be brought to the foreground.
+    pub switch_to_window: bool,
     pub suspend_resume: bool,
     pub set_priority: bool,
     pub set_affinity: bool,
@@ -614,6 +617,12 @@ pub trait PlatformActions: Send + Sync {
         _tree: bool,
     ) -> Result<()> {
         Err(tm_core::TmError::Unsupported("force end task"))
+    }
+    /// Bring `pid`'s window `handle` (from `ProcessEntry::windows`) to the
+    /// foreground, restoring it when minimized. Refused when the handle no
+    /// longer names a window of that process.
+    fn switch_to_window(&self, _pid: u32, _handle: u64) -> Result<()> {
+        Err(tm_core::TmError::Unsupported("switch to window"))
     }
     fn suspend_process(&self, pid: u32, suspend: bool) -> Result<()> {
         self.suspend_process_checked(pid, None, suspend)

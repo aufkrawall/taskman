@@ -143,6 +143,13 @@ pub struct RowData {
     /// Pseudo-row ("System interrupts", "Terminated processes"): no OS
     /// process behind it — destructive actions are withheld.
     pub synthetic: bool,
+    /// Search context: the row did not match the query and is shown only
+    /// because a match sits below it (its app or group), so a match never
+    /// appears without saying which application it belongs to. Drawn dimmed.
+    pub context: bool,
+    /// The visible windows behind this row (every member's, for a group), as
+    /// (pid, window): what "Switch to" offers.
+    pub windows: Vec<(u32, tm_core::model::WindowEntry)>,
     /// Command line for a concrete process, when available.
     pub command_line: Option<String>,
     /// Localized row-level explanation for a "—" in the CPU column, if any;
@@ -746,16 +753,29 @@ fn handle_keyboard_navigation(
 ///
 /// Process COUNTS use square brackets (`Microsoft Edge (msedge.exe) [24]`)
 /// precisely so the two cannot be confused.
+///
+/// A packaged application's entry process leads with the application's name,
+/// as native Task Manager does: `Notepad++ (dllhost.exe)` says whose code the
+/// COM surrogate runs, which its own description ("COM Surrogate") never can.
 fn process_display_name(p: &ProcessEntry) -> String {
     if let Some(host) = service_host_label(p) {
         return format!("{}: {host}", i18n::tr(K::ServiceHost));
     }
-    let shown = p.shown_name();
+    let shown = leading_name(p);
     if shown.eq_ignore_ascii_case(&p.name) {
         p.name.clone()
     } else {
         format!("{shown} ({})", p.name)
     }
+}
+
+/// The name a row leads with, and sorts by: the packaged application's name
+/// when the process is its entry, else the process's own description.
+fn leading_name(p: &ProcessEntry) -> &str {
+    p.package_app_name
+        .as_deref()
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| p.shown_name())
 }
 
 /// "Windows Update" / "Windows Update (+2)" for a service-host row.
@@ -837,7 +857,10 @@ fn identity_of(row: &RowData) -> crate::app::ProcessIdentity {
 }
 
 fn row_is_selectable(row: &RowData, expanded: &HashSet<u32>) -> bool {
-    !row.synthetic && (!row.aggregate || !expanded.contains(&row.pid))
+    // A group row in a search is context for the matches below it, which are
+    // always listed: selecting it would act on members the search filtered
+    // away.
+    !row.synthetic && (!row.aggregate || !(row.context || expanded.contains(&row.pid)))
 }
 
 /// Display indices of every selectable row, in display order — the sequence
@@ -987,7 +1010,8 @@ pub(crate) fn first_search_match_in_display_order(
         &state.group_collapsed,
     );
     rows.iter().find_map(|row| match row {
-        DisplayRow::Process(row) if row_is_selectable(row, &state.expanded) => {
+        // The first MATCH, not the application row placing it.
+        DisplayRow::Process(row) if !row.context && row_is_selectable(row, &state.expanded) => {
             Some(identity_of(row))
         }
         _ => None,
@@ -1196,7 +1220,8 @@ fn row_ui<'a>(
         egui::Align2::LEFT_CENTER,
         &row.name,
         egui::FontId::proportional(tablekit::FONT_ROW),
-        pal.text,
+        // A search's context row is there to place the match below it.
+        if row.context { pal.text_dim } else { pal.text },
     );
 
     // Status column, sourced from the SNAPSHOT (audit §8). Native Task
@@ -1253,11 +1278,25 @@ fn row_ui<'a>(
     // Lowest precedence: only when hovering the name column does the truncated
     // name or command line explain the process under the pointer.
     let name_tip = hovering_name
-        .then(|| match (&row.command_line, name_truncated) {
-            (Some(cmd), true) if cmd != &row.name => Some(format!("{}\n{cmd}", row.name)),
-            (Some(cmd), _) => Some(cmd.clone()),
-            (None, true) => Some(row.name.clone()),
-            (None, false) => None,
+        .then(|| {
+            let base = match (&row.command_line, name_truncated) {
+                (Some(cmd), true) if cmd != &row.name => Some(format!("{}\n{cmd}", row.name)),
+                (Some(cmd), _) => Some(cmd.clone()),
+                (None, true) => Some(row.name.clone()),
+                (None, false) => None,
+            };
+            // The windows say what an App row is showing right now.
+            let titles: Vec<String> = row
+                .windows
+                .iter()
+                .filter(|(_, window)| !window.title.trim().is_empty())
+                .map(|(_, window)| format!("▸ {}", window_menu_label(window)))
+                .collect();
+            match (base, titles.is_empty()) {
+                (base, true) => base,
+                (Some(base), false) => Some(format!("{base}\n\n{}", titles.join("\n"))),
+                (None, false) => Some(titles.join("\n")),
+            }
         })
         .flatten();
 
@@ -1444,6 +1483,33 @@ fn status_cell(
 fn context_menu(app: &mut TaskManApp, ui: &mut egui::Ui, row: &RowData) {
     let ctx = ui.ctx().clone();
     ui.set_min_width(220.0);
+    // Native order: "Switch to" leads an App's menu. One window is one
+    // command; several get a submenu named by their titles, which is how a
+    // user tells two Explorer or editor windows apart.
+    if app.actions.capabilities().switch_to_window && !row.windows.is_empty() {
+        let mut chosen = None;
+        if let [(pid, window)] = row.windows.as_slice() {
+            if menu::item(ui, i18n::tr(K::SwitchTo)).clicked() {
+                chosen = Some((*pid, window.handle));
+            }
+        } else {
+            menu::submenu(ui, i18n::tr(K::SwitchTo), |ui| {
+                for (pid, window) in &row.windows {
+                    if menu::item(ui, &window_menu_label(window)).clicked() {
+                        chosen = Some((*pid, window.handle));
+                    }
+                }
+            });
+        }
+        if let Some((pid, handle)) = chosen {
+            let actions = app.actions.clone();
+            app.run_action(&ctx, String::new, move || {
+                actions.switch_to_window(pid, handle)
+            });
+            ui.close();
+        }
+        menu::separator(ui);
+    }
     if row.children {
         let expanded = app.processes_state.expanded.contains(&row.pid);
         let label = if expanded {
@@ -1904,36 +1970,118 @@ fn build_display_rows(
     // visibly churned under the cursor.
     let mut all: Vec<&ProcessEntry> = snap.processes.iter().collect();
     all.sort_by_key(|p| (p.start_epoch_s, p.pid));
-    let grouping = derive_display_groups(&all);
+    if q.is_empty() {
+        return build_grouped_rows(&all, sort_col, ascending, expanded, group_collapsed);
+    }
+
+    // Search keeps the page's structure: every match appears in its section
+    // and under the application or group it belongs to, the way the unsearched
+    // page shows it, so "Microsoft Edge WebView2" says whether it is WhatsApp's
+    // or Search's. Matches show their OWN values; the dimmed context rows above
+    // them keep the totals they always show. Every group is open and every
+    // section shown, because a collapsed one would hide the very match.
+    let matched: HashSet<u32> = all
+        .iter()
+        .filter(|p| q.matches_process(p))
+        .map(|p| p.pid)
+        .collect();
+    if matched.is_empty() {
+        return Vec::new();
+    }
+    let open_all: HashSet<u32> = all.iter().map(|p| p.pid).collect();
+    let rows = build_grouped_rows(&all, sort_col, ascending, &open_all, &[false; 4]);
+    let mut out = search_context_rows(rows, &matched);
+    normalize_heat(&mut out);
+    out
+}
+
+/// Keep the rows that match plus the ancestors that place them, in order.
+///
+/// `rows` is the fully expanded model: a pre-order walk where `depth` is the
+/// nesting under the section's top-level rows. A virtual group row is never
+/// itself a match: the concrete process below it is. Section headers survive
+/// only above a kept row and count the section's kept top-level rows.
+fn search_context_rows(rows: Vec<DisplayRow>, matched: &HashSet<u32>) -> Vec<DisplayRow> {
+    let mut out: Vec<DisplayRow> = Vec::new();
+    // Ancestors of the current row: (depth, row, already emitted).
+    let mut ancestors: Vec<(usize, RowData, bool)> = Vec::new();
+    let mut header: Option<(u8, bool)> = None;
+    let mut header_index: Option<usize> = None;
+    let finish_header = |out: &mut Vec<DisplayRow>, index: Option<usize>| {
+        if let Some(index) = index {
+            let shown = out[index + 1..]
+                .iter()
+                .take_while(|row| !matches!(row, DisplayRow::GroupHeader(..)))
+                .filter(|row| matches!(row, DisplayRow::Process(d) if d.depth == 0))
+                .count();
+            if let DisplayRow::GroupHeader(_, total) = &mut out[index] {
+                *total = shown;
+            }
+        }
+    };
+    for row in rows {
+        let mut data = match row {
+            DisplayRow::GroupHeader(gi, _) => {
+                finish_header(&mut out, header_index.take());
+                ancestors.clear();
+                header = Some((gi, false));
+                continue;
+            }
+            DisplayRow::Process(data) => data,
+        };
+        while ancestors
+            .last()
+            .is_some_and(|(depth, _, _)| *depth >= data.depth)
+        {
+            ancestors.pop();
+        }
+        // Expansion does not apply inside a search: everything is open.
+        data.children = false;
+        let is_match = !data.aggregate && matched.contains(&data.pid);
+        if !is_match {
+            data.context = true;
+            ancestors.push((data.depth, data, false));
+            continue;
+        }
+        if let Some((gi, emitted)) = header.as_mut()
+            && !*emitted
+        {
+            *emitted = true;
+            header_index = Some(out.len());
+            out.push(DisplayRow::GroupHeader(*gi, 0));
+        }
+        for (_, ancestor, emitted) in ancestors.iter_mut() {
+            if !*emitted {
+                *emitted = true;
+                out.push(DisplayRow::Process(ancestor.clone()));
+            }
+        }
+        let depth = data.depth;
+        out.push(DisplayRow::Process(data.clone()));
+        ancestors.push((depth, data, true));
+    }
+    finish_header(&mut out, header_index);
+    out
+}
+
+/// The unsearched page: sections, app trees and flat groups as `expanded` and
+/// `group_collapsed` leave them.
+fn build_grouped_rows(
+    all: &[&ProcessEntry],
+    sort_col: usize,
+    ascending: bool,
+    expanded: &HashSet<u32>,
+    group_collapsed: &[bool],
+) -> Vec<DisplayRow> {
+    let grouping = derive_display_groups(all);
     let children_all = display_children_map(
-        &all,
+        all,
         &grouping.category,
         &grouping.app_roots,
         &grouping.app_group_parent,
     );
-    let subtree = subtree_rollups(&all, &children_all);
+    let subtree = subtree_rollups(all, &children_all);
     let mut out = Vec::new();
-
-    if !q.is_empty() {
-        let mut matched: Vec<&ProcessEntry> = all
-            .iter()
-            .copied()
-            .filter(|p| q.matches_process(p))
-            .collect();
-        // Search is a flat process view: concrete process rows must show and
-        // sort by their OWN values, never by hidden descendants. Aggregation
-        // belongs exclusively to the explicit virtual group rows below.
-        let own = matched
-            .iter()
-            .map(|process| (process.pid, own_cells(process)))
-            .collect::<HashMap<_, _>>();
-        sort_entries(&mut matched, sort_col, ascending, &own);
-        for p in matched {
-            out.push(make_flat_row(p));
-        }
-        normalize_heat(&mut out);
-        return out;
-    }
 
     let all_by_pid: HashMap<u32, &ProcessEntry> = all.iter().copied().map(|p| (p.pid, p)).collect();
     for gi in 0..4u8 {
@@ -1958,13 +2106,15 @@ fn build_display_rows(
             &grouping.app_group_parent,
         );
         let roots = tree_roots(&members, &children);
-        // Native Task Manager's "Apps (N)" counts top-level app groups, while
-        // Background/Windows counters count processes. This is why Brave (28)
-        // contributes one to Apps, not twenty-eight.
-        let total = if cat == ProcCategory::App {
-            roots.len()
-        } else {
-            members.len()
+        let layout =
+            (cat != ProcCategory::App).then(|| flat_layout(&members, &children, &all_by_pid));
+        // Native Task Manager counts the rows a section shows, in every
+        // section: Brave (28) contributes one to Apps, and WhatsApp (8) one to
+        // Background processes (side-by-side capture, 2026-12-03: 72 rows,
+        // well over a hundred processes).
+        let total = match &layout {
+            Some(layout) => layout.top_level_rows(members.len()),
+            None => roots.len(),
         };
         // TM parity: the three group sections exist only in the Name/Status
         // sorted views. Any resource sort (CPU/memory/disk/network) flattens
@@ -1988,15 +2138,11 @@ fn build_display_rows(
             // expandable "Name (N)" row ("Dropbox (7)"). Mixed-image trees
             // stay fully flat so a busy build tool under a console shell is
             // never hidden inside an unexpanded parent.
-            emit_flat_with_family_groups(
-                &mut out,
-                &members,
-                &children,
-                &all_by_pid,
-                sort_col,
-                ascending,
-                expanded,
-            );
+            if let Some(layout) = &layout {
+                emit_flat_with_family_groups(
+                    &mut out, &members, layout, sort_col, ascending, expanded,
+                );
+            }
         }
     }
     if sort_col >= FIXED_COLS {
@@ -2075,6 +2221,13 @@ fn joins_family(root: &ProcessEntry, kid: &ProcessEntry) -> bool {
     if kid.name.eq_ignore_ascii_case(&root.name) {
         return true;
     }
+    // The OS's own membership answer: a packaged process hands its package
+    // identity to the children it starts, so SearchHost's WebView2 renderers
+    // and WhatsApp's are part of that application whatever their image or
+    // publisher. Native Task Manager groups them the same way.
+    if same_package(root, kid) {
+        return true;
+    }
     let same_publisher = match (root.company.as_deref(), kid.company.as_deref()) {
         (Some(a), Some(b)) => !a.is_empty() && a.eq_ignore_ascii_case(b),
         _ => false,
@@ -2088,6 +2241,13 @@ fn joins_family(root: &ProcessEntry, kid: &ProcessEntry) -> bool {
         && !is_system_boundary(&root.name)
         && !is_system_boundary(&kid.name)
         && !is_launch_boundary(&root.name)
+}
+
+/// Both processes run under the same (known) package identity.
+fn same_package(a: &ProcessEntry, b: &ProcessEntry) -> bool {
+    a.package_full_name
+        .as_deref()
+        .is_some_and(|package| b.package_full_name.as_deref() == Some(package))
 }
 
 /// The connected family `p` heads: itself plus every descendant that
@@ -2220,10 +2380,14 @@ fn family_cells(members: &[&ProcessEntry]) -> CellValues {
 /// `svchost.exe` instances are the deliberate system-process exception: the
 /// collapsed Windows section stays compact while one chevron still exposes
 /// every concrete host for inspection/actions.
+/// Siblings of one image under one parent fold into one row — but only within
+/// one package identity: the COM surrogates hosting Notepad++'s and Dropbox's
+/// context-menu handlers are different applications that merely share
+/// `dllhost.exe`, and folding them into "COM Surrogate [4]" hid both.
 fn sibling_run_key(
     p: &ProcessEntry,
     by_pid: &HashMap<u32, &ProcessEntry>,
-) -> Option<(u32, String)> {
+) -> Option<(u32, String, Option<String>)> {
     let groupable_service_host = p.name.eq_ignore_ascii_case("svchost.exe");
     if (is_system_boundary(&p.name) && !groupable_service_host) || p.has_window {
         return None;
@@ -2235,7 +2399,7 @@ fn sibling_run_key(
                     .get(ppid)
                     .is_none_or(|parent| tm_core::model::is_plausible_parent(parent, p))
         })
-        .map(|ppid| (ppid, p.name.to_lowercase()))
+        .map(|ppid| (ppid, p.name.to_lowercase(), p.package_full_name.clone()))
 }
 
 /// Flat Background/Windows rendering with application grouping: every process
@@ -2245,15 +2409,25 @@ fn sibling_run_key(
 ///
 /// Two things group: a connected family under one root ([`application_family`])
 /// and a repeat run of one image under one parent ([`sibling_run_key`]).
-fn emit_flat_with_family_groups(
-    out: &mut Vec<DisplayRow>,
-    members: &[&ProcessEntry],
-    children: &HashMap<u32, Vec<&ProcessEntry>>,
+/// Which processes of a flat section head a group, and which are folded into
+/// one. Shared by the emitter and the section header's row count.
+struct FlatLayout<'a> {
+    family_heads: HashMap<u32, Vec<&'a ProcessEntry>>,
+    swallowed: HashSet<u32>,
+}
+
+impl FlatLayout<'_> {
+    /// Top-level rows the section shows: what native Task Manager counts.
+    fn top_level_rows(&self, members: usize) -> usize {
+        members.saturating_sub(self.swallowed.len())
+    }
+}
+
+fn flat_layout<'a>(
+    members: &[&'a ProcessEntry],
+    children: &HashMap<u32, Vec<&'a ProcessEntry>>,
     all_by_pid: &HashMap<u32, &ProcessEntry>,
-    sort_col: usize,
-    ascending: bool,
-    expanded: &HashSet<u32>,
-) {
+) -> FlatLayout<'a> {
     let mut family_heads: HashMap<u32, Vec<&ProcessEntry>> = HashMap::new();
     let mut swallowed: HashSet<u32> = HashSet::new();
     for p in members {
@@ -2269,7 +2443,7 @@ fn emit_flat_with_family_groups(
         }
     }
 
-    let mut runs: HashMap<(u32, String), Vec<&ProcessEntry>> = HashMap::new();
+    let mut runs: HashMap<(u32, String, Option<String>), Vec<&ProcessEntry>> = HashMap::new();
     for p in members {
         if swallowed.contains(&p.pid) || family_heads.contains_key(&p.pid) {
             continue;
@@ -2289,7 +2463,24 @@ fn emit_flat_with_family_groups(
         }
         family_heads.insert(head, run);
     }
+    FlatLayout {
+        family_heads,
+        swallowed,
+    }
+}
 
+fn emit_flat_with_family_groups<'a>(
+    out: &mut Vec<DisplayRow>,
+    members: &[&'a ProcessEntry],
+    layout: &FlatLayout<'a>,
+    sort_col: usize,
+    ascending: bool,
+    expanded: &HashSet<u32>,
+) {
+    let FlatLayout {
+        family_heads,
+        swallowed,
+    } = layout;
     let mut repr: HashMap<u32, CellValues> = HashMap::with_capacity(members.len());
     for p in members {
         if let Some(fam) = family_heads.get(&p.pid) {
@@ -2351,6 +2542,8 @@ fn emit_flat_with_family_groups(
                     .iter()
                     .any(|member| member.power_throttled == Some(true)),
                 synthetic: false,
+                context: false,
+                windows: row_windows(fam),
                 command_line: None,
                 tooltip: family_tooltip(fam),
             }));
@@ -2722,34 +2915,34 @@ fn normalize_heat(rows: &mut [DisplayRow]) {
     }
 }
 
-fn make_flat_row(p: &ProcessEntry) -> DisplayRow {
-    let cells = own_cells(p);
-    DisplayRow::Process(RowData {
-        pid: p.pid,
-        start_epoch_s: p.creation_identity(),
-        depth: 0,
-        name: process_display_name(p),
-        icon_path: crate::icon_cache::row_icon_key(p.exe_path.as_deref()),
-        children: false,
-        aggregate: false,
-        termination_targets: vec![process_identity(p)],
-        values: cells.display,
-        heat: [0.0; VALUE_COLS],
-        cells: std::array::from_fn(|_| String::new()),
-        cpu_available: cells.known[CPU_VALUE],
-        net_available: cells.known[NET_VALUE],
-        disk_available: cells.known[DISK_ACT_VALUE],
-        gpu_available: cells.known[GPU_VALUE],
-        mem_rss: value_columns::mem_is_rss(p),
-        status: p.status,
-        power_throttled: p.power_throttled == Some(true),
-        synthetic: p.synthetic,
-        command_line: process_command_line(p),
-        tooltip: synthetic_tooltip(p).or_else(|| cpu_tooltip(cells.known[CPU_VALUE])),
-    })
+/// A window's menu entry: its title, or a placeholder for an untitled one.
+fn window_menu_label(window: &tm_core::model::WindowEntry) -> String {
+    let title = window.title.trim();
+    if title.is_empty() {
+        i18n::tr(K::UntitledWindow).to_string()
+    } else {
+        // A menu entry is one line; a title can be a whole document path.
+        let mut label: String = title.chars().take(80).collect();
+        if title.chars().count() > 80 {
+            label.push('…');
+        }
+        label
+    }
 }
 
-/// Flat Background/Windows row: plain name, own values, no expand handle.
+/// The windows behind a row, in member order, for "Switch to".
+fn row_windows(members: &[&ProcessEntry]) -> Vec<(u32, tm_core::model::WindowEntry)> {
+    members
+        .iter()
+        .flat_map(|member| {
+            member
+                .windows
+                .iter()
+                .map(|window| (member.pid, window.clone()))
+        })
+        .collect()
+}
+
 fn make_own_row(p: &ProcessEntry, depth: usize) -> DisplayRow {
     let cells = own_cells(p);
     DisplayRow::Process(RowData {
@@ -2772,6 +2965,8 @@ fn make_own_row(p: &ProcessEntry, depth: usize) -> DisplayRow {
         status: p.status,
         power_throttled: p.power_throttled == Some(true),
         synthetic: p.synthetic,
+        context: false,
+        windows: row_windows(&[p]),
         command_line: process_command_line(p),
         tooltip: synthetic_tooltip(p).or_else(|| cpu_tooltip(cells.known[CPU_VALUE])),
     })
@@ -2962,6 +3157,8 @@ fn emit_tree<'a>(
             status: subtree.status(root.pid),
             power_throttled: subtree.efficiency(root.pid),
             synthetic: false,
+            context: false,
+            windows: row_windows(&members),
             command_line: None,
             tooltip: cpu_tooltip(cells.known[CPU_VALUE]),
         }));
@@ -3163,7 +3360,7 @@ fn sort_entries(v: &mut [&ProcessEntry], col: usize, asc: bool, cells: &HashMap<
                 .partial_cmp(&sv(b, index))
                 .unwrap_or(std::cmp::Ordering::Equal),
             (None, 1) => process_status_rank(a).cmp(&process_status_rank(b)),
-            _ => cmp_ignore_case(a.shown_name(), b.shown_name()),
+            _ => cmp_ignore_case(leading_name(a), leading_name(b)),
         };
         let o = if asc { o } else { o.reverse() };
         // Deterministic tie-break: stable sorting alone preserves the input
@@ -3391,15 +3588,18 @@ mod tests {
     #[test]
     fn a_scroll_request_for_a_row_the_cached_index_misses_still_resolves() {
         let head = proc(10, None, "brave.exe", ProcCategory::Background);
-        let mut aggregate = make_flat_row(&head);
+        let mut aggregate = make_own_row(&head, 0);
         let DisplayRow::Process(row) = &mut aggregate else {
-            unreachable!("make_flat_row builds a process row")
+            unreachable!("make_own_row builds a process row")
         };
         row.aggregate = true;
         let rows = vec![
             DisplayRow::GroupHeader(1, 2),
             aggregate,
-            make_flat_row(&proc(11, Some(10), "brave.exe", ProcCategory::Background)),
+            make_own_row(
+                &proc(11, Some(10), "brave.exe", ProcCategory::Background),
+                0,
+            ),
         ];
 
         // The model was built with the family open: the head is a virtual
@@ -3429,16 +3629,19 @@ mod tests {
     #[test]
     fn the_selectable_index_follows_the_expansion_state() {
         let head = proc(10, None, "brave.exe", ProcCategory::Background);
-        let mut aggregate = make_flat_row(&head);
+        let mut aggregate = make_own_row(&head, 0);
         let DisplayRow::Process(row) = &mut aggregate else {
-            unreachable!("make_flat_row builds a process row")
+            unreachable!("make_own_row builds a process row")
         };
         row.aggregate = true;
         let rows = vec![
             DisplayRow::GroupHeader(1, 2),
             aggregate,
-            make_flat_row(&proc(11, Some(10), "brave.exe", ProcCategory::Background)),
-            make_flat_row(&pseudo(12, "Terminated", ProcCategory::Background)),
+            make_own_row(
+                &proc(11, Some(10), "brave.exe", ProcCategory::Background),
+                0,
+            ),
+            make_own_row(&pseudo(12, "Terminated", ProcCategory::Background), 0),
         ];
 
         assert_eq!(
@@ -5589,12 +5792,10 @@ mod tests {
         let mut p = proc(9, None, "svchost.exe", ProcCategory::Background);
         let command = r"C:\WINDOWS\system32\svchost.exe -k LocalServiceNetworkRestricted -p";
         p.command_line = Some(command.into());
-        for row in [make_own_row(&p, 0), make_flat_row(&p)] {
-            let DisplayRow::Process(row) = row else {
-                panic!("process row")
-            };
-            assert_eq!(row.command_line.as_deref(), Some(command));
-        }
+        let DisplayRow::Process(row) = make_own_row(&p, 0) else {
+            panic!("process row")
+        };
+        assert_eq!(row.command_line.as_deref(), Some(command));
         p.synthetic = true;
         assert!(process_command_line(&p).is_none());
         p.synthetic = false;
@@ -5782,5 +5983,219 @@ mod tests {
             row_is_selectable(agg_row, &expanded),
             "collapsed aggregate must be selectable"
         );
+    }
+
+    fn packaged(mut p: ProcessEntry, package: &str) -> ProcessEntry {
+        p.package_full_name = Some(package.into());
+        p
+    }
+
+    fn process_rows(rows: &[DisplayRow]) -> Vec<&RowData> {
+        rows.iter()
+            .filter_map(|row| match row {
+                DisplayRow::Process(row) => Some(row),
+                _ => None,
+            })
+            .collect()
+    }
+
+    const WHATSAPP: &str = "5319275A.WhatsAppDesktop_2.2647.101.0_x64__cv1g1gvanyjgm";
+
+    /// WhatsApp and the WebView2 renderers it starts, plus an unpackaged
+    /// WebView2 host elsewhere: the side-by-side native capture's shape.
+    fn whatsapp_snapshot() -> Snapshot {
+        let mut root = packaged(
+            proc(10, None, "WhatsApp.Root.exe", ProcCategory::Background),
+            WHATSAPP,
+        );
+        root.package_app_name = Some("WhatsApp".into());
+        let mut webview = packaged(
+            proc(11, Some(10), "msedgewebview2.exe", ProcCategory::Background),
+            WHATSAPP,
+        );
+        webview.display = "Microsoft Edge WebView2".into();
+        // Busy and from another publisher: the package alone ties it to the app.
+        webview.company = Some("Microsoft Corporation".into());
+        webview.cpu_pct = Some(50.0);
+        let renderer = packaged(
+            proc(12, Some(11), "msedgewebview2.exe", ProcCategory::Background),
+            WHATSAPP,
+        );
+        let mut unpackaged = proc(20, Some(1), "msedgewebview2.exe", ProcCategory::Background);
+        unpackaged.display = "Microsoft Edge WebView2".into();
+        snap_of(vec![root, webview, renderer, unpackaged])
+    }
+
+    #[test]
+    fn a_packaged_app_folds_the_helpers_that_inherit_its_package() {
+        let rows = build_display_rows(
+            &whatsapp_snapshot(),
+            "",
+            0,
+            true,
+            &HashSet::new(),
+            &[false; 4],
+        );
+        let rows = process_rows(&rows);
+        let names: Vec<&str> = rows.iter().map(|row| row.name.as_str()).collect();
+        assert!(
+            names.contains(&"WhatsApp (WhatsApp.Root.exe) [3]"),
+            "the app row carries its package name and every member: {names:?}"
+        );
+        assert!(
+            names.contains(&"Microsoft Edge WebView2 (msedgewebview2.exe)"),
+            "an unpackaged WebView2 host stays its own row: {names:?}"
+        );
+        assert_eq!(rows.len(), 2, "{names:?}");
+    }
+
+    #[test]
+    fn section_headers_count_rows_not_processes() {
+        // Native Task Manager's "Background processes (72)" counted rows while
+        // well over a hundred processes stood behind them.
+        let rows = build_display_rows(
+            &whatsapp_snapshot(),
+            "",
+            0,
+            true,
+            &HashSet::new(),
+            &[false; 4],
+        );
+        assert!(
+            rows.iter()
+                .any(|row| matches!(row, DisplayRow::GroupHeader(1, 2))),
+            "four processes in two rows count two: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn com_surrogates_of_different_packages_are_not_one_row() {
+        let parent = proc(1, None, "svchost.exe", ProcCategory::System);
+        let mut notepad = packaged(
+            proc(30, Some(1), "dllhost.exe", ProcCategory::Background),
+            "NotepadPlusPlus_1.0.0.0_neutral__2247w0b46hfww",
+        );
+        notepad.display = "COM Surrogate".into();
+        notepad.package_app_name = Some("Notepad++".into());
+        let mut dropbox = packaged(
+            proc(31, Some(1), "dllhost.exe", ProcCategory::Background),
+            "DropboxInc.Dropbox_281.4.5455.0_x64__wkt425jdc3sga",
+        );
+        dropbox.display = "COM Surrogate".into();
+        dropbox.package_app_name = Some("Dropbox".into());
+        let mut plain_a = proc(32, Some(1), "dllhost.exe", ProcCategory::Background);
+        plain_a.display = "COM Surrogate".into();
+        let mut plain_b = proc(33, Some(1), "dllhost.exe", ProcCategory::Background);
+        plain_b.display = "COM Surrogate".into();
+        let snap = snap_of(vec![parent, notepad, dropbox, plain_a, plain_b]);
+        let rows = build_display_rows(&snap, "", 0, true, &HashSet::new(), &[false; 4]);
+        let names: Vec<String> = process_rows(&rows)
+            .iter()
+            .filter(|row| row.name.contains("dllhost"))
+            .map(|row| row.name.clone())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "COM Surrogate (dllhost.exe) [2]",
+                "Dropbox (dllhost.exe)",
+                "Notepad++ (dllhost.exe)",
+            ],
+        );
+    }
+
+    #[test]
+    fn a_search_match_is_shown_under_the_app_it_belongs_to() {
+        let snap = whatsapp_snapshot();
+        let rows = build_display_rows(&snap, "webview", 0, true, &HashSet::new(), &[false; 4]);
+        assert!(
+            matches!(rows.first(), Some(DisplayRow::GroupHeader(1, 2))),
+            "the section stays, counting its two shown rows: {rows:?}"
+        );
+        let rows = process_rows(&rows);
+        let shape: Vec<(usize, bool, u32, bool)> = rows
+            .iter()
+            .map(|row| (row.depth, row.aggregate, row.pid, row.context))
+            .collect();
+        // WhatsApp's group is context (dimmed) above its two matching
+        // renderers; its own process did not match and is left out. The
+        // unpackaged host matches at the top level.
+        assert!(shape.contains(&(0, true, 10, true)), "{shape:?}");
+        assert!(shape.contains(&(1, false, 11, false)), "{shape:?}");
+        assert!(shape.contains(&(1, false, 12, false)), "{shape:?}");
+        assert!(shape.contains(&(0, false, 20, false)), "{shape:?}");
+        assert!(!shape.iter().any(|row| row.2 == 10 && !row.1), "{shape:?}");
+        assert!(
+            rows.iter().all(|row| !row.children),
+            "nothing collapses inside a search"
+        );
+        // Matches show their own values, not their group's.
+        let renderer = rows.iter().find(|row| row.pid == 11).unwrap();
+        assert_eq!(renderer.values[CPU_VALUE], 50.0);
+    }
+
+    #[test]
+    fn a_search_group_row_is_context_and_the_commit_lands_on_a_match() {
+        let snap = whatsapp_snapshot();
+        let state = State::new();
+        let rows = build_display_rows(&snap, "webview", 0, true, &state.expanded, &[false; 4]);
+        let head = process_rows(&rows)
+            .into_iter()
+            .find(|row| row.aggregate)
+            .expect("the WhatsApp group places its matches");
+        assert!(!row_is_selectable(head, &state.expanded));
+        let first = first_search_match_in_display_order(&snap, "webview", &state).expect("a match");
+        assert_ne!(
+            first.pid, 10,
+            "the app row placing the match is not a match"
+        );
+    }
+
+    #[test]
+    fn a_search_without_matches_is_empty() {
+        let rows = build_display_rows(
+            &whatsapp_snapshot(),
+            "zzz-not-there",
+            0,
+            true,
+            &HashSet::new(),
+            &[false; 4],
+        );
+        assert!(rows.is_empty());
+    }
+
+    #[test]
+    fn switch_to_offers_every_member_window_of_a_group() {
+        let mut snap = whatsapp_snapshot();
+        for p in &mut snap.processes {
+            if p.pid == 10 {
+                p.windows.push(tm_core::model::WindowEntry {
+                    handle: 0x1234,
+                    title: "WhatsApp".into(),
+                });
+            }
+        }
+        let rows = build_display_rows(&snap, "", 0, true, &HashSet::new(), &[false; 4]);
+        let app = process_rows(&rows)
+            .into_iter()
+            .find(|row| row.aggregate)
+            .unwrap();
+        assert_eq!(app.windows.len(), 1);
+        assert_eq!(app.windows[0].0, 10);
+        assert_eq!(window_menu_label(&app.windows[0].1), "WhatsApp");
+    }
+
+    #[test]
+    fn window_menu_labels_are_one_bounded_line() {
+        let untitled = tm_core::model::WindowEntry {
+            handle: 1,
+            title: "  ".into(),
+        };
+        assert_eq!(window_menu_label(&untitled), i18n::tr(K::UntitledWindow));
+        let long = tm_core::model::WindowEntry {
+            handle: 1,
+            title: "x".repeat(200),
+        };
+        assert_eq!(window_menu_label(&long).chars().count(), 81);
     }
 }

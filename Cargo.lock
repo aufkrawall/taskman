@@ -3675,6 +3675,7 @@ dependencies = [
  "png",
  "raw-cpuid",
  "resvg",
+ "roxmltree",
  "serde",
  "serde_json",
  "sha2",

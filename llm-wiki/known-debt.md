@@ -692,6 +692,15 @@ remain follow-up rather than being simulated in headless tests:
   adds its own `status` (VmHWM) and `io` reads per process. A collector-owned
   `/proc` walk (one stat read, `statm`, `exe` once per generation) would
   remove sysinfo from the hot path.
+- **Processes has no column chooser.** Native Task Manager can add Publisher,
+  PID, Process name, Command line and Type columns to Processes; here they are
+  Details-only (the name tooltip shows the command line and window titles).
+  `sort_col` is `FIXED_COLS + value index` throughout `processes.rs`
+  (`sort_blocks_globally`, `sort_entries`, persistence), so optional text
+  columns need that model generalized first.
+- **Minimized Store apps have no "Switch to".** Their App status comes from
+  pairing a detached frame with a cloaked `CoreWindow`
+  (`pair_minimized_views`), which records no window entry.
 - **A second launch on Wayland raises the window only with a launcher token.**
   The handover is always acknowledged (no second window), and the launcher's
   `XDG_ACTIVATION_TOKEN` is forwarded and applied; a launcher that passes no

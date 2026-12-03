@@ -24,6 +24,53 @@ default `kernel.perf_event_paranoid`. Linux also has a StatusNotifierItem
 tray, NVML-based NVIDIA telemetry, full hwmon/thermal/RAPL polling, a one-command
 installer and an Arch package — see `linux-core-service.md`.
 
+## Processes findability round (2026-12-03)
+
+Driven by a side-by-side capture against native Windows 11 Task Manager.
+
+- **Classification.** `tm_core::classify::WINDOWS_SHELL_IMAGES`
+  (`explorer.exe`, `sihost.exe`, `ShellExperienceHost.exe`) are System while
+  windowless (or window ownership unknown) and an App with a window; they are
+  NOT tree boundaries (`is_core_os_image` excludes them, so Explorer stays an
+  app root). `vmmem`/`vmmemWSL` are kernel-created minimal processes: bare
+  kernel name, no image, same rule as Memory Compression
+  (`sampler::kernel_pseudo_role`). None of these is `IsProcessCritical`
+  (checked live), so the list is the only signal.
+- **Package identity** (`win/package.rs`). `GetPackageFullName` +
+  `GetApplicationUserModelId` per process generation (cached in `PidAttrs`
+  with the command line). The entry process of a package (parent does not
+  share it) gets `ProcessEntry::package_app_name`: the manifest's
+  `<Application Id><VisualElements DisplayName>` for its AUMID, resolved via
+  `SHLoadIndirectString("@{<full name>?ms-resource://<pkg>/<path>}")`, trying
+  `<pkg>/<ref>` before `<pkg>/Resources/<ref>` for references with a path.
+  Reproduces native names (Suche, Starten, Terminal, Windows-Widgets,
+  Smartphone-Link, Notepad++ for a `dllhost.exe` sparse-package surrogate). No
+  AUMID or no resolvable name → `None`, never the package id or the package's
+  Properties name (that is "Windows Feature Experience Pack" for Search).
+- **Grouping.** Processes sharing a package fold into the entry's family
+  regardless of image, publisher or CPU (`joins_family`); same-image sibling
+  runs are keyed by package too, so packaged COM surrogates are separate rows.
+  Section headers count top-level rows in every section (native counted 72
+  rows over 130+ processes), via `FlatLayout::top_level_rows`.
+- **Search keeps context.** Search builds the fully expanded grouped model and
+  keeps matches plus their ancestors (`search_context_rows`); non-matching
+  ancestors are `RowData::context` (dimmed, group rows unselectable), no
+  chevrons, every section shown, headers count shown top-level rows. Matches
+  keep their own values. Search also matches package app name/id and window
+  titles; the main box has its own hint (`GlobalSearchHint`).
+- **Windows and Switch to.** `windows_enum` records each App window's
+  top-level handle and title (`InternalGetWindowText`: no `WM_GETTEXT`, which
+  would block on TaskMan's own UI thread) into
+  `ProcessEntry::windows`. Rows carry every member's windows; the name tooltip
+  lists titles; the context menu leads with "Switch to" (submenu by title when
+  several). `windows_enum::switch_to_window` re-checks the handle belongs to
+  the pid (or its Store-app frame), restores via `ShowWindowAsync`, then
+  `SetForegroundWindow`. Minimized Store apps (paired frame/core views) have no
+  window entry yet (stale-risk: they lack Switch to).
+- Deliberately not done: a Processes column chooser (PID/Publisher/Command
+  line columns) — `sort_col` and the reorderable value-column model assume
+  `FIXED_COLS + value index`, so it is a larger change; see `known-debt.md`.
+
 ## Linux GPU engines and the per-process parity round (2026-11-29)
 
 The Performance page's per-engine GPU graphs never worked on Linux, and the
@@ -823,9 +870,12 @@ batches (see `log/recent.md` 2026-09-17 for the commit-level detail).
   `csrss.exe`, `dwm.exe`, `conhost.exe`, ...) or `IsProcessCritical`;
   everything else is Background unless it owns a visible window. WMI Provider
   Host, SmartScreen, `fontdrvhost.exe`, `TextInputHost.exe`, `WUDFHost.exe`,
-  the shell brokers (`RuntimeBroker`, `dllhost`, `taskhostw`, `sihost`) and
+  the shell brokers (`RuntimeBroker`, `dllhost`, `taskhostw`) and
   windowless `powershell.exe`/`cmd.exe` are Background again, matching a
-  side-by-side native screenshot. The Microsoft-publisher/Windows-path test
+  side-by-side native screenshot. Superseded in part on 2026-12-03 (see the
+  Processes findability round): windowless `explorer.exe`, `sihost.exe`,
+  `ShellExperienceHost.exe` and Hyper-V's `vmmem`/`vmmemWSL` are Windows
+  processes. The Microsoft-publisher/Windows-path test
   survives only as a spoof guard for core image names; the list lives once in
   `tm_core::classify::is_core_os_image`, which the sampler's tree boundaries
   and the Processes page share.

@@ -127,7 +127,7 @@ pub fn top_search_panel(app: &mut TaskManApp, ui_root: &mut egui::Ui, pal: &Pale
             });
             let edit = edit_ui.add(
                 egui::TextEdit::singleline(&mut app.search)
-                    .hint_text(i18n::tr(K::SearchHint))
+                    .hint_text(i18n::tr(K::GlobalSearchHint))
                     .font(FontId::proportional(15.0))
                     .frame(egui::Frame::NONE)
                     .desired_width(edit_rect.width())

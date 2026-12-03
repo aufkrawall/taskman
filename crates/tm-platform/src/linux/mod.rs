@@ -2315,6 +2315,8 @@ impl PlatformActions for LinuxActions {
             manage_user_accounts: false,
             end_process: true,
             force_kill: true,
+            // Wayland gives a client no handle to another client's window.
+            switch_to_window: false,
             suspend_resume: true,
             set_priority: true,
             set_affinity: true,

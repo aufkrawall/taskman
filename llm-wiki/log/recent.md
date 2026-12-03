@@ -1,3 +1,19 @@
+## 2026-12-03 - Processes findability vs native Task Manager (Windows)
+
+- Trigger: side-by-side capture — ours "Background processes [130]" vs native
+  "Hintergrundprozesse (72)", no "Notepad++" row, search "notepad" found nothing.
+- Findings (verified live): native counts rows, not processes (its W-M rows
+  alone held >= 64 processes); native groups by package identity (Suche (7) =
+  SearchHost + 6 WebView2 with the same package, 83.7 MB = 23.5 + 60.2);
+  native's "Notepad++" is a `dllhost.exe` with the `NotepadPlusPlus` sparse
+  package; explorer/sihost/ShellExperienceHost/vmmemWSL were absent from
+  native's Background and Apps lists (inferred Windows processes; none is
+  critical). Native's Windows-processes section itself was not captured
+  (stale-risk: confirm with a capture).
+- `taskbar_monitor` window tests failed once and passed on rerun and on HEAD:
+  they read live desktop visibility state (pre-existing flakiness, not caused
+  here).
+
 ## 2026-11-29 - Linux Processes: TaskMan and terminal-launched GUIs as own App rows
 
 - Symptom: TaskMan started from a Konsole tab did not show as an app; its row

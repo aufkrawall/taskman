@@ -631,6 +631,16 @@ impl DumpProgressTracker {
     }
 }
 
+/// One visible top-level window of a process.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowEntry {
+    /// Opaque platform window handle (an `HWND` on Windows). Only valid while
+    /// the window exists; actions re-check it belongs to the same process.
+    pub handle: u64,
+    /// Window title; empty when the window has none.
+    pub title: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProcessEntry {
     pub pid: u32,
@@ -796,6 +806,24 @@ pub struct ProcessEntry {
     /// desktop-launch hint on weak user-session evidence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_group: Option<String>,
+    /// Windows package identity (`GetPackageFullName`) the process runs under.
+    /// A packaged process passes it to every child it starts, so it is the
+    /// OS's own answer to "which application is this helper part of". `None`
+    /// for an unpackaged process and wherever it could not be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_full_name: Option<String>,
+    /// Localized name of the packaged application this process runs
+    /// ("Notepad++" for the COM surrogate hosting its context-menu handler,
+    /// "Search" for SearchHost), as native Task Manager shows it. Set only on
+    /// the topmost process of its package in the process tree, so the
+    /// helpers inheriting the identity keep their own names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_app_name: Option<String>,
+    /// The visible top-level windows that made this process an App, in
+    /// enumeration (z) order. Empty where the platform cannot list windows;
+    /// that is not evidence of a windowless process (`has_window` is).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub windows: Vec<WindowEntry>,
     /// Runs elevated (admin/root) when determinable.
     pub elevated: Option<bool>,
     /// 32-bit process on a 64-bit OS (Windows WOW64).
@@ -899,6 +927,9 @@ impl ProcessEntry {
             has_window: false,
             app_root: false,
             app_group: None,
+            package_full_name: None,
+            package_app_name: None,
+            windows: Vec::new(),
             elevated: None,
             wow64: None,
             service_name: None,

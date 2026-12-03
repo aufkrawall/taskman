@@ -6,7 +6,9 @@
 //! Task Manager categorize processes as App, Background Process, or Windows
 //! Process?"): a visible window makes an App, a *critical* process or one of
 //! a short list of core OS images is a Windows process, and a process the
-//! platform OBSERVED to be windowless is a Background process. What the
+//! platform OBSERVED to be windowless is a Background process. The shell's own
+//! session processes (Explorer, the shell infrastructure and experience hosts)
+//! are Windows processes while they show no window, and an App when they do. What the
 //! platform cannot answer for is [`ProcCategory::Unknown`], never a
 //! Background made up from a missing observation. Microsoft-signed background
 //! machinery (WMI Provider Host, SmartScreen, shell brokers, windowless
@@ -24,6 +26,11 @@ const KERNEL_NAMES: &[&str] = &[
     "secure system",
     "system idle process",
     "[system process]",
+    // Minimal processes Hyper-V creates for a utility VM's memory (WSL 2,
+    // Windows Sandbox, containers). No image file backs them; native Task
+    // Manager lists them with Memory Compression under Windows processes.
+    "vmmem",
+    "vmmemwsl",
 ];
 
 /// Core Windows session/OS images. This is the conservative native set:
@@ -44,6 +51,13 @@ const WINDOWS_CORE_IMAGES: &[&str] = &[
     "dwm.exe",
     "conhost.exe",
 ];
+
+/// The interactive shell's own session processes. Unlike the core images
+/// these are only Windows processes while they show no window: Explorer with
+/// an open folder window is an App, exactly as in native Task Manager. They
+/// are NOT tree boundaries ([`is_core_os_image`]): Explorer must stay
+/// groupable as an app root.
+const WINDOWS_SHELL_IMAGES: &[&str] = &["explorer.exe", "sihost.exe", "shellexperiencehost.exe"];
 
 /// Unix kernel-thread name prefixes. These are absolute System evidence just
 /// like Windows kernel pseudo-process names, but the trailing separator is
@@ -103,6 +117,10 @@ fn is_unix_kernel_name(name_lower: &str) -> bool {
 
 fn is_windows_core_image(name_lower: &str) -> bool {
     WINDOWS_CORE_IMAGES.contains(&name_lower)
+}
+
+fn is_windows_shell_image(name_lower: &str) -> bool {
+    WINDOWS_SHELL_IMAGES.contains(&name_lower)
 }
 
 fn is_unix_userspace_infrastructure(name_lower: &str) -> bool {
@@ -227,6 +245,17 @@ pub fn classify(input: ClassifyInput<'_>) -> ProcCategory {
     // must win over a window: a system service may own a window without
     // becoming an application.
     if input.desktop_role == Some(DesktopRoleEvidence::System) {
+        return ProcCategory::System;
+    }
+
+    // The shell's session processes without a window, under the same spoof
+    // guard as the core images. Unknown window ownership does not demote them
+    // either: the name and ownership are the evidence here, not the window.
+    if input.platform == ProcessPlatform::Windows
+        && input.has_window != Some(true)
+        && is_windows_shell_image(&name)
+        && input.windows_owned.unwrap_or(true)
+    {
         return ProcCategory::System;
     }
 
@@ -481,7 +510,8 @@ mod tests {
             "RuntimeBroker.exe",
             "dllhost.exe",
             "taskhostw.exe",
-            "sihost.exe",
+            "StartMenuExperienceHost.exe",
+            "SearchHost.exe",
             "powershell.exe",
             "cmd.exe",
         ] {
@@ -491,6 +521,78 @@ mod tests {
                 "{name} must stay Background"
             );
         }
+    }
+
+    #[test]
+    fn windowless_shell_session_processes_are_windows_processes() {
+        // Native Windows 11 Task Manager (side-by-side capture, 2026-12-03)
+        // lists none of these under Background processes: Explorer without a
+        // folder window, the shell infrastructure host and the shell
+        // experience host are Windows processes.
+        for name in ["explorer.exe", "sihost.exe", "ShellExperienceHost.exe"] {
+            assert_eq!(
+                classify_win(3000, name, false, None, Some(true)),
+                ProcCategory::System,
+                "{name} without a window is a Windows process"
+            );
+            assert_eq!(
+                classify(ClassifyInput {
+                    platform: ProcessPlatform::Windows,
+                    pid: 3000,
+                    name,
+                    has_window: None,
+                    critical: None,
+                    windows_owned: None,
+                    desktop_role: None,
+                }),
+                ProcCategory::System,
+                "{name}: unknown window ownership is not a reason to demote it"
+            );
+        }
+    }
+
+    #[test]
+    fn explorer_with_a_window_is_an_app_and_not_a_tree_boundary() {
+        assert_eq!(
+            classify_win(3000, "explorer.exe", true, None, Some(true)),
+            ProcCategory::App
+        );
+        // Programs launched from Explorer group under it as an app root; a
+        // core-image boundary would split them off.
+        assert!(!is_core_os_image("explorer.exe"));
+        assert!(!is_core_os_image("sihost.exe"));
+    }
+
+    #[test]
+    fn a_spoofed_shell_image_name_is_not_a_windows_process() {
+        assert_eq!(
+            classify_win(3000, "explorer.exe", false, None, Some(false)),
+            ProcCategory::Background
+        );
+    }
+
+    #[test]
+    fn utility_vm_memory_processes_are_windows_processes() {
+        for name in ["vmmemWSL", "vmmem"] {
+            assert_eq!(
+                classify_win(3000, name, false, None, None),
+                ProcCategory::System,
+                "{name} has no image file and is kernel-created"
+            );
+            assert_eq!(
+                classify_win(3000, name, false, None, Some(false)),
+                ProcCategory::Background,
+                "a real file named {name} borrows the name"
+            );
+        }
+    }
+
+    #[test]
+    fn shell_names_do_not_leak_into_unix_classification() {
+        assert_eq!(
+            classify_unix(3000, "explorer.exe", Some(false), None),
+            ProcCategory::Background
+        );
     }
 
     #[test]

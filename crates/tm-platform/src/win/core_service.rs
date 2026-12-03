@@ -1133,6 +1133,11 @@ impl PlatformActions for BrokeredActions {
         )
     }
 
+    fn switch_to_window(&self, pid: u32, handle: u64) -> Result<()> {
+        // A window belongs to the interactive desktop; the broker has none.
+        self.local.switch_to_window(pid, handle)
+    }
+
     fn kill_single(&self, pid: u32) -> Result<()> {
         self.kill_process(pid, None, false)
     }

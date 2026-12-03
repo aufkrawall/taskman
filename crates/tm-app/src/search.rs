@@ -4,7 +4,8 @@
 //!
 //! For processes the fields are everything that identifies the program to a
 //! person: binary name, friendly/display name, description, publisher,
-//! owning account, PID, image path and full command line. Restricting it to
+//! owning account, PID, image path, full command line, the packaged
+//! application it runs and its window titles. Restricting it to
 //! the name meant a search for a folder, a switch, a service host's account
 //! or a vendor string found nothing even though the answer was on screen in
 //! another column.
@@ -70,8 +71,15 @@ impl Query {
             p.company.as_deref().unwrap_or(""),
             p.user.as_deref().unwrap_or(""),
             p.service_name.as_deref().unwrap_or(""),
+            p.package_app_name.as_deref().unwrap_or(""),
+            p.package_full_name.as_deref().unwrap_or(""),
             pid_s.as_str(),
         ]) {
+            return true;
+        }
+        // "Which of these is the window I am looking for" is answered by its
+        // title, which no other field carries.
+        if self.matches_any(p.windows.iter().map(|window| window.title.as_str())) {
             return true;
         }
         let path = p.exe_path.as_ref().map(|path| path.to_string_lossy());
@@ -416,6 +424,40 @@ mod tests {
         );
         assert!(Query::new("dnscache").matches_process(&p), "service name");
         assert!(!Query::new("chrome").matches_process(&p));
+    }
+
+    /// A COM surrogate says nothing about whose code it runs; its package
+    /// does. Native Task Manager finds "Notepad++" there, so must we.
+    #[test]
+    fn packaged_application_and_package_identity_match() {
+        let mut p = proc(
+            22752,
+            "dllhost.exe",
+            Some("Microsoft Corporation"),
+            "COM Surrogate",
+        );
+        assert!(!Query::new("notepad").matches_process(&p));
+        p.package_full_name = Some("NotepadPlusPlus_1.0.0.0_neutral__2247w0b46hfww".into());
+        assert!(
+            Query::new("notepadplusplus").matches_process(&p),
+            "package id"
+        );
+        p.package_app_name = Some("Notepad++".into());
+        assert!(
+            Query::new("notepad++").matches_process(&p),
+            "application name"
+        );
+    }
+
+    #[test]
+    fn window_titles_match() {
+        let mut p = proc(5, "explorer.exe", None, "Windows Explorer");
+        p.windows.push(tm_core::model::WindowEntry {
+            handle: 1,
+            title: "Downloads".into(),
+        });
+        assert!(Query::new("downl").matches_process(&p));
+        assert!(!Query::new("documents").matches_process(&p));
     }
 
     /// The long command line must not be lowercased on every keystroke for

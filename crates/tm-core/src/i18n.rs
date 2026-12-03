@@ -134,6 +134,12 @@ keys! {
         "Nach Name, Pfad, Herausgeber, Benutzer oder PID suchen",
         "Search by name, path, publisher, user or PID"
     ],
+    // The main search box also matches window titles, hosted services and
+    // command lines; a hint that never says so leaves them undiscovered.
+    GlobalSearchHint => [
+        "Name, Fenster, Dienst, Befehlszeile, Herausgeber oder PID suchen",
+        "Search name, window, service, command line, publisher or PID"
+    ],
     ClearSearch => ["Suche löschen", "Clear search"],
     Settings => ["Einstellungen", "Settings"],
     GatheringData => ["Sammle Daten…", "Gathering data…"],
@@ -149,6 +155,8 @@ keys! {
         "Windows Task Manager started"
     ],
     EndTask => ["Task beenden", "End task"],
+    SwitchTo => ["Wechseln zu", "Switch to"],
+    UntitledWindow => ["(Fenster ohne Titel)", "(Untitled window)"],
     EndTree => ["Struktur beenden", "End tree"],
     // Terminate without the graceful phase. Offered only where a graceful
     // phase exists, so no platform shows an entry that does nothing new.

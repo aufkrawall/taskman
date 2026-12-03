@@ -16,6 +16,9 @@ use windows::core::{s, w};
 #[derive(Clone, Default)]
 pub struct WindowOwners {
     pub visible: HashSet<u32>,
+    /// The top-level windows behind `visible`, per pid, with their titles:
+    /// the handle "Switch to" activates and the text search matches.
+    pub windows: HashMap<u32, Vec<tm_core::model::WindowEntry>>,
     pub not_responding: HashSet<u32>,
     /// Whether EnumWindows completed the full top-level window walk.
     pub complete: bool,
@@ -626,18 +629,83 @@ unsafe extern "system" fn enum_cb(
         if let Some(orig) = hung_window_from_ghost_window(hwnd) {
             if let EligibleWindow::App { pid, probe_hwnd } = classify_top_level(orig, true) {
                 record(scan, pid, probe_hwnd);
+                note_window(scan, pid, orig);
             }
             return windows::core::BOOL(1);
         }
 
         match classify_top_level(hwnd, false) {
-            EligibleWindow::App { pid, probe_hwnd } => record(scan, pid, probe_hwnd),
+            EligibleWindow::App { pid, probe_hwnd } => {
+                record(scan, pid, probe_hwnd);
+                // The top-level window, not the probe target: a Store app's
+                // title and activation belong to its frame.
+                note_window(scan, pid, hwnd);
+            }
             EligibleWindow::DetachedFrame(frame) => scan.detached_frames.push(frame),
             EligibleWindow::HiddenCore { pid, hwnd } => scan.hidden_cores.push((pid, hwnd)),
             EligibleWindow::Ignore => {}
         }
     }
     windows::core::BOOL(1)
+}
+
+/// "Switch to": bring `pid`'s top-level window `handle` to the foreground.
+///
+/// The handle comes from an earlier scan, so it is re-checked: it must still
+/// be a window, and still `pid`'s (for a Store app, the frame that hosts its
+/// view). A minimized window is restored asynchronously, so a hung target can
+/// never block the caller. TaskMan is the foreground process while its menu
+/// is used, which is what allows `SetForegroundWindow` to succeed.
+pub fn switch_to_window(pid: u32, handle: u64) -> tm_core::error::Result<()> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IsIconic, IsWindow, SW_RESTORE, SetForegroundWindow, ShowWindowAsync,
+    };
+    let hwnd = HWND(handle as usize as *mut std::ffi::c_void);
+    // SAFETY: every call below validates the handle itself; nothing is
+    // dereferenced.
+    unsafe {
+        let owned = handle != 0
+            && IsWindow(Some(hwnd)).as_bool()
+            && (window_pid(hwnd) == pid
+                || hosted_app_window(hwnd).is_some_and(|(app, _)| app == pid));
+        if !owned {
+            return Err(tm_core::TmError::platform(
+                "switch to window",
+                "the window was closed",
+            ));
+        }
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+        }
+        if !SetForegroundWindow(hwnd).as_bool() {
+            return Err(tm_core::TmError::platform(
+                "switch to window",
+                "Windows did not bring the window to the foreground",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Remember `top` as one of `pid`'s windows, with its title.
+///
+/// `InternalGetWindowText` reads the caption the window manager keeps and
+/// never sends a message. `GetWindowTextW` would send `WM_GETTEXT` to
+/// TaskMan's own window, from this sampler thread to the UI thread, which can
+/// then stall the scan for as long as the UI thread is busy.
+unsafe fn note_window(scan: &mut Scan, pid: u32, top: HWND) {
+    use windows::Win32::UI::WindowsAndMessaging::InternalGetWindowText;
+    let mut buffer = [0u16; 512];
+    let len = unsafe { InternalGetWindowText(top, &mut buffer) };
+    let len = usize::try_from(len).unwrap_or(0).min(buffer.len());
+    scan.owners
+        .windows
+        .entry(pid)
+        .or_default()
+        .push(tm_core::model::WindowEntry {
+            handle: top.0 as usize as u64,
+            title: String::from_utf16_lossy(&buffer[..len]),
+        });
 }
 
 /// Put a minimized Store app back into Apps.

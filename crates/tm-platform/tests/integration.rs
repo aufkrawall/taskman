@@ -325,7 +325,6 @@ fn windows_extras() {
             "RuntimeBroker.exe",
             "dllhost.exe",
             "taskhostw.exe",
-            "sihost.exe",
             "powershell.exe",
             "cmd.exe",
         ]
@@ -339,6 +338,58 @@ fn windows_extras() {
                 p.category
             );
         }
+        // The shell's session processes are Windows processes while they show
+        // no window, as in native Task Manager; Explorer with a folder window
+        // is an App.
+        if ["explorer.exe", "sihost.exe", "ShellExperienceHost.exe"]
+            .iter()
+            .any(|name| p.name.eq_ignore_ascii_case(name))
+        {
+            let expected = if p.has_window {
+                ProcCategory::App
+            } else {
+                ProcCategory::System
+            };
+            assert_eq!(
+                p.category, expected,
+                "{} (window: {})",
+                p.name, p.has_window
+            );
+        }
+    }
+    // Package identity: Windows 11's Search host runs under the Windows client
+    // package in the interactive session, and its entry process carries the
+    // application's localized name ("Search"), never the package id.
+    let own_session = snap
+        .processes
+        .iter()
+        .find(|p| p.pid == std::process::id())
+        .and_then(|p| p.session_id);
+    let search_hosts: Vec<_> = snap
+        .processes
+        .iter()
+        .filter(|p| p.name.eq_ignore_ascii_case("SearchHost.exe") && p.session_id == own_session)
+        .collect();
+    for host in &search_hosts {
+        let package = host.package_full_name.as_deref().unwrap_or_default();
+        assert!(
+            package.starts_with("MicrosoftWindows.Client.CBS_"),
+            "SearchHost package: {package:?}"
+        );
+        let name = host.package_app_name.as_deref().unwrap_or_default();
+        assert!(
+            !name.is_empty() && !name.contains("ms-resource") && !name.contains('_'),
+            "SearchHost application name: {name:?}"
+        );
+    }
+    // Visible windows carry their handles for "Switch to".
+    for p in snap.processes.iter().filter(|p| !p.windows.is_empty()) {
+        assert!(
+            p.has_window,
+            "{} lists windows without being windowed",
+            p.name
+        );
+        assert!(p.windows.iter().all(|window| window.handle != 0));
     }
     // The service catalog must name running service hosts, otherwise the
     // Processes page falls back to indistinguishable "svchost.exe" rows.

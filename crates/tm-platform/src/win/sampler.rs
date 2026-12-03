@@ -103,6 +103,8 @@ struct PidAttrs {
     /// `(pid, start_epoch_s)` generation, so unreadable SYSTEM/PPL processes do
     /// not retry PEB reads every attribute-TTL cycle forever.
     cmd_queried: bool,
+    /// Package identity; immutable for a process generation, read once.
+    package: Option<super::package::ProcessPackage>,
     /// Owning account ("DOMAIN\\user" / "SYSTEM"); immutable after process
     /// start. sysinfo leaves this unset for every process it cannot open,
     /// which is most of session 0 — see [`process_ops::token_identity`].
@@ -654,6 +656,13 @@ impl Sampler {
                     )
                 })
                 .unwrap_or((None, None, None, false, None, None));
+        // Read with the command line: both are fixed at process creation, so a
+        // generation that was already asked never pays for the handle again.
+        let known_package = self
+            .attrs
+            .get(&pid)
+            .filter(|a| a.start_epoch_s == start_epoch_s && a.cmd_queried)
+            .map(|a| a.package.clone());
         let identity_missing = known_user.is_none() || known_sid.is_none();
         let mut identity = identity_missing
             .then(|| process_ops::token_identity(pid))
@@ -744,6 +753,7 @@ impl Sampler {
             power_throttled: process_ops::efficiency_mode_state(pid),
             command_line,
             cmd_queried: true,
+            package: known_package.unwrap_or_else(|| super::package::process_package(pid)),
             start_epoch_s,
             refreshed_at: Instant::now(),
             power_refreshed_at: Instant::now(),
@@ -1761,6 +1771,9 @@ impl Sampler {
             entry.io_write_ops_delta = pc.and_then(|c| c.io_write_ops_delta);
             entry.io_other_ops_delta = pc.and_then(|c| c.io_other_ops_delta);
             entry.has_window = has_window;
+            if let Some(windows) = window_owners.windows.get(&pid_u) {
+                entry.windows = windows.clone();
+            }
             entry.service_name = service_catalog
                 .names_by_pid
                 .get(&pid_u)
@@ -1796,6 +1809,7 @@ impl Sampler {
         // the immutable sysinfo iteration above.
         let mut broker_calls_used = 0usize;
         let mut broker_time_used = Duration::ZERO;
+        let mut packages: HashMap<u32, super::package::ProcessPackage> = HashMap::new();
         for p in processes.iter_mut() {
             let a = self.attrs_for(
                 p.pid,
@@ -1873,6 +1887,10 @@ impl Sampler {
                 {
                     entry.wow64 = p.wow64;
                 }
+            }
+            if let Some(package) = &a.package {
+                p.package_full_name = Some(package.full_name.clone());
+                packages.insert(p.pid, package.clone());
             }
             p.elevated = a.elevated;
             p.uac_virtualization = a.uac_virtualization;
@@ -1973,6 +1991,7 @@ impl Sampler {
         // The ancestor walk stops at windowed processes and at system
         // processes (svchost/services/...), matching Task Manager.
         refine_categories_and_group_apps(&mut processes, window_owners.complete);
+        name_package_entries(&mut processes, &packages, super::package::app_display_name);
 
         // ---- per-process network (ETW) --------------------------------------------
         // Runs after the process list is final so pruning sees exactly the
@@ -2328,7 +2347,8 @@ fn microsoft_company(company: Option<&str>) -> bool {
 }
 
 /// Kernel pseudo-processes ("Registry", "Memory Compression", "Secure
-/// System") have no image file and no user token; every handle-based API
+/// System") and Hyper-V's minimal utility-VM memory processes ("vmmem",
+/// "vmmemWSL") have no image file and no user token; every handle-based API
 /// refuses them. `NtQuerySystemInformation(SystemProcessIdInformation)` —
 /// the kernel's own answer, see [`crate::win::image_path`] — names them as a
 /// BARE name: no NT device prefix, no directory, no extension. Every real
@@ -2342,7 +2362,7 @@ fn kernel_pseudo_role(exe_path: Option<&std::path::Path>) -> Option<&str> {
     let lower = text.to_ascii_lowercase();
     matches!(
         lower.as_str(),
-        "registry" | "memcompression" | "secure system" | "[system process]"
+        "registry" | "memcompression" | "secure system" | "[system process]" | "vmmem" | "vmmemwsl"
     )
     .then_some(text)
 }
@@ -2587,6 +2607,47 @@ fn inherit_same_image_service_accounts(
         if processes[idx].user_sid.is_none() {
             processes[idx].user_sid = user_sid;
         }
+    }
+}
+
+/// Name each package's entry process after the application it runs.
+///
+/// A packaged process passes its identity to every child it starts, so
+/// SearchHost's WebView2 renderers all carry the Search package. Only the
+/// topmost process of a package in the tree — one whose parent does not share
+/// it — takes the application's name; its helpers keep their own, as in
+/// native Task Manager. `resolve` returns `None` when the name is unknown,
+/// which leaves the row's own description in place.
+fn name_package_entries(
+    processes: &mut [ProcessEntry],
+    packages: &HashMap<u32, super::package::ProcessPackage>,
+    resolve: impl Fn(&super::package::ProcessPackage) -> Option<String>,
+) {
+    if packages.is_empty() {
+        return;
+    }
+    let by_pid: HashMap<u32, &ProcessEntry> = processes.iter().map(|p| (p.pid, p)).collect();
+    let entries: Vec<(u32, String)> = processes
+        .iter()
+        .filter_map(|p| {
+            let package = packages.get(&p.pid)?;
+            let inherited = p
+                .ppid
+                .filter(|ppid| *ppid != p.pid)
+                .and_then(|ppid| by_pid.get(&ppid))
+                .is_some_and(|parent| {
+                    is_plausible_parent(parent, p)
+                        && parent.package_full_name.as_deref() == Some(package.full_name.as_str())
+                });
+            if inherited {
+                return None;
+            }
+            resolve(package).map(|name| (p.pid, name))
+        })
+        .collect();
+    let names: HashMap<u32, String> = entries.into_iter().collect();
+    for p in processes.iter_mut() {
+        p.package_app_name = names.get(&p.pid).cloned();
     }
 }
 
@@ -2901,6 +2962,8 @@ mod tests {
         assert!(kernel_pseudo_role(Some(Path::new("Registry"))).is_some());
         assert!(kernel_pseudo_role(Some(Path::new("MemCompression"))).is_some());
         assert!(kernel_pseudo_role(Some(Path::new("Secure System"))).is_some());
+        assert!(kernel_pseudo_role(Some(Path::new("vmmemWSL"))).is_some());
+        assert!(kernel_pseudo_role(Some(Path::new(r"C:\Tools\vmmemWSL.exe"))).is_none());
         assert!(kernel_pseudo_role(None).is_none());
         assert!(kernel_pseudo_role(Some(Path::new(r"\Device\HarddiskVolume3\Registry"))).is_none());
         assert!(kernel_pseudo_role(Some(Path::new(r"C:\Users\dev\Registry"))).is_none());
@@ -3064,6 +3127,59 @@ mod tests {
         assert_eq!(category(500), ProcCategory::Background);
         assert_eq!(category(600), ProcCategory::Background);
         assert_eq!(category(700), ProcCategory::System);
+    }
+
+    #[test]
+    fn only_the_topmost_process_of_a_package_takes_the_application_name() {
+        use super::super::package::ProcessPackage;
+        let search = |app: &str| ProcessPackage {
+            full_name: "MicrosoftWindows.Client.CBS_1000.26100.505.0_x64__cw5n1h2txyewy".into(),
+            app_id: Some(format!("MicrosoftWindows.Client.CBS_cw5n1h2txyewy!{app}")),
+        };
+        let mut host = ProcessEntry::new(10, "SearchHost.exe");
+        host.ppid = Some(1);
+        let mut webview = ProcessEntry::new(11, "msedgewebview2.exe");
+        webview.ppid = Some(10);
+        // Same package, started elsewhere: an entry of its own.
+        let mut input = ProcessEntry::new(12, "TextInputHost.exe");
+        input.ppid = Some(1);
+        let plain = ProcessEntry::new(13, "notepad.exe");
+        let mut processes = vec![host, webview, input, plain];
+        let packages: HashMap<u32, ProcessPackage> = [
+            (10, search("CortanaUI")),
+            (11, search("CortanaUI")),
+            (12, search("InputApp")),
+        ]
+        .into_iter()
+        .collect();
+        for p in &mut processes {
+            p.package_full_name = packages
+                .get(&p.pid)
+                .map(|package| package.full_name.clone());
+        }
+        name_package_entries(&mut processes, &packages, |package| {
+            package
+                .app_id
+                .as_deref()
+                .and_then(|id| id.rsplit_once('!'))
+                .map(|(_, app)| format!("name of {app}"))
+        });
+        let name = |pid| {
+            processes
+                .iter()
+                .find(|p| p.pid == pid)
+                .unwrap()
+                .package_app_name
+                .clone()
+        };
+        assert_eq!(name(10).as_deref(), Some("name of CortanaUI"));
+        assert_eq!(
+            name(11),
+            None,
+            "a helper inheriting the package keeps its own name"
+        );
+        assert_eq!(name(12).as_deref(), Some("name of InputApp"));
+        assert_eq!(name(13), None);
     }
 
     #[test]

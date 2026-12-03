@@ -26,6 +26,9 @@ png = "0.18"
 resvg = { version = "0.49.0", default-features = false, features = ["svgz"] }
 
 [target.'cfg(windows)'.dependencies]
+# Package manifests (AppxManifest.xml) name a packaged process's application;
+# already in the tree, so no new crate is built.
+roxmltree = "0.21"
 # Image hashes for the Windows broker's protected install manifest (the Linux
 # service identifies its clients by inode, not by hash).
 sha2 = { workspace = true }
