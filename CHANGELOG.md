@@ -8,6 +8,7 @@
 - **A second launch on Linux no longer opens a second TaskMan window.** The running instance now always acknowledges the handover. On Wayland the second launch forwards its `XDG_ACTIVATION_TOKEN` to the running instance, which uses it to ask the compositor to raise its window; without a token the window is shown and the compositor decides about focus.
 - **Processes: Explorer, the shell hosts and WSL's memory process are Windows processes, as in native Task Manager (Windows).** Windows Explorer without a folder window, Shell Infrastructure Host, Windows Shell Experience Host and `vmmem`/`vmmemWSL` were listed under Background processes. They are now Windows processes; Explorer with an open folder window is still an App.
 - **Processes: the section headers count rows, like native Task Manager.** "Background processes [130]" counted processes while the section showed far fewer rows; every section now counts the rows it shows, so a WhatsApp row with seven helpers counts once.
+- **Process properties opens wide enough for the I/O file list.** The window opened at 900 pt, so the I/O page's Size and Last I/O columns sat behind a horizontal scroll bar; it now opens as wide as that list needs (still limited to the screen).
 
 ### New
 
@@ -15,6 +16,7 @@
 - **Search shows where a match belongs.** A match is listed under its section and the app or group it belongs to (shown dimmed), instead of in one flat list where twenty "Microsoft Edge WebView2" rows could not be told apart. Search now also finds packaged app names and window titles; the search box says what it searches.
 - **Switch to (Windows).** The context menu of an app with a window starts with "Switch to", which brings the window to the front and restores it when minimized, minimized Store apps included; an app with several windows lists them by title. Hovering an app's name lists its window titles.
 - **Processes: packaged apps show their own logo (Windows).** A row named after a packaged app shows the app's icon instead of the host program's, so "Notepad++ (dllhost.exe)" no longer carries the generic COM Surrogate glyph, and Search, Terminal or WhatsApp show the logo the taskbar shows, in the variant made for the light or dark theme. A package without a usable logo keeps the program's icon.
+- **Details: drag column headers to reorder them.** Like on the Processes page, a Details column can be dragged to a new place; the order is saved, and the Select columns dialog's arrows still do the same from the keyboard.
 - **Force kill (Linux).** The `Processes` and `Details` context menus offer `Force kill`, which sends `SIGKILL` immediately without the graceful phase; several selected processes are confirmed first. Windows does not show it, because its End task is already immediate.
 
 ## 0.1.37 - 2026-11-30

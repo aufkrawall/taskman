@@ -83,6 +83,13 @@ Driven by a side-by-side capture against native Windows 11 Task Manager.
   decodes an absolute `.png` path itself (`xdg_icons::decode_png_rgba`, box
   downscale to <= 64) instead of asking the shell, which would return the PNG
   file-type icon.
+- **Details header drag.** Details is `reorderable(0..visible)`;
+  `State::drag_visible` moves the dragged column next to the target's place in
+  the full `order` (hidden columns keep their slots) and persists through
+  `persist_column_prefs`.
+- **Process Properties width.** The window's default width is
+  `process_io::FILE_GRID_MIN_WIDTH` (sum of the file grid's column widths and
+  gaps, pinned by a test) plus `PROPERTIES_CHROME_WIDTH`.
 - Deliberately not done: a Processes column chooser (PID/Publisher/Command
   line columns) — `sort_col` and the reorderable value-column model assume
   `FIXED_COLS + value index`, so it is a larger change; see `known-debt.md`.

@@ -862,6 +862,33 @@ impl State {
         true
     }
 
+    /// A header drag: the visible column at display slot `from` lands at slot
+    /// `to`, shifting the ones between. Hidden columns keep their place
+    /// relative to their visible neighbours' old positions, so showing one
+    /// again does not scatter the user's order.
+    fn drag_visible(&mut self, from: usize, to: usize) -> bool {
+        let visible: Vec<ColumnId> = self
+            .order
+            .iter()
+            .copied()
+            .filter(|candidate| self.visible.contains(candidate))
+            .collect();
+        if from == to || from >= visible.len() || to >= visible.len() {
+            return false;
+        }
+        let moved = visible[from];
+        let anchor = visible[to];
+        self.order.retain(|candidate| *candidate != moved);
+        let Some(at) = self.order.iter().position(|candidate| *candidate == anchor) else {
+            return false;
+        };
+        // Moving right lands after the anchor, moving left before it.
+        let at = if to > from { at + 1 } else { at };
+        self.order.insert(at, moved);
+        self.invalidate();
+        true
+    }
+
     pub fn lang_generation(&self) -> u64 {
         i18n::lang() as u64
     }
@@ -1192,9 +1219,13 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
     let row_h = tablekit::row_height(app.shared.settings.details_row_density);
     // Native TM packs the Details list by default; the user can switch to
     // Normal (32 px) from the tab's overflow menu.
+    // Every visible column can be dragged, as in native Task Manager's
+    // Details list; the Select-columns dialog's arrows are the keyboard route.
+    let visible_count = visible_cols.len();
     let mut table = app
         .make_table("details", cols_rendered)
-        .with_row_height(row_h);
+        .with_row_height(row_h)
+        .reorderable(0..visible_count);
 
     let key = (
         snap.timestamp_ms,
@@ -1540,6 +1571,12 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
         let order = app.details_state.clicked_column(cid);
         persist_sort_pref(app, cid, order);
     }
+    if let Some((from, to)) = table.take_reorder()
+        && app.details_state.drag_visible(from, to)
+    {
+        // Widths are stored per column id, so they follow their column.
+        persist_column_prefs(app);
+    }
     app.persist_table(&table);
     app.details_state.cache = cache;
 
@@ -1743,6 +1780,15 @@ fn ctx_from(ui: &egui::Ui) -> egui::Context {
 /// order is only stored while it differs from the built-in order, and
 /// visibility entries matching the defaults are dropped, so fresh installs
 /// and never-touched tables keep following schema changes.
+/// Room the Process Properties window needs around a page's content: the
+/// window frame, the page margins and a vertical scroll bar.
+const PROPERTIES_CHROME_WIDTH: f32 = 64.0;
+/// Default width of the Process Properties window: wide enough that the I/O
+/// page's file list shows its Size and Last I/O columns without scrolling.
+/// Too wide for the screen, egui clamps it to the viewport.
+const PROPERTIES_DEFAULT_WIDTH: f32 =
+    crate::tabs::process_io::FILE_GRID_MIN_WIDTH + PROPERTIES_CHROME_WIDTH;
+
 fn persist_column_prefs(app: &mut TaskManApp) {
     const TABLE: &str = "details";
     let visibility = app.details_state.saved_visibility();
@@ -5205,7 +5251,7 @@ pub fn process_properties_dialog(app: &mut TaskManApp, ctx: &egui::Context) {
         .open(&mut open)
         .collapsible(false)
         .resizable(true)
-        .default_size([900.0, 600.0])
+        .default_size([PROPERTIES_DEFAULT_WIDTH, 600.0])
         .min_size([680.0, 420.0])
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ctx, |ui| {
@@ -6593,6 +6639,45 @@ mod tests {
         assert!(s.move_visible(ColumnId::Pid, -1));
         assert_eq!(s.ordered_visible()[0].cid, ColumnId::Pid);
         assert!(!s.move_visible(ColumnId::Pid, -1));
+    }
+
+    #[test]
+    fn a_header_drag_moves_one_column_and_keeps_hidden_ones_in_place() {
+        let mut s = State::default();
+        let visible = |s: &State| -> Vec<ColumnId> {
+            s.ordered_visible().iter().map(|spec| spec.cid).collect()
+        };
+        let before = visible(&s);
+        let hidden_before: Vec<ColumnId> = s
+            .order
+            .iter()
+            .copied()
+            .filter(|cid| !s.is_visible(*cid))
+            .collect();
+        // Drag the first column two slots right.
+        assert!(s.drag_visible(0, 2));
+        let after = visible(&s);
+        assert_eq!(after[..3], [before[1], before[2], before[0]]);
+        assert_eq!(after[3..], before[3..]);
+        // And back: dragging left lands before the target.
+        assert!(s.drag_visible(2, 0));
+        assert_eq!(visible(&s), before);
+        let hidden_after: Vec<ColumnId> = s
+            .order
+            .iter()
+            .copied()
+            .filter(|cid| !s.is_visible(*cid))
+            .collect();
+        assert_eq!(hidden_after, hidden_before);
+        // A drag that goes nowhere, or past the end, changes nothing.
+        assert!(!s.drag_visible(1, 1));
+        assert!(!s.drag_visible(0, before.len()));
+        // The dragged order is what gets saved.
+        assert!(s.drag_visible(before.len() - 1, 0));
+        let order = s.saved_order();
+        let mut restored = State::default();
+        restored.apply_saved_prefs(None, Some(&order));
+        assert_eq!(visible(&restored)[0], before[before.len() - 1]);
     }
 
     #[test]

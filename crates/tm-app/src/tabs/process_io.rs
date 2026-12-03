@@ -1231,7 +1231,7 @@ pub fn show(
 
     egui::Grid::new("process-io-files-grid")
         .num_columns(7)
-        .spacing(Vec2::new(16.0, 6.0))
+        .spacing(Vec2::new(FILE_GRID_GAP, 6.0))
         .striped(true)
         .show(ui, |ui| {
             // Header Row
@@ -1452,6 +1452,18 @@ const COL_WRITE_W: f32 = 95.0;
 const COL_TOTAL_W: f32 = 105.0;
 const COL_SIZE_W: f32 = 90.0;
 const COL_LAST_IO_W: f32 = 80.0;
+/// Horizontal gap between the file grid's columns.
+const FILE_GRID_GAP: f32 = 16.0;
+/// Width the file grid needs to show every column without scrolling; the
+/// Process Properties window opens at least this wide (plus its chrome).
+pub(crate) const FILE_GRID_MIN_WIDTH: f32 = COL_FILE_MIN_W
+    + COL_PATH_MIN_W
+    + COL_READ_W
+    + COL_WRITE_W
+    + COL_TOTAL_W
+    + COL_SIZE_W
+    + COL_LAST_IO_W
+    + 6.0 * FILE_GRID_GAP;
 
 /// Paint all seven column headers of the file table.
 fn show_file_header_row(
@@ -3048,6 +3060,47 @@ mod tests {
         assert!(
             ctx.any_popup_open(),
             "right clicking file entry opens context menu"
+        );
+    }
+
+    #[test]
+    fn the_file_grid_fits_the_width_the_properties_window_opens_with() {
+        // The window's default width is derived from this constant; if the
+        // header grows past it, Size and Last I/O start behind a scroll bar
+        // again.
+        let pal = theme::DARK;
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(2000.0, 100.0));
+        let mut width = 0.0;
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                let mut sort_change = None;
+                width = egui::Grid::new("fit-file-header-grid")
+                    .num_columns(7)
+                    .spacing(Vec2::new(FILE_GRID_GAP, 6.0))
+                    .show(ui, |ui| {
+                        show_file_header_row(
+                            ui,
+                            &pal,
+                            FileSortColumn::Total,
+                            false,
+                            &mut sort_change,
+                        );
+                        ui.end_row();
+                    })
+                    .response
+                    .rect
+                    .width();
+            },
+        );
+        output.drop_without_applying_deltas();
+        assert!(
+            (width - FILE_GRID_MIN_WIDTH).abs() < 1.0,
+            "grid {width} vs constant {FILE_GRID_MIN_WIDTH}"
         );
     }
 
