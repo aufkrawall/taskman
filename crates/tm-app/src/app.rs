@@ -1069,6 +1069,11 @@ impl TaskManApp {
             processes_state.sort_col = sort.column;
             processes_state.ascending = sort.ascending;
         }
+        // After the sort: a restored sort on an optional column that is not
+        // on falls back to Name.
+        if let Some(visible) = settings.col_visible.get("processes") {
+            processes_state.apply_saved_visibility(visible);
+        }
         let startup_sort =
             restored_sort(&settings, "startup", &["name", "pub", "status", "impact"])
                 .unwrap_or_else(|| crate::widgets::tablekit::SortState::new(0, true));

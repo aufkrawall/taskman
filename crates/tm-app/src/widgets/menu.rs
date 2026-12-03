@@ -269,6 +269,50 @@ pub fn context_menu_kb(resp: &Response, keyboard_open: bool, add: impl FnOnce(&m
     drop_stale_kb_handoff(&resp.ctx);
 }
 
+/// A context menu for an area that is not one widget, such as a table's
+/// header row, whose cells keep their own primary clicks.
+///
+/// `open_at` opens it at that position (the pointer of the right-click, or
+/// the area's corner from the keyboard); the position is remembered while it
+/// stays open. `keyboard` hands the first entry keyboard focus, like
+/// [`context_menu_kb`].
+pub fn area_menu(
+    ctx: &egui::Context,
+    id: egui::Id,
+    layer: egui::LayerId,
+    open_at: Option<egui::Pos2>,
+    keyboard: bool,
+    add: impl FnOnce(&mut Ui),
+) {
+    let anchor_id = id.with("anchor");
+    if let Some(pos) = open_at {
+        let owner = ctx.memory(|memory| memory.focused());
+        ctx.data_mut(|data| {
+            data.insert_temp(anchor_id, pos);
+            data.insert_temp(egui::Id::new(MENU_RETURN_FOCUS), owner);
+        });
+    }
+    let Some(pos) = ctx.data(|data| data.get_temp::<egui::Pos2>(anchor_id)) else {
+        return;
+    };
+    if keyboard {
+        ctx.data_mut(|data| data.insert_temp(egui::Id::new(KB_INITIAL_FOCUS), id));
+    }
+    let shown = egui::Popup::new(id, ctx.clone(), egui::PopupAnchor::Position(pos), layer)
+        .kind(egui::PopupKind::Menu)
+        .layout(egui::Layout::top_down_justified(egui::Align::Min))
+        .open_memory(open_at.map(|_| egui::containers::SetOpenCommand::Bool(true)))
+        .style(style)
+        .show(|ui| {
+            handle_menu_layer_navigation(ui);
+            add(ui);
+        });
+    if shown.is_none() {
+        ctx.data_mut(|data| data.remove_temp::<egui::Pos2>(anchor_id));
+    }
+    drop_stale_kb_handoff(ctx);
+}
+
 /// A drop-down button in the app chrome that opens a menu in the same style.
 pub fn menu_button(
     ui: &mut Ui,

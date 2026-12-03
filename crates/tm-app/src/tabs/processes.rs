@@ -51,19 +51,130 @@ use crate::theme;
 use crate::widgets::menu;
 use crate::widgets::tablekit::{self, Aggregates, HeatCell, TmColumn};
 
-/// Stable ids of every column in LOGICAL order, for sort persistence.
+/// Stable ids of every column in LOGICAL order, for sort persistence: Name,
+/// Status, the value columns, then the optional [`InfoColumn`]s.
 pub fn column_ids() -> Vec<&'static str> {
-    value_columns::column_ids(["name", "status"])
+    let mut ids = value_columns::column_ids(["name", "status"]);
+    ids.extend(INFO_COLUMNS.iter().map(|col| col.id()));
+    ids
 }
 
-fn columns(value_order: &[usize]) -> Vec<TmColumn> {
-    value_columns::columns(
-        vec![
-            TmColumn::text("name", i18n::tr(K::ColName), 340.0),
-            TmColumn::text("status", i18n::tr(K::ColStatus), 190.0),
-        ],
-        value_order,
-    )
+/// The table's columns in display order: Name, Status, the optional columns
+/// the user turned on, then the numeric block in the user's drag order.
+fn columns(value_order: &[usize], info: &[InfoColumn]) -> Vec<TmColumn> {
+    let mut leading = vec![
+        TmColumn::text("name", i18n::tr(K::ColName), 340.0),
+        TmColumn::text("status", i18n::tr(K::ColStatus), 190.0),
+    ];
+    leading.extend(
+        info.iter()
+            .map(|col| TmColumn::text(col.id(), col.label(), col.width())),
+    );
+    value_columns::columns(leading, value_order)
+}
+
+/// Optional descriptive columns, offered from the header's context menu in
+/// native Task Manager's order. They sit between Status and the numeric block
+/// (the heat band stays one contiguous span) and are hidden by default.
+///
+/// Their LOGICAL index is [`INFO_LOGICAL_BASE`] + catalogue position, i.e.
+/// after every value column, so showing or hiding one never renumbers the
+/// logical index of an active or persisted value sort.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InfoColumn {
+    Type,
+    Publisher,
+    Pid,
+    ProcessName,
+    CommandLine,
+}
+
+const INFO_COLUMNS: [InfoColumn; 5] = [
+    InfoColumn::Type,
+    InfoColumn::Publisher,
+    InfoColumn::Pid,
+    InfoColumn::ProcessName,
+    InfoColumn::CommandLine,
+];
+
+/// Logical index of the first [`InfoColumn`].
+const INFO_LOGICAL_BASE: usize = FIXED_COLS + VALUE_COLS;
+
+impl InfoColumn {
+    fn index(self) -> usize {
+        INFO_COLUMNS
+            .iter()
+            .position(|col| *col == self)
+            .unwrap_or(0)
+    }
+
+    fn id(self) -> &'static str {
+        match self {
+            Self::Type => "type",
+            Self::Publisher => "publisher",
+            Self::Pid => "pid",
+            Self::ProcessName => "image",
+            Self::CommandLine => "cmdline",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Type => i18n::tr(K::ColType),
+            Self::Publisher => i18n::tr(K::ColPublisher),
+            Self::Pid => i18n::tr(K::ColPid),
+            Self::ProcessName => i18n::tr(K::ColProcessName),
+            Self::CommandLine => i18n::tr(K::PropCommandLine),
+        }
+    }
+
+    fn width(self) -> f32 {
+        match self {
+            Self::Type => 150.0,
+            Self::Publisher => 180.0,
+            Self::Pid => 80.0,
+            Self::ProcessName => 170.0,
+            Self::CommandLine => 320.0,
+        }
+    }
+
+    fn logical(self) -> usize {
+        INFO_LOGICAL_BASE + self.index()
+    }
+
+    fn from_logical(logical: usize) -> Option<Self> {
+        logical
+            .checked_sub(INFO_LOGICAL_BASE)
+            .and_then(|index| INFO_COLUMNS.get(index).copied())
+    }
+
+    /// The cell text of `row`. A group row answers only what its members
+    /// share by construction (type, publisher); a process-specific value on a
+    /// group would name one member as if it were the group.
+    fn text(self, row: &RowData) -> std::borrow::Cow<'_, str> {
+        use std::borrow::Cow;
+        let own = !row.aggregate && !row.synthetic;
+        match self {
+            Self::Type => Cow::Borrowed(category_label(row.category)),
+            Self::Publisher => Cow::Borrowed(row.publisher.as_deref().unwrap_or("")),
+            Self::Pid if own => Cow::Owned(row.pid.to_string()),
+            Self::ProcessName if own => Cow::Borrowed(row.image.as_str()),
+            Self::CommandLine if own => Cow::Borrowed(row.command_line.as_deref().unwrap_or("")),
+            Self::Pid | Self::ProcessName | Self::CommandLine => Cow::Borrowed(""),
+        }
+    }
+}
+
+/// The Type column's wording for a category: the singular of the section it
+/// is listed in.
+fn category_label(category: ProcCategory) -> &'static str {
+    match category {
+        ProcCategory::App => i18n::tr(K::TypeApp),
+        ProcCategory::Background => i18n::tr(K::TypeBackground),
+        ProcCategory::System if cfg!(target_os = "windows") => i18n::tr(K::TypeWindows),
+        ProcCategory::System => i18n::tr(K::TypeSystem),
+        ProcCategory::Unknown => i18n::tr(K::GroupUnknown),
+    }
 }
 
 impl RowData {
@@ -100,6 +211,12 @@ pub struct RowData {
     /// The packaged application's logo, painted instead of the executable's
     /// icon on the row named after the app (see [`RowData::icon_key`]).
     pub logo: Option<tm_core::model::PackageLogo>,
+    /// The section the row is listed in, for the Type column.
+    pub category: ProcCategory,
+    /// File publisher (company) of the row's process, for the Publisher column.
+    pub publisher: Option<String>,
+    /// Image name of the row's process, for the Process name column.
+    pub image: String,
     pub children: bool,
     /// Presentation-only application/family summary. It deliberately reuses
     /// the representative process identity as its stable expansion key, but
@@ -196,6 +313,8 @@ pub struct State {
     view_generation: u64,
     /// Logical value-column index per display slot; the user's drag order.
     value_order: Vec<usize>,
+    /// The optional columns turned on, in catalogue order.
+    info_cols: Vec<InfoColumn>,
     /// Where the selection sat among the selectable rows last frame, so a
     /// selection emptied by its process exiting lands on the neighbour.
     last_selected_pos: Option<usize>,
@@ -218,20 +337,101 @@ impl State {
         }
     }
 
+    /// Display slot of the first value column: after Name, Status and the
+    /// optional columns that are on.
+    fn value_lead(&self) -> usize {
+        FIXED_COLS + self.info_cols.len()
+    }
+
     /// Display slot -> logical column.
     fn logical_col(&self, display: usize) -> usize {
-        value_columns::logical_col(&self.value_order, display)
+        let info = self.info_cols.len();
+        match display.checked_sub(FIXED_COLS) {
+            Some(slot) if slot < info => self.info_cols[slot].logical(),
+            Some(_) => value_columns::logical_col(&self.value_order, display - info),
+            None => display,
+        }
     }
 
-    /// Logical column -> display slot.
+    /// Logical column -> display slot. A hidden optional column has none and
+    /// answers Name's; hiding the sorted column resets the sort first, so the
+    /// sort caret never lands there.
     fn display_col(&self, logical: usize) -> usize {
-        value_columns::display_col(&self.value_order, logical)
+        if let Some(col) = InfoColumn::from_logical(logical) {
+            return self
+                .info_cols
+                .iter()
+                .position(|candidate| *candidate == col)
+                .map_or(0, |slot| FIXED_COLS + slot);
+        }
+        match logical.checked_sub(FIXED_COLS) {
+            Some(_) => {
+                value_columns::display_col(&self.value_order, logical) + self.info_cols.len()
+            }
+            None => logical,
+        }
     }
 
-    /// Move the column at display slot `from` so it lands at slot `to`.
+    /// Move the value column at display slot `from` so it lands at slot `to`.
     /// Returns false when the gesture would change nothing.
     fn move_column(&mut self, from: usize, to: usize) -> bool {
+        let info = self.info_cols.len();
+        let (Some(from), Some(to)) = (from.checked_sub(info), to.checked_sub(info)) else {
+            return false;
+        };
+        if from < FIXED_COLS || to < FIXED_COLS {
+            return false;
+        }
         value_columns::move_column(&mut self.value_order, from, to)
+    }
+
+    fn info_visible(&self, col: InfoColumn) -> bool {
+        self.info_cols.contains(&col)
+    }
+
+    /// Turn an optional column on or off. Hiding the sorted column falls
+    /// back to the default Name sort, like Details.
+    pub fn set_info_visible(&mut self, col: InfoColumn, on: bool) {
+        if on == self.info_visible(col) {
+            return;
+        }
+        if on {
+            self.info_cols.push(col);
+            self.info_cols.sort_by_key(|candidate| candidate.index());
+        } else {
+            self.info_cols.retain(|candidate| *candidate != col);
+            if self.sort_col == col.logical() {
+                self.sort_col = 0;
+                self.ascending = true;
+            }
+        }
+        self.invalidate();
+    }
+
+    /// The optional columns that are on, as `id -> true` (absent = off, the
+    /// default), for `Settings::col_visible`.
+    pub fn saved_visibility(&self) -> std::collections::BTreeMap<String, bool> {
+        self.info_cols
+            .iter()
+            .map(|col| (col.id().to_string(), true))
+            .collect()
+    }
+
+    /// Adopt persisted optional columns; unknown ids are ignored. A restored
+    /// sort on a column that is not on falls back to Name.
+    pub fn apply_saved_visibility(&mut self, visible: &std::collections::BTreeMap<String, bool>) {
+        self.info_cols = INFO_COLUMNS
+            .iter()
+            .copied()
+            .filter(|col| visible.get(col.id()).copied().unwrap_or(false))
+            .collect();
+        if let Some(col) = InfoColumn::from_logical(self.sort_col)
+            && !self.info_visible(col)
+        {
+            self.sort_col = 0;
+            self.ascending = true;
+        }
+        self.invalidate();
     }
 
     /// Display order as stable ids, for persistence.
@@ -419,13 +619,15 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
     );
 
     let value_order = app.processes_state.value_order.clone();
+    let info_cols = app.processes_state.info_cols.clone();
+    let value_lead = app.processes_state.value_lead();
     let row_h = tablekit::row_height(app.shared.settings.processes_row_density);
     // Only the numeric block is draggable: `heat_cells` paints the blue band
     // as one contiguous span, and the Name cell owns the tree chevron.
     let mut table = app
-        .make_table("processes", columns(&value_order))
+        .make_table("processes", columns(&value_order, &info_cols))
         .with_row_height(row_h)
-        .reorderable(FIXED_COLS..FIXED_COLS + VALUE_COLS);
+        .reorderable(value_lead..value_lead + VALUE_COLS);
 
     // Rebuild the flattened model only when snapshot/search/sort/view-state
     // changes — expansion is part of the key (§11.1).
@@ -504,9 +706,16 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
     let logical_aggs = agg.strings();
     // Header totals are produced in logical order and shown in display order.
     let aggs: Vec<String> = value_columns::in_display_order(&value_order, &logical_aggs);
-    prepare_auto_fit_widths(ui, &mut table, rows, &aggs, &value_order);
+    prepare_auto_fit_widths(ui, &mut table, rows, &aggs, &value_order, &info_cols);
 
     let avail = tablekit::table_avail(ui);
+    // Where the header row lands, captured before the table consumes the
+    // space: a right-click there opens the column menu (see `header_menu`).
+    let header_rect = egui::Rect::from_min_size(
+        ui.cursor().min,
+        // The header carries the totals row, so it is the tall variant.
+        egui::vec2(avail.min(table.total_width()), tablekit::HEADER_H),
+    );
     // Consume any pending scroll request as a flat display-row index so the
     // table can bring it into view vertically even when it lies outside the
     // currently rendered virtualization window.
@@ -606,8 +815,80 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
         app.persist_column_order("processes", order, &default_value_order_ids());
         app.processes_state.invalidate();
     }
+    header_menu(app, ui, header_rect, dialog_open);
     app.persist_table(&table);
     app.processes_state.cache = cache;
+}
+
+/// Native Task Manager's header menu: right-click a column header (or press
+/// the Menu key / Shift+F10 on a focused header) to choose which optional
+/// columns are shown. Name and Status are always on.
+fn header_menu(app: &mut TaskManApp, ui: &egui::Ui, header_rect: egui::Rect, dialog_open: bool) {
+    let ctx = ui.ctx().clone();
+    let pointer_open = ctx.input(|i| {
+        i.pointer.button_clicked(egui::PointerButton::Secondary)
+            && i.pointer
+                .interact_pos()
+                .is_some_and(|pos| header_rect.contains(pos))
+    });
+    let keyboard_open = !dialog_open
+        && !ctx.any_popup_open()
+        && ctx.input(|i| {
+            i.key_pressed(egui::Key::ContextMenu)
+                || (i.key_pressed(egui::Key::F10) && i.modifiers.shift)
+        })
+        && tablekit::header_has_focus(&ctx, "processes");
+    let open_at = if pointer_open && !dialog_open {
+        ctx.input(|i| i.pointer.interact_pos())
+    } else if keyboard_open {
+        Some(header_rect.left_bottom())
+    } else {
+        None
+    };
+    let mut changed = false;
+    menu::area_menu(
+        &ctx,
+        egui::Id::new("processes-header-menu"),
+        ui.layer_id(),
+        open_at,
+        keyboard_open,
+        |ui| {
+            let _ = menu::check_enabled(ui, i18n::tr(K::ColName), true, false);
+            for col in INFO_COLUMNS {
+                if col == InfoColumn::Publisher {
+                    // Native order: Type, Status, Publisher, …
+                    let _ = menu::check_enabled(ui, i18n::tr(K::ColStatus), true, false);
+                }
+                let mut on = app.processes_state.info_visible(col);
+                if menu::toggle(ui, col.label(), &mut on).clicked() {
+                    app.processes_state.set_info_visible(col, on);
+                    changed = true;
+                    ui.close();
+                }
+            }
+        },
+    );
+    if changed {
+        persist_info_columns(app);
+    }
+}
+
+fn persist_info_columns(app: &mut TaskManApp) {
+    let visible = app.processes_state.saved_visibility();
+    if visible.is_empty() {
+        app.shared.settings.col_visible.remove("processes");
+    } else {
+        app.shared
+            .settings
+            .col_visible
+            .insert("processes".to_string(), visible);
+    }
+    let sort_col = app.processes_state.sort_col;
+    let ascending = app.processes_state.ascending;
+    if let Some(id) = column_ids().get(sort_col) {
+        app.persist_sort("processes", id, ascending);
+    }
+    app.save_settings();
 }
 
 /// Arrow/Home/End/Page navigation for the virtualized process model, plus
@@ -1072,6 +1353,7 @@ fn prepare_auto_fit_widths(
     rows: &[DisplayRow],
     aggs: &[String],
     value_order: &[usize],
+    info_cols: &[InfoColumn],
 ) {
     if !tablekit::auto_fit_wanted(ui) {
         return;
@@ -1097,10 +1379,16 @@ fn prepare_auto_fit_widths(
             status_w += tablekit::text_width(ui, i18n::tr(K::StNotResponding), tablekit::FONT_ROW);
         }
         widths[1] = widths[1].max(status_w);
+        for (i, col) in info_cols.iter().enumerate() {
+            let text = col.text(row);
+            widths[FIXED_COLS + i] = widths[FIXED_COLS + i]
+                .max(tablekit::text_width(ui, &text, tablekit::FONT_ROW) + 22.0);
+        }
+        let lead = FIXED_COLS + info_cols.len();
         let values: Vec<String> = value_order.iter().map(|&li| value_text(row, li)).collect();
         for (i, text) in values.iter().enumerate() {
-            widths[i + 2] =
-                widths[i + 2].max(tablekit::text_width(ui, text, tablekit::FONT_ROW) + 22.0);
+            widths[lead + i] =
+                widths[lead + i].max(tablekit::text_width(ui, text, tablekit::FONT_ROW) + 22.0);
         }
     }
     for (col, agg) in table.numeric_indices().zip(aggs.iter()).collect::<Vec<_>>() {
@@ -1260,11 +1548,37 @@ fn row_ui<'a>(
     // is part of the same built model (`RowData::cells`), so a repaint borrows
     // it instead of formatting every visible cell again — and the buffer is the
     // caller's, so nothing is allocated per row.
+    // Optional columns: plain text, clipped to the cell; the full value of a
+    // clipped one (a long command line) is the cell's tooltip.
+    let mut info_tip: Option<String> = None;
+    for (slot, col) in app.processes_state.info_cols.iter().enumerate() {
+        let text = col.text(row);
+        if text.is_empty() {
+            continue;
+        }
+        let column = FIXED_COLS + slot;
+        let clipped = table.text_cell(ui, rect, column, &text, pal, row.context);
+        if clipped
+            && info_tip.is_none()
+            && ui
+                .ctx()
+                .pointer_latest_pos()
+                .is_some_and(|pointer| table.col_rect(column, rect).contains(pointer))
+        {
+            info_tip = Some(text.into_owned());
+        }
+    }
     cells.clear();
     for &li in &app.processes_state.value_order {
         cells.push(HeatCell::new(row.heat[li], row.cells[li].as_str()));
     }
-    table.heat_cells(ui, pal, rect, FIXED_COLS, cells.as_slice());
+    table.heat_cells(
+        ui,
+        pal,
+        rect,
+        app.processes_state.value_lead(),
+        cells.as_slice(),
+    );
     let unknown = [
         (CPU_VALUE, row.cpu_available),
         (NET_VALUE, row.net_available),
@@ -1364,6 +1678,7 @@ fn row_ui<'a>(
     let tip = status_tip
         .or(unknown_tip)
         .or(mem_tip)
+        .or(info_tip.as_deref())
         .or(name_tip.as_deref())
         .or(row.tooltip.as_deref());
     let resp = match tip {
@@ -2139,7 +2454,7 @@ fn build_grouped_rows(
         // always the first row no matter which category it belongs to. App
         // families and same-image groups stay collapsible inside that flat
         // list.
-        if sort_col < FIXED_COLS {
+        if !is_value_sort(sort_col) {
             out.push(DisplayRow::GroupHeader(gi, total));
             if group_collapsed.get(gi as usize).copied().unwrap_or(false) {
                 continue;
@@ -2162,7 +2477,7 @@ fn build_grouped_rows(
             }
         }
     }
-    if sort_col >= FIXED_COLS {
+    if is_value_sort(sort_col) {
         sort_blocks_globally(&mut out, sort_col, ascending);
     }
     normalize_heat(&mut out);
@@ -2526,6 +2841,9 @@ fn emit_flat_with_family_groups<'a>(
                 name: format!("{} [{}]", family_label(p, fam), fam.len()),
                 icon_path: crate::icon_cache::row_icon_key(p.exe_path.as_deref()),
                 logo: p.package_logo.clone(),
+                category: p.category,
+                publisher: p.company.clone(),
+                image: p.name.clone(),
                 children: true,
                 aggregate: true,
                 termination_targets: fam
@@ -2970,6 +3288,9 @@ fn make_own_row(p: &ProcessEntry, depth: usize) -> DisplayRow {
         name: process_display_name(p),
         icon_path: crate::icon_cache::row_icon_key(p.exe_path.as_deref()),
         logo: p.package_logo.clone(),
+        category: p.category,
+        publisher: p.company.clone(),
+        image: p.name.clone(),
         children: false,
         aggregate: false,
         termination_targets: vec![process_identity(p)],
@@ -3155,6 +3476,9 @@ fn emit_tree<'a>(
             name: format!("{} [{}]", process_display_name(root), members.len()),
             icon_path: crate::icon_cache::row_icon_key(root.exe_path.as_deref()),
             logo: root.package_logo.clone(),
+            category: root.category,
+            publisher: root.company.clone(),
+            image: root.name.clone(),
             children: true,
             aggregate: true,
             termination_targets: members
@@ -3374,12 +3698,14 @@ fn sort_entries(v: &mut [&ProcessEntry], col: usize, asc: bool, cells: &HashMap<
     let value = col
         .checked_sub(FIXED_COLS)
         .filter(|index| *index < VALUE_COLS);
+    let info = InfoColumn::from_logical(col);
     v.sort_by(|a, b| {
-        let o = match (value, col) {
-            (Some(index), _) => sv(a, index)
+        let o = match (value, info, col) {
+            (Some(index), _, _) => sv(a, index)
                 .partial_cmp(&sv(b, index))
                 .unwrap_or(std::cmp::Ordering::Equal),
-            (None, 1) => process_status_rank(a).cmp(&process_status_rank(b)),
+            (None, Some(info), _) => cmp_info(info, a, b),
+            (None, None, 1) => process_status_rank(a).cmp(&process_status_rank(b)),
             _ => cmp_ignore_case(leading_name(a), leading_name(b)),
         };
         let o = if asc { o } else { o.reverse() };
@@ -3387,6 +3713,45 @@ fn sort_entries(v: &mut [&ProcessEntry], col: usize, asc: bool, cells: &HashMap<
         // order, and that input (a hash-map walk) changes between samples.
         o.then_with(|| a.pid.cmp(&b.pid))
     });
+}
+
+/// Order of two processes by an optional column, then by name so equal keys
+/// (one publisher, one type) read alphabetically.
+fn cmp_info(col: InfoColumn, a: &ProcessEntry, b: &ProcessEntry) -> std::cmp::Ordering {
+    let by_text = |x: Option<&str>, y: Option<&str>| match (x, y) {
+        // An unknown value sorts after every known one, ascending.
+        (Some(x), Some(y)) => cmp_ignore_case(x, y),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    };
+    let key = match col {
+        InfoColumn::Type => category_rank(a.category).cmp(&category_rank(b.category)),
+        InfoColumn::Publisher => by_text(a.company.as_deref(), b.company.as_deref()),
+        InfoColumn::Pid => a.pid.cmp(&b.pid),
+        InfoColumn::ProcessName => cmp_ignore_case(&a.name, &b.name),
+        InfoColumn::CommandLine => by_text(
+            process_command_line(a).as_deref(),
+            process_command_line(b).as_deref(),
+        ),
+    };
+    key.then_with(|| cmp_ignore_case(leading_name(a), leading_name(b)))
+}
+
+/// Section order, for the Type column: Apps, Background, Windows, Unknown.
+fn category_rank(category: ProcCategory) -> u8 {
+    match category {
+        ProcCategory::App => 0,
+        ProcCategory::Background => 1,
+        ProcCategory::System => 2,
+        ProcCategory::Unknown => 3,
+    }
+}
+
+/// Whether `sort_col` is a value column: those flatten the sections into one
+/// globally sorted list; Name, Status and the optional columns keep them.
+fn is_value_sort(sort_col: usize) -> bool {
+    (FIXED_COLS..FIXED_COLS + VALUE_COLS).contains(&sort_col)
 }
 
 fn process_status_rank(process: &ProcessEntry) -> (u8, bool) {
@@ -4821,7 +5186,12 @@ mod tests {
     #[test]
     fn every_numeric_column_has_a_header_total() {
         let default_order: Vec<usize> = (0..VALUE_COLS).collect();
-        let numeric = columns(&default_order).iter().filter(|c| c.numeric).count();
+        // Every optional column on: none of them may join the numeric block,
+        // whose header totals are positional.
+        let numeric = columns(&default_order, &INFO_COLUMNS)
+            .iter()
+            .filter(|c| c.numeric)
+            .count();
         assert_eq!(numeric, VALUE_COLS, "value columns and table columns drift");
         let snap = snap_of(vec![proc(1, None, "a", ProcCategory::Background)]);
         let aggs = Aggregates::from_snapshot(&snap).strings();
@@ -4964,6 +5334,90 @@ mod tests {
         }
     }
 
+    #[test]
+    fn optional_columns_sit_before_the_values_without_renumbering_them() {
+        let mut state = State::new();
+        state.sort_col = FIXED_COLS + CPU_VALUE;
+        state.ascending = false;
+        state.set_info_visible(InfoColumn::CommandLine, true);
+        state.set_info_visible(InfoColumn::Pid, true);
+        // Catalogue order, whatever order they were turned on in.
+        assert_eq!(state.info_cols, [InfoColumn::Pid, InfoColumn::CommandLine]);
+        let cols = columns(&state.value_order, &state.info_cols);
+        let ids: Vec<&str> = cols.iter().map(|col| col.id).collect();
+        assert_eq!(
+            ids[..5],
+            ["name", "status", "pid", "cmdline", "cpu"],
+            "{ids:?}"
+        );
+        // The value sort keeps meaning CPU and now shows two slots further.
+        assert_eq!(state.sort_col, FIXED_COLS + CPU_VALUE);
+        assert_eq!(state.display_col(state.sort_col), FIXED_COLS + 2);
+        for (display, col) in cols.iter().enumerate() {
+            let logical = state.logical_col(display);
+            assert_eq!(state.display_col(logical), display, "slot {display}");
+            assert_eq!(column_ids()[logical], col.id, "slot {display}");
+        }
+        // A value drag is translated past the optional columns, and a drop
+        // onto them is refused.
+        assert!(state.move_column(FIXED_COLS + 2 + GPU_VALUE, FIXED_COLS + 2));
+        assert_eq!(state.value_order[0], GPU_VALUE);
+        assert!(!state.move_column(FIXED_COLS + 2, FIXED_COLS));
+        // Hiding the sorted optional column falls back to Name.
+        state.sort_col = InfoColumn::Pid.logical();
+        state.set_info_visible(InfoColumn::Pid, false);
+        assert_eq!((state.sort_col, state.ascending), (0, true));
+        // Visibility round-trips through the settings shape.
+        let saved = state.saved_visibility();
+        assert_eq!(saved.keys().collect::<Vec<_>>(), ["cmdline"]);
+        let mut restored = State::new();
+        restored.sort_col = InfoColumn::Type.logical();
+        restored.apply_saved_visibility(&saved);
+        assert_eq!(restored.info_cols, [InfoColumn::CommandLine]);
+        assert_eq!(restored.sort_col, 0, "a sort on a hidden column is dropped");
+    }
+
+    #[test]
+    fn optional_column_cells_and_sort_keep_the_sections() {
+        let parent = proc(1, None, "svchost.exe", ProcCategory::System);
+        let mut b = proc(30, Some(1), "beta.exe", ProcCategory::Background);
+        b.company = Some("Zeta Corp".into());
+        b.command_line = Some("beta.exe --serve".into());
+        let mut a = proc(40, Some(1), "alpha.exe", ProcCategory::Background);
+        a.company = Some("Acme".into());
+        let mut helper_1 = proc(41, Some(40), "alpha.exe", ProcCategory::Background);
+        helper_1.company = Some("Acme".into());
+        let snap = snap_of(vec![parent, b, a, helper_1]);
+        let sort = InfoColumn::Publisher.logical();
+        let rows = build_display_rows(&snap, "", sort, true, &HashSet::new(), &[false; 4]);
+        assert!(
+            rows.iter()
+                .any(|row| matches!(row, DisplayRow::GroupHeader(1, _))),
+            "a text sort keeps the sections: {rows:?}"
+        );
+        let shown = process_rows(&rows);
+        let background: Vec<u32> = shown
+            .iter()
+            .filter(|row| row.category == ProcCategory::Background && row.depth == 0)
+            .map(|row| row.pid)
+            .collect();
+        assert_eq!(background, [40, 30], "Acme before Zeta Corp");
+        let group = shown.iter().find(|row| row.pid == 40).unwrap();
+        assert!(group.aggregate, "alpha.exe and its helper are one row");
+        // A group row names no single process.
+        assert_eq!(InfoColumn::Pid.text(group), "");
+        assert_eq!(InfoColumn::CommandLine.text(group), "");
+        assert_eq!(InfoColumn::Publisher.text(group), "Acme");
+        assert_eq!(
+            InfoColumn::Type.text(group),
+            category_label(ProcCategory::Background)
+        );
+        let own = shown.iter().find(|row| row.pid == 30).unwrap();
+        assert_eq!(InfoColumn::Pid.text(own), "30");
+        assert_eq!(InfoColumn::ProcessName.text(own), "beta.exe");
+        assert_eq!(InfoColumn::CommandLine.text(own), "beta.exe --serve");
+    }
+
     /// Dragging a column must not change what the table is sorted by, and the
     /// cells must follow the new order while `values`/`heat` stay logical.
     #[test]
@@ -4988,7 +5442,7 @@ mod tests {
         assert_eq!(state.logical_col(FIXED_COLS + 3), FIXED_COLS + 2);
 
         // Column labels follow the drag.
-        let cols = columns(&state.value_order);
+        let cols = columns(&state.value_order, &[]);
         assert_eq!(cols[FIXED_COLS + 2].id, "gpu");
         assert_eq!(cols[FIXED_COLS + 3].id, "disk");
 

@@ -90,9 +90,19 @@ Driven by a side-by-side capture against native Windows 11 Task Manager.
 - **Process Properties width.** The window's default width is
   `process_io::FILE_GRID_MIN_WIDTH` (sum of the file grid's column widths and
   gaps, pinned by a test) plus `PROPERTIES_CHROME_WIDTH`.
-- Deliberately not done: a Processes column chooser (PID/Publisher/Command
-  line columns) — `sort_col` and the reorderable value-column model assume
-  `FIXED_COLS + value index`, so it is a larger change; see `known-debt.md`.
+- **Processes optional columns.** `InfoColumn` (Type, Publisher, PID,
+  Process name, Command line; ids `type`/`publisher`/`pid`/`image`/`cmdline`)
+  are toggled from a header right-click or Menu key on a focused header
+  (`header_menu` → `menu::area_menu`, a popup anchored at a remembered
+  position because the header cells keep their own clicks). Display layout:
+  Name, Status, visible info columns in catalogue order, then the draggable
+  value block from `State::value_lead()`. Logical sort index of an info
+  column is `FIXED_COLS + VALUE_COLS + catalogue index`, so value sorts never
+  renumber; `column_ids()` appends the info ids. Info sorts keep the sections
+  (`is_value_sort` gates flattening) and order by `cmp_info`, then name.
+  Group rows show only Type and Publisher. Visibility persists in
+  `col_visible["processes"]` (`id -> true`), applied after the sort restore so
+  a sort on a hidden column falls back to Name.
 
 ## Linux GPU engines and the per-process parity round (2026-11-29)
 

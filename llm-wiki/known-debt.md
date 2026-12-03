@@ -21,12 +21,13 @@ keyboard, Performance visual, network-adapter, dump, and process-diagnostics
 items across Phases 2–6. The following concrete gaps remain:
 
 - **Column surface:** Details has the typed, persisted Select-columns catalog
-  (now including an optional User SID column), but Processes and Users still
-  expose fixed column sets rather than every native optional header-menu
-  column. A shared cross-tab column registry is still desirable when the
+  (now including an optional User SID column); Processes has five optional
+  columns (see below) and Users a fixed set, short of every native optional
+  header-menu column. A shared cross-tab column registry is still desirable when the
   missing telemetry providers below are added.
   **Header context menu: PARTIAL** (2026-09-17) — Details opens Select-columns
-  from a header right-click; Processes/Users still have no header menu, and
+  from a header right-click, Processes opens its column menu there
+  (`menu::area_menu`, 2026-12-03); Users still has no header menu, and
   `TmTable::header` still does not return its own `Response`, so each tab that
   wants one repeats the computed-header-rect hit test.
 - **Telemetry fidelity:** native SRUM App History;
@@ -692,12 +693,10 @@ remain follow-up rather than being simulated in headless tests:
   adds its own `status` (VmHWM) and `io` reads per process. A collector-owned
   `/proc` walk (one stat read, `statm`, `exe` once per generation) would
   remove sysinfo from the hot path.
-- **Processes has no column chooser.** Native Task Manager can add Publisher,
-  PID, Process name, Command line and Type columns to Processes; here they are
-  Details-only (the name tooltip shows the command line and window titles).
-  `sort_col` is `FIXED_COLS + value index` throughout `processes.rs`
-  (`sort_blocks_globally`, `sort_entries`, persistence), so optional text
-  columns need that model generalized first.
+- **Processes cannot hide Status or the value columns.** The header menu
+  adds Type, Publisher, PID, Process name and Command line (2026-12-03), but
+  native can also hide Status and any resource column and offers Power usage
+  / GPU engine; here Name, Status and the six value columns are always shown.
 - **A second launch on Wayland raises the window only with a launcher token.**
   The handover is always acknowledged (no second window), and the launcher's
   `XDG_ACTIVATION_TOKEN` is forwarded and applied; a launcher that passes no

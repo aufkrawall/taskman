@@ -10,6 +10,12 @@
   native's Background and Apps lists (inferred Windows processes; none is
   critical). Native's Windows-processes section itself was not captured
   (stale-risk: confirm with a capture).
+- Follow-up round (same day): package logos (`pick_logo_variant`; WhatsApp,
+  Calculator, Terminal ship `targetsize-N_altform-unplated` sets, the CBS
+  system package only `scale-200` and one `targetsize-24_altform-unplated`,
+  Notepad++'s sparse package one plain `Square44x44Logo.png`), Switch to for
+  minimized Store apps, the Processes optional columns, Details header drag,
+  and a Process Properties default width derived from the I/O file grid.
 - `taskbar_monitor` window tests failed once and passed on rerun and on HEAD:
   they read live desktop visibility state (pre-existing flakiness, not caused
   here).
