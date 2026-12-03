@@ -65,8 +65,24 @@ Driven by a side-by-side capture against native Windows 11 Task Manager.
   lists titles; the context menu leads with "Switch to" (submenu by title when
   several). `windows_enum::switch_to_window` re-checks the handle belongs to
   the pid (or its Store-app frame), restores via `ShowWindowAsync`, then
-  `SetForegroundWindow`. Minimized Store apps (paired frame/core views) have no
-  window entry yet (stale-risk: they lack Switch to).
+  `SetForegroundWindow`. A minimized Store app's window is the detached
+  `ApplicationFrameWindow` that `pair_minimized_views` pairs with its cloaked
+  `CoreWindow` by AUMID (`paired_app_frames`); `switch_to_window` accepts such
+  a frame when its `PKEY_AppUserModel_ID` equals the pid's AUMID
+  (`frame_claims_app`, skipped for a hung frame).
+- **Package logos.** `package::app_visuals` resolves the name and the
+  manifest's `Square44x44Logo` together (cached per AUMID). The manifest
+  names an unqualified file; `pick_logo_variant` picks among the qualified
+  files beside it: `altform-unplated` (dark) / `altform-lightunplated`
+  (light, falls back to unplated), then plated `targetsize`, then `scale`
+  (44 px at 100), then the plain file; smallest edge >= 32, else largest;
+  `contrast-*` (except standard), other `altform`s and the other `theme` are
+  never picked. `ProcessEntry::package_logo` carries both absolute paths, set
+  only with `package_app_name`. `RowData::icon_key(dark)` paints the logo; the
+  file actions keep `icon_path` (the exe). The Windows `process_icon_rgba`
+  decodes an absolute `.png` path itself (`xdg_icons::decode_png_rgba`, box
+  downscale to <= 64) instead of asking the shell, which would return the PNG
+  file-type icon.
 - Deliberately not done: a Processes column chooser (PID/Publisher/Command
   line columns) — `sort_col` and the reorderable value-column model assume
   `FIXED_COLS + value index`, so it is a larger change; see `known-debt.md`.

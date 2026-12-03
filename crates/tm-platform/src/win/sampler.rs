@@ -1991,7 +1991,7 @@ impl Sampler {
         // The ancestor walk stops at windowed processes and at system
         // processes (svchost/services/...), matching Task Manager.
         refine_categories_and_group_apps(&mut processes, window_owners.complete);
-        name_package_entries(&mut processes, &packages, super::package::app_display_name);
+        name_package_entries(&mut processes, &packages, super::package::app_visuals);
 
         // ---- per-process network (ETW) --------------------------------------------
         // Runs after the process list is final so pruning sees exactly the
@@ -2621,13 +2621,13 @@ fn inherit_same_image_service_accounts(
 fn name_package_entries(
     processes: &mut [ProcessEntry],
     packages: &HashMap<u32, super::package::ProcessPackage>,
-    resolve: impl Fn(&super::package::ProcessPackage) -> Option<String>,
+    resolve: impl Fn(&super::package::ProcessPackage) -> super::package::AppVisuals,
 ) {
     if packages.is_empty() {
         return;
     }
     let by_pid: HashMap<u32, &ProcessEntry> = processes.iter().map(|p| (p.pid, p)).collect();
-    let entries: Vec<(u32, String)> = processes
+    let mut entries: HashMap<u32, super::package::AppVisuals> = processes
         .iter()
         .filter_map(|p| {
             let package = packages.get(&p.pid)?;
@@ -2642,12 +2642,15 @@ fn name_package_entries(
             if inherited {
                 return None;
             }
-            resolve(package).map(|name| (p.pid, name))
+            Some((p.pid, resolve(package)))
         })
         .collect();
-    let names: HashMap<u32, String> = entries.into_iter().collect();
     for p in processes.iter_mut() {
-        p.package_app_name = names.get(&p.pid).cloned();
+        let visuals = entries.remove(&p.pid).unwrap_or_default();
+        // The logo belongs to the row that is named after the app; a package
+        // whose name is unknown keeps its image's name and icon together.
+        p.package_logo = visuals.name.is_some().then_some(visuals.logo).flatten();
+        p.package_app_name = visuals.name;
     }
 }
 
@@ -3158,11 +3161,18 @@ mod tests {
                 .map(|package| package.full_name.clone());
         }
         name_package_entries(&mut processes, &packages, |package| {
-            package
+            let app = package
                 .app_id
                 .as_deref()
                 .and_then(|id| id.rsplit_once('!'))
-                .map(|(_, app)| format!("name of {app}"))
+                .map(|(_, app)| app.to_string());
+            super::super::package::AppVisuals {
+                name: app.as_ref().map(|app| format!("name of {app}")),
+                logo: app.map(|app| tm_core::model::PackageLogo {
+                    dark: format!("{app}-dark.png"),
+                    light: format!("{app}-light.png"),
+                }),
+            }
         });
         let name = |pid| {
             processes
@@ -3180,6 +3190,19 @@ mod tests {
         );
         assert_eq!(name(12).as_deref(), Some("name of InputApp"));
         assert_eq!(name(13), None);
+        // The logo goes with the name, to the entry only.
+        let logo = |pid| {
+            processes
+                .iter()
+                .find(|p| p.pid == pid)
+                .unwrap()
+                .package_logo
+                .as_ref()
+                .map(|logo| logo.dark.clone())
+        };
+        assert_eq!(logo(10).as_deref(), Some("CortanaUI-dark.png"));
+        assert_eq!(logo(11), None);
+        assert_eq!(logo(13), None);
     }
 
     #[test]

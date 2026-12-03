@@ -893,6 +893,17 @@ impl PlatformActions for WinActions {
         last_bios_time_ms()
     }
     fn process_icon_rgba(&self, exe_path: &str) -> Option<(u32, u32, Vec<u8>)> {
+        // A packaged app's logo (`ProcessEntry::package_logo`) is a PNG file
+        // and is shown as itself; through the shell it would be the PNG
+        // file type's icon.
+        let path = std::path::Path::new(exe_path.trim());
+        if path.is_absolute()
+            && path
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("png"))
+        {
+            return crate::xdg_icons::decode_png_rgba(path);
+        }
         icons::extract_icon_rgba(exe_path).map(|ic| (ic.width, ic.height, ic.rgba))
     }
     fn default_app_icon_rgba(&self) -> Option<(u32, u32, Vec<u8>)> {

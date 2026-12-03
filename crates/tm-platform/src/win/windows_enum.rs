@@ -667,7 +667,8 @@ pub fn switch_to_window(pid: u32, handle: u64) -> tm_core::error::Result<()> {
         let owned = handle != 0
             && IsWindow(Some(hwnd)).as_bool()
             && (window_pid(hwnd) == pid
-                || hosted_app_window(hwnd).is_some_and(|(app, _)| app == pid));
+                || hosted_app_window(hwnd).is_some_and(|(app, _)| app == pid)
+                || frame_claims_app(hwnd, pid));
         if !owned {
             return Err(tm_core::TmError::platform(
                 "switch to window",
@@ -717,42 +718,80 @@ unsafe fn note_window(scan: &mut Scan, pid: u32, top: HWND) {
 /// windowless host such as `TextInputHost.exe`) keeps alive. Both halves do
 /// carry the same application user model id, so pair them through that: a
 /// cloaked `CoreWindow` counts only once a frame still on screen claims it.
+///
+/// The claiming frame is also the app's window for "Switch to": it is what the
+/// taskbar shows, and restoring it re-attaches the view.
 fn pair_minimized_views(scan: &mut Scan, cached_aumids: &HashMap<isize, Option<String>>) {
     if scan.detached_frames.is_empty() || scan.hidden_cores.is_empty() {
         return;
     }
-    let frame_ids: HashSet<String> = scan
+    let frames: Vec<(HWND, String)> = scan
         .detached_frames
         .iter()
         .filter_map(|frame| {
             cached_aumids
                 .get(&(frame.0 as isize))
-                .and_then(|id| id.as_ref())
-                .cloned()
+                .and_then(|id| id.clone())
+                .map(|id| (*frame, id))
         })
         .collect();
-    if frame_ids.is_empty() {
+    if frames.is_empty() {
         return;
     }
-    let paired = paired_app_pids(&frame_ids, &scan.hidden_cores, process_app_id);
+    let paired = paired_app_frames(&frames, &scan.hidden_cores, process_app_id);
     for (pid, hwnd) in std::mem::take(&mut scan.hidden_cores) {
-        if paired.contains(&pid) {
+        if paired.contains_key(&pid) {
             unsafe { record(scan, pid, hwnd) };
+        }
+    }
+    for (pid, frames) in paired {
+        for frame in frames {
+            unsafe { note_window(scan, pid, frame) };
         }
     }
 }
 
-/// Pids of the cloaked `CoreWindow`s whose app is claimed by a frame.
-fn paired_app_pids(
-    frame_ids: &HashSet<String>,
+/// The frames claiming each cloaked `CoreWindow`'s app, per pid, in
+/// enumeration order. A pid no frame claims is absent.
+fn paired_app_frames(
+    frames: &[(HWND, String)],
     cores: &[(u32, HWND)],
     app_id_of: impl Fn(u32) -> Option<String>,
-) -> HashSet<u32> {
-    cores
-        .iter()
-        .filter(|(pid, _)| app_id_of(*pid).is_some_and(|id| frame_ids.contains(&id)))
-        .map(|(pid, _)| *pid)
-        .collect()
+) -> HashMap<u32, Vec<HWND>> {
+    let mut paired: HashMap<u32, Vec<HWND>> = HashMap::new();
+    for &(pid, _) in cores {
+        if paired.contains_key(&pid) {
+            continue;
+        }
+        let Some(id) = app_id_of(pid) else { continue };
+        let claiming: Vec<HWND> = frames
+            .iter()
+            .filter(|(_, frame_id)| *frame_id == id)
+            .map(|(frame, _)| *frame)
+            .collect();
+        if !claiming.is_empty() {
+            paired.insert(pid, claiming);
+        }
+    }
+    paired
+}
+
+/// Whether `frame` is an `ApplicationFrameWindow` that shows `pid`'s app while
+/// the view is detached (minimized): the frame carries the app's user model id.
+/// A hung frame is not asked; its property store is a cross-process call.
+unsafe fn frame_claims_app(frame: HWND, pid: u32) -> bool {
+    unsafe {
+        if !window_class(frame).eq_ignore_ascii_case(UWP_FRAME_CLASS)
+            || windows::Win32::UI::WindowsAndMessaging::IsHungAppWindow(frame).as_bool()
+        {
+            return false;
+        }
+        let Some(app) = process_app_id(pid) else {
+            return false;
+        };
+        ensure_com();
+        window_app_id(frame).is_some_and(|id| id == app)
+    }
 }
 
 thread_local! {
@@ -915,16 +954,31 @@ mod tests {
     fn only_the_app_claimed_by_a_frame_is_paired() {
         let settings =
             "windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel";
-        let frame_ids: HashSet<String> = [settings.to_string()].into_iter().collect();
-        let cores = [(1884u32, hwnd(1)), (8756u32, hwnd(2)), (4242u32, hwnd(3))];
-        let paired = paired_app_pids(&frame_ids, &cores, |pid| match pid {
+        let other = "microsoft.windowscalculator_8wekyb3d8bbwe!app";
+        let frames = [
+            (hwnd(10), settings.to_string()),
+            (hwnd(11), other.to_string()),
+            // A second minimized view of the same app.
+            (hwnd(12), settings.to_string()),
+        ];
+        // The settings app parks one CoreWindow per view.
+        let cores = [
+            (1884u32, hwnd(1)),
+            (1884u32, hwnd(4)),
+            (8756u32, hwnd(2)),
+            (4242u32, hwnd(3)),
+        ];
+        let paired = paired_app_frames(&frames, &cores, |pid| match pid {
             1884 => Some(settings.to_string()),
             // The input host is packaged too, but no frame claims it.
             8756 => Some("microsoftwindows.client.cbs_cw5n1h2txyewy!inputapp".to_string()),
             // Unpackaged: no application user model id at all.
             _ => None,
         });
-        assert_eq!(paired, [1884u32].into_iter().collect::<HashSet<u32>>());
+        // Only the claimed app is paired, and its frames are its windows
+        // ("Switch to" restores through them), each listed once.
+        assert_eq!(paired.len(), 1);
+        assert_eq!(paired[&1884], [hwnd(10), hwnd(12)]);
     }
 
     #[test]

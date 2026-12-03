@@ -81,39 +81,67 @@ fn query_wide(mut query: impl FnMut(*mut u32, Option<PWSTR>) -> WIN32_ERROR) -> 
     (!text.is_empty()).then_some(text)
 }
 
-static NAMES: Mutex<Option<HashMap<String, Option<String>>>> = Mutex::new(None);
+/// What a packaged application shows of itself: its name and its logo. Either
+/// may be unknown; neither is ever made up.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AppVisuals {
+    pub name: Option<String>,
+    pub logo: Option<tm_core::model::PackageLogo>,
+}
 
-/// Localized display name of the application `package` runs, cached per
-/// application (a package's manifest and resources do not change while it is
-/// installed under this full name).
-pub fn app_display_name(package: &ProcessPackage) -> Option<String> {
-    let app_id = package.app_id.as_deref()?;
+static APPS: Mutex<Option<HashMap<String, AppVisuals>>> = Mutex::new(None);
+
+/// Localized display name and logo of the application `package` runs, cached
+/// per application (a package's manifest, resources and files do not change
+/// while it is installed under this full name).
+pub fn app_visuals(package: &ProcessPackage) -> AppVisuals {
+    let Some(app_id) = package.app_id.as_deref() else {
+        return AppVisuals::default();
+    };
     let key = format!("{}|{app_id}", package.full_name);
-    if let Some(cached) = tm_core::sync::lock(&NAMES)
+    if let Some(cached) = tm_core::sync::lock(&APPS)
         .as_ref()
-        .and_then(|names| names.get(&key))
+        .and_then(|apps| apps.get(&key))
     {
         return cached.clone();
     }
-    let resolved = resolve_app_display_name(&package.full_name, app_id);
-    tm_core::sync::lock(&NAMES)
+    let resolved = resolve_app_visuals(&package.full_name, app_id);
+    tm_core::sync::lock(&APPS)
         .get_or_insert_with(HashMap::new)
         .insert(key, resolved.clone());
     resolved
 }
 
-fn resolve_app_display_name(full_name: &str, app_id: &str) -> Option<String> {
-    let application = app_id.rsplit_once('!').map(|(_, id)| id)?;
-    let manifest = package_path(full_name)?.join("AppxManifest.xml");
-    let file = std::fs::File::open(&manifest).ok()?;
+fn resolve_app_visuals(full_name: &str, app_id: &str) -> AppVisuals {
+    let Some(application) = app_id.rsplit_once('!').map(|(_, id)| id) else {
+        return AppVisuals::default();
+    };
+    let Some(root) = package_path(full_name) else {
+        return AppVisuals::default();
+    };
+    let Some(text) = read_manifest(&root.join("AppxManifest.xml")) else {
+        return AppVisuals::default();
+    };
+    let Some(app) = manifest_app(&text, application) else {
+        return AppVisuals::default();
+    };
+    AppVisuals {
+        name: app
+            .display_name
+            .and_then(|raw| resolve_display_string(full_name, &raw)),
+        logo: app.logo.and_then(|relative| resolve_logo(&root, &relative)),
+    }
+}
+
+fn read_manifest(path: &std::path::Path) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
     let mut text = String::new();
     std::io::Read::read_to_string(
         &mut std::io::Read::take(file, MAX_MANIFEST_BYTES),
         &mut text,
     )
     .ok()?;
-    let raw = manifest_app_display_name(&text, application)?;
-    resolve_display_string(full_name, &raw)
+    Some(text)
 }
 
 fn package_path(full_name: &str) -> Option<PathBuf> {
@@ -122,21 +150,157 @@ fn package_path(full_name: &str) -> Option<PathBuf> {
     Some(PathBuf::from(path))
 }
 
-/// The `DisplayName` the manifest declares for `application`'s visual
-/// elements. Deliberately NOT the package's `<Properties><DisplayName>`: one
-/// package can host many applications, and that name ("Windows Feature
-/// Experience Pack") would land on Search, Start's input host and the rest.
-pub(crate) fn manifest_app_display_name(manifest: &str, application: &str) -> Option<String> {
+/// What the manifest declares for one application's visual elements.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct ManifestApp {
+    /// `DisplayName`: a literal or an `ms-resource:` reference.
+    pub display_name: Option<String>,
+    /// `Square44x44Logo`: a path relative to the package root, naming the
+    /// unqualified file the qualified variants on disk are derived from.
+    pub logo: Option<String>,
+}
+
+/// The visual elements the manifest declares for `application`. Deliberately
+/// NOT the package's `<Properties>`: one package can host many applications,
+/// and that name ("Windows Feature Experience Pack") would land on Search,
+/// Start's input host and the rest.
+pub(crate) fn manifest_app(manifest: &str, application: &str) -> Option<ManifestApp> {
     // A byte-order mark is legal in front of the declaration.
     let doc = roxmltree::Document::parse(manifest.trim_start_matches('\u{feff}')).ok()?;
     let app = doc.descendants().find(|node| {
         node.tag_name().name() == "Application" && node.attribute("Id") == Some(application)
     })?;
-    app.descendants()
+    let Some(visual) = app
+        .descendants()
         .find(|node| node.tag_name().name() == "VisualElements")
-        .and_then(|visual| visual.attribute("DisplayName"))
-        .map(str::to_owned)
-        .filter(|name| !name.trim().is_empty())
+    else {
+        return Some(ManifestApp::default());
+    };
+    let attribute = |name: &str| {
+        visual
+            .attribute(name)
+            .map(str::to_owned)
+            .filter(|value| !value.trim().is_empty())
+    };
+    Some(ManifestApp {
+        display_name: attribute("DisplayName"),
+        logo: attribute("Square44x44Logo"),
+    })
+}
+
+/// The application's logo files, from its manifest path.
+///
+/// The manifest names `Assets\AppList.png`, but a package ships qualified
+/// variants of it (`AppList.targetsize-32_altform-unplated.png`, `…scale-200.png`)
+/// and often no file under the plain name at all; the shell picks among them.
+/// A resource-reference logo, or one whose folder cannot be read, stays
+/// unknown and the row keeps its image's icon.
+fn resolve_logo(root: &std::path::Path, relative: &str) -> Option<tm_core::model::PackageLogo> {
+    if relative.starts_with("ms-resource:") {
+        return None;
+    }
+    let declared = root.join(relative.replace('/', "\\"));
+    let folder = declared.parent()?;
+    let file = declared.file_name()?.to_str()?;
+    let names: Vec<String> = std::fs::read_dir(folder)
+        .ok()?
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .collect();
+    let dark = pick_logo_variant(file, &names, false)?;
+    let light = pick_logo_variant(file, &names, true).unwrap_or_else(|| dark.clone());
+    let full = |name: String| folder.join(name).to_string_lossy().into_owned();
+    Some(tm_core::model::PackageLogo {
+        dark: full(dark),
+        light: full(light),
+    })
+}
+
+/// Edge, in pixels, the logo is picked for: the size the process lists'
+/// shell icons are extracted at.
+const LOGO_EDGE: u32 = 32;
+/// `Square44x44Logo` is 44 px at `scale-100`.
+const LOGO_BASE_EDGE: u32 = 44;
+
+/// The file among `names` that shows `declared` (`AppList.png`) best in a
+/// process list on a dark (`light == false`) or light background.
+///
+/// Preference, as the taskbar and Start pick it: an *unplated* variant (drawn
+/// for a transparent background; `lightunplated` for a light one), then a
+/// plated `targetsize` variant, then a `scale` variant, then the plain file.
+/// Within one kind the smallest image at least [`LOGO_EDGE`] wide wins, else
+/// the largest. High-contrast variants, other alternate forms and the other
+/// theme's files are never picked. Case-insensitive, like the file system.
+pub(crate) fn pick_logo_variant(declared: &str, names: &[String], light: bool) -> Option<String> {
+    let (stem, extension) = declared.rsplit_once('.')?;
+    let stem = stem.to_ascii_lowercase();
+    let extension = extension.to_ascii_lowercase();
+    // Lower rank wins; then (not large enough, distance to the target edge).
+    let mut best: Option<((u8, bool, u32), &String)> = None;
+    for name in names {
+        let lower = name.to_ascii_lowercase();
+        let Some(rest) = lower
+            .strip_prefix(&stem)
+            .and_then(|rest| rest.strip_suffix(&extension))
+            .and_then(|rest| rest.strip_suffix('.'))
+        else {
+            continue;
+        };
+        let qualifiers = if rest.is_empty() {
+            ""
+        } else if let Some(qualifiers) = rest.strip_prefix('.') {
+            qualifiers
+        } else {
+            continue;
+        };
+        let Some((rank, edge)) = variant_rank(qualifiers, light) else {
+            continue;
+        };
+        let size_key = match edge {
+            Some(edge) if edge >= LOGO_EDGE => (false, edge - LOGO_EDGE),
+            Some(edge) => (true, LOGO_EDGE - edge),
+            None => (false, u32::MAX),
+        };
+        let key = (rank, size_key.0, size_key.1);
+        if best.as_ref().is_none_or(|(current, _)| key < *current) {
+            best = Some((key, name));
+        }
+    }
+    best.map(|(_, name)| name.clone())
+}
+
+/// Rank and pixel edge of one qualifier list (`targetsize-32_altform-unplated`),
+/// or `None` when the variant is not for this theme or not a normal-contrast
+/// logo at all.
+fn variant_rank(qualifiers: &str, light: bool) -> Option<(u8, Option<u32>)> {
+    let mut target = None;
+    let mut scale = None;
+    let mut unplated = false;
+    let mut light_unplated = false;
+    for qualifier in qualifiers.split('_').filter(|q| !q.is_empty()) {
+        let (name, value) = qualifier.split_once('-')?;
+        match (name, value) {
+            ("targetsize", size) => target = Some(size.parse::<u32>().ok()?),
+            ("scale", percent) => scale = Some(percent.parse::<u32>().ok()?),
+            ("altform", "unplated") => unplated = true,
+            ("altform", "lightunplated") => light_unplated = true,
+            ("contrast", "standard") => {}
+            ("theme", "dark") if !light => {}
+            ("theme", "light") if light => {}
+            _ => return None,
+        }
+    }
+    if light_unplated && !light {
+        return None;
+    }
+    let edge = target.or_else(|| scale.map(|percent| LOGO_BASE_EDGE * percent / 100));
+    let rank = match (target, scale) {
+        _ if light_unplated => 0,
+        (Some(_), _) if unplated => 1,
+        (Some(_), _) => 2,
+        (None, Some(_)) => 3,
+        (None, None) => 4,
+    };
+    Some((rank, edge))
 }
 
 /// A manifest display string as the user reads it: a literal is itself, an
@@ -203,7 +367,7 @@ mod tests {
       <uap:VisualElements DisplayName="ms-resource:AppDisplayName" AppListEntry="none"/>
     </Application>
     <Application Id="NotepadPlusPlus" Executable="notepad++.exe">
-      <uap:VisualElements DisplayName="Notepad&#43;&#43;" AppListEntry="none"/>
+      <uap:VisualElements DisplayName="Notepad&#43;&#43;" Square44x44Logo="Assets\AppList.png" AppListEntry="none"/>
     </Application>
     <Application Id="Bare" Executable="bare.exe"/>
   </Applications>
@@ -211,25 +375,117 @@ mod tests {
 
     #[test]
     fn the_application_of_the_process_names_it_not_the_package() {
+        let name = |manifest: &str, app: &str| manifest_app(manifest, app)?.display_name;
         assert_eq!(
-            manifest_app_display_name(MANIFEST, "InputApp").as_deref(),
+            name(MANIFEST, "InputApp").as_deref(),
             Some("ms-resource:AppDisplayName")
         );
         // Entities are decoded: the literal is what the user reads.
         assert_eq!(
-            manifest_app_display_name(MANIFEST, "NotepadPlusPlus").as_deref(),
+            name(MANIFEST, "NotepadPlusPlus").as_deref(),
             Some("Notepad++")
         );
         // No visual elements and an unknown id stay unknown; the package-wide
         // name would put "Feature Experience Pack" on Search's helpers.
-        assert_eq!(manifest_app_display_name(MANIFEST, "Bare"), None);
-        assert_eq!(manifest_app_display_name(MANIFEST, "Missing"), None);
-        assert_eq!(manifest_app_display_name("<not xml", "InputApp"), None);
+        assert_eq!(name(MANIFEST, "Bare"), None);
+        assert_eq!(name(MANIFEST, "Missing"), None);
+        assert_eq!(name("<not xml", "InputApp"), None);
         let with_bom = format!("\u{feff}{MANIFEST}");
         assert_eq!(
-            manifest_app_display_name(&with_bom, "NotepadPlusPlus").as_deref(),
+            name(&with_bom, "NotepadPlusPlus").as_deref(),
             Some("Notepad++")
         );
+    }
+
+    #[test]
+    fn the_logo_is_the_applications_own() {
+        let logo = |app: &str| manifest_app(MANIFEST, app)?.logo;
+        assert_eq!(
+            logo("NotepadPlusPlus").as_deref(),
+            Some(r"Assets\AppList.png")
+        );
+        assert_eq!(logo("InputApp"), None);
+        assert_eq!(logo("Bare"), None);
+    }
+
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|name| name.to_string()).collect()
+    }
+
+    #[test]
+    fn the_unplated_logo_for_the_list_size_and_theme_is_picked() {
+        // WhatsApp's set, abridged.
+        let shipped = names(&[
+            "AppList.scale-200.png",
+            "AppList.scale-200_altform-colorful_theme-light.png",
+            "AppList.targetsize-16_altform-unplated.png",
+            "AppList.targetsize-24_altform-unplated.png",
+            "AppList.targetsize-32_altform-lightunplated.png",
+            "AppList.targetsize-32_altform-unplated.png",
+            "AppList.targetsize-32.png",
+            "AppList.targetsize-48_altform-unplated.png",
+            "AppList.targetsize-256_altform-unplated.png",
+            "AppList.targetsize-32_altform-unplated_contrast-black.png",
+            "Other.targetsize-32_altform-unplated.png",
+            "AppListX.png",
+        ]);
+        assert_eq!(
+            pick_logo_variant("AppList.png", &shipped, false).as_deref(),
+            Some("AppList.targetsize-32_altform-unplated.png")
+        );
+        assert_eq!(
+            pick_logo_variant("AppList.png", &shipped, true).as_deref(),
+            Some("AppList.targetsize-32_altform-lightunplated.png")
+        );
+        // Case-insensitive, like the file system.
+        assert_eq!(
+            pick_logo_variant("applist.PNG", &shipped, false).as_deref(),
+            Some("AppList.targetsize-32_altform-unplated.png")
+        );
+    }
+
+    #[test]
+    fn the_logo_falls_back_to_larger_then_smaller_then_scaled_then_plain() {
+        // No 32: the next larger beats a smaller one.
+        let sizes = names(&[
+            "L.targetsize-24_altform-unplated.png",
+            "L.targetsize-48_altform-unplated.png",
+            "L.targetsize-256_altform-unplated.png",
+        ]);
+        assert_eq!(
+            pick_logo_variant("L.png", &sizes, false).as_deref(),
+            Some("L.targetsize-48_altform-unplated.png")
+        );
+        // Without a light variant, light uses the unplated one.
+        assert_eq!(
+            pick_logo_variant("L.png", &sizes, true).as_deref(),
+            Some("L.targetsize-48_altform-unplated.png")
+        );
+        // Only smaller ones: the largest of them.
+        let small = names(&["L.targetsize-16.png", "L.targetsize-24.png"]);
+        assert_eq!(
+            pick_logo_variant("L.png", &small, false).as_deref(),
+            Some("L.targetsize-24.png")
+        );
+        // Scale variants: scale-100 is 44 px, the smallest large enough.
+        let scaled = names(&["L.scale-200.png", "L.scale-100.png", "L.png"]);
+        assert_eq!(
+            pick_logo_variant("L.png", &scaled, false).as_deref(),
+            Some("L.scale-100.png")
+        );
+        // The Windows feature pack ships the plain name only.
+        assert_eq!(
+            pick_logo_variant("L.png", &names(&["L.png"]), true).as_deref(),
+            Some("L.png")
+        );
+        // High contrast only, or nothing at all: no logo.
+        let contrast = names(&[
+            "L.scale-100_contrast-black.png",
+            "L.targetsize-32_altform-colorful.png",
+        ]);
+        assert_eq!(pick_logo_variant("L.png", &contrast, false), None);
+        assert_eq!(pick_logo_variant("L.png", &[], false), None);
+        assert_eq!(pick_logo_variant("no-extension", &scaled, false), None);
     }
 
     #[test]

@@ -66,6 +66,18 @@ fn columns(value_order: &[usize]) -> Vec<TmColumn> {
     )
 }
 
+impl RowData {
+    /// Where the row's icon comes from: a packaged application's logo in the
+    /// variant drawn for the page's background, else the executable.
+    pub fn icon_key(&self, dark: bool) -> Option<&str> {
+        match &self.logo {
+            Some(logo) if dark => Some(&logo.dark),
+            Some(logo) => Some(&logo.light),
+            None => self.icon_path.as_deref(),
+        }
+    }
+}
+
 /// Flattened display row — group headers and process rows share one fixed
 /// height so `show_rows` can virtualize the whole list.
 #[derive(Debug, Clone)]
@@ -83,7 +95,11 @@ pub struct RowData {
     pub start_epoch_s: Option<i64>,
     pub depth: usize,
     pub name: String,
+    /// The executable, for its shell icon and the file actions.
     pub icon_path: Option<String>,
+    /// The packaged application's logo, painted instead of the executable's
+    /// icon on the row named after the app (see [`RowData::icon_key`]).
+    pub logo: Option<tm_core::model::PackageLogo>,
     pub children: bool,
     /// Presentation-only application/family summary. It deliberately reuses
     /// the representative process identity as its stable expansion key, but
@@ -429,8 +445,9 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
         // Warm every icon the new rows will ask for, once, before they are
         // first painted: a row whose icon is still being resolved paints an
         // empty cell, and the paint path may only ask for the rows it shows.
+        let dark = ui.visuals().dark_mode;
         let keys = crate::app::icon_prefetch_keys(built.iter().map(|row| match row {
-            DisplayRow::Process(process) => process.icon_path.as_deref(),
+            DisplayRow::Process(process) => process.icon_key(dark),
             DisplayRow::GroupHeader(..) => None,
         }));
         app.prefetch_icons(keys);
@@ -1193,7 +1210,7 @@ fn row_ui<'a>(
         ui.ctx(),
         &app.shared.icons,
         &app.actions,
-        row.icon_path.as_deref(),
+        row.icon_key(ui.visuals().dark_mode),
     );
     table.icon_cell(
         ui,
@@ -2508,6 +2525,7 @@ fn emit_flat_with_family_groups<'a>(
                 depth: 0,
                 name: format!("{} [{}]", family_label(p, fam), fam.len()),
                 icon_path: crate::icon_cache::row_icon_key(p.exe_path.as_deref()),
+                logo: p.package_logo.clone(),
                 children: true,
                 aggregate: true,
                 termination_targets: fam
@@ -2951,6 +2969,7 @@ fn make_own_row(p: &ProcessEntry, depth: usize) -> DisplayRow {
         depth,
         name: process_display_name(p),
         icon_path: crate::icon_cache::row_icon_key(p.exe_path.as_deref()),
+        logo: p.package_logo.clone(),
         children: false,
         aggregate: false,
         termination_targets: vec![process_identity(p)],
@@ -3135,6 +3154,7 @@ fn emit_tree<'a>(
             depth: 0,
             name: format!("{} [{}]", process_display_name(root), members.len()),
             icon_path: crate::icon_cache::row_icon_key(root.exe_path.as_deref()),
+            logo: root.package_logo.clone(),
             children: true,
             aggregate: true,
             termination_targets: members
@@ -6101,6 +6121,44 @@ mod tests {
                 "Dropbox (dllhost.exe)",
                 "Notepad++ (dllhost.exe)",
             ],
+        );
+    }
+
+    #[test]
+    fn a_row_named_after_its_app_shows_the_apps_logo_for_the_theme() {
+        let parent = proc(1, None, "svchost.exe", ProcCategory::System);
+        let mut notepad = packaged(
+            proc(30, Some(1), "dllhost.exe", ProcCategory::Background),
+            "NotepadPlusPlus_1.0.0.0_neutral__2247w0b46hfww",
+        );
+        notepad.exe_path = Some(r"C:\Windows\System32\dllhost.exe".into());
+        notepad.package_app_name = Some("Notepad++".into());
+        notepad.package_logo = Some(tm_core::model::PackageLogo {
+            dark: r"C:\pkg\Logo.targetsize-32_altform-unplated.png".into(),
+            light: r"C:\pkg\Logo.targetsize-32_altform-lightunplated.png".into(),
+        });
+        let mut plain = proc(31, Some(1), "dllhost.exe", ProcCategory::Background);
+        plain.exe_path = Some(r"C:\Windows\System32\dllhost.exe".into());
+        let snap = snap_of(vec![parent, notepad, plain]);
+        let rows = build_display_rows(&snap, "", 0, true, &HashSet::new(), &[false; 4]);
+        let rows = process_rows(&rows);
+        let row = |pid| rows.iter().find(|row| row.pid == pid).unwrap();
+        assert_eq!(
+            row(30).icon_key(true),
+            Some(r"C:\pkg\Logo.targetsize-32_altform-unplated.png")
+        );
+        assert_eq!(
+            row(30).icon_key(false),
+            Some(r"C:\pkg\Logo.targetsize-32_altform-lightunplated.png")
+        );
+        // The file actions still mean the executable.
+        assert_eq!(
+            row(30).icon_path.as_deref(),
+            Some(r"C:\Windows\System32\dllhost.exe")
+        );
+        assert_eq!(
+            row(31).icon_key(true),
+            Some(r"C:\Windows\System32\dllhost.exe")
         );
     }
 

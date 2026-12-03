@@ -382,6 +382,25 @@ fn windows_extras() {
             "SearchHost application name: {name:?}"
         );
     }
+    // Every logo the sampler hands out is a decodable image file, and it
+    // only ever comes with the application's name.
+    for p in snap.processes.iter() {
+        let Some(logo) = p.package_logo.as_ref() else {
+            continue;
+        };
+        assert!(
+            p.package_app_name.is_some(),
+            "{} has a logo but no name",
+            p.name
+        );
+        for file in [&logo.dark, &logo.light] {
+            assert!(
+                actions.process_icon_rgba(file).is_some(),
+                "{}: logo {file:?} does not decode",
+                p.name
+            );
+        }
+    }
     // Visible windows carry their handles for "Switch to".
     for p in snap.processes.iter().filter(|p| !p.windows.is_empty()) {
         assert!(

@@ -641,6 +641,16 @@ pub struct WindowEntry {
     pub title: String,
 }
 
+/// The logo a packaged application declares for small surfaces (its
+/// `Square44x44Logo`), as the image files that suit a dark and a light
+/// background. Both are absolute paths of existing files; `light` is the same
+/// file as `dark` when the package ships no light-theme variant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackageLogo {
+    pub dark: String,
+    pub light: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProcessEntry {
     pub pid: u32,
@@ -819,6 +829,11 @@ pub struct ProcessEntry {
     /// helpers inheriting the identity keep their own names.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub package_app_name: Option<String>,
+    /// The logo of that application, set wherever `package_app_name` is: the
+    /// row native Task Manager names after the app shows the app's icon, not
+    /// the host image's (a COM surrogate's generic glyph for Notepad++).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_logo: Option<PackageLogo>,
     /// The visible top-level windows that made this process an App, in
     /// enumeration (z) order. Empty where the platform cannot list windows;
     /// that is not evidence of a windowless process (`has_window` is).
@@ -929,6 +944,7 @@ impl ProcessEntry {
             app_group: None,
             package_full_name: None,
             package_app_name: None,
+            package_logo: None,
             windows: Vec::new(),
             elevated: None,
             wow64: None,
