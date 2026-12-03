@@ -64,6 +64,13 @@ wgpu = { version = "30", default-features = false, features = ["dx12"], optional
 
 [target.'cfg(target_os = "linux")'.dependencies]
 raw-window-handle = "0.6.2"
+# The wayland-only extension trait that applies a launcher's activation token
+# to the window eframe owns (vendor/winit/TASKMAN-FORK.md §6). Reached through
+# the root `[patch.crates-io]`, NOT by path: that is the same crate instance
+# eframe hands out, and a path dependency would pull the deliberately
+# unformatted upstream tree into `cargo fmt --all`. eframe already enables the
+# winit features this build needs.
+winit = { version = "=0.30.13", default-features = false }
 wgpu = { version = "30", default-features = false, features = ["vulkan"], optional = true }
 # StatusNotifierItem tray icon: pure-Rust D-Bus, so no GTK/libappindicator
 # system library is needed for the cross-built Linux binary. zbus is already

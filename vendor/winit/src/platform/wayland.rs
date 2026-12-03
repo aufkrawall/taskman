@@ -81,6 +81,24 @@ impl<T> EventLoopBuilderExtWayland for EventLoopBuilder<T> {
 pub trait WindowExtWayland {
     /// Returns `xdg_toplevel` of the window or [`None`] if the window is X11 window.
     fn xdg_toplevel(&self) -> Option<NonNull<c_void>>;
+
+    /// Ask the compositor to activate this window with `token`.
+    ///
+    /// A Wayland client cannot take focus, it can only be granted it, so a
+    /// running application that is asked to come forward — a second launch of a
+    /// single-instance program, a link opened into it — needs the activation
+    /// token its launcher handed to that *other* process. Tokens are single-use
+    /// and the compositor may still refuse this one; `Ok(())` therefore means
+    /// "requested", not "focused".
+    ///
+    /// Returns [`NotSupportedError`] for an X11 window and when the compositor
+    /// does not offer `xdg_activation_v1`.
+    ///
+    /// [`NotSupportedError`]: crate::error::NotSupportedError
+    fn request_activation(
+        &self,
+        token: crate::window::ActivationToken,
+    ) -> Result<(), crate::error::NotSupportedError>;
 }
 
 impl WindowExtWayland for Window {
@@ -92,6 +110,24 @@ impl WindowExtWayland for Window {
             crate::platform_impl::Window::X(_) => None,
             #[cfg(wayland_platform)]
             crate::platform_impl::Window::Wayland(window) => window.xdg_toplevel(),
+        }
+    }
+
+    #[inline]
+    fn request_activation(
+        &self,
+        token: crate::window::ActivationToken,
+    ) -> Result<(), crate::error::NotSupportedError> {
+        #[allow(clippy::single_match)]
+        match &self.window {
+            #[cfg(x11_platform)]
+            crate::platform_impl::Window::X(_) => {
+                // X11 has no activation grant to consume: `ViewportCommand::Focus`
+                // and the urgency hint already raise the window there.
+                Err(crate::error::NotSupportedError::new())
+            }
+            #[cfg(wayland_platform)]
+            crate::platform_impl::Window::Wayland(window) => window.request_activation(token),
         }
     }
 }

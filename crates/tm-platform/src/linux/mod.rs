@@ -2314,6 +2314,7 @@ impl PlatformActions for LinuxActions {
             user_disconnect: false,
             manage_user_accounts: false,
             end_process: true,
+            force_kill: true,
             suspend_resume: true,
             set_priority: true,
             set_affinity: true,
@@ -2424,38 +2425,25 @@ impl PlatformActions for LinuxActions {
         expected_start_epoch_s: Option<i64>,
         tree: bool,
     ) -> Result<()> {
-        validate_mutation_target(pid)?;
-        let (direct, delivered) =
-            process_tree::kill_process_with_delivery(pid, expected_start_epoch_s, tree);
-        // The broker is the only path that can signal another user's process,
-        // and it re-reads the creation ticks itself. The tree case is included:
-        // the service walks the descendants as root, which a portable,
-        // user-writable GUI image can never do safely.
-        //
-        // A walk that already signalled something is NOT retried: it exits part
-        // way through (`Ok` for one descendant, EPERM for the next), and asking
-        // the service to signal the whole tree again would deliver a second
-        // SIGTERM to the part that is left standing.
-        if !delivered
-            && let Some(result) = brokered_action(&direct, expected_start_epoch_s, |start_ticks| {
-                ActionRequest::Kill {
-                    pid,
-                    start_ticks,
-                    tree,
-                }
-            })
-        {
-            return result;
-        }
-        match (expected_start_epoch_s, tree) {
-            (Some(start_ticks), false) => {
-                polkit::direct_or_elevated(direct, PrivilegedAction::Kill { pid, start_ticks })
-            }
-            // Portable builds cannot safely execute their user-writable image
-            // as root to reproduce the tree walk. Preserve the direct
-            // identity-checked result instead of killing only the root.
-            _ => direct,
-        }
+        kill_process_mode(
+            pid,
+            expected_start_epoch_s,
+            tree,
+            process_tree::KillMode::Graceful,
+        )
+    }
+    fn terminate_process_forced(
+        &self,
+        pid: u32,
+        expected_start_epoch_s: Option<i64>,
+        tree: bool,
+    ) -> Result<()> {
+        kill_process_mode(
+            pid,
+            expected_start_epoch_s,
+            tree,
+            process_tree::KillMode::Force,
+        )
     }
     fn suspend_process_checked(
         &self,
@@ -2951,6 +2939,57 @@ fn may_escalate(direct: &Result<()>, start_ticks: Option<i64>) -> bool {
             .as_ref()
             .err()
             .is_some_and(polkit::is_permission_denied)
+}
+
+/// End a process (and, for a tree, its descendants) in the requested mode.
+///
+/// Every path — direct, brokered, elevated — receives the same mode, so an
+/// action that failed directly cannot come back gentler from another identity:
+/// a forced end stays forced, and a graceful one keeps its escalation.
+fn kill_process_mode(
+    pid: u32,
+    expected_start_epoch_s: Option<i64>,
+    tree: bool,
+    mode: process_tree::KillMode,
+) -> Result<()> {
+    validate_mutation_target(pid)?;
+    let (direct, delivered) =
+        process_tree::kill_process_with_delivery(pid, expected_start_epoch_s, tree, mode);
+    // The broker is the only path that can signal another user's process,
+    // and it re-reads the creation ticks itself. The tree case is included:
+    // the service walks the descendants as root, which a portable,
+    // user-writable GUI image can never do safely.
+    //
+    // A walk that already signalled something is NOT retried: it exits part
+    // way through (`Ok` for one descendant, EPERM for the next), and asking
+    // the service to signal the whole tree again would deliver a second
+    // SIGTERM to the part that is left standing.
+    if !delivered
+        && let Some(result) = brokered_action(&direct, expected_start_epoch_s, |start_ticks| {
+            ActionRequest::Kill {
+                pid,
+                start_ticks,
+                tree,
+                force: mode.is_force(),
+            }
+        })
+    {
+        return result;
+    }
+    match (expected_start_epoch_s, tree) {
+        (Some(start_ticks), false) => polkit::direct_or_elevated(
+            direct,
+            PrivilegedAction::Kill {
+                pid,
+                start_ticks,
+                force: mode.is_force(),
+            },
+        ),
+        // Portable builds cannot safely execute their user-writable image
+        // as root to reproduce the tree walk. Preserve the direct
+        // identity-checked result instead of killing only the root.
+        _ => direct,
+    }
 }
 
 /// Ask the broker for an action the direct attempt could not perform.

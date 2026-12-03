@@ -2104,11 +2104,20 @@ fn run_action(state: &ServiceState, peer_pid: u32, action: ActionRequest) -> Res
             pid,
             start_ticks,
             tree,
+            force,
         } => {
             if let Some(refusal) = mutation_target_refusal(pid, peer_pid) {
                 return refusal;
             }
-            match process_tree::kill_process_with_delivery(pid, Some(start_ticks), tree).0 {
+            // The same two-phase termination the GUI runs directly, so a
+            // request that needed the service's identity still ends the task
+            // instead of only asking it to.
+            let mode = if force {
+                process_tree::KillMode::Force
+            } else {
+                process_tree::KillMode::Graceful
+            };
+            match process_tree::kill_process_with_delivery(pid, Some(start_ticks), tree, mode).0 {
                 Ok(()) => Response::Done,
                 Err(error) => error_response(error),
             }

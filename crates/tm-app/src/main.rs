@@ -1056,10 +1056,6 @@ struct NativeActivation {
     inbox: Option<tm_platform::linux::activation::ActivationInbox>,
 }
 
-#[cfg(target_os = "linux")]
-const LINUX_ACTIVATION_CONFIRM_DEADLINE: std::time::Duration =
-    std::time::Duration::from_millis(700);
-
 /// What the running session can do with the window.
 ///
 /// The tray promises that a hidden window comes back, so it may only hide the
@@ -1076,13 +1072,6 @@ enum LinuxDisplay {
     Wayland,
 }
 
-#[cfg(target_os = "linux")]
-struct LinuxActivationPending {
-    request: tm_platform::linux::activation::ActivationRequest,
-    queued_ui_seq: u64,
-    deadline: std::time::Instant,
-}
-
 impl NativeActivation {
     fn install_waker(&self, ctx: &eframe::egui::Context) {
         #[cfg(target_os = "linux")]
@@ -1095,8 +1084,10 @@ impl NativeActivation {
     }
 
     /// Queue show/unminimize/focus commands for every activation on the UI
-    /// thread. The caller decides whether the actual window backend can prove
-    /// that the resulting focus transition happened.
+    /// thread. Every request is acknowledged there, because the handover's
+    /// promise is "the running instance handled it", never "the compositor
+    /// granted focus" — only the compositor can decide that, and a launch that
+    /// answered anything else would open a second window.
     #[cfg(target_os = "linux")]
     fn apply_pending(
         &self,
@@ -1118,24 +1109,6 @@ impl NativeActivation {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn linux_activation_can_confirm_focus(frame: &eframe::Frame) -> bool {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    matches!(
-        frame.window_handle().map(|handle| handle.as_raw()),
-        Ok(RawWindowHandle::Xlib(_) | RawWindowHandle::Xcb(_))
-    )
-}
-
-#[cfg(target_os = "linux")]
-fn linux_activation_restore_confirmed(
-    painted_after_request: bool,
-    minimized: Option<bool>,
-    focused: Option<bool>,
-) -> bool {
-    painted_after_request && minimized == Some(false) && focused == Some(true)
-}
-
 /// Thin native-shell wrapper. TaskManApp already owns all UI/application
 /// state; this layer only records the viewport's desktop-space position and
 /// delegates every application hook unchanged.
@@ -1143,10 +1116,6 @@ struct NativeApp {
     inner: app::TaskManApp,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     activation: NativeActivation,
-    #[cfg(target_os = "linux")]
-    linux_activation_acks: Vec<LinuxActivationPending>,
-    #[cfg(target_os = "linux")]
-    linux_activation_ui_seq: u64,
     /// Display backend of this session, resolved once from the window.
     #[cfg(target_os = "linux")]
     linux_display: Option<LinuxDisplay>,
@@ -1255,10 +1224,6 @@ impl NativeApp {
             inner,
             activation,
             #[cfg(target_os = "linux")]
-            linux_activation_acks: Vec::new(),
-            #[cfg(target_os = "linux")]
-            linux_activation_ui_seq: 0,
-            #[cfg(target_os = "linux")]
             linux_display: None,
             #[cfg(any(target_os = "windows", target_os = "linux"))]
             tray,
@@ -1301,6 +1266,29 @@ impl NativeApp {
         }
     }
 
+    /// Ask the compositor to activate this window with the launcher's token.
+    ///
+    /// Wayland grants focus only to a client that holds an activation token,
+    /// and the token belongs to the launch that asked this instance to come
+    /// forward, so it is applied here rather than requested here
+    /// (`vendor/winit/TASKMAN-FORK.md` §6). Returns whether the request was
+    /// made; the compositor still decides, and a token is single-use.
+    #[cfg(target_os = "linux")]
+    fn raise_with_activation_token(&self, frame: &eframe::Frame, token: &str) -> bool {
+        use winit::platform::wayland::WindowExtWayland;
+        let Some(window) = frame.winit_window() else {
+            return false;
+        };
+        match window.request_activation(winit::window::ActivationToken::from_raw(token.to_owned()))
+        {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::debug!(%error, "the window has no xdg-activation to use");
+                false
+            }
+        }
+    }
+
     /// Decide once what this session's display server can do with the window.
     ///
     /// The window's own display handle is the only honest source; when it is
@@ -1335,45 +1323,6 @@ impl NativeApp {
             "resolved the Linux display backend"
         );
         self.linux_display = Some(backend);
-    }
-
-    #[cfg(target_os = "linux")]
-    fn resolve_linux_activations(&mut self, ctx: &eframe::egui::Context) {
-        if self.linux_activation_acks.is_empty() {
-            return;
-        }
-        let (minimized, focused) =
-            ctx.input(|input| (input.viewport().minimized, input.viewport().focused));
-        let now = std::time::Instant::now();
-        let ui_seq = self.linux_activation_ui_seq;
-        let mut still_pending = Vec::with_capacity(self.linux_activation_acks.len());
-        let mut next_wake = None;
-        for pending in self.linux_activation_acks.drain(..) {
-            let painted_after_request = ui_seq > pending.queued_ui_seq;
-            if linux_activation_restore_confirmed(painted_after_request, minimized, focused) {
-                pending.request.acknowledge();
-                tracing::info!("confirmed Linux activation restore and focus");
-            } else if now >= pending.deadline {
-                tracing::info!(
-                    minimized = ?minimized,
-                    focused = ?focused,
-                    painted_after_request,
-                    "Linux activation could not be confirmed; new window will open"
-                );
-                pending.request.reject();
-            } else {
-                next_wake = Some(
-                    next_wake.map_or(pending.deadline, |current: std::time::Instant| {
-                        current.min(pending.deadline)
-                    }),
-                );
-                still_pending.push(pending);
-            }
-        }
-        self.linux_activation_acks = still_pending;
-        if let Some(deadline) = next_wake {
-            ctx.request_repaint_after(deadline.saturating_duration_since(now));
-        }
     }
 
     fn shutdown(&mut self) {
@@ -1442,8 +1391,6 @@ impl eframe::App for NativeApp {
         }
         #[cfg(target_os = "linux")]
         self.resolve_linux_display(frame);
-        #[cfg(target_os = "linux")]
-        self.resolve_linux_activations(ctx);
         // Native Wayland gives the collector no window list, so it learns that
         // this process has a window (an App) or sits in the tray (Background)
         // from here. Minimized still counts as mapped, as on Windows.
@@ -1457,7 +1404,7 @@ impl eframe::App for NativeApp {
             // A window in the tray comes back by being mapped again, which a
             // Wayland compositor shows (and normally focuses) as a new
             // toplevel: unlike raising an already-visible window, that restore
-            // does not depend on a focus grant the client cannot confirm.
+            // does not depend on a focus grant.
             #[cfg(target_os = "linux")]
             let restored_from_tray =
                 (self.hidden_to_tray || self.initial_hide_pending) && self.can_hide_window();
@@ -1465,27 +1412,28 @@ impl eframe::App for NativeApp {
             self.initial_hide_pending = false;
             #[cfg(target_os = "linux")]
             {
-                let can_confirm = linux_activation_can_confirm_focus(frame);
-                let ui_seq = self.linux_activation_ui_seq;
+                let (minimized, focused) =
+                    ctx.input(|input| (input.viewport().minimized, input.viewport().focused));
                 for request in activation_requests {
-                    if can_confirm {
-                        self.linux_activation_acks.push(LinuxActivationPending {
-                            request,
-                            queued_ui_seq: ui_seq,
-                            deadline: std::time::Instant::now() + LINUX_ACTIVATION_CONFIRM_DEADLINE,
-                        });
-                    } else if restored_from_tray {
-                        tracing::info!("Linux activation restored the window from the tray");
-                        request.acknowledge();
-                    } else {
-                        tracing::info!(
-                            "Linux activation cannot confirm restoration on Wayland; new window will open"
-                        );
-                        request.reject();
-                    }
-                }
-                if !self.linux_activation_acks.is_empty() {
-                    ctx.request_repaint_after(LINUX_ACTIVATION_CONFIRM_DEADLINE);
+                    // Only a visible window needs the grant: a remap is the
+                    // restore the client controls, and activating a surface
+                    // that is still unmapped is what a compositor refuses.
+                    let raised = !restored_from_tray
+                        && self.linux_display == Some(LinuxDisplay::Wayland)
+                        && request
+                            .activation_token()
+                            .is_some_and(|token| self.raise_with_activation_token(frame, token));
+                    tracing::info!(
+                        minimized = ?minimized,
+                        focused = ?focused,
+                        restored_from_tray,
+                        raised,
+                        "handled a Linux activation handover"
+                    );
+                    // Always. One GUI process per session is the promise this
+                    // coordinator keeps, and the compositor — not this process
+                    // — decides whether the window may also take focus.
+                    request.acknowledge();
                 }
             }
             #[cfg(not(target_os = "linux"))]
@@ -1651,13 +1599,6 @@ impl eframe::App for NativeApp {
             ui.ctx().input_mut(|i| i.focused = true);
         }
         <app::TaskManApp as eframe::App>::ui(&mut self.inner, ui, frame);
-        #[cfg(target_os = "linux")]
-        {
-            self.linux_activation_ui_seq = self.linux_activation_ui_seq.wrapping_add(1);
-            if !self.linux_activation_acks.is_empty() {
-                ui.ctx().request_repaint();
-            }
-        }
         #[cfg(target_os = "windows")]
         {
             // eframe runs `ui` only for a viewport that is on screen and not
@@ -2826,31 +2767,5 @@ mod tests {
             "{musl}"
         );
         assert!(musl.contains("glibc linux-x86_64"), "{musl}");
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn activation_requires_a_post_request_paint_restore_and_focus() {
-        assert!(linux_activation_restore_confirmed(
-            true,
-            Some(false),
-            Some(true)
-        ));
-        assert!(!linux_activation_restore_confirmed(
-            false,
-            Some(false),
-            Some(true)
-        ));
-        assert!(!linux_activation_restore_confirmed(
-            true,
-            Some(true),
-            Some(true)
-        ));
-        assert!(!linux_activation_restore_confirmed(
-            true,
-            Some(false),
-            Some(false)
-        ));
-        assert!(!linux_activation_restore_confirmed(true, None, None));
     }
 }

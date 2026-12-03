@@ -578,6 +578,10 @@ pub enum ActionRequest {
         start_ticks: i64,
         /// Kill the whole descendant tree, not only the root pid.
         tree: bool,
+        /// Skip the graceful phase and signal immediately. Defaulted so a
+        /// request from a GUI that predates it stays a graceful kill.
+        #[serde(default)]
+        force: bool,
     },
     Suspend {
         pid: u32,

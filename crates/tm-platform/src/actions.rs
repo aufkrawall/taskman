@@ -20,6 +20,10 @@ pub struct Capabilities {
     /// A native account-management surface exists.
     pub manage_user_accounts: bool,
     pub end_process: bool,
+    /// Termination can skip its graceful phase, so a distinct "force" action is
+    /// offered. Windows reports false: its termination is already forceful, and
+    /// a second entry would do exactly what the first one does.
+    pub force_kill: bool,
     pub suspend_resume: bool,
     pub set_priority: bool,
     pub set_affinity: bool,
@@ -595,6 +599,21 @@ pub trait PlatformActions: Send + Sync {
     }
     fn kill_single(&self, pid: u32) -> Result<()> {
         self.kill_process(pid, None, false)
+    }
+    /// Terminate without the graceful phase.
+    ///
+    /// [`Self::kill_process`] already ends a task that ignores a polite request;
+    /// what it cannot promise is *when*. This one skips the bounded grace period
+    /// entirely, for a process that is known to be stuck. Backends whose
+    /// termination is already forceful leave it unimplemented and report
+    /// `Capabilities::force_kill` false, so no caller offers the action.
+    fn terminate_process_forced(
+        &self,
+        _pid: u32,
+        _expected_start_epoch_s: Option<i64>,
+        _tree: bool,
+    ) -> Result<()> {
+        Err(tm_core::TmError::Unsupported("force end task"))
     }
     fn suspend_process(&self, pid: u32, suspend: bool) -> Result<()> {
         self.suspend_process_checked(pid, None, suspend)

@@ -46,6 +46,8 @@ pub(crate) enum PrivilegedAction {
     Kill {
         pid: u32,
         start_ticks: i64,
+        /// Skip the graceful phase: signal immediately.
+        force: bool,
     },
     Suspend {
         pid: u32,
@@ -114,8 +116,13 @@ pub(crate) fn invocation_args(action: &PrivilegedAction) -> Result<Vec<String>, 
             args.push(format!("{ACTION_ARG}{verb}"));
             args.push(format!("{UNIT_ARG}{unit}"));
         }
-        PrivilegedAction::Kill { pid, start_ticks } => {
-            push_process_fields(&mut args, "kill", *pid, *start_ticks);
+        PrivilegedAction::Kill {
+            pid,
+            start_ticks,
+            force,
+        } => {
+            let kind = if *force { "kill-force" } else { "kill" };
+            push_process_fields(&mut args, kind, *pid, *start_ticks);
         }
         PrivilegedAction::Suspend { pid, start_ticks } => {
             push_process_fields(&mut args, "suspend", *pid, *start_ticks);
@@ -243,11 +250,11 @@ pub(crate) fn parse_privileged_action(args: &[String]) -> Result<PrivilegedActio
                 set_once(&mut unit, value, "service unit")?;
             }
             (
-                "kill" | "suspend" | "resume" | "set-priority" | "set-affinity",
+                "kill" | "kill-force" | "suspend" | "resume" | "set-priority" | "set-affinity",
                 RawField::Pid(value),
             ) => set_once(&mut pid, value, "pid")?,
             (
-                "kill" | "suspend" | "resume" | "set-priority" | "set-affinity",
+                "kill" | "kill-force" | "suspend" | "resume" | "set-priority" | "set-affinity",
                 RawField::Identity(value),
             ) => set_once(&mut start_ticks, value, "process identity")?,
             ("set-priority", RawField::Priority(value)) => {
@@ -271,8 +278,15 @@ pub(crate) fn parse_privileged_action(args: &[String]) -> Result<PrivilegedActio
         "service-start" => service(unit, ServiceAction::Start),
         "service-stop" => service(unit, ServiceAction::Stop),
         "service-restart" => service(unit, ServiceAction::Restart),
-        "kill" => process_action(kind, pid, start_ticks)
-            .map(|(pid, start_ticks)| PrivilegedAction::Kill { pid, start_ticks }),
+        "kill" | "kill-force" => {
+            process_action(kind, pid, start_ticks).map(|(pid, start_ticks)| {
+                PrivilegedAction::Kill {
+                    pid,
+                    start_ticks,
+                    force: kind == "kill-force",
+                }
+            })
+        }
         "suspend" => process_action(kind, pid, start_ticks)
             .map(|(pid, start_ticks)| PrivilegedAction::Suspend { pid, start_ticks }),
         "resume" => process_action(kind, pid, start_ticks)
@@ -525,6 +539,21 @@ mod tests {
             Ok(PrivilegedAction::Kill {
                 pid: 42,
                 start_ticks: 1234,
+                force: false,
+            })
+        );
+        // The forced variant is its own action marker: a helper may not turn a
+        // graceful kill into a forced one by appending a field.
+        assert_eq!(
+            parse(&[
+                "--linux-privileged-action=kill-force",
+                "--linux-privileged-pid=42",
+                "--linux-privileged-identity=1234",
+            ]),
+            Ok(PrivilegedAction::Kill {
+                pid: 42,
+                start_ticks: 1234,
+                force: true,
             })
         );
         for invalid in [
@@ -550,6 +579,21 @@ mod tests {
         ] {
             let args: Vec<String> = invalid.into_iter().map(ToString::to_string).collect();
             assert!(parse_privileged_action(&args).is_err());
+        }
+    }
+
+    #[test]
+    fn both_kill_modes_round_trip_through_the_cli_contract() {
+        // An escalated kill must keep the mode it was asked for; a dropped flag
+        // would silently give a forced end a two-second grace period again.
+        for force in [false, true] {
+            let action = PrivilegedAction::Kill {
+                pid: 42,
+                start_ticks: 1234,
+                force,
+            };
+            let args = invocation_args(&action).unwrap();
+            assert_eq!(parse_privileged_action(&args), Ok(action));
         }
     }
 

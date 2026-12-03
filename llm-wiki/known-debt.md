@@ -692,10 +692,12 @@ remain follow-up rather than being simulated in headless tests:
   adds its own `status` (VmHWM) and `io` reads per process. A collector-owned
   `/proc` walk (one stat read, `statm`, `exe` once per generation) would
   remove sysinfo from the hot path.
-- **A second launch on Wayland while the window is visible opens a new
-  window.** Restoring from the tray is acknowledged (remap), but raising a
-  visible window needs the launcher's xdg-activation token forwarded over the
-  activation socket and applied by winit, which is not implemented.
+- **A second launch on Wayland raises the window only with a launcher token.**
+  The handover is always acknowledged (no second window), and the launcher's
+  `XDG_ACTIVATION_TOKEN` is forwarded and applied; a launcher that passes no
+  token (a plain terminal) leaves the raise to the compositor, which may only
+  mark the window as wanting attention. Unverified on GNOME/KWin hardware from
+  this Windows host (stale-risk).
 - **Window position is not persisted or restored on Wayland.** Standard
   `xdg-shell` does not expose global window coordinates or allow clients to
   position toplevel windows (`winit` returns `NotSupportedError` for

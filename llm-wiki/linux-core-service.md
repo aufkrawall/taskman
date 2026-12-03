@@ -157,11 +157,17 @@ NVML access lives in `linux/sensors.rs`.
   that a Wayland session refused to hide and the autostart opened the window).
   The backend is detected once from the window's display handle with
   `WAYLAND_DISPLAY` as the fallback; an unresolved backend still never hides.
-- Second launch while the window is in the tray: the activation handoff
-  acknowledges on Wayland too, because remapping is a restore the client
-  controls. A second launch while the window is *visible* on Wayland is still
-  rejected (a new window opens): raising an existing toplevel needs a focus
-  grant (xdg-activation token from the launcher) that is not forwarded yet.
+- Second launch: the running instance always acknowledges the handover, so
+  there is one GUI process per session; the promise is "handled", never
+  "focused". A launch started with `XDG_ACTIVATION_TOKEN` writes it to a
+  nonce-named mode-0600 file beside the activation socket
+  (`linux/activation.rs`); the running instance consumes it once and, for a
+  visible Wayland window, calls `xdg_activation_v1.activate` through the winit
+  fork's `WindowExtWayland::request_activation` (`vendor/winit/TASKMAN-FORK.md`
+  §6). A tray restore is a remap and needs no token. Without a token the
+  window is still shown and the compositor decides whether it is raised. A
+  `REJECT` answer is still understood from an older running build, whose
+  refusal makes the launch open its own window.
 - Settings → Elevated privileges reads the broker's state on Linux (the
   Windows-only core-service block is not shown there): with the service
   running it says protected actions go through the service instead of "may be

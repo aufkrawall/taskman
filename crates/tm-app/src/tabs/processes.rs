@@ -1474,7 +1474,7 @@ fn context_menu(app: &mut TaskManApp, ui: &mut egui::Ui, row: &RowData) {
         if batch {
             app.end_selected(&ctx);
         } else {
-            end_process_checked(app, &ctx, row, false);
+            end_process_checked(app, &ctx, row, false, false);
         }
         ui.close();
     }
@@ -1484,9 +1484,27 @@ fn context_menu(app: &mut TaskManApp, ui: &mut egui::Ui, row: &RowData) {
             app.pending_process_end = Some(crate::app::PendingProcessEnd {
                 targets,
                 tree: true,
+                force: false,
             });
         } else {
-            end_process_checked(app, &ctx, row, true);
+            end_process_checked(app, &ctx, row, true, false);
+        }
+        ui.close();
+    }
+    // Offered only where a graceful phase exists to skip (Linux): on a backend
+    // whose termination is already forceful, a second entry would do exactly
+    // what "End task" does.
+    if app.actions.capabilities().force_kill
+        && menu::item(ui, &batch_label(i18n::tr(K::ForceKill))).clicked()
+    {
+        if batch {
+            app.pending_process_end = Some(crate::app::PendingProcessEnd {
+                targets: app.live_selection_targets(),
+                tree: false,
+                force: true,
+            });
+        } else {
+            end_process_checked(app, &ctx, row, false, true);
         }
         ui.close();
     }
@@ -1753,12 +1771,18 @@ fn scheduling_menu_items(
     }
 }
 
-fn end_process_checked(app: &mut TaskManApp, ctx: &egui::Context, row: &RowData, tree: bool) {
+fn end_process_checked(
+    app: &mut TaskManApp,
+    ctx: &egui::Context,
+    row: &RowData,
+    tree: bool,
+    force: bool,
+) {
     if tree {
         // "End process tree" remains an OS/PPID-tree operation rooted at the
         // concrete row. The presentation group's hidden membership is only the
         // semantic of Processes-page "End task".
-        app.end_process_identity(ctx, identity_of(row), true, row.name.clone());
+        app.end_process_identity(ctx, identity_of(row), true, false, row.name.clone());
         return;
     }
     let targets = resolve_termination_targets(app, row.termination_targets.clone());
@@ -1769,7 +1793,7 @@ fn end_process_checked(app: &mut TaskManApp, ctx: &egui::Context, row: &RowData,
     // One collapsed row is still one visible task, so keep the existing
     // one-click context-menu behavior while batching its hidden members into
     // one executor job and one post-action refresh.
-    app.end_process_batch(ctx, targets, false);
+    app.end_process_batch(ctx, targets, false, force);
 }
 
 /// Task Manager's Processes page is not a literal PPID tree. In particular,

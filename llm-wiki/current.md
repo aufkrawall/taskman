@@ -984,8 +984,12 @@ rebase runbook.
   creation ticks, rejects a child older than the process currently reached
   (a recycled PPID), and delivers `SIGTERM` to descendants child-first and then
   the selected root. Every signal is identity-checked at delivery and uses
-  `pidfd` when available; a target that exits mid-action is already done, and
-  no `SIGKILL` escalation is implied.
+  `pidfd` when available; a target that exits mid-action is already done.
+  "End task" is two-phase (`process_tree::KillMode`): targets still running
+  their recorded generation 2 s after `SIGTERM` get `SIGKILL` (a zombie counts
+  as gone). "Force kill" (Linux only, `Capabilities::force_kill`) sends
+  `SIGKILL` at once. The mode survives the broker (`ActionRequest::Kill.force`,
+  serde-defaulted) and the pkexec helper (`kill-force` action marker).
 - The Details process tree is no longer a mode. It IS the Name column's third
   sort state; clicking any other column leaves it and sorts purely by that
   column. `details_tree_view` migrated into `details_tree_hierarchical`.

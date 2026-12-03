@@ -299,9 +299,20 @@ fn first_diagnostic(stdout: &[u8], stderr: &[u8]) -> Option<String> {
 fn execute_privileged_action(action: PrivilegedAction) -> Result<()> {
     match action {
         PrivilegedAction::Service { unit, action } => services::control_unit_direct(&unit, action),
-        PrivilegedAction::Kill { pid, start_ticks } => {
+        PrivilegedAction::Kill {
+            pid,
+            start_ticks,
+            force,
+        } => {
             validate_privileged_target(pid)?;
-            super::send_signal_checked(pid, Some(start_ticks), libc::SIGTERM)
+            // The helper performs the same two-phase termination the GUI does,
+            // so the mode it was asked for survives the identity change.
+            let mode = if force {
+                super::process_tree::KillMode::Force
+            } else {
+                super::process_tree::KillMode::Graceful
+            };
+            super::process_tree::kill_process_with_delivery(pid, Some(start_ticks), false, mode).0
         }
         PrivilegedAction::Suspend { pid, start_ticks } => {
             validate_privileged_target(pid)?;

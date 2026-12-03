@@ -150,6 +150,9 @@ keys! {
     ],
     EndTask => ["Task beenden", "End task"],
     EndTree => ["Struktur beenden", "End tree"],
+    // Terminate without the graceful phase. Offered only where a graceful
+    // phase exists, so no platform shows an entry that does nothing new.
+    ForceKill => ["Sofort beenden", "Force kill"],
     EfficiencyMode => ["Effizienzmodus", "Efficiency mode"],
     GoToDetails => ["Gehe zu Details", "Go to details"],
     GoToServices => ["Gehe zu Dienst(en)", "Go to service(s)"],
@@ -619,6 +622,14 @@ keys! {
     EndProcessTreesConfirm => [
         "{} Prozessbäume wirklich beenden? Nicht gespeicherte Daten dieser Prozesse gehen verloren.",
         "End {} process trees? Unsaved data in these processes will be lost."
+    ],
+    ForceKillConfirm => [
+        "\"{}\" (PID {}) sofort beenden? Der Prozess erhält keine Gelegenheit mehr, Daten zu speichern.",
+        "Force end \"{}\" (PID {})? The process gets no chance to save its data."
+    ],
+    ForceKillManyConfirm => [
+        "{} Prozesse sofort beenden? Sie erhalten keine Gelegenheit mehr, Daten zu speichern.",
+        "Force end {} processes? They get no chance to save their data."
     ],
     SelectedCount => ["{} ausgewählt", "{} selected"],
     ProcessesEndedToast => ["{} Prozesse beendet", "Ended {} processes"],

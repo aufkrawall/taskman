@@ -284,6 +284,9 @@ pub struct PendingProcessEnd {
     /// Identity plus the display name to report, per target.
     pub targets: Vec<(ProcessIdentity, String)>,
     pub tree: bool,
+    /// Skip the graceful phase instead of asking first. Only a deliberate
+    /// context-menu choice sets it; the keyboard path never does.
+    pub force: bool,
 }
 
 /// Token virtualization changes can alter legacy file/registry behavior, so
@@ -911,6 +914,7 @@ impl TaskManApp {
                     false,
                     false,
                     Some(PendingProcessEnd {
+                        force: false,
                         targets: vec![
                             (
                                 ProcessIdentity {
@@ -3094,11 +3098,16 @@ impl TaskManApp {
     }
 
     /// End one exact process identity on the short-action executor.
+    ///
+    /// A forced end skips the platform's graceful phase. A backend without one
+    /// reports that through `Capabilities::force_kill` and no caller offers the
+    /// choice, so this never promises a platform something it cannot do.
     pub fn end_process_identity(
         &mut self,
         ctx: &egui::Context,
         identity: ProcessIdentity,
         tree: bool,
+        force: bool,
         name: String,
     ) {
         if !self.identity_is_live(&identity) {
@@ -3117,7 +3126,13 @@ impl TaskManApp {
                     i18n::trf(K::NameEndedToast, &[&name])
                 }
             },
-            move || actions.kill_process(pid, start, tree),
+            move || {
+                if force {
+                    actions.terminate_process_forced(pid, start, tree)
+                } else {
+                    actions.kill_process(pid, start, tree)
+                }
+            },
         );
     }
 
@@ -3158,6 +3173,7 @@ impl TaskManApp {
         self.pending_process_end = Some(PendingProcessEnd {
             targets,
             tree: false,
+            force: false,
         });
     }
 
@@ -3174,10 +3190,11 @@ impl TaskManApp {
         ctx: &egui::Context,
         mut targets: Vec<(ProcessIdentity, String)>,
         tree: bool,
+        force: bool,
     ) {
         if targets.len() == 1 {
             let (identity, name) = targets.remove(0);
-            self.end_process_identity(ctx, identity, tree, name);
+            self.end_process_identity(ctx, identity, tree, force, name);
             return;
         }
         if targets.is_empty() {
@@ -3203,7 +3220,11 @@ impl TaskManApp {
             },
             move || {
                 crate::action_executor::apply_batch(targets, &counter, |(identity, _)| {
-                    actions.kill_process(identity.pid, identity.start_epoch_s, tree)
+                    if force {
+                        actions.terminate_process_forced(identity.pid, identity.start_epoch_s, tree)
+                    } else {
+                        actions.kill_process(identity.pid, identity.start_epoch_s, tree)
+                    }
                 })
             },
         );
@@ -3392,17 +3413,21 @@ impl TaskManApp {
         // It is still one visible task, so preserve the toolbar's existing
         // one-click behavior and execute its resolved members as one batch.
         if self.tab == Tab::Processes && visible_selection_count == 1 {
-            self.end_process_batch(ctx, targets, false);
+            self.end_process_batch(ctx, targets, false, false);
             return;
         }
         if targets.len() == 1 {
             let (identity, name) = targets.remove(0);
-            self.end_process_identity(ctx, identity, false, name);
+            // The Delete key is the one place that confirms a single end, and
+            // it never forces: a keystroke may not cost a process its last
+            // chance to save.
+            self.end_process_identity(ctx, identity, false, false, name);
             return;
         }
         self.pending_process_end = Some(PendingProcessEnd {
             targets,
             tree: false,
+            force: false,
         });
     }
 

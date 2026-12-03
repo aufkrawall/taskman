@@ -2642,6 +2642,7 @@ pub fn context_menu(app: &mut TaskManApp, ui: &mut egui::Ui, p: &ProcessEntry, h
                 p.pid,
                 p.creation_identity(),
                 false,
+                false,
                 p.shown_name(),
             );
         }
@@ -2653,6 +2654,7 @@ pub fn context_menu(app: &mut TaskManApp, ui: &mut egui::Ui, p: &ProcessEntry, h
             app.pending_process_end = Some(crate::app::PendingProcessEnd {
                 targets,
                 tree: true,
+                force: false,
             });
         } else {
             end_process(
@@ -2660,6 +2662,32 @@ pub fn context_menu(app: &mut TaskManApp, ui: &mut egui::Ui, p: &ProcessEntry, h
                 &ctx,
                 p.pid,
                 p.creation_identity(),
+                true,
+                false,
+                p.shown_name(),
+            );
+        }
+        ui.close();
+    }
+    // Offered only where a graceful phase exists to skip (Linux): on a backend
+    // whose termination is already forceful, a second entry would do exactly
+    // what "End task" does.
+    if app.actions.capabilities().force_kill
+        && menu::item(ui, &batch_label(i18n::tr(K::ForceKill))).clicked()
+    {
+        if batch {
+            app.pending_process_end = Some(crate::app::PendingProcessEnd {
+                targets: app.live_selection_targets(),
+                tree: false,
+                force: true,
+            });
+        } else {
+            end_process(
+                app,
+                &ctx,
+                p.pid,
+                p.creation_identity(),
+                false,
                 true,
                 p.shown_name(),
             );
@@ -2985,6 +3013,7 @@ fn end_process(
     pid: u32,
     start: Option<i64>,
     tree: bool,
+    force: bool,
     name: &str,
 ) {
     app.end_process_identity(
@@ -2994,6 +3023,7 @@ fn end_process(
             start_epoch_s: start,
         },
         tree,
+        force,
         name.to_string(),
     );
 }

@@ -2,7 +2,7 @@
 
 This directory is a vendored copy of [`winit`](https://github.com/rust-windowing/winit)
 **0.30.13** (crates.io), reached only through `[patch.crates-io]` in the root
-`Cargo.toml`. It carries five patches.
+`Cargo.toml`. It carries six patches.
 
 ## 1. Window band for always-on-top
 
@@ -185,11 +185,42 @@ painters must not present while `is_visible() == Some(false)` — including the
 CPU renderer's first-frame exception — or the present maps the surface (or
 violates the protocol while a remap configure is pending).
 
+## 6. A Wayland window can be activated with a token from elsewhere
+
+A Wayland client cannot take focus, it can only be granted it. A token requested
+without an input serial is what compositors refuse, and that is exactly what
+upstream's `request_user_attention` asks for — on KWin and Mutter it marks the
+window as wanting attention instead of raising it. The token that *can* raise the
+window belongs to the launch that asked the running instance to come forward (the
+`XDG_ACTIVATION_TOKEN` of a second launch, the `activation-token` of a D-Bus
+activation), and `xdg_activation_v1.activate` must be called by the client that
+owns the surface. Nothing in upstream's API can do that for a window that already
+exists, so a single-instance application has no way to use the token it was
+handed.
+
+### Files touched
+
+- `src/platform/wayland.rs`
+  - `WindowExtWayland::request_activation(token)`. `Ok(())` means requested,
+    never focused: the compositor decides, and a token is single-use. An X11
+    window answers `NotSupportedError`, because `ViewportCommand::Focus` and the
+    urgency hint already raise it there.
+- `src/platform_impl/linux/wayland/window/mod.rs`
+  - `Window::request_activation` calls `xdg_activation_v1.activate` on the
+    window's own surface, and answers `NotSupportedError` when the compositor
+    offers no `xdg_activation_v1`. The event loop's regular flush sends it.
+  - The `ActivationToken` import this needs.
+
+The token's transport is `crates/tm-platform`'s Linux activation coordinator
+(`linux/activation.rs`): a second launch writes the `XDG_ACTIVATION_TOKEN` it
+was started with into the runtime directory, the running instance reads it and
+calls this method. See `llm-wiki/linux-core-service.md`.
+
 ## Rebase procedure
 
 1. Copy the new upstream crate over this directory (keep the deleted
    `Cargo.lock` deleted).
-2. Re-apply the five changes above; the marker comments start with
+2. Re-apply the six changes above; the marker comments start with
    `TaskMan fork:` (`grep -n "TaskMan fork:" vendor/winit/src` lists them).
 3. `pwsh tools/check-fork.ps1` (clippy + tests for this fork; `cargo fmt` is
    deliberately skipped because upstream's tree is not formatted with this

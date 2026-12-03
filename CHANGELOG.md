@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **End task now ends a Linux process that ignores the request.** "End task" sent only `SIGTERM` and reported success, so a process that ignored or trapped it kept running. Termination is now two-phase: every target still running 2 s after `SIGTERM` receives `SIGKILL`; this holds for direct, `taskman-core.service` and pkexec-elevated ends, and for process trees. A zombie counts as ended, and a recycled PID is never signalled.
+- **A second launch on Linux no longer opens a second TaskMan window.** The running instance now always acknowledges the handover. On Wayland the second launch forwards its `XDG_ACTIVATION_TOKEN` to the running instance, which uses it to ask the compositor to raise its window; without a token the window is shown and the compositor decides about focus.
+
+### New
+
+- **Force kill (Linux).** The `Processes` and `Details` context menus offer `Force kill`, which sends `SIGKILL` immediately without the graceful phase; several selected processes are confirmed first. Windows does not show it, because its End task is already immediate.
+
 ## 0.1.37 - 2026-11-30
 
 ### New

@@ -379,6 +379,7 @@ impl PlatformActions for MacActions {
             user_disconnect: false,
             manage_user_accounts: false,
             end_process: true,
+            force_kill: false,
             suspend_resume: true,
             set_priority: true,
             set_affinity: false,

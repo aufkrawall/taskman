@@ -810,6 +810,7 @@ mod tests {
                     pid: 42,
                     start_ticks: 1,
                     tree: false,
+                    force: false,
                 },
             },
             Request::Action {
@@ -817,6 +818,15 @@ mod tests {
                     pid: 42,
                     start_ticks: 1,
                     tree: true,
+                    force: false,
+                },
+            },
+            Request::Action {
+                action: ActionRequest::Kill {
+                    pid: 42,
+                    start_ticks: 1,
+                    tree: false,
+                    force: true,
                 },
             },
             Request::Action {

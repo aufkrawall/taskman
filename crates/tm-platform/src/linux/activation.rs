@@ -2,10 +2,20 @@
 //!
 //! The first GUI process owns an advisory lock and a mode-0600 Unix socket in
 //! the user's runtime directory. Later launches ask that process to show and
-//! focus its window. The kernel lock, not the PID written beside it, is the
-//! authority: a recycled PID can never make a stale lock look live. A launch
-//! whose handoff does not finish within a fixed deadline starts independently
-//! instead of refusing to open.
+//! focus its window, then exit: one GUI process per session, always. The kernel
+//! lock, not the PID written beside it, is the authority: a recycled PID can
+//! never make a stale lock look live. A launch whose handoff does not finish
+//! within a fixed deadline starts independently instead of refusing to open,
+//! because a task manager that will not open when a previous copy is wedged
+//! fails at the one moment it is needed.
+//!
+//! A handover carries the launcher's `XDG_ACTIVATION_TOKEN` when the launcher
+//! provided one. Wayland compositors grant focus only to a client holding such
+//! a token, and the token belongs to the *second* launch, so it travels beside
+//! the request in a nonce-named file in the same owner-only directory. The
+//! running instance consumes it and asks the compositor to activate its window;
+//! without a token the window is still shown, and the compositor decides
+//! whether it may also be raised.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -28,6 +38,14 @@ const REQUEST_PREFIX: &str = "TASKMAN-ACTIVATE/1 ";
 const RESPONSE_PREFIX: &str = "TASKMAN-ACTIVATED/1 ";
 const REJECT_PREFIX: &str = "TASKMAN-ACTIVATION-REJECTED/1 ";
 const MAX_MESSAGE_BYTES: usize = 128;
+/// Environment variable through which a Wayland launcher hands an activation
+/// token to the program it starts.
+const ACTIVATION_TOKEN_ENV: &str = "XDG_ACTIVATION_TOKEN";
+/// Prefix of the per-request token file beside the socket.
+const TOKEN_FILE_PREFIX: &str = "taskman-activation-token-";
+/// Bounds for one token. Compositors use short UUID-like strings; anything
+/// larger is not a token and must not be written or read.
+const MAX_TOKEN_BYTES: usize = 256;
 const HANDOFF_DEADLINE: Duration = Duration::from_secs(5);
 const PER_CONNECTION_IO_TIMEOUT: Duration = Duration::from_secs(1);
 const CONNECT_RETRY_INTERVAL: Duration = Duration::from_millis(10);
@@ -74,19 +92,31 @@ pub enum ActivationAcquisition {
 /// `acknowledge` releases the waiting secondary launch. A wedged primary never
 /// acknowledges, so the secondary can start its own window after its deadline.
 pub struct ActivationRequest {
-    reply: Sender<bool>,
+    /// Released by [`Self::acknowledge`]. There is no refusal: a handover that
+    /// the running instance handled is always answered, and everything else is
+    /// the sender's own deadline.
+    reply: Sender<()>,
+    /// The launcher's activation token, when the second launch was given one.
+    token: Option<String>,
 }
 
 impl ActivationRequest {
     /// Confirm that the UI thread has queued the show/restore/focus commands.
+    ///
+    /// This answers "the running instance handled your request", not "the
+    /// compositor granted focus": only the compositor can decide that, and a
+    /// launch that answered anything else than "handled" would open a second
+    /// window — the duplicate this coordinator exists to prevent.
     pub fn acknowledge(self) {
-        let _ = self.reply.send(true);
+        let _ = self.reply.send(());
     }
 
-    /// Report that this compositor cannot confirm restoration/focus. The
-    /// secondary launch will start an independent window instead.
-    pub fn reject(self) {
-        let _ = self.reply.send(false);
+    /// The launcher's activation token, if this handover carried one.
+    ///
+    /// The token is single-use: hand it to the window once, and expect the
+    /// compositor to refuse a second attempt.
+    pub fn activation_token(&self) -> Option<&str> {
+        self.token.as_deref()
     }
 }
 
@@ -207,11 +237,15 @@ fn acquire_in(runtime_dir: &Path) -> io::Result<ActivationAcquisition> {
     let deadline = Instant::now() + HANDOFF_DEADLINE;
     let mut last_error = None;
     while Instant::now() < deadline {
-        match activate_existing(&socket_path, deadline) {
+        match activate_existing(runtime_dir, &socket_path, deadline) {
             Ok(true) => return Ok(ActivationAcquisition::HandedOff),
+            // An instance running the previous coordinator answered that it
+            // cannot present its window. It predates the unconditional
+            // acknowledgement, so this launch opens its own window rather than
+            // leaving the user with nothing.
             Ok(false) => {
                 return Ok(ActivationAcquisition::Uncoordinated {
-                    detail: "primary could not confirm window activation".into(),
+                    detail: "the running instance declined the handover".into(),
                 });
             }
             Err(error) => last_error = Some(error),
@@ -264,6 +298,9 @@ fn establish_primary(
     write_lock_record(&mut lock_file)?;
     let wake = Arc::new(create_wake_fd()?);
     remove_stale_socket(&socket_path)?;
+    // No other instance can be mid-handover now: this process owns the lock.
+    // Anything left here belongs to a launch whose owner is gone.
+    remove_stale_token_files(runtime_dir);
     let listener = UnixListener::bind(&socket_path)?;
     if let Err(error) = fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600)) {
         let _ = fs::remove_file(&socket_path);
@@ -296,6 +333,7 @@ fn establish_primary(
     let thread_wake = wake.clone();
     let thread_socket_path = socket_path.clone();
     let thread_socket_identity = socket_identity;
+    let thread_runtime_dir = runtime_dir.to_path_buf();
     let listener_thread = thread::Builder::new()
         .name("tm-linux-activation".into())
         .spawn(move || {
@@ -304,6 +342,7 @@ fn establish_primary(
                 thread_inbox,
                 &thread_stop,
                 &thread_wake,
+                &thread_runtime_dir,
                 &thread_socket_path,
                 thread_socket_identity,
             );
@@ -386,6 +425,7 @@ fn serve_activation(
     inbox: ActivationInbox,
     stop: &AtomicBool,
     wake: &OwnedFd,
+    runtime_dir: &Path,
     socket_path: &Path,
     socket_identity: SocketIdentity,
 ) {
@@ -461,7 +501,7 @@ fn serve_activation(
                 match accept_outcome(listener.accept().map(|(stream, _peer)| stream)) {
                     AcceptOutcome::Serve(stream) => {
                         accept_failure_reported = false;
-                        serve_activation_connection(stream, &inbox, stop)
+                        serve_activation_connection(stream, &inbox, stop, runtime_dir)
                     }
                     AcceptOutcome::NextPoll => break,
                     AcceptOutcome::RetryImmediately => continue,
@@ -493,7 +533,12 @@ fn serve_activation(
     remove_socket_if_owned(socket_path, socket_identity);
 }
 
-fn serve_activation_connection(mut stream: UnixStream, inbox: &ActivationInbox, stop: &AtomicBool) {
+fn serve_activation_connection(
+    mut stream: UnixStream,
+    inbox: &ActivationInbox,
+    stop: &AtomicBool,
+    runtime_dir: &Path,
+) {
     let deadline = Instant::now() + HANDOFF_DEADLINE;
     if stream.set_nonblocking(true).is_err() {
         return;
@@ -518,16 +563,19 @@ fn serve_activation_connection(mut stream: UnixStream, inbox: &ActivationInbox, 
     let Some(nonce) = parse_message(&message, REQUEST_PREFIX) else {
         return;
     };
+    // Consumed whether or not it is usable: a token that was not attached to
+    // this request must not be picked up by a later one either.
+    let token = take_activation_token(runtime_dir, nonce);
 
     let ready_wait = deadline.saturating_duration_since(Instant::now());
     if !inbox.wait_until_ready(stop, ready_wait) || stop.load(Ordering::Acquire) {
         return;
     }
-    let (reply, acknowledged) = mpsc::channel();
+    let (reply, acknowledged) = mpsc::channel::<()>();
     if inbox
         .shared
         .sender
-        .try_send(ActivationRequest { reply })
+        .try_send(ActivationRequest { reply, token })
         .is_err()
     {
         return;
@@ -538,13 +586,7 @@ fn serve_activation_connection(mut stream: UnixStream, inbox: &ActivationInbox, 
         .saturating_duration_since(Instant::now())
         .min(PER_CONNECTION_IO_TIMEOUT);
     match acknowledged.recv_timeout(ack_wait) {
-        Ok(true) => {}
-        Ok(false) => {
-            let response = encode_message(REJECT_PREFIX, nonce);
-            let _ = write_all_until(&mut stream, response.as_bytes(), deadline);
-            let _ = stream.shutdown(Shutdown::Write);
-            return;
-        }
+        Ok(()) => {}
         Err(_) => {
             tracing::warn!(
                 peer_pid = credentials.pid,
@@ -561,7 +603,11 @@ fn serve_activation_connection(mut stream: UnixStream, inbox: &ActivationInbox, 
     let _ = stream.shutdown(Shutdown::Write);
 }
 
-fn activate_existing(socket_path: &Path, deadline: Instant) -> io::Result<bool> {
+fn activate_existing(
+    runtime_dir: &Path,
+    socket_path: &Path,
+    deadline: Instant,
+) -> io::Result<bool> {
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
         return Err(io::Error::new(
@@ -571,6 +617,9 @@ fn activate_existing(socket_path: &Path, deadline: Instant) -> io::Result<bool> 
     }
     let mut stream = connect_unix(socket_path, remaining)?;
     let nonce = fresh_nonce();
+    // Written before the request so the owner can never see one without the
+    // other. Dropped (and unlinked) on every path, including the error ones.
+    let _token = ActivationTokenFile::create(runtime_dir, nonce);
     write_all_until(
         &mut stream,
         encode_message(REQUEST_PREFIX, nonce).as_bytes(),
@@ -578,7 +627,18 @@ fn activate_existing(socket_path: &Path, deadline: Instant) -> io::Result<bool> 
     )?;
     stream.shutdown(Shutdown::Write)?;
     let response = read_bounded_until(&mut stream, deadline)?;
-    Ok(parse_message(&response, RESPONSE_PREFIX) == Some(nonce))
+    if parse_message(&response, RESPONSE_PREFIX) == Some(nonce) {
+        return Ok(true);
+    }
+    // A peer that predates the unconditional acknowledgement refuses instead of
+    // presenting; that answer is understood but never produced by this build.
+    if parse_message(&response, REJECT_PREFIX) == Some(nonce) {
+        return Ok(false);
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        "activation response did not answer this request",
+    ))
 }
 
 fn connect_unix(path: &Path, connect_timeout: Duration) -> io::Result<UnixStream> {
@@ -1117,6 +1177,134 @@ fn remove_socket_if_owned(path: &Path, expected: SocketIdentity) {
     }
 }
 
+/// The activation token this process was launched with, when it is usable.
+fn launch_activation_token() -> Option<String> {
+    let token = std::env::var_os(ACTIVATION_TOKEN_ENV)?;
+    sanitized_token(token.to_str()?)
+}
+
+/// A token that may travel through the runtime directory.
+///
+/// Only what a compositor would accept: a non-empty, bounded, printable string.
+/// The compositor still decides validity, and a token it does not know is
+/// simply ignored, so this check only keeps junk out of the protocol call.
+fn sanitized_token(token: &str) -> Option<String> {
+    let bytes = token.as_bytes();
+    if bytes.is_empty()
+        || bytes.len() > MAX_TOKEN_BYTES
+        || bytes.iter().any(|byte| byte.is_ascii_control())
+    {
+        return None;
+    }
+    Some(token.to_owned())
+}
+
+fn token_path(runtime_dir: &Path, nonce: u64) -> PathBuf {
+    runtime_dir.join(format!("{TOKEN_FILE_PREFIX}{nonce:016x}.token"))
+}
+
+/// The token file a launch writes for its own handover request.
+///
+/// The name carries the request's nonce, so two launches never read each
+/// other's token, and the file is unlinked when this launch gives up — on every
+/// path, including the error ones.
+struct ActivationTokenFile {
+    path: Option<PathBuf>,
+}
+
+impl ActivationTokenFile {
+    /// Write this launch's token for `nonce`, when it has one.
+    fn create(runtime_dir: &Path, nonce: u64) -> Self {
+        let Some(token) = launch_activation_token() else {
+            return Self { path: None };
+        };
+        let path = token_path(runtime_dir, nonce);
+        match write_private_file(&path, token.as_bytes()) {
+            Ok(()) => Self { path: Some(path) },
+            Err(error) => {
+                // The handover itself still works; only the raise may be
+                // refused, and the compositor decides that either way.
+                tracing::debug!(
+                    %error,
+                    "could not pass the activation token to the running instance"
+                );
+                Self { path: None }
+            }
+        }
+    }
+}
+
+impl Drop for ActivationTokenFile {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// Read, validate, and remove the token `nonce`'s launch left behind.
+fn take_activation_token(runtime_dir: &Path, nonce: u64) -> Option<String> {
+    let path = token_path(runtime_dir, nonce);
+    let bytes = match read_private_file(&path, MAX_TOKEN_BYTES + 1) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            tracing::debug!(%error, "could not read the activation token");
+            let _ = fs::remove_file(&path);
+            return None;
+        }
+    };
+    let _ = fs::remove_file(&path);
+    std::str::from_utf8(&bytes).ok().and_then(sanitized_token)
+}
+
+/// Remove token files no live handover can own.
+///
+/// Only called while this process owns the advisory lock, i.e. when no other
+/// instance exists that could still be waiting for an answer.
+fn remove_stale_token_files(runtime_dir: &Path) {
+    let Ok(entries) = fs::read_dir(runtime_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name.starts_with(TOKEN_FILE_PREFIX) && name.ends_with(".token") {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn write_private_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .open(path)?;
+    file.write_all(bytes)?;
+    file.flush()
+}
+
+fn read_private_file(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.uid() != effective_uid() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "activation token is not a file of this user",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(limit as u64).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
 fn effective_uid() -> u32 {
     // SAFETY: geteuid has no pointer arguments and cannot fail.
     unsafe { libc::geteuid() }
@@ -1270,6 +1458,144 @@ mod tests {
                 "errno {errno} names an unusable descriptor"
             );
         }
+    }
+
+    #[test]
+    fn a_handover_token_is_private_single_use_and_validated() {
+        let dir = test_dir("token");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let nonce = 0x0123_4567_89ab_cdef;
+        let path = token_path(&dir, nonce);
+        write_private_file(&path, b"0123-4567-abcd").unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(
+            take_activation_token(&dir, nonce).as_deref(),
+            Some("0123-4567-abcd")
+        );
+        assert!(!path.exists(), "a token is consumed once");
+        assert_eq!(take_activation_token(&dir, nonce), None);
+
+        // Junk in the file must not become a protocol argument, and must not
+        // stay behind either: the next request has the same nonce only if the
+        // pid and clock collide, so the file is swept by its own name.
+        for junk in [
+            Vec::new(),
+            b"with\ncontrol".to_vec(),
+            vec![b'a'; MAX_TOKEN_BYTES + 1],
+        ] {
+            let path = token_path(&dir, nonce);
+            write_private_file(&path, &junk).unwrap();
+            assert_eq!(take_activation_token(&dir, nonce), None);
+            assert!(!path.exists());
+        }
+
+        // A nonce names one launch only.
+        let path = token_path(&dir, nonce);
+        write_private_file(&path, b"other-launch").unwrap();
+        assert_eq!(take_activation_token(&dir, nonce ^ 1), None);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_handover_is_only_successful_on_an_answer_to_its_own_request() {
+        let dir = test_dir("handover-answer");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = dir.join(SOCKET_FILE_NAME);
+
+        // Answer the one request this launch makes with `prefix` and, when
+        // `matching` is false, another nonce, the way a confused or hostile
+        // peer would.
+        fn answer(listener: UnixListener, prefix: &'static str, matching: bool) -> JoinHandle<()> {
+            thread::spawn(move || {
+                let (mut stream, _peer) = listener.accept().unwrap();
+                let deadline = Instant::now() + HANDOFF_DEADLINE;
+                let request = read_bounded_until(&mut stream, deadline).unwrap();
+                let nonce = parse_message(&request, REQUEST_PREFIX).expect("a request");
+                let nonce = if matching { nonce } else { nonce ^ 1 };
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .write_all(encode_message(prefix, nonce).as_bytes())
+                    .unwrap();
+                stream.flush().unwrap();
+            })
+        }
+
+        fn bind(socket: &Path) -> UnixListener {
+            let _ = fs::remove_file(socket);
+            let listener = UnixListener::bind(socket).unwrap();
+            fs::set_permissions(socket, fs::Permissions::from_mode(0o600)).unwrap();
+            listener
+        }
+
+        let deadline = || Instant::now() + HANDOFF_DEADLINE;
+
+        let server = answer(bind(&socket), RESPONSE_PREFIX, true);
+        assert!(matches!(
+            activate_existing(&dir, &socket, deadline()),
+            Ok(true)
+        ));
+        server.join().unwrap();
+
+        // A refusal is understood but is not this build's answer: only an
+        // instance running the older coordinator sends it.
+        let server = answer(bind(&socket), REJECT_PREFIX, true);
+        assert!(matches!(
+            activate_existing(&dir, &socket, deadline()),
+            Ok(false)
+        ));
+        server.join().unwrap();
+
+        // An answer to a different request proves nothing about this one.
+        let server = answer(bind(&socket), RESPONSE_PREFIX, false);
+        assert!(activate_existing(&dir, &socket, deadline()).is_err());
+        server.join().unwrap();
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn activation_tokens_and_token_files_reject_symlinks() {
+        let dir = test_dir("token-links");
+        let nonce = 7;
+        let path = token_path(&dir, nonce);
+        let target = dir.join("target");
+        fs::write(&target, b"secret").unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        assert!(write_private_file(&path, b"t").is_err());
+        assert!(read_private_file(&path, MAX_TOKEN_BYTES).is_err());
+        assert!(take_activation_token(&dir, nonce).is_none());
+        assert!(!path.exists(), "the link itself is removed, not its target");
+        assert_eq!(fs::read(&target).unwrap(), b"secret");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn stale_token_files_are_swept_without_touching_anything_else() {
+        let dir = test_dir("token-sweep");
+        let stale = token_path(&dir, 1);
+        let stale_other = token_path(&dir, 2);
+        write_private_file(&stale, b"a").unwrap();
+        write_private_file(&stale_other, b"b").unwrap();
+        let socket = dir.join(SOCKET_FILE_NAME);
+        let lock = dir.join(LOCK_FILE_NAME);
+        fs::write(&socket, b"").unwrap();
+        fs::write(&lock, b"").unwrap();
+
+        remove_stale_token_files(&dir);
+        assert!(!stale.exists());
+        assert!(!stale_other.exists());
+        assert!(socket.exists() && lock.exists(), "only tokens are swept");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn only_printable_bounded_tokens_travel_between_processes() {
+        assert_eq!(sanitized_token("a1b2c3d4").as_deref(), Some("a1b2c3d4"));
+        assert_eq!(sanitized_token(""), None);
+        assert_eq!(sanitized_token("line\nbreak"), None);
+        assert_eq!(sanitized_token("nul\0byte"), None);
+        assert_eq!(sanitized_token(&"x".repeat(MAX_TOKEN_BYTES + 1)), None);
+        assert!(sanitized_token(&"x".repeat(MAX_TOKEN_BYTES)).is_some());
     }
 
     #[test]

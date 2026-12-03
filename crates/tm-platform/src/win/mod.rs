@@ -596,6 +596,8 @@ impl PlatformActions for WinActions {
             user_disconnect: true,
             manage_user_accounts: true,
             end_process: true,
+            // TerminateProcess has no graceful phase to skip.
+            force_kill: false,
             suspend_resume: true,
             set_priority: true,
             set_affinity: true,
