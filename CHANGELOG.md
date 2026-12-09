@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.39 - 2026-12-09
 
 ### Fixed
 
@@ -10,6 +10,7 @@
   - Unmatched `OpEnd` completions and non-transfer requests (`QueryInfo`, `SetInfo`, `DirEnum`, etc.) now bypass the state lock and hash table when no Read/Write IRP is in flight; explicit `FILE_DIRECTORY_FILE` opens skip path decoding and open-map insertion; `Create` path translation reuses scratch buffers and stops known kernel pseudo-devices (`\Device\NamedPipe\`, `\Device\Afd`, `\SystemRoot\`, etc.) from triggering periodic 26-drive `QueryDosDeviceW` rescans; and integer-keyed kernel maps use fast SplitMix64 hashing.
   - Background ETW consumer and maintenance threads (`tm-file-etw`, `tm-disk-etw`, `tm-net-etw`, `tm-profile-etw`, `tm-module-etw`, `tm-file-start`, `tm-file-maint`) now run at normal OS priority (base priority 8) instead of inheriting the control plane's `ABOVE_NORMAL` priority, preventing telemetry accounting from preempting boot, updates, or interactive apps while keeping broker control threads responsive.
   - Fixed service shutdown and teardown edge cases: guarded `tm-file-start`/`tm-file-maint` against starting or restarting an ETW session during shutdown, ensured the Windows service panic hook stops live ETW sessions before aborting and flushes logs on exit, dropped profile/module ETW sessions if their idle watchdog thread fails to spawn, moved `disk_etw` thread-table reseeding outside the callback mutex, and cached the normalized installed GUI path across IPC accepts.
+- **The static Linux build compiles again.** `libc::sched_param` keeps the deprecated sporadic-server fields on musl, so naming only `sched_priority` stopped that target at compile time — the artifact built when neither `cross` nor `cargo-zigbuild` is available. The struct is now zeroed and its priority set explicitly, which is the same value the kernel reads.
 
 ## 0.1.38 - 2026-12-03
 
