@@ -239,6 +239,12 @@ impl<T: WinitApp> WinitAppWrapper<T> {
                     // See: https://github.com/emilk/egui/issues/5229
                     if is_invisible_or_minimized(&window) {
                         invisible_window_ids.push(*window_id);
+                    } else if let Some(due) = self.winit_app.next_frame_due(*window_id)
+                        && now < due
+                    {
+                        // TASKMAN-FORK (#22): keep the repaint, just not before its slot.
+                        *repaint_time = due;
+                        return true;
                     } else {
                         self.last_invisible_repaint.remove(window_id);
                         log::trace!("request_redraw for {window_id:?}");

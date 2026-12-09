@@ -229,7 +229,7 @@ Behaviour-only and tiny; droppable once upstream restarts the blink on focus gai
 | --- | --- | --- |
 | `crates/eframe/src/native/run.rs` | `create_event_loop()` calls `event_loop.listen_device_events(DeviceEvents::Never)` after `builder.build()` | winit registers all mice/keyboards for raw input with its default `DeviceEvents::WhenFocused`, so on Windows every mouse packet system-wide arrives as `WM_INPUT` while any of our windows is in the foreground, and winit dispatches up to three `DeviceEvent`s per packet. taskman does not need device events — `egui-winit` feeds pointer positions from window `CursorMoved` events; the raw `MouseMotion` deltas only add `Event::MouseMoved` (for `pointer.motion()`, which nothing in taskman reads) and repaint the UI. Measured on Windows 11 at 1 kHz mouse movement: a focused window with the cursor outside burned ~0.14 cores per second of movement in a minimal eframe app (and up to a full core once the tracked pointer position goes stale); with the registration removed the same movement costs ~0. |
 
-One line through winit's public API; on macOS/Wayland/Android it is a no-op and on X11 it only drops the raw XI2 events.
+One line through winit's public API; on macOS/Android it is a no-op. On Wayland and X11 it takes effect through `vendor/winit/TASKMAN-FORK.md` §7: stock winit ignores the filter on Wayland and applies it on X11 only at the next focus change.
 
 **Behaviour change.** With device events off, eframe never emits `Event::MouseMoved` on Windows and X11, so `PointerState::motion()` stays `None` and `Response::drag_motion()` (documented as raw, unaccelerated, unclamped movement) falls back to the screen-clamped `pointer.delta()`. macOS and Wayland still deliver `DeviceEvent::MouseMotion`, so raw motion remains there. taskman reads neither, so nothing regresses here. The call is unconditional, so it is *not* upstreamable as is — upstream would need an opt-out (a `NativeOptions` field defaulting to today's behaviour).
 
@@ -515,6 +515,18 @@ text_inverse_background_luma)`. A renderer that does not know the variant draws 
 and Naga validation; the manual hardware suite (grayscale on `Unorm`: max 3 LSB, mean
 <= 0.57; on sRGB targets the stock ordinary pipeline blends in linear space for every fill,
 so grayscale text there is reported but not bounded -- TaskMan always selects `Unorm`).
+
+### 22. `eframe` + `egui-wgpu`: frame pacing on X11, deferred live resize, hidden Wayland start
+
+| File | Change | Why |
+| --- | --- | --- |
+| `crates/eframe/src/native/{winit_integration,run,software_integration}.rs` | `WinitApp::next_frame_due()` (default `None`); `check_redraw_requests` postpones a due repaint to it. The CPU renderer answers with its last frame's start plus `RawInput::predicted_dt` for an X11 window (`next_frame_slot`). | Wayland paces redraws by the frame callback (#18), Windows by `WM_PAINT`. An X11 software present returns at once and winit's `pre_present_notify` does nothing there, so back-to-back repaint requests (a drag, a fading scroll bar, a tooltip wait) ran uncapped. A repaint is delayed, never dropped, and an idle window's first frame is immediate. |
+| `crates/eframe/src/native/software_integration.rs` | `runs_logic_only()` with a `ran_ui_once` flag: a hidden **Wayland** window drops to `App::logic` after its first UI pass instead of after its first present. | #18 forbids a hidden Wayland window to present, so `has_presented_once` never became true and a start minimized to the tray ran the whole UI on every tick until it was first opened. |
+| `crates/eframe/src/native/software_integration.rs` | `device_event` repaints only for motion egui accepted, like the GPU backends. | It repainted for every raw motion, focused or not. |
+| `crates/egui-wgpu/src/winit.rs` | `on_window_resized` on Linux records the size and sets `needs_reconfigure`; the next paint configures. Painters with a depth or MSAA target keep the immediate path. | X11 can deliver several sizes between two frames, and each `Surface::configure` rebuilt the swapchain and waited for the GPU. |
+
+**Coverage:** unit tests for `next_frame_slot` and `runs_logic_only`. The event-loop wiring and
+the swapchain path need a display server and have no automated test.
 
 ## Rebase runbook
 

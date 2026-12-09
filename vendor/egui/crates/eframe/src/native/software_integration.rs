@@ -35,7 +35,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use egui::{DeferredViewportUiCallback, ViewportId, ViewportInfo, ViewportOutput};
@@ -117,6 +117,42 @@ fn is_wayland(window: &winit::window::Window) -> bool {
     window
         .window_handle()
         .is_ok_and(|handle| matches!(handle.as_raw(), RawWindowHandle::Wayland(_)))
+}
+
+/// Whether `window` is an X11 window.
+fn is_x11(window: &winit::window::Window) -> bool {
+    use winit::raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+    window.window_handle().is_ok_and(|handle| {
+        matches!(
+            handle.as_raw(),
+            RawWindowHandle::Xlib(_) | RawWindowHandle::Xcb(_)
+        )
+    })
+}
+
+/// TASKMAN-FORK (#22): when the frame after one that started at `frame_start` may start,
+/// given the display's frame interval in seconds. An interval that is not a plausible
+/// duration paces nothing rather than stalling the window.
+fn next_frame_slot(frame_start: Instant, interval_secs: f32) -> Option<Instant> {
+    let interval = Duration::try_from_secs_f32(interval_secs).ok()?;
+    (!interval.is_zero() && interval <= Duration::from_secs(1)).then(|| frame_start + interval)
+}
+
+/// Whether an off-screen window runs only `App::logic` this frame.
+///
+/// The first frame is an exception everywhere: it runs the whole UI once, and painting it
+/// is what reveals the window. A hidden *Wayland* window never presents (a present would
+/// map it), so waiting for that first present kept a window started minimized to the tray
+/// on full UI passes -- whose shapes were then dropped -- until it was first opened. There
+/// the exception ends with the first UI pass.
+#[expect(clippy::fn_params_excessive_bools)]
+fn runs_logic_only(
+    offscreen: bool,
+    has_presented_once: bool,
+    ran_ui_once: bool,
+    wayland_hidden: bool,
+) -> bool {
+    offscreen && (has_presented_once || (ran_ui_once && wayland_hidden))
 }
 
 /// Whether this frame must repaint every pixel before the painter even looks at the
@@ -746,6 +782,13 @@ struct SoftwareWinitRunning<'app> {
     /// the window.
     has_presented_once: bool,
 
+    /// Whether `App::ui` has run at all; see [`runs_logic_only`].
+    ran_ui_once: bool,
+
+    /// The earliest start of the next frame where neither the present nor the
+    /// compositor paces frames (X11); see [`WinitApp::next_frame_due`].
+    next_frame_due: Option<Instant>,
+
     /// Whether the full buffer has been presented while the window was actually
     /// visible and unminimized. Frame 1 paints while hidden (before `post_rendering`
     /// calls `window.set_visible(true)`), and a tray/minimize hide discards the
@@ -954,6 +997,8 @@ impl<'app> SoftwareWinitApp<'app> {
             surface: Rc::new(RefCell::new(Some(surface_state))),
             residency: ResidencyTimer::default(),
             has_presented_once: false,
+            ran_ui_once: false,
+            next_frame_due: None,
             presented_while_visible: false,
             logged_first_frame: false,
             pending_deltas: Default::default(),
@@ -1038,9 +1083,12 @@ impl SoftwareWinitRunning<'_> {
         // viewport command that reveals/unminimizes the window (e.g. tray restore
         // or Ctrl+Shift+Esc), we process those commands and immediately fall through
         // to paint and present the restored frame in this same turn.
-        if self.has_presented_once
-            && (initial_hidden || initial_size.width == 0 || initial_size.height == 0)
-        {
+        if runs_logic_only(
+            initial_hidden || initial_size.width == 0 || initial_size.height == 0,
+            self.has_presented_once,
+            self.ran_ui_once,
+            self.window.is_visible() == Some(false) && is_wayland(&self.window),
+        ) {
             let mut raw_input = self.egui_winit.take_egui_input(&self.window);
             raw_input.viewports = std::iter::once((ViewportId::ROOT, self.info.clone())).collect();
             self.info.events.clear();
@@ -1098,6 +1146,13 @@ impl SoftwareWinitRunning<'_> {
 
         // --- user code; holds no borrow of the surface ---
         let pass_start = Instant::now();
+        self.ran_ui_once = true;
+        // TASKMAN-FORK (#22): Wayland paces redraws by the frame callback, Windows by
+        // `WM_PAINT`. An X11 present returns at once and earns no callback, so back-to-back
+        // repaint requests (a drag, a fading scroll bar) ran as fast as the CPU allowed.
+        self.next_frame_due = is_x11(&self.window)
+            .then(|| next_frame_slot(pass_start, raw_input.predicted_dt))
+            .flatten();
         let full_output = self.integration.update(
             self.app.as_mut(),
             None::<&DeferredViewportUiCallback>,
@@ -1493,6 +1548,13 @@ impl WinitApp for SoftwareWinitApp<'_> {
         running.run_ui_and_paint(event_loop)
     }
 
+    fn next_frame_due(&self, window_id: WindowId) -> Option<Instant> {
+        let running = self.running.as_ref()?;
+        (running.window.id() == window_id)
+            .then_some(running.next_frame_due)
+            .flatten()
+    }
+
     fn resumed(&mut self, event_loop: &ActiveEventLoop) -> Result<EventResult> {
         if self.running.is_none() {
             self.init_run_state(event_loop)?;
@@ -1518,8 +1580,10 @@ impl WinitApp for SoftwareWinitApp<'_> {
     ) -> Result<EventResult> {
         if let winit::event::DeviceEvent::MouseMotion { delta } = event
             && let Some(r) = &mut self.running
+            // Like the GPU backends: motion the UI was not given is no reason to repaint.
+            && (r.window.has_focus() || r.egui_winit.is_any_pointer_button_down())
+            && r.egui_winit.on_mouse_motion(delta)
         {
-            r.egui_winit.on_mouse_motion(delta);
             return Ok(EventResult::RepaintNext(r.window.id()));
         }
         Ok(EventResult::Wait)
@@ -1623,8 +1687,34 @@ impl WinitApp for SoftwareWinitApp<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{rects_to_present, should_force_full_paint};
+    use super::{next_frame_slot, rects_to_present, runs_logic_only, should_force_full_paint};
     use egui_software::PixelRect;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_window_hidden_from_the_start_stops_running_the_ui() {
+        // The first frame runs the UI on every platform, hidden or not.
+        assert!(!runs_logic_only(true, false, false, true));
+        assert!(!runs_logic_only(true, false, false, false));
+        // A hidden Wayland window never presents, so it must not wait for one.
+        assert!(runs_logic_only(true, false, true, true));
+        // Elsewhere the first present is still owed: it is what reveals the window.
+        assert!(!runs_logic_only(true, false, true, false));
+        assert!(runs_logic_only(true, true, true, false));
+        // A window on screen always runs its UI.
+        assert!(!runs_logic_only(false, true, true, false));
+    }
+
+    #[test]
+    fn unpaced_frames_wait_for_one_display_interval() {
+        let start = Instant::now();
+        let slot = next_frame_slot(start, 1.0 / 60.0).expect("a 60 Hz display paces frames");
+        let interval = slot - start;
+        assert!(interval > Duration::from_millis(16) && interval < Duration::from_millis(17));
+        for implausible in [0.0, -1.0, f32::NAN, f32::INFINITY, 5.0] {
+            assert_eq!(next_frame_slot(start, implausible), None);
+        }
+    }
 
     #[test]
     fn full_paint_required_until_presented_while_visible() {

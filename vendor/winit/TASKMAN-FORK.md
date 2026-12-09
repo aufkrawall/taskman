@@ -2,7 +2,7 @@
 
 This directory is a vendored copy of [`winit`](https://github.com/rust-windowing/winit)
 **0.30.13** (crates.io), reached only through `[patch.crates-io]` in the root
-`Cargo.toml`. It carries six patches.
+`Cargo.toml`. It carries seven patches.
 
 ## 1. Window band for always-on-top
 
@@ -216,11 +216,32 @@ The token's transport is `crates/tm-platform`'s Linux activation coordinator
 was started with into the runtime directory, the running instance reads it and
 calls this method. See `llm-wiki/linux-core-service.md`.
 
+## 7. `listen_device_events` takes effect on Wayland and at once on X11
+
+eframe asks for `DeviceEvents::Never` (`vendor/egui/TASKMAN-FORK.md` #9), because
+nothing in TaskMan reads raw input. Upstream's Wayland backend ignores the filter
+and always holds a `zwp_relative_pointer_v1`, so every mouse packet over the
+window arrived as a `DeviceEvent::MouseMotion` and repainted it, past all pointer
+throttling. The X11 backend stored the filter but selected events only on a focus
+change; `EventLoop::new` had already selected the raw XI2 events of the whole
+session, so a window that starts in the tray was woken by all of them.
+
+### Files touched
+
+- `src/platform_impl/linux/wayland/{state.rs,event_loop/mod.rs,seat/mod.rs}`
+  - `WinitState::device_events`; `set_device_events()` and
+    `WinitSeatState::sync_relative_pointer()` create or destroy the relative
+    pointer of each seat, so with `Never` the compositor sends nothing.
+- `src/platform_impl/linux/x11/mod.rs`
+  - `listen_device_events()` calls `update_listen_device_events(true)`.
+
+Both need a display server to observe, so there is no automated test.
+
 ## Rebase procedure
 
 1. Copy the new upstream crate over this directory (keep the deleted
    `Cargo.lock` deleted).
-2. Re-apply the six changes above; the marker comments start with
+2. Re-apply the seven changes above; the marker comments start with
    `TaskMan fork:` (`grep -n "TaskMan fork:" vendor/winit/src` lists them).
 3. `pwsh tools/check-fork.ps1` (clippy + tests for this fork; `cargo fmt` is
    deliberately skipped because upstream's tree is not formatted with this

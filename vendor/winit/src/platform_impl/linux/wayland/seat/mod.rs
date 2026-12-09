@@ -16,6 +16,7 @@ use sctk::seat::pointer::{ThemeSpec, ThemedPointer};
 use sctk::seat::{Capability as SeatCapability, SeatHandler, SeatState};
 
 use crate::event::WindowEvent;
+use crate::event_loop::DeviceEvents;
 use crate::keyboard::ModifiersState;
 use crate::platform_impl::wayland::state::WinitState;
 
@@ -62,6 +63,48 @@ pub struct WinitSeatState {
 impl WinitSeatState {
     pub fn new() -> Self {
         Default::default()
+    }
+
+    /// TaskMan fork: hold a relative pointer exactly while device events are
+    /// wanted. Without the object the compositor sends no relative motion, so
+    /// `DeviceEvents::Never` costs neither a wakeup nor an event.
+    fn sync_relative_pointer(
+        &mut self,
+        manager: Option<&RelativePointerState>,
+        device_events: DeviceEvents,
+        queue_handle: &QueueHandle<WinitState>,
+    ) {
+        if device_events == DeviceEvents::Never {
+            if let Some(relative_pointer) = self.relative_pointer.take() {
+                relative_pointer.destroy();
+            }
+        } else if self.relative_pointer.is_none() {
+            if let (Some(manager), Some(pointer)) = (manager, self.pointer.as_ref()) {
+                self.relative_pointer = Some(manager.get_relative_pointer(
+                    pointer.pointer(),
+                    queue_handle,
+                    sctk::globals::GlobalData,
+                ));
+            }
+        }
+    }
+}
+
+impl WinitState {
+    /// TaskMan fork: apply a device event filter to every seat.
+    pub(crate) fn set_device_events(
+        &mut self,
+        device_events: DeviceEvents,
+        queue_handle: &QueueHandle<Self>,
+    ) {
+        self.device_events = device_events;
+        for seat_state in self.seats.values_mut() {
+            seat_state.sync_relative_pointer(
+                self.relative_pointer.as_ref(),
+                device_events,
+                queue_handle,
+            );
+        }
     }
 }
 
@@ -114,20 +157,18 @@ impl SeatHandler for WinitState {
                     )
                     .expect("failed to create pointer with present capability.");
 
-                seat_state.relative_pointer = self.relative_pointer.as_ref().map(|manager| {
-                    manager.get_relative_pointer(
-                        themed_pointer.pointer(),
-                        queue_handle,
-                        sctk::globals::GlobalData,
-                    )
-                });
-
                 let themed_pointer = Arc::new(themed_pointer);
 
                 // Register cursor surface.
                 self.pointer_surfaces.insert(surface_id, themed_pointer.clone());
 
                 seat_state.pointer = Some(themed_pointer);
+                // TaskMan fork: honours the device event filter.
+                seat_state.sync_relative_pointer(
+                    self.relative_pointer.as_ref(),
+                    self.device_events,
+                    queue_handle,
+                );
             },
             _ => (),
         }

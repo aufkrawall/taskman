@@ -684,8 +684,11 @@ impl ActiveEventLoop {
         self.exit.get()
     }
 
-    #[inline]
-    pub fn listen_device_events(&self, _allowed: DeviceEvents) {}
+    /// TaskMan fork: upstream ignores the filter on Wayland, so `Never` still
+    /// delivered every relative motion of the pointer over our surface.
+    pub fn listen_device_events(&self, allowed: DeviceEvents) {
+        self.state.borrow_mut().set_device_events(allowed, &self.queue_handle);
+    }
 
     pub(crate) fn create_custom_cursor(&self, cursor: CustomCursorSource) -> RootCustomCursor {
         RootCustomCursor {

@@ -1263,6 +1263,24 @@ impl Painter {
     ) {
         profiling::function_scope!();
 
+        // TASKMAN-FORK (#22): a live resize can deliver several sizes between two frames
+        // (X11 sends one per pointer step), and configuring rebuilds the whole swapchain
+        // and waits for the GPU. Only the size the next frame paints at matters, and that
+        // frame configures before it acquires. Linux only: Windows paints inside the
+        // resize event and macOS ties the configure to its live-resize transaction.
+        // The depth and MSAA targets below have to match the surface, so a painter that
+        // uses them keeps the immediate path.
+        if cfg!(target_os = "linux")
+            && self.options.depth_stencil_format.is_none()
+            && self.options.msaa_samples <= 1
+            && let Some(surface_state) = self.surfaces.get_mut(&viewport_id)
+        {
+            surface_state.width = width_in_pixels.get();
+            surface_state.height = height_in_pixels.get();
+            surface_state.needs_reconfigure = true;
+            return;
+        }
+
         if self.surfaces.contains_key(&viewport_id) {
             self.resize_and_generate_depth_texture_view_and_msaa_view(
                 viewport_id,

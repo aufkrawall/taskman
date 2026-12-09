@@ -651,6 +651,13 @@ impl ActiveEventLoop {
 
     pub fn listen_device_events(&self, allowed: DeviceEvents) {
         self.device_events.set(allowed);
+        // TaskMan fork: apply the new filter now. `EventLoop::new` already
+        // selected the raw XI2 events for the default `WhenFocused`, and the
+        // next `update_listen_device_events` only runs on a focus change, so a
+        // window that starts hidden in the tray kept receiving every mouse
+        // motion and key press of the whole session after asking for `Never`.
+        // `true` mirrors the selection `EventLoop::new` makes.
+        self.update_listen_device_events(true);
     }
 
     /// Update the device event based on window focus.
