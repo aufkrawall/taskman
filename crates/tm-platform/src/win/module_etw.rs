@@ -474,7 +474,11 @@ pub(crate) fn protected_process_modules(
             generation,
             last_request: Instant::now(),
         });
-        spawn_trace_watchdog(generation);
+        if !spawn_trace_watchdog(generation) {
+            tracing::error!("could not start the module-trace watchdog; the session was not kept");
+            *slot = None;
+            return Ok(ModuleRundown::Unavailable);
+        }
         return Ok(ModuleRundown::Pending);
     }
     let active = slot.as_mut().expect("same_target checked above");
@@ -498,8 +502,8 @@ pub(crate) fn protected_process_modules(
     })
 }
 
-fn spawn_trace_watchdog(generation: u64) {
-    let _ = std::thread::Builder::new()
+fn spawn_trace_watchdog(generation: u64) -> bool {
+    std::thread::Builder::new()
         .name("tm-module-idle".into())
         .spawn(move || {
             loop {
@@ -524,7 +528,8 @@ fn spawn_trace_watchdog(generation: u64) {
                 };
                 std::thread::sleep(wait);
             }
-        });
+        })
+        .is_ok()
 }
 
 fn session_name(role: TraceRole) -> &'static str {

@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **Core Service no longer spikes CPU during boot or heavy Windows/Office file activity (Windows).** `taskman-service.exe` runs a continuous kernel `FileIo` trace from startup, and several pathologies could pin a core during cold boot or background update/scan bursts — especially on low-core-count CPUs:
+  - When a process reached its per-process path cap (8,192 files) or total tracked paths reached the session cap (65,536) while the largest process's paths were still open (or leaked in the open-file map after dropped Close events), eviction rescanned the entire open-file table and that same unevictable process on every new-path completion. Eviction now uses per-PID open-file indices, moves on to the next evictable process when the largest has no closed paths, and backs off until handles actually close.
+  - Every `Process/End` (and PID reuse) linearly scanned the entire open-file, pending-IRP, and unresolved maps across all processes, and cleared maps never shrank their bucket capacity. Per-PID reverse indices make process teardown proportional to the exiting process's own objects, and maps shrink back after bursts.
+  - Unmatched `OpEnd` completions and non-transfer requests (`QueryInfo`, `SetInfo`, `DirEnum`, etc.) now bypass the state lock and hash table when no Read/Write IRP is in flight; explicit `FILE_DIRECTORY_FILE` opens skip path decoding and open-map insertion; `Create` path translation reuses scratch buffers and stops known kernel pseudo-devices (`\Device\NamedPipe\`, `\Device\Afd`, `\SystemRoot\`, etc.) from triggering periodic 26-drive `QueryDosDeviceW` rescans; and integer-keyed kernel maps use fast SplitMix64 hashing.
+  - Background ETW consumer and maintenance threads (`tm-file-etw`, `tm-disk-etw`, `tm-net-etw`, `tm-profile-etw`, `tm-module-etw`, `tm-file-start`, `tm-file-maint`) now run at normal OS priority (base priority 8) instead of inheriting the control plane's `ABOVE_NORMAL` priority, preventing telemetry accounting from preempting boot, updates, or interactive apps while keeping broker control threads responsive.
+  - Fixed service shutdown and teardown edge cases: guarded `tm-file-start`/`tm-file-maint` against starting or restarting an ETW session during shutdown, ensured the Windows service panic hook stops live ETW sessions before aborting and flushes logs on exit, dropped profile/module ETW sessions if their idle watchdog thread fails to spawn, moved `disk_etw` thread-table reseeding outside the callback mutex, and cached the normalized installed GUI path across IPC accepts.
+
 ## 0.1.38 - 2026-12-03
 
 ### Fixed

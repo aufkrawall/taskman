@@ -1,6 +1,6 @@
 # Protected Core Service
 
-Last cross-checked: 2026-10-26
+Last cross-checked: 2026-12-09
 
 Primary sources:
 
@@ -334,7 +334,26 @@ the old service before calling the shared protected-copy routine. See `installer
 
 - The GUI and service use above-normal process/control-thread priority. High or
   realtime priority is intentionally avoided because it can starve input,
-  storage, or recovery work during overload.
+  storage, or recovery work during overload. Background ETW consumer and
+  maintenance threads (`tm-*-etw`, `tm-file-start`, `tm-file-maint`) explicitly
+  drop to `THREAD_PRIORITY_LOWEST` (base priority 8 in an
+  `ABOVE_NORMAL_PRIORITY_CLASS` process — normal OS priority without
+  `THREAD_MODE_BACKGROUND_BEGIN`'s memory-priority penalty) so machine-wide
+  telemetry never preempts boot, updates, or interactive workloads on
+  low-core-count CPUs.
+- Shutdown coordinates `BROKER_STOPPING` between `run_broker`, `TraceCleanup`,
+  `tm-file-start`, and `tm-file-maint` so teardown clears service-hosted trace
+  slots cleanly and cannot race into starting an orphaned kernel ETW session;
+  the Windows service panic hook also calls `stop_live_etw_sessions()` before
+  aborting and flushes the file appender on orderly exit.
+- In `file_etw.rs`, per-PID reverse indices (`open_by_pid`, `pending_counts`,
+  `unresolved_by_pid`) avoid full-table scans on `Process/End`, `evict`, and
+  `sample_from`; eviction skips unevictable PIDs with a close-gated cooldown
+  and walks eligible candidates at the session cap; `OpEnd` and `other_request`
+  bypass the mutex when `pending_len == 0`; `FILE_DIRECTORY_FILE` creates skip
+  path decoding/insertion; `resolve_name` reuses scratch buffers and filters
+  known non-volume pseudo-devices from drive rescans; and cleared/pruned maps
+  shrink dead bucket arrays.
 - Broker client authorization is image-PATH based: any session running outside
   the protected install location (dev tree, portable copy) is rejected with
   "client is not the protected TaskMan GUI" even when the service is healthy.

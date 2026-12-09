@@ -433,21 +433,48 @@ impl DiskUsage {
             *start = now;
             elapsed.as_millis().min(u128::from(u64::MAX)) as u64
         };
-        let mut state = match self.session.shared().state.lock() {
-            Ok(state) => state,
-            Err(poisoned) => poisoned.into_inner(),
+        let (
+            unattributed,
+            disk_totals,
+            mut procs,
+            events_seen,
+            events_decoded,
+            rejected_payload_len,
+            needs_reseed,
+        ) = {
+            let mut state = match self.session.shared().state.lock() {
+                Ok(state) => state,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let unattributed = std::mem::take(&mut state.unattributed_service_time);
+            let disk_totals = std::mem::take(&mut state.disk_totals);
+            let procs = std::mem::take(&mut state.totals);
+            let events_seen = std::mem::take(&mut state.events_seen);
+            let events_decoded = std::mem::take(&mut state.events_decoded);
+            let rejected_payload_len = state.rejected_payload_len;
+            let needs_reseed = std::mem::take(&mut state.needs_reseed);
+            (
+                unattributed,
+                disk_totals,
+                procs,
+                events_seen,
+                events_decoded,
+                rejected_payload_len,
+                needs_reseed,
+            )
         };
-        let unattributed = std::mem::take(&mut state.unattributed_service_time);
-        let disk_totals = std::mem::take(&mut state.disk_totals);
-        let mut procs = std::mem::take(&mut state.totals);
-        let events_seen = std::mem::take(&mut state.events_seen);
-        let events_decoded = std::mem::take(&mut state.events_decoded);
-        let rejected_payload_len = state.rejected_payload_len;
-        if state.needs_reseed {
-            state.threads = super::threads_map::thread_owners();
-            state.needs_reseed = false;
+        if needs_reseed {
+            // Take the ToolHelp thread snapshot outside the callback mutex so
+            // `tm-disk-etw` is not stalled while enumerating threads.
+            let fresh_threads = super::threads_map::thread_owners();
+            let mut state = match self.session.shared().state.lock() {
+                Ok(state) => state,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            for (tid, pid) in fresh_threads {
+                state.threads.entry(tid).or_insert(pid);
+            }
         }
-        drop(state);
         if events_seen > 0 && events_decoded == 0 {
             // Loud on purpose, and only once per window: this is the failure
             // that silently turns the whole column into zeros.

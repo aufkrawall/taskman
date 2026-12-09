@@ -191,9 +191,65 @@
 //! running.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::hash::{BuildHasherDefault, Hasher};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+/// Fast non-cryptographic hasher for kernel-supplied integer keys (`u32` PIDs
+/// and `u64` `FILE_OBJECT` / `IRP` addresses). Kernel pointers are aligned, so
+/// SplitMix64 mixing spreads both low and high bits evenly across buckets and
+/// SwissTable control tags. Every map using this hasher is strictly capped.
+#[derive(Default)]
+struct IntHasher(u64);
+
+impl Hasher for IntHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 30;
+        x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x ^= x >> 27;
+        x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 31)
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = self.0.wrapping_mul(0x517c_c1b7_2722_0a95) ^ u64::from(byte);
+        }
+    }
+
+    #[inline]
+    fn write_u32(&mut self, value: u32) {
+        self.0 = u64::from(value);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, value: u64) {
+        self.0 = value;
+    }
+}
+
+type IntHashBuilder = BuildHasherDefault<IntHasher>;
+type IntHashMap<K, V> = HashMap<K, V, IntHashBuilder>;
+type IntHashSet<K> = HashSet<K, IntHashBuilder>;
+
+/// Reclaim dead bucket arrays after a burst (e.g. cold boot or update storm)
+/// so a cleared or mostly-empty map does not keep megabytes of cold buckets in
+/// cache and force future walks to traverse tens of thousands of empty slots.
+fn maybe_shrink_map<K, V, S>(map: &mut HashMap<K, V, S>)
+where
+    K: Eq + std::hash::Hash,
+    S: std::hash::BuildHasher,
+{
+    const MIN_SHRINK_CAP: usize = 4_096;
+    const FLOOR_CAP: usize = 1_024;
+    if map.capacity() > MIN_SHRINK_CAP && map.len().saturating_mul(4) < map.capacity() {
+        map.shrink_to(map.len().max(FLOOR_CAP));
+    }
+}
 
 use windows::Win32::Storage::FileSystem::QueryDosDeviceW;
 use windows::Win32::System::Diagnostics::Etw::{EVENT_RECORD, FileIoGuid, ProcessGuid};
@@ -283,6 +339,18 @@ const FILE_IO_VERSION: u8 = 3;
 /// and page faults. Excluded; see the module docs.
 const IRP_PAGING_IO: u32 = 0x2;
 
+/// `FILE_DIRECTORY_FILE` in a Create's `CreateOptions`: the caller explicitly
+/// requested a directory handle, which cannot carry logical Read/Write file
+/// transfers and is excluded by the handle walk too. Skipping path decoding
+/// and open-map insertion avoids substantial churn during directory walks.
+const FILE_DIRECTORY_FILE: u32 = 0x1;
+
+/// Minimum number of closed paths evicted before allowing an immediate retry of
+/// `evict` on the same PID. If a process holds nearly `MAX_TRACKED_FILES_PER_PID`
+/// open files with only a handful of closed ones, evicting 1–3 paths and
+/// rescanning on the next completion degenerates into O(N) work per event.
+const EVICT_MIN_REFILL: usize = 64;
+
 /// A single request bigger than this did not come from this payload layout.
 /// Windows splits I/O long before a gigabyte, so anything above it is a read
 /// through a wrong offset rather than a real transfer.
@@ -333,10 +401,12 @@ const PROCESS_END: u8 = 2;
 /// session opened, with the same layout as [`PROCESS_START`].
 const PROCESS_DC_START: u8 = 3;
 
-/// How long a miss may reuse the drive list before it is rescanned. A miss is
-/// normal (`\Device\Mup\...` is a network share and never maps to a drive), and
-/// a scan costs one `QueryDosDeviceW` per drive letter.
-const DEVICE_SCAN_INTERVAL: Duration = Duration::from_secs(5);
+/// How long a miss may reuse the drive list before it is rescanned. Known
+/// non-volume pseudo-devices (`\Device\NamedPipe\`, `\Device\Afd`,
+/// `\SystemRoot\`, ...) never trigger a rescan at all; this only throttles
+/// genuinely unmapped volume prefixes while still picking up newly mounted
+/// drives promptly.
+const DEVICE_SCAN_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Bytes read and written, as the trace counts them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -653,12 +723,14 @@ pub(super) fn attach_refusal(
 /// One decoded record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FileEvent<'a> {
-    /// `name` is the raw little-endian UTF-16 tail; decoding it allocates, so
-    /// it happens off the callback's borrow of the record.
+    /// `name` is the raw little-endian UTF-16 tail; decoding it happens off the
+    /// state lock inside [`Shared::resolve_name`]. `directory` marks an
+    /// explicit `FILE_DIRECTORY_FILE` open that cannot carry Read/Write bytes.
     Create {
         irp: u64,
         object: u64,
         name: &'a [u8],
+        directory: bool,
     },
     Close {
         irp: u64,
@@ -712,27 +784,34 @@ fn plausible_file_object(value: u64, pointer_bytes: usize) -> bool {
     value != 0 && value.is_multiple_of(pointer_bytes as u64)
 }
 
-/// Decode the `OpenPath` tail of a Create payload.
+/// Decode the `OpenPath` tail of a Create payload into a reusable `String`
+/// buffer, returning `true` when a non-empty name was written.
 ///
 /// ETW writes the string as little-endian UTF-16 running to the end of the
 /// payload, NUL-terminated, with no length prefix. An empty or odd-length tail
 /// is not a name, and the caller then keeps the handle anonymous rather than
 /// inventing one.
-fn decode_utf16(tail: &[u8]) -> Option<String> {
+fn decode_utf16_into(tail: &[u8], out: &mut String) -> bool {
+    out.clear();
     if tail.len() < 2 || !tail.len().is_multiple_of(2) {
-        return None;
+        return false;
     }
     // Even length: the chunk remainder is empty by construction.
     let (pairs, _) = tail.as_chunks::<2>();
-    let units: Vec<u16> = pairs
+    let units = pairs
         .iter()
         .map(|pair| u16::from_le_bytes(*pair))
-        .take_while(|unit| *unit != 0)
-        .collect();
-    if units.is_empty() {
-        return None;
+        .take_while(|unit| *unit != 0);
+    for decoded in std::char::decode_utf16(units) {
+        out.push(decoded.unwrap_or(char::REPLACEMENT_CHARACTER));
     }
-    Some(String::from_utf16_lossy(&units))
+    !out.is_empty()
+}
+
+#[cfg(test)]
+fn decode_utf16(tail: &[u8]) -> Option<String> {
+    let mut out = String::new();
+    decode_utf16_into(tail, &mut out).then_some(out)
 }
 
 /// Decode one record of the six opcodes this module reads, or `None` when it
@@ -758,8 +837,14 @@ fn parse_event(
             if !plausible_file_object(object, p) {
                 return None;
             }
+            let create_options = read_u32(payload, 2 * p + 4).unwrap_or(0);
             let name = payload.get(2 * p + 16..).unwrap_or_default();
-            Some(FileEvent::Create { irp, object, name })
+            Some(FileEvent::Create {
+                irp,
+                object,
+                name,
+                directory: create_options & FILE_DIRECTORY_FILE != 0,
+            })
         }
         EVENT_READ | EVENT_WRITE => {
             if payload.len() < 8 + 3 * p + 16 {
@@ -886,6 +971,25 @@ struct PidFiles {
     write_transfers: u64,
     unnamed: Remainder,
     omitted: Remainder,
+    /// Count of open-object removals for this PID; advances whenever a file
+    /// object held by this PID closes so an unevictable PID knows when to try
+    /// again instead of rescanning on every completion.
+    open_removals: u64,
+    /// Minimum `(open_clear_epoch, open_removals)` required before scanning
+    /// this PID for evictable closed paths again. `None` means immediately
+    /// eligible.
+    evict_retry_after: Option<(u64, u64)>,
+}
+
+impl PidFiles {
+    fn can_evict(&self, open_clear_epoch: u64) -> bool {
+        match self.evict_retry_after {
+            None => true,
+            Some((blocked_clear_epoch, min_removals)) => {
+                open_clear_epoch != blocked_clear_epoch || self.open_removals >= min_removals
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -898,14 +1002,25 @@ struct State {
     rejected_opcode: u8,
     rejected_version: u8,
     rejected_payload_len: u32,
-    open: HashMap<u64, OpenFile>,
-    pending: HashMap<u64, Pending>,
+    open: IntHashMap<u64, OpenFile>,
+    /// Per-PID index of `FileObject` addresses held in `open` (either as
+    /// `OpenFile::pid` or in `OpenFile::others`). Turns `forget_pid`, `evict`
+    /// and `sample_from` from O(|all open files on the machine|) into
+    /// O(|this PID's open files|).
+    open_by_pid: IntHashMap<u32, IntHashSet<u64>>,
+    pending: IntHashMap<u64, Pending>,
+    /// Count of in-flight `Pending` entries per PID, so `forget_pid` skips
+    /// scanning `pending` completely for the ~99.9% of exiting processes that
+    /// have no in-flight Read/Write IRP.
+    pending_counts: IntHashMap<u32, u32>,
     /// Bytes waiting for a name, per object and then per process (one object
     /// can be used by several processes through inherited handles).
-    unresolved: HashMap<u64, Vec<Unresolved>>,
+    unresolved: IntHashMap<u64, Vec<Unresolved>>,
+    /// Per-PID index of `FileObject` addresses present in `unresolved`.
+    unresolved_by_pid: IntHashMap<u32, IntHashSet<u64>>,
     /// Entries across all of `unresolved`, for [`MAX_UNRESOLVED_OBJECTS`].
     unresolved_count: usize,
-    pids: HashMap<u32, PidFiles>,
+    pids: IntHashMap<u32, PidFiles>,
     /// `UniqueProcessKey` of the process currently holding a pid, from its
     /// `Process` start record (or the session-start rundown).
     ///
@@ -920,10 +1035,19 @@ struct State {
     /// its next transfer. The key the record carries settles it; a pid with no
     /// recorded key (started before the session, or its start record was lost)
     /// keeps the old behaviour: an exit drops it.
-    process_keys: HashMap<u32, u64>,
+    process_keys: IntHashMap<u32, u64>,
     /// Distinct paths held across every bucket in `pids`. Rebuilt by
     /// [`State::prune_dead`] and [`State::bind_epoch`] after they drop buckets.
     tracked_paths: usize,
+    /// Incremented whenever an entry is removed from `open` or `open` is
+    /// cleared; paired with `open_clear_epoch` to avoid rescanning when no
+    /// process on the system can evict any closed path.
+    open_removals: u64,
+    /// Incremented whenever `open` is cleared at `MAX_OPEN_FILES`.
+    open_clear_epoch: u64,
+    /// Minimum `(open_clear_epoch, open_removals)` before retrying session-wide
+    /// eviction after every tracked PID proved unevictable.
+    global_evict_blocked_at: Option<(u64, u64)>,
     /// Completed logical transfers across the whole session.
     session_transfers: u64,
     /// Entries discarded when the open-file map was cleared at its cap.
@@ -945,41 +1069,152 @@ struct State {
 }
 
 impl State {
+    /// Insert or replace `object` in `open`, keeping `open_by_pid` in sync.
+    fn insert_open(&mut self, object: u64, pid: u32, path: Arc<str>) {
+        self.remove_open(object);
+        self.open.insert(object, OpenFile::new(pid, path));
+        self.open_by_pid.entry(pid).or_default().insert(object);
+    }
+
+    /// Record `pid` as a holder of `object` (from the handle table) without
+    /// clearing the map at its cap, returning the object's canonical name.
+    fn add_open_holder(&mut self, object: u64, pid: u32, path: Arc<str>) -> Arc<str> {
+        match self.open.get_mut(&object) {
+            Some(open) => {
+                if !open.held_by(pid) {
+                    open.others.push(pid);
+                    self.open_by_pid.entry(pid).or_default().insert(object);
+                }
+                Arc::clone(&open.path)
+            }
+            None => {
+                if self.open.len() < MAX_OPEN_FILES {
+                    self.open
+                        .insert(object, OpenFile::new(pid, Arc::clone(&path)));
+                    self.open_by_pid.entry(pid).or_default().insert(object);
+                }
+                path
+            }
+        }
+    }
+
+    /// Remove `object` from `open` and detach it from every holder's index.
+    fn remove_open(&mut self, object: u64) {
+        let Some(old) = self.open.remove(&object) else {
+            return;
+        };
+        self.detach_open_pid(old.pid, object);
+        for other in old.others {
+            self.detach_open_pid(other, object);
+        }
+        self.open_removals = self.open_removals.saturating_add(1);
+    }
+
+    fn detach_open_pid(&mut self, pid: u32, object: u64) {
+        if let Some(objects) = self.open_by_pid.get_mut(&pid) {
+            objects.remove(&object);
+            if objects.is_empty() {
+                self.open_by_pid.remove(&pid);
+            }
+        }
+        if let Some(files) = self.pids.get_mut(&pid) {
+            files.open_removals = files.open_removals.saturating_add(1);
+        }
+    }
+
+    /// Clear `open` at `MAX_OPEN_FILES`, reclaim its bucket array, and unblock
+    /// eviction since previously-open paths are no longer pinned.
+    fn clear_open(&mut self) {
+        self.open.clear();
+        maybe_shrink_map(&mut self.open);
+        self.open_by_pid.clear();
+        maybe_shrink_map(&mut self.open_by_pid);
+        self.open_clear_epoch = self.open_clear_epoch.saturating_add(1);
+        self.open_removals = self.open_removals.saturating_add(1);
+        self.global_evict_blocked_at = None;
+    }
+
+    fn insert_pending(&mut self, irp: u64, pending: Pending) {
+        if self.pending.len() >= MAX_PENDING_REQUESTS {
+            let dropped = self.pending.len() as u64;
+            self.orphaned_requests = self.orphaned_requests.saturating_add(dropped);
+            self.pending.clear();
+            maybe_shrink_map(&mut self.pending);
+            self.pending_counts.clear();
+            maybe_shrink_map(&mut self.pending_counts);
+        }
+        *self.pending_counts.entry(pending.pid).or_default() += 1;
+        self.pending.insert(irp, pending);
+    }
+
+    fn take_pending(&mut self, irp: u64) -> Option<Pending> {
+        let pending = self.pending.remove(&irp)?;
+        if let Some(count) = self.pending_counts.get_mut(&pending.pid) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.pending_counts.remove(&pending.pid);
+            }
+        }
+        Some(pending)
+    }
+
+    fn detach_unresolved_pid(&mut self, pid: u32, object: u64) {
+        if let Some(objects) = self.unresolved_by_pid.get_mut(&pid) {
+            objects.remove(&object);
+            if objects.is_empty() {
+                self.unresolved_by_pid.remove(&pid);
+            }
+        }
+    }
+
     /// Drop the accounting of processes that no longer exist.
     ///
     /// Every map is pinned to live processes for the same reason the disk
     /// trace is: a process that exited can never be asked about again, and its
     /// entries would otherwise accumulate for the lifetime of the service.
     fn prune_dead(&mut self, live_pids: &HashSet<u32>) {
-        self.pids.retain(|pid, _| live_pids.contains(pid));
+        let mut dead: Vec<u32> = Vec::new();
+        for &pid in self.pids.keys() {
+            if !live_pids.contains(&pid) {
+                dead.push(pid);
+            }
+        }
+        for &pid in self.open_by_pid.keys() {
+            if !live_pids.contains(&pid) && !self.pids.contains_key(&pid) {
+                dead.push(pid);
+            }
+        }
+        for &pid in self.pending_counts.keys() {
+            if !live_pids.contains(&pid)
+                && !self.pids.contains_key(&pid)
+                && !self.open_by_pid.contains_key(&pid)
+            {
+                dead.push(pid);
+            }
+        }
+        for &pid in self.unresolved_by_pid.keys() {
+            if !live_pids.contains(&pid)
+                && !self.pids.contains_key(&pid)
+                && !self.open_by_pid.contains_key(&pid)
+                && !self.pending_counts.contains_key(&pid)
+            {
+                dead.push(pid);
+            }
+        }
+        for pid in dead {
+            self.forget_pid(pid);
+        }
         self.process_keys.retain(|pid, _| live_pids.contains(pid));
-        self.keep_pids(|pid| live_pids.contains(&pid));
         self.tracked_paths = self.pids.values().map(|files| files.files.len()).sum();
-    }
-
-    /// Drop every name, pending request and waiting byte of the processes
-    /// `keep` rejects. An object another live process also holds keeps its
-    /// name for that process.
-    fn keep_pids(&mut self, keep: impl Fn(u32) -> bool) {
-        self.open.retain(|_, file| {
-            file.others.retain(|pid| keep(*pid));
-            if keep(file.pid) {
-                return true;
-            }
-            match file.others.pop() {
-                Some(next) => {
-                    file.pid = next;
-                    true
-                }
-                None => false,
-            }
-        });
-        self.pending.retain(|_, pending| keep(pending.pid));
-        self.unresolved.retain(|_, waiting| {
-            waiting.retain(|entry| keep(entry.pid));
-            !waiting.is_empty()
-        });
-        self.unresolved_count = self.unresolved.values().map(Vec::len).sum();
+        if self.tracked_paths < MAX_TRACKED_FILES {
+            self.global_evict_blocked_at = None;
+        }
+        maybe_shrink_map(&mut self.open);
+        maybe_shrink_map(&mut self.open_by_pid);
+        maybe_shrink_map(&mut self.pending);
+        maybe_shrink_map(&mut self.pending_counts);
+        maybe_shrink_map(&mut self.unresolved);
+        maybe_shrink_map(&mut self.unresolved_by_pid);
     }
 
     /// Bind `pid`'s bucket to the process creation time the caller verified.
@@ -1014,10 +1249,12 @@ impl State {
     /// Retire whatever request was pending on `irp`: a new request on the same
     /// `Irp` means the old one completed and its `OpEnd` was lost. Keeping it
     /// would charge the NEXT operation's completion as transferred bytes.
-    fn retire(&mut self, irp: u64) {
-        if self.pending.remove(&irp).is_some() {
+    fn retire(&mut self, irp: u64) -> bool {
+        if self.take_pending(irp).is_some() {
             self.orphaned_requests = self.orphaned_requests.saturating_add(1);
+            return true;
         }
+        false
     }
 
     /// An object address was opened anew or closed: whatever was waiting for
@@ -1027,6 +1264,7 @@ impl State {
         if let Some(waiting) = self.unresolved.remove(&object) {
             self.unresolved_count = self.unresolved_count.saturating_sub(waiting.len());
             for entry in waiting {
+                self.detach_unresolved_pid(entry.pid, object);
                 self.pids
                     .entry(entry.pid)
                     .or_default()
@@ -1039,30 +1277,52 @@ impl State {
     /// Charge `bytes` on `path` to `pid`, inside the path budgets.
     ///
     /// A new path at a full budget first evicts the least recently used closed
-    /// paths (this process's, or the largest process's for the session-wide
-    /// budget); only when nothing can be evicted are the bytes refused into
-    /// the omitted remainder. Either way the drop is counted.
+    /// paths (this process's, or the largest evictable process's for the
+    /// session-wide budget); only when nothing can be evicted are the bytes
+    /// refused into the omitted remainder. Either way the drop is counted.
     fn charge_path(&mut self, pid: u32, path: Arc<str>, bytes: FileBytes, at: Instant) {
         let new_path = !self
             .pids
             .get(&pid)
             .is_some_and(|files| files.files.contains_key(path.as_ref()));
         if new_path {
-            if self
-                .pids
-                .get(&pid)
-                .is_some_and(|files| files.files.len() >= MAX_TRACKED_FILES_PER_PID)
-            {
+            let clear_epoch = self.open_clear_epoch;
+            if self.pids.get(&pid).is_some_and(|files| {
+                files.files.len() >= MAX_TRACKED_FILES_PER_PID && files.can_evict(clear_epoch)
+            }) {
                 self.evict(pid);
             }
-            if self.tracked_paths >= MAX_TRACKED_FILES
-                && let Some(largest) = self
-                    .pids
-                    .iter()
-                    .max_by_key(|(_, files)| files.files.len())
-                    .map(|(pid, _)| *pid)
-            {
-                self.evict(largest);
+            if self.tracked_paths >= MAX_TRACKED_FILES {
+                let global_ready = self.global_evict_blocked_at.is_none_or(
+                    |(blocked_clear_epoch, min_removals)| {
+                        blocked_clear_epoch != clear_epoch || self.open_removals >= min_removals
+                    },
+                );
+                if global_ready {
+                    // Walk eligible PIDs largest-first instead of pinning on
+                    // one unevictable PID: if the largest process still holds
+                    // every tracked path open, the next largest PID with closed
+                    // paths can still free room; if none can, block retries
+                    // until a file actually closes.
+                    while self.tracked_paths >= MAX_TRACKED_FILES {
+                        let Some(candidate) = self
+                            .pids
+                            .iter()
+                            .filter(|(_, files)| {
+                                !files.files.is_empty() && files.can_evict(clear_epoch)
+                            })
+                            .max_by_key(|(_, files)| files.files.len())
+                            .map(|(&candidate_pid, _)| candidate_pid)
+                        else {
+                            self.global_evict_blocked_at =
+                                Some((clear_epoch, self.open_removals.saturating_add(1)));
+                            break;
+                        };
+                        if self.evict(candidate) > 0 {
+                            break;
+                        }
+                    }
+                }
             }
             let pid_room = self
                 .pids
@@ -1094,7 +1354,7 @@ impl State {
     }
 
     /// Fold the least recently used quarter of `pid`'s CLOSED paths into its
-    /// omitted remainder.
+    /// omitted remainder, returning how many paths were evicted.
     ///
     /// A quarter at a time so a process streaming through new files pays the
     /// sort once per few thousand files, not per file. Open paths are never
@@ -1103,24 +1363,36 @@ impl State {
     /// handle — [`State::complete`] charges those to it, so folding them into
     /// the omitted remainder would drop a live row's bytes and recreate the
     /// row at zero on its next transfer.
-    fn evict(&mut self, pid: u32) {
-        let open: HashSet<Arc<str>> = self
-            .open
-            .values()
-            .filter(|file| file.held_by(pid))
-            .map(|file| Arc::clone(&file.path))
-            .collect();
+    ///
+    /// Only inspects `pid`'s own open objects via `open_by_pid`, and sets a
+    /// cooldown on `PidFiles::evict_retry_after` when nothing (or fewer than
+    /// [`EVICT_MIN_REFILL`] paths) could be evicted so a full bucket of open
+    /// files can never degenerate into an O(N) scan per completion.
+    fn evict(&mut self, pid: u32) -> usize {
+        let open_clear_epoch = self.open_clear_epoch;
+        let open_paths: HashSet<&str> = self
+            .open_by_pid
+            .get(&pid)
+            .map(|objects| {
+                objects
+                    .iter()
+                    .filter_map(|object| self.open.get(object).map(|file| file.path.as_ref()))
+                    .collect()
+            })
+            .unwrap_or_default();
         let Some(files) = self.pids.get_mut(&pid) else {
-            return;
+            return 0;
         };
         let mut closed: Vec<(u64, Arc<str>)> = files
             .files
             .iter()
-            .filter(|(path, _)| !open.contains(path.as_ref()))
+            .filter(|(path, _)| !open_paths.contains(path.as_ref()))
             .map(|(path, tracked)| (tracked.touched, Arc::clone(path)))
             .collect();
         if closed.is_empty() {
-            return;
+            files.evict_retry_after =
+                Some((open_clear_epoch, files.open_removals.saturating_add(1)));
+            return 0;
         }
         closed.sort_unstable_by_key(|(touched, _)| *touched);
         let count = closed.len().div_ceil(4);
@@ -1129,22 +1401,84 @@ impl State {
                 files.omitted.merge(tracked.bytes);
             }
         }
+        if count < EVICT_MIN_REFILL {
+            files.evict_retry_after = Some((
+                open_clear_epoch,
+                files
+                    .open_removals
+                    .saturating_add((EVICT_MIN_REFILL - count) as u64),
+            ));
+        } else {
+            files.evict_retry_after = None;
+        }
         self.tracked_paths = self.tracked_paths.saturating_sub(count);
+        if self.tracked_paths < MAX_TRACKED_FILES {
+            self.global_evict_blocked_at = None;
+        }
         self.dropped_paths = self.dropped_paths.saturating_add(count as u64);
+        count
     }
 
     /// Drop everything one pid owns: its bucket, the file names and pending
     /// requests it made, and the bytes still waiting for a name.
     ///
-    /// Shared by the three things that end a pid's accounting — its exit, a
-    /// start record that proves the pid changed owner, and an epoch binding that
-    /// proves it between two samples — so the bookkeeping cannot drift between
-    /// them.
+    /// Uses the per-PID reverse indices so exiting processes pay O(|objects
+    /// owned by pid|) instead of scanning the entire machine's open, pending,
+    /// and unresolved tables on every `Process/End`.
     fn forget_pid(&mut self, pid: u32) {
         if let Some(files) = self.pids.remove(&pid) {
-            self.tracked_paths = self.tracked_paths.saturating_sub(files.files.len());
+            let removed = files.files.len();
+            self.tracked_paths = self.tracked_paths.saturating_sub(removed);
+            if removed > 0 && self.tracked_paths < MAX_TRACKED_FILES {
+                self.global_evict_blocked_at = None;
+            }
         }
-        self.keep_pids(|other| other != pid);
+        if let Some(objects) = self.open_by_pid.remove(&pid) {
+            for object in objects {
+                let remove_entry = match self.open.get_mut(&object) {
+                    Some(file) => {
+                        file.others.retain(|other| *other != pid);
+                        if file.pid == pid {
+                            match file.others.pop() {
+                                Some(next) => {
+                                    file.pid = next;
+                                    false
+                                }
+                                None => true,
+                            }
+                        } else {
+                            false
+                        }
+                    }
+                    None => false,
+                };
+                if remove_entry {
+                    self.open.remove(&object);
+                    self.open_removals = self.open_removals.saturating_add(1);
+                }
+            }
+        }
+        if self.pending_counts.remove(&pid).unwrap_or(0) > 0 {
+            self.pending.retain(|_, pending| pending.pid != pid);
+        }
+        if let Some(objects) = self.unresolved_by_pid.remove(&pid) {
+            for object in objects {
+                let empty = match self.unresolved.get_mut(&object) {
+                    Some(waiting) => {
+                        let before = waiting.len();
+                        waiting.retain(|entry| entry.pid != pid);
+                        self.unresolved_count = self
+                            .unresolved_count
+                            .saturating_sub(before.saturating_sub(waiting.len()));
+                        waiting.is_empty()
+                    }
+                    None => false,
+                };
+                if empty {
+                    self.unresolved.remove(&object);
+                }
+            }
+        }
     }
 
     /// A `Process/Start` record: bind `pid` to the `UniqueProcessKey` that just
@@ -1270,6 +1604,10 @@ impl State {
             last_transfer: at,
             asked: false,
         });
+        self.unresolved_by_pid
+            .entry(pid)
+            .or_default()
+            .insert(object);
         self.unresolved_count = self.unresolved_count.saturating_add(1);
     }
 
@@ -1282,21 +1620,7 @@ impl State {
             // A Create the trace saw is the better witness for the NAME; the
             // table only adds this process as a holder of that object. Never
             // clear the map for a name that is only a seed.
-            let name = match self.open.get_mut(&object) {
-                Some(open) => {
-                    if !open.held_by(pid) {
-                        open.others.push(pid);
-                    }
-                    Arc::clone(&open.path)
-                }
-                None => {
-                    if self.open.len() < MAX_OPEN_FILES {
-                        self.open
-                            .insert(object, OpenFile::new(pid, Arc::clone(&path)));
-                    }
-                    path
-                }
-            };
+            let name = self.add_open_holder(object, pid, path);
             let waited = self.unresolved.get_mut(&object).and_then(|waiting| {
                 let index = waiting.iter().position(|entry| entry.pid == pid)?;
                 Some(waiting.swap_remove(index))
@@ -1309,6 +1633,7 @@ impl State {
                 self.unresolved.remove(&object);
             }
             if let Some(entry) = waited {
+                self.detach_unresolved_pid(pid, object);
                 self.unresolved_count = self.unresolved_count.saturating_sub(1);
                 self.charge_path(pid, name, entry.bytes, entry.last_transfer);
             }
@@ -1316,18 +1641,29 @@ impl State {
     }
 }
 
-/// Device path prefix -> drive letter, resolved on demand and cached.
+/// Device path prefix -> drive letter, resolved on demand and cached, plus
+/// reusable scratch buffers so [`Shared::resolve_name`] performs zero
+/// intermediate heap allocations on every Create event.
 #[derive(Default)]
 struct DeviceCache {
     /// `None` until the drive list has been resolved once. Holds the moment of
     /// the last scan with the list it produced.
     loaded: Option<(Instant, Vec<(String, String)>)>,
+    scratch_in: String,
+    scratch_out: String,
 }
 
 struct Shared {
     state: Mutex<State>,
     devices: Mutex<DeviceCache>,
     live: AtomicBool,
+    /// Mirror of `state.pending.len()`, updated under `state` lock. Lets
+    /// `other_request` and unmatched `OpEnd` completions bypass the mutex and
+    /// hash table completely when no Read/Write IRP is in flight.
+    pending_len: AtomicUsize,
+    /// Decoded `OpEnd` completions that skipped locking `state` because no
+    /// Read/Write IRP was in flight; folded into `events_seen`/`events_decoded`.
+    fast_completions: AtomicU64,
 }
 
 impl TraceContext for Shared {
@@ -1337,11 +1673,34 @@ impl TraceContext for Shared {
 }
 
 impl Shared {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(State::default()),
+            devices: Mutex::new(DeviceCache::default()),
+            live: AtomicBool::new(true),
+            pending_len: AtomicUsize::new(0),
+            fast_completions: AtomicU64::new(0),
+        }
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         match self.state.lock() {
             Ok(state) => state,
             Err(poisoned) => poisoned.into_inner(),
         }
+    }
+
+    fn flush_fast_completions(&self, state: &mut State) {
+        let fast = self.fast_completions.swap(0, Ordering::Relaxed);
+        if fast != 0 {
+            state.events_seen = state.events_seen.saturating_add(fast);
+            state.events_decoded = state.events_decoded.saturating_add(fast);
+        }
+    }
+
+    fn sync_pending_len(&self, state: &State) {
+        self.pending_len
+            .store(state.pending.len(), Ordering::Release);
     }
 
     /// A file record the decoder could not read. Counted, never guessed at.
@@ -1350,6 +1709,7 @@ impl Shared {
             return;
         }
         let mut state = self.lock();
+        self.flush_fast_completions(&mut state);
         state.events_seen = state.events_seen.saturating_add(1);
         state.rejected_opcode = opcode;
         state.rejected_version = version;
@@ -1362,20 +1722,44 @@ impl Shared {
         if !self.live.load(Ordering::Relaxed) {
             return;
         }
+        // ~85-90% of `OpEnd` completions belong to Creates, Queries, Closes,
+        // etc. When no Read/Write IRP is in flight, count the decoded record
+        // lock-free without touching `state` or hashing `irp`.
+        if matches!(event, FileEvent::Completion { .. })
+            && self.pending_len.load(Ordering::Acquire) == 0
+        {
+            self.fast_completions.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         let resolved = match event {
-            FileEvent::Create { name, .. } => Some(self.resolve_name(name)),
+            FileEvent::Create {
+                name,
+                directory: false,
+                ..
+            } => Some(self.resolve_name(name)),
             _ => None,
         };
         let mut state = self.lock();
+        self.flush_fast_completions(&mut state);
         state.events_seen = state.events_seen.saturating_add(1);
         state.events_decoded = state.events_decoded.saturating_add(1);
         match event {
-            FileEvent::Create { irp, object, .. } => {
-                state.retire(irp);
+            FileEvent::Create {
+                irp,
+                object,
+                directory,
+                ..
+            } => {
+                if !state.pending.is_empty() && state.retire(irp) {
+                    self.sync_pending_len(&state);
+                }
                 // A Create on an address means whatever object held it before
                 // is gone: its name and its waiting bytes must not pass on.
-                state.open.remove(&object);
+                state.remove_open(object);
                 state.forget_unresolved(object);
+                if directory {
+                    return;
+                }
                 let Some(path) = resolved.flatten() else {
                     // Not a resolvable device or DOS path (a network share, a
                     // `\SystemRoot\` name, a raw device): its bytes stay
@@ -1392,17 +1776,19 @@ impl Shared {
                     state.cleared_file_objects = state
                         .cleared_file_objects
                         .saturating_add(state.open.len() as u64);
-                    state.open.clear();
+                    state.clear_open();
                     tracing::debug!(
                         cap = MAX_OPEN_FILES,
                         "file trace dropped its open-file map at the cap"
                     );
                 }
-                state.open.insert(object, OpenFile::new(pid, path));
+                state.insert_open(object, pid, path);
             }
             FileEvent::Close { irp, object } => {
-                state.retire(irp);
-                state.open.remove(&object);
+                if !state.pending.is_empty() && state.retire(irp) {
+                    self.sync_pending_len(&state);
+                }
+                state.remove_open(object);
                 state.forget_unresolved(object);
             }
             FileEvent::Request {
@@ -1412,17 +1798,15 @@ impl Shared {
                 write,
                 paging,
             } => {
-                state.retire(irp);
+                if !state.pending.is_empty() {
+                    state.retire(irp);
+                }
                 if paging {
                     state.paging_skipped = state.paging_skipped.saturating_add(1);
+                    self.sync_pending_len(&state);
                     return;
                 }
-                if state.pending.len() >= MAX_PENDING_REQUESTS {
-                    let dropped = state.pending.len() as u64;
-                    state.orphaned_requests = state.orphaned_requests.saturating_add(dropped);
-                    state.pending.clear();
-                }
-                state.pending.insert(
+                state.insert_pending(
                     irp,
                     Pending {
                         pid,
@@ -1431,14 +1815,16 @@ impl Shared {
                         requested: size,
                     },
                 );
+                self.sync_pending_len(&state);
             }
             FileEvent::Completion { irp, bytes, status } => {
                 // Most completions belong to operations this module does not
                 // count (creates, queries, closes); only a pending transfer
                 // matches.
-                let Some(request) = state.pending.remove(&irp) else {
+                let Some(request) = state.take_pending(irp) else {
                     return;
                 };
+                self.sync_pending_len(&state);
                 if (status as i32) < 0 {
                     // Refused fast I/O (retried as an IRP, which completes on
                     // its own) or a failed request: nothing was transferred.
@@ -1465,7 +1851,9 @@ impl Shared {
         if !self.live.load(Ordering::Relaxed) {
             return;
         }
-        self.lock().process_started(pid, key);
+        let mut state = self.lock();
+        state.process_started(pid, key);
+        self.sync_pending_len(&state);
     }
 
     /// The session-start rundown's record for a process that already existed:
@@ -1484,47 +1872,117 @@ impl Shared {
         if !self.live.load(Ordering::Relaxed) {
             return;
         }
-        self.lock().process_ended(pid, key);
+        let mut state = self.lock();
+        state.process_ended(pid, key);
+        self.sync_pending_len(&state);
     }
 
     /// Another `FileIo` request on `irp`: retire what was pending on it.
     fn other_request(&self, irp: u64) {
-        if !self.live.load(Ordering::Relaxed) {
+        if !self.live.load(Ordering::Relaxed) || self.pending_len.load(Ordering::Acquire) == 0 {
             return;
         }
         let mut state = self.lock();
-        if state.pending.contains_key(&irp) {
-            state.retire(irp);
+        if state.retire(irp) {
+            self.sync_pending_len(&state);
         }
     }
 
     /// The DOS path for a Create's file name, or `None` when it cannot be
     /// resolved.
     fn resolve_name(&self, name: &[u8]) -> Option<Arc<str>> {
-        let name = decode_utf16(name)?;
+        if name.len() < 2 || !name.len().is_multiple_of(2) {
+            return None;
+        }
         let mut cache = match self.devices.lock() {
             Ok(cache) => cache,
             Err(poisoned) => poisoned.into_inner(),
         };
-        if let Some((_, devices)) = cache.loaded.as_ref()
-            && let Some(path) = dos_path(&name, devices)
+        let DeviceCache {
+            loaded,
+            scratch_in,
+            scratch_out,
+        } = &mut *cache;
+        if !decode_utf16_into(name, scratch_in) {
+            return None;
+        }
+        if dos_path_direct_into(scratch_in, scratch_out) {
+            return Some(Arc::from(scratch_out.as_str()));
+        }
+        if is_non_volume_device(scratch_in) {
+            return None;
+        }
+        if let Some((_, devices)) = loaded.as_ref()
+            && dos_path_from_devices_into(scratch_in, devices, scratch_out)
         {
-            return Some(Arc::from(path));
+            return Some(Arc::from(scratch_out.as_str()));
         }
         // A miss is normal, so rescanning per event would cost a
-        // `QueryDosDeviceW` per drive letter on every network-share path.
-        if cache
-            .loaded
+        // `QueryDosDeviceW` per drive letter on every unmapped path.
+        if loaded
             .as_ref()
             .is_some_and(|(scanned, _)| scanned.elapsed() < DEVICE_SCAN_INTERVAL)
         {
             return None;
         }
         let devices = volume_devices();
-        let resolved = dos_path(&name, &devices).map(Arc::from);
-        cache.loaded = Some((Instant::now(), devices));
+        let resolved = dos_path_from_devices_into(scratch_in, &devices, scratch_out)
+            .then(|| Arc::from(scratch_out.as_str()));
+        *loaded = Some((Instant::now(), devices));
         resolved
     }
+}
+
+/// Kernel pseudo-device prefixes that can never map to a DOS drive letter.
+/// Recognizing them skips periodic 26-drive `QueryDosDeviceW` rescans on the
+/// steady stream of named-pipe, socket, console, and `\SystemRoot\` opens.
+fn is_non_volume_device(name: &str) -> bool {
+    const PREFIXES: [&str; 13] = [
+        r"\Device\NamedPipe\",
+        r"\Device\Afd",
+        r"\Device\ConDrv",
+        r"\Device\MountPointManager",
+        r"\Device\CNG",
+        r"\Device\KsecDD",
+        r"\Device\MMCSS",
+        r"\Device\Null",
+        r"\Device\Nsi",
+        r"\Device\Beep",
+        r"\SystemRoot\",
+        r"\Registry\",
+        r"\BaseNamedObjects\",
+    ];
+    PREFIXES.iter().any(|prefix| name.starts_with(prefix))
+}
+
+fn dos_path_direct_into(name: &str, out: &mut String) -> bool {
+    out.clear();
+    if let Some(rest) = name.strip_prefix(r"\??\") {
+        if rest.is_empty() {
+            return false;
+        }
+        out.push_str(rest);
+        return true;
+    }
+    if name.starts_with(r"\\") {
+        out.push_str(name);
+        return true;
+    }
+    false
+}
+
+fn dos_path_from_devices_into(name: &str, devices: &[(String, String)], out: &mut String) -> bool {
+    out.clear();
+    for (device, drive) in devices {
+        if let Some(rest) = name.strip_prefix(device.as_str())
+            && (rest.starts_with('\\') || rest.is_empty())
+        {
+            out.push_str(drive);
+            out.push_str(rest);
+            return true;
+        }
+    }
+    false
 }
 
 /// Translate a kernel file name into the DOS path the handle walk reports.
@@ -1535,31 +1993,20 @@ impl Shared {
 /// return. Anything else stays unresolved rather than being approximated: the
 /// device list is matched longest-first so a volume whose name is a prefix of
 /// another cannot win.
+#[cfg(test)]
 fn dos_path(name: &str, devices: &[(String, String)]) -> Option<String> {
-    if let Some(rest) = name.strip_prefix(r"\??\") {
-        return (!rest.is_empty()).then(|| rest.to_string());
-    }
-    if name.starts_with(r"\\") {
-        return Some(name.to_string());
-    }
-    for (device, drive) in devices {
-        if let Some(rest) = name.strip_prefix(device.as_str())
-            && (rest.starts_with('\\') || rest.is_empty())
-        {
-            return Some(format!("{drive}{rest}"));
-        }
-    }
-    None
+    let mut out = String::new();
+    (dos_path_direct_into(name, &mut out) || dos_path_from_devices_into(name, devices, &mut out))
+        .then_some(out)
 }
 
 /// `\Device\HarddiskVolume3 -> C:` for every drive that currently has a device
 /// path, longest device name first.
 fn volume_devices() -> Vec<(String, String)> {
     let mut devices = Vec::new();
+    let mut buffer = [0u16; 512];
     for letter in b'A'..=b'Z' {
-        let drive = format!("{}:", char::from(letter));
-        let wide: Vec<u16> = drive.encode_utf16().chain(std::iter::once(0)).collect();
-        let mut buffer = vec![0u16; 512];
+        let wide = [u16::from(letter), u16::from(b':'), 0];
         let len = unsafe { QueryDosDeviceW(PCWSTR(wide.as_ptr()), Some(&mut buffer)) };
         if len == 0 {
             continue;
@@ -1569,12 +2016,21 @@ fn volume_devices() -> Vec<(String, String)> {
         let Some(units) = buffer.get(..len as usize) else {
             continue;
         };
-        let target = String::from_utf16_lossy(units);
-        let target = target.trim_end_matches('\0');
+        let end = units
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(units.len());
+        if end == 0 {
+            continue;
+        }
+        let target = String::from_utf16_lossy(&units[..end]);
         if target.is_empty() {
             continue;
         }
-        devices.push((target.to_string(), drive));
+        let mut drive = String::with_capacity(2);
+        drive.push(char::from(letter));
+        drive.push(':');
+        devices.push((target, drive));
     }
     // Longest first: `\Device\HarddiskVirtualDisk1` must not be matched by a
     // shorter prefix that happens to share its first characters.
@@ -1635,11 +2091,7 @@ impl FileEtw {
     /// owns the kernel logger" is the fact that explains the whole failure and
     /// the only one a user can act on.
     pub fn try_start(role: TraceRole) -> Result<Self, FileTraceRefusal> {
-        let shared = Arc::new(Shared {
-            state: Mutex::new(State::default()),
-            devices: Mutex::new(DeviceCache::default()),
-            live: AtomicBool::new(true),
-        });
+        let shared = Arc::new(Shared::new());
         let mut refusal = FileTraceRefusal::Unavailable;
         // Taken BEFORE the session starts, so a process's counter delta over
         // the traced window can only include more than the trace saw, never
@@ -1736,6 +2188,7 @@ impl FileEtw {
                 state.prune_dead(live_pids);
             }
             state.bind_epoch(pid, start_epoch_s);
+            shared.sync_pending_len(&state);
             let mut last = match self.last_naming.lock() {
                 Ok(last) => last,
                 Err(poisoned) => poisoned.into_inner(),
@@ -1757,7 +2210,8 @@ impl FileEtw {
             );
         }
         let (mut sample, diagnostics) = {
-            let state = shared.lock();
+            let mut state = shared.lock();
+            shared.flush_fast_completions(&mut state);
             let since_ms = self.started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
             let sample = sample_from(
                 &state,
@@ -1817,7 +2271,10 @@ impl FileEtw {
         if live_pids.is_empty() {
             return;
         }
-        self.session.shared().lock().prune_dead(live_pids);
+        let shared = self.session.shared();
+        let mut state = shared.lock();
+        state.prune_dead(live_pids);
+        shared.sync_pending_len(&state);
     }
 }
 
@@ -1881,17 +2338,28 @@ fn sample_from(
     // trace knows nothing about.
     let mut known: HashSet<&str> = paths.iter().map(|(path, _)| path.as_str()).collect();
     let mut idle = Vec::new();
-    for open in state.open.values() {
-        if open.pid == pid && known.insert(open.path.as_ref()) {
-            idle.push((open.path.to_string(), FileBytes::default()));
+    if let Some(objects) = state.open_by_pid.get(&pid) {
+        for object in objects {
+            if let Some(open) = state.open.get(object)
+                && open.pid == pid
+                && known.insert(open.path.as_ref())
+            {
+                idle.push((open.path.to_string(), FileBytes::default()));
+            }
         }
     }
     drop(known);
     paths.extend(idle);
     let mut unnamed = files.map_or_else(Remainder::default, |files| files.unnamed);
-    for waiting in state.unresolved.values().flatten() {
-        if waiting.pid == pid {
-            unnamed.merge(waiting.bytes);
+    if let Some(objects) = state.unresolved_by_pid.get(&pid) {
+        for object in objects {
+            if let Some(waiting) = state.unresolved.get(object) {
+                for entry in waiting {
+                    if entry.pid == pid {
+                        unnamed.merge(entry.bytes);
+                    }
+                }
+            }
         }
     }
     FileIoSample {
@@ -1933,9 +2401,15 @@ fn naming_request(
     let files = state.pids.entry(pid).or_default();
     if !files.handles_named {
         files.handles_named = true;
-        for waiting in state.unresolved.values_mut().flatten() {
-            if waiting.pid == pid {
-                waiting.asked = true;
+        if let Some(objects) = state.unresolved_by_pid.get(&pid) {
+            for object in objects {
+                if let Some(waiting) = state.unresolved.get_mut(object) {
+                    for entry in waiting.iter_mut() {
+                        if entry.pid == pid {
+                            entry.asked = true;
+                        }
+                    }
+                }
             }
         }
         *last = Some(now);
@@ -1945,11 +2419,15 @@ fn naming_request(
         return None;
     }
     let mut wanted = HashSet::new();
-    for (object, waiting) in &mut state.unresolved {
-        for entry in waiting.iter_mut() {
-            if entry.pid == pid && !entry.asked {
-                entry.asked = true;
-                wanted.insert(*object);
+    if let Some(objects) = state.unresolved_by_pid.get(&pid) {
+        for &object in objects {
+            if let Some(waiting) = state.unresolved.get_mut(&object) {
+                for entry in waiting.iter_mut() {
+                    if entry.pid == pid && !entry.asked {
+                        entry.asked = true;
+                        wanted.insert(object);
+                    }
+                }
             }
         }
     }
@@ -2157,11 +2635,7 @@ mod tests {
     }
 
     fn shared() -> Shared {
-        Shared {
-            state: Mutex::new(State::default()),
-            devices: Mutex::new(DeviceCache::default()),
-            live: AtomicBool::new(true),
-        }
+        Shared::new()
     }
 
     /// The callback's work, minus the ETW plumbing: decode, then account. A
@@ -2223,7 +2697,9 @@ mod tests {
     }
 
     fn sample_of(shared: &Shared, pid: u32) -> FileIoSample {
-        sample_from(&shared.lock(), pid, true, 0, Instant::now())
+        let mut state = shared.lock();
+        shared.flush_fast_completions(&mut state);
+        sample_from(&state, pid, true, 0, Instant::now())
     }
 
     fn bytes(sample: &FileIoSample, path: &str) -> Option<FileBytes> {
@@ -3525,9 +4001,7 @@ mod tests {
         let mut state = State::default();
         // The parent's Create named the object; the handle table then showed
         // pid 44 holding it as well (an inherited or duplicated handle).
-        state
-            .open
-            .insert(0x5000, OpenFile::new(40, Arc::from(r"C:\logs\out.txt")));
+        state.insert_open(0x5000, 40, Arc::from(r"C:\logs\out.txt"));
         state.apply_names(44, vec![(0x5000, r"C:\logs\out.txt".to_string())]);
         assert!(
             state.open.get(&0x5000).is_some_and(|file| file.held_by(44)),
@@ -3974,18 +4448,14 @@ mod tests {
         let mut state = State::default();
         let t0 = Instant::now();
         // Named at Create, written at t0 and again at t0 + 2 s.
-        state
-            .open
-            .insert(0x1000, OpenFile::new(50, Arc::from(r"C:\logs\app.log")));
+        state.insert_open(0x1000, 50, Arc::from(r"C:\logs\app.log"));
         state.complete(50, 0x1000, true, 10, t0);
         state.complete(50, 0x1000, true, 10, t0 + Duration::from_secs(2));
         // Read at t0 on an object with no name yet, named 30 s later.
         state.complete(50, 0x2000, false, 7, t0);
         state.apply_names(50, vec![(0x2000, r"C:\data\late.bin".to_string())]);
         // Open, but nothing moved.
-        state
-            .open
-            .insert(0x3000, OpenFile::new(50, Arc::from(r"C:\data\idle.db")));
+        state.insert_open(0x3000, 50, Arc::from(r"C:\data\idle.db"));
         // Accounted after the later write must not move the stamp backwards.
         state.complete(50, 0x1000, true, 1, t0 + Duration::from_secs(1));
 
@@ -4212,6 +4682,344 @@ mod tests {
             );
             assert_eq!(snapshot.accounting.read_bytes, 0);
             assert_eq!(snapshot.accounting.unnamed_read_bytes, 0);
+        }
+    }
+
+    /// Regression: when the session-wide path cap was reached and the single
+    /// largest PID still held all its tracked paths open (no closed files to
+    /// evict), `charge_path` retried that same PID on every new-path
+    /// completion across the entire machine instead of moving on to a PID that
+    /// DOES have closed paths.
+    #[test]
+    fn session_eviction_skips_unevictable_largest_pid_and_evicts_next_candidate() {
+        let mut state = State::default();
+        let now = Instant::now();
+        // PID 10 holds 300 files, ALL still open (unevictable).
+        for index in 0..300u64 {
+            let object = 0x10_0000 + index * 8;
+            let path: Arc<str> = Arc::from(format!(r"C:\open\{index}.bin"));
+            state.insert_open(object, 10, Arc::clone(&path));
+            state.charge_path(
+                10,
+                path,
+                FileBytes {
+                    read_bytes: 1,
+                    write_bytes: 0,
+                },
+                now,
+            );
+        }
+        // PID 20 holds 200 files, ALL closed (evictable).
+        for index in 0..200u64 {
+            let path: Arc<str> = Arc::from(format!(r"C:\closed\{index}.bin"));
+            state.charge_path(
+                20,
+                path,
+                FileBytes {
+                    read_bytes: 2,
+                    write_bytes: 0,
+                },
+                now,
+            );
+        }
+        // Simulate hitting the session-wide cap.
+        state.tracked_paths = MAX_TRACKED_FILES;
+
+        // A new path for PID 30 must skip unevictable PID 10, evict a quarter
+        // of PID 20's closed files (50), and track PID 30's path.
+        state.charge_path(
+            30,
+            Arc::from(r"C:\fresh\new.bin"),
+            FileBytes {
+                read_bytes: 4_096,
+                write_bytes: 0,
+            },
+            now,
+        );
+        assert!(
+            state
+                .pids
+                .get(&30)
+                .is_some_and(|files| files.files.contains_key(r"C:\fresh\new.bin")),
+            "PID 30's new path must be tracked after evicting from PID 20"
+        );
+        assert_eq!(
+            state.pids.get(&10).unwrap().files.len(),
+            300,
+            "PID 10's open files stay intact"
+        );
+        assert!(
+            !state
+                .pids
+                .get(&10)
+                .unwrap()
+                .can_evict(state.open_clear_epoch),
+            "PID 10 is marked blocked until one of its files closes"
+        );
+        assert_eq!(
+            state.pids.get(&20).unwrap().files.len(),
+            150,
+            "a quarter of PID 20's closed paths were evicted"
+        );
+    }
+
+    /// Regression: when a PID hits `MAX_TRACKED_FILES_PER_PID` with every
+    /// tracked file still open (or leaked open after dropped Close events),
+    /// eviction must back off until a handle actually closes instead of
+    /// scanning all open and tracked paths on every completion.
+    #[test]
+    fn eviction_cooldown_blocks_when_all_open_and_resumes_on_close() {
+        let mut state = State::default();
+        let now = Instant::now();
+        for index in 0..MAX_TRACKED_FILES_PER_PID {
+            let object = 0x20_0000 + index as u64 * 8;
+            let path: Arc<str> = Arc::from(format!(r"C:\pinned\{index}.dat"));
+            state.insert_open(object, 8, Arc::clone(&path));
+            state.charge_path(
+                8,
+                path,
+                FileBytes {
+                    read_bytes: 0,
+                    write_bytes: 10,
+                },
+                now,
+            );
+        }
+        // First overflow tries eviction, finds 0 closed files, and blocks.
+        state.charge_path(
+            8,
+            Arc::from(r"C:\pinned\overflow1.dat"),
+            FileBytes {
+                read_bytes: 0,
+                write_bytes: 5,
+            },
+            now,
+        );
+        assert!(
+            !state
+                .pids
+                .get(&8)
+                .unwrap()
+                .can_evict(state.open_clear_epoch),
+            "unevictable PID must be blocked from repeated full scans"
+        );
+        assert_eq!(state.pids.get(&8).unwrap().omitted.write_bytes, 5);
+
+        // Closing one handle advances `open_removals` and unblocks eviction.
+        state.remove_open(0x20_0000);
+        assert!(
+            state
+                .pids
+                .get(&8)
+                .unwrap()
+                .can_evict(state.open_clear_epoch),
+            "closing a handle must immediately re-enable eviction"
+        );
+        state.charge_path(
+            8,
+            Arc::from(r"C:\pinned\after_close.dat"),
+            FileBytes {
+                read_bytes: 0,
+                write_bytes: 7,
+            },
+            now,
+        );
+        assert!(
+            state
+                .pids
+                .get(&8)
+                .unwrap()
+                .files
+                .contains_key(r"C:\pinned\after_close.dat"),
+            "the newly closed path was evicted to make room"
+        );
+        assert!(
+            !state
+                .pids
+                .get(&8)
+                .unwrap()
+                .files
+                .contains_key(r"C:\pinned\0.dat")
+        );
+    }
+
+    /// Regression: `forget_pid` and `prune_dead` must keep the per-PID reverse
+    /// indices (`open_by_pid`, `pending_counts`, `unresolved_by_pid`) exact so
+    /// process exits never need full-table scans of `open`, `pending`, or
+    /// `unresolved`, while preserving handles shared with surviving processes.
+    #[test]
+    fn forget_pid_keeps_reverse_indices_exact_including_shared_handles() {
+        let mut state = State::default();
+        let now = Instant::now();
+        // PID 10 owns 0x1000 alone, shares 0x2000 with PID 20, has a pending
+        // IRP and an unresolved transfer.
+        state.insert_open(0x1000, 10, Arc::from(r"C:\only10.bin"));
+        state.insert_open(0x2000, 10, Arc::from(r"C:\shared.bin"));
+        state.add_open_holder(0x2000, 20, Arc::from(r"C:\shared.bin"));
+        state.insert_pending(
+            0xAAAA,
+            Pending {
+                pid: 10,
+                object: 0x1000,
+                write: false,
+                requested: 64,
+            },
+        );
+        state.insert_pending(
+            0xBBBB,
+            Pending {
+                pid: 20,
+                object: 0x2000,
+                write: true,
+                requested: 128,
+            },
+        );
+        state.complete(10, 0x9000, false, 33, now);
+        state.complete(20, 0x9000, true, 44, now);
+        assert_eq!(state.unresolved_count, 2);
+
+        state.forget_pid(10);
+
+        assert!(!state.open.contains_key(&0x1000));
+        assert!(!state.open_by_pid.contains_key(&10));
+        assert_eq!(
+            state.open.get(&0x2000).map(|file| file.pid),
+            Some(20),
+            "shared handle promotes cleanly to surviving holder"
+        );
+        assert!(
+            state
+                .open_by_pid
+                .get(&20)
+                .is_some_and(|set| set.contains(&0x2000))
+        );
+        assert!(!state.pending.contains_key(&0xAAAA));
+        assert!(state.pending.contains_key(&0xBBBB));
+        assert!(!state.pending_counts.contains_key(&10));
+        assert_eq!(state.pending_counts.get(&20), Some(&1));
+        assert!(!state.unresolved_by_pid.contains_key(&10));
+        assert!(
+            state
+                .unresolved_by_pid
+                .get(&20)
+                .is_some_and(|set| set.contains(&0x9000))
+        );
+        assert_eq!(state.unresolved_count, 1);
+
+        // Pruning against an empty live-set difference keeps PID 20 intact and
+        // drops PID 20 cleanly when absent.
+        state.prune_dead(&HashSet::from([20]));
+        assert!(state.open.contains_key(&0x2000));
+        state.prune_dead(&HashSet::from([99]));
+        assert!(state.open.is_empty());
+        assert!(state.open_by_pid.is_empty());
+        assert!(state.pending.is_empty());
+        assert!(state.pending_counts.is_empty());
+        assert!(state.unresolved.is_empty());
+        assert!(state.unresolved_by_pid.is_empty());
+        assert_eq!(state.unresolved_count, 0);
+    }
+
+    /// Explicit `FILE_DIRECTORY_FILE` opens retire stale state on reused
+    /// addresses without decoding paths, inserting into `open`, or inflating
+    /// `unnamed_creates`.
+    #[test]
+    fn directory_creates_skip_open_map_without_inflating_unnamed_creates() {
+        let shared = shared();
+        // First put a real file at 0x4000 so we verify the directory Create on
+        // the reused object address still clears stale state.
+        deliver(
+            &shared,
+            20,
+            EVENT_CREATE,
+            &create_payload(0x4000, r"\??\C:\data\file.bin"),
+        );
+        assert!(shared.lock().open.contains_key(&0x4000));
+
+        let mut dir_payload = create_payload(0x4000, r"\Device\HarddiskVolume3\Windows\System32");
+        // Set FILE_DIRECTORY_FILE (0x1) in CreateOptions at offset 2*P + 4.
+        dir_payload[2 * P + 4..2 * P + 8].copy_from_slice(&FILE_DIRECTORY_FILE.to_le_bytes());
+        deliver(&shared, 20, EVENT_CREATE, &dir_payload);
+
+        let state = shared.lock();
+        assert!(
+            !state.open.contains_key(&0x4000),
+            "stale file at reused address was cleared and directory was not inserted"
+        );
+        assert_eq!(state.unnamed_creates, 0);
+        assert_eq!(state.events_seen, 2);
+        assert_eq!(state.events_decoded, 2);
+    }
+
+    /// Unmatched `OpEnd` and non-transfer requests (`other_request`) take the
+    /// lock-free fast path when no Read/Write IRP is in flight, while keeping
+    /// `events_seen`/`events_decoded` exact and still retiring active IRPs.
+    #[test]
+    fn empty_pending_fast_path_counts_completions_and_retires_active_irps() {
+        let shared = shared();
+        assert_eq!(shared.pending_len.load(Ordering::Acquire), 0);
+
+        // Unmatched OpEnd and QueryInfo (opcode 74) while pending is empty.
+        complete(&shared, 0x7770, 0, 0);
+        complete(&shared, 0x7780, 0, 0);
+        handle_payload(
+            &shared,
+            20,
+            74,
+            FILE_IO_VERSION,
+            &0x7770u64.to_le_bytes()[..P],
+        );
+        assert_eq!(shared.fast_completions.load(Ordering::Relaxed), 2);
+        let sample = sample_of(&shared, 20);
+        assert_eq!(sample.events_seen, 2);
+        assert_eq!(sample.events_decoded, 2);
+        assert_eq!(shared.fast_completions.load(Ordering::Relaxed), 0);
+
+        // Once a Read IRP is pending, `other_request` retires it and updates
+        // `pending_len` back to 0.
+        handle_payload(
+            &shared,
+            20,
+            EVENT_READ,
+            FILE_IO_VERSION,
+            &request_payload_on(0x8880, 0x1000, 512, 0),
+        );
+        assert_eq!(shared.pending_len.load(Ordering::Acquire), 1);
+        handle_payload(
+            &shared,
+            20,
+            74,
+            FILE_IO_VERSION,
+            &0x8880u64.to_le_bytes()[..P],
+        );
+        assert_eq!(shared.pending_len.load(Ordering::Acquire), 0);
+        assert_eq!(shared.lock().orphaned_requests, 1);
+    }
+
+    /// Non-volume kernel pseudo-devices are filtered without triggering
+    /// drive-letter rescans, while real volumes and UNC redirectors remain
+    /// eligible.
+    #[test]
+    fn non_volume_pseudo_devices_are_filtered_conservatively() {
+        for pseudo in [
+            r"\Device\NamedPipe\Taskman.Core.v1",
+            r"\Device\Afd\Endpoint",
+            r"\Device\ConDrv\CurrentIn",
+            r"\SystemRoot\System32\ntdll.dll",
+            r"\Device\CNG",
+        ] {
+            assert!(is_non_volume_device(pseudo), "{pseudo} should be filtered");
+        }
+        for volume_like in [
+            r"\Device\HarddiskVolume3\Windows\explorer.exe",
+            r"\Device\Mup\;Z:00000000\server\share\a.txt",
+            r"\Device\CdRom0\setup.exe",
+            r"\Device\ImDisk0\file.bin",
+        ] {
+            assert!(
+                !is_non_volume_device(volume_like),
+                "{volume_like} must stay eligible for volume mapping"
+            );
         }
     }
 }

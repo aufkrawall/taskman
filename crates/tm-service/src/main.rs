@@ -116,6 +116,9 @@ mod service {
         // appender's worker thread is never scheduled to drain it. Write the
         // record synchronously first, into the protected log directory.
         std::panic::set_hook(Box::new(|info| {
+            // Stop machine-wide ETW sessions first so an abort never leaves a
+            // kernel trace running without a consumer.
+            tm_platform::win::stop_live_etw_sessions();
             tracing::error!(panic = %info, "core service panic; aborting for SCM recovery");
             tm_core::logging::write_crash_record(info);
             std::process::abort();
@@ -149,6 +152,7 @@ mod service {
         if let Err(error) = result {
             tracing::error!(%error, "core service stopped with an error");
         }
+        tm_core::logging::shutdown();
 
         status_handle.set_service_status(ServiceStatus {
             service_type: ServiceType::OWN_PROCESS,

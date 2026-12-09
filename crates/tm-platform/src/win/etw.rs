@@ -473,6 +473,10 @@ impl<T: TraceContext> Session<T> {
         let worker = match std::thread::Builder::new()
             .name(thread_name.to_owned())
             .spawn(move || {
+                // Background telemetry consumers must not inherit the control
+                // plane's elevated priority and preempt normal boot/desktop
+                // workloads on low-core-count CPUs.
+                super::set_background_telemetry_thread_priority();
                 // Blocks until the session is stopped; the return code is not
                 // actionable (a stopped session reports "cancelled").
                 let _ = unsafe { ProcessTrace(&[trace], None, None) };

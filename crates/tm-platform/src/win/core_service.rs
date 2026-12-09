@@ -2508,6 +2508,16 @@ impl FileTraceHost {
     }
 }
 
+/// Set while [`run_broker`] is shutting down so background trace startup and
+/// 60 s maintenance threads cannot start or restart a kernel ETW session after
+/// shutdown teardown has begun.
+static BROKER_STOPPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn broker_is_stopping(host: FileTraceHost) -> bool {
+    matches!(host, FileTraceHost::Service)
+        && BROKER_STOPPING.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// Maintain a host's trace for as long as the slot holds it; see
 /// [`FILE_TRACE_MAINTENANCE`].
 ///
@@ -2518,12 +2528,20 @@ fn spawn_file_trace_maintenance(host: FileTraceHost) -> bool {
     std::thread::Builder::new()
         .name(host.watchdog_thread().into())
         .spawn(move || {
+            super::set_background_telemetry_thread_priority();
             loop {
                 std::thread::sleep(FILE_TRACE_MAINTENANCE);
+                if broker_is_stopping(host) {
+                    return;
+                }
                 let mut slot = match host.slot().lock() {
                     Ok(slot) => slot,
                     Err(poisoned) => poisoned.into_inner(),
                 };
+                if broker_is_stopping(host) {
+                    *slot = None;
+                    return;
+                }
                 let Some(trace) = slot.as_mut() else {
                     return;
                 };
@@ -2533,6 +2551,11 @@ fn spawn_file_trace_maintenance(host: FileTraceHost) -> bool {
                 }
                 match start_file_trace(host.role()) {
                     Ok(usage) => {
+                        if broker_is_stopping(host) {
+                            drop(usage);
+                            *slot = None;
+                            return;
+                        }
                         tracing::warn!(
                             host = host.watchdog_thread(),
                             "per-file I/O trace was stopped underneath us; restarted"
@@ -2557,6 +2580,9 @@ fn spawn_file_trace_maintenance(host: FileTraceHost) -> bool {
 /// lifetime instead of the time a dialog was open. Returns whether a session is
 /// now held. An app-side refusal is throttled like a request's.
 fn ensure_file_trace(host: FileTraceHost, start: &FileTraceStarter<'_>) -> bool {
+    if broker_is_stopping(host) {
+        return false;
+    }
     if matches!(host, FileTraceHost::App)
         && !app_trace_start_due(app_trace_last_failure(), std::time::Instant::now())
     {
@@ -2566,11 +2592,18 @@ fn ensure_file_trace(host: FileTraceHost, start: &FileTraceStarter<'_>) -> bool 
         Ok(slot) => slot,
         Err(poisoned) => poisoned.into_inner(),
     };
+    if broker_is_stopping(host) {
+        return false;
+    }
     if slot.is_some() {
         return true;
     }
     match start(host.role()) {
         Ok(usage) => {
+            if broker_is_stopping(host) {
+                drop(usage);
+                return false;
+            }
             let kept = keep_watched(&mut slot, FileTrace { usage }, || {
                 spawn_file_trace_maintenance(host)
             });
@@ -3364,12 +3397,18 @@ pub fn run_broker(
 
     impl Drop for TraceCleanup {
         fn drop(&mut self) {
+            BROKER_STOPPING.store(true, std::sync::atomic::Ordering::Release);
+            *tm_core::sync::lock(FileTraceHost::Service.slot()) = None;
+            *tm_core::sync::lock(net_trace()) = None;
+            *tm_core::sync::lock(disk_trace()) = None;
             super::etw::stop_live_sessions();
         }
     }
 
+    BROKER_STOPPING.store(false, std::sync::atomic::Ordering::Release);
     let _trace_cleanup = TraceCleanup;
     let manifest = Arc::new(load_manifest()?);
+    let manifest_gui_normalized = normalized_path(&manifest.gui_path)?;
     let sddl = pipe_sddl(&manifest.authorized_user_sid)?;
     let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stopped_for_wake = stopped.clone();
@@ -3379,6 +3418,7 @@ pub fn run_broker(
         .name("tm-broker-stop".into())
         .spawn(move || {
             let _ = stop_rx.recv();
+            BROKER_STOPPING.store(true, std::sync::atomic::Ordering::Release);
             stopped_for_wake.store(true, std::sync::atomic::Ordering::Release);
             // Wait eventfully until an accept instance exists, then wake its
             // blocking ConnectNamedPipe. This closes the stop-vs-create race:
@@ -3428,6 +3468,7 @@ pub fn run_broker(
     if let Err(error) = std::thread::Builder::new()
         .name("tm-file-start".into())
         .spawn(|| {
+            super::set_background_telemetry_thread_priority();
             let _ = ensure_file_trace(FileTraceHost::Service, &start_file_trace);
         })
     {
@@ -3518,7 +3559,7 @@ pub fn run_broker(
                 continue;
             }
         };
-        if !paths_match(&client_path, &manifest.gui_path) {
+        if normalized_path(&client_path).ok().as_deref() != Some(manifest_gui_normalized.as_str()) {
             if broker_warning_allowed() {
                 tracing::warn!(pid, path = %client_path.display(), "broker rejected unexpected client image");
             }
@@ -6308,5 +6349,29 @@ mod tests {
         assert_eq!(accounting.omitted_read_bytes, 0);
         // Leave the failure window as it was for the other tests.
         remember_app_trace_failure(None);
+    }
+
+    /// Regression: once the broker begins shutting down (`BROKER_STOPPING`),
+    /// `tm-file-start` / `ensure_file_trace` must not race teardown and start
+    /// an orphaned kernel ETW session right before the service exits.
+    #[test]
+    fn ensure_file_trace_refuses_to_start_while_broker_is_stopping() {
+        let _serial = TEST_OVERRIDE_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let starter = |_: super::super::etw::TraceRole| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Err(super::super::file_etw::FileTraceRefusal::Unavailable)
+        };
+        BROKER_STOPPING.store(true, std::sync::atomic::Ordering::Release);
+        let started = ensure_file_trace(FileTraceHost::Service, &starter);
+        BROKER_STOPPING.store(false, std::sync::atomic::Ordering::Release);
+        assert!(!started);
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "shutdown must short-circuit before starting a new ETW session"
+        );
     }
 }

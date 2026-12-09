@@ -356,6 +356,25 @@ pub(crate) fn prioritize_current_thread() {
     set_thread_power_throttling(thread, false);
 }
 
+/// Keep background ETW consumer and maintenance threads at normal OS priority
+/// (base priority 8 inside an `ABOVE_NORMAL_PRIORITY_CLASS` process) rather
+/// than inheriting the control plane's elevated priority.
+///
+/// Deliberately uses `THREAD_PRIORITY_LOWEST` instead of
+/// `THREAD_MODE_BACKGROUND_BEGIN`: background mode lowers memory priority to
+/// `MEMORY_PRIORITY_VERY_LOW` and evicts pages under memory pressure, whereas
+/// base priority 8 simply ensures background telemetry never preempts normal
+/// boot, update, or desktop threads on low-core-count CPUs.
+pub(crate) fn set_background_telemetry_thread_priority() {
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_LOWEST,
+    };
+    let thread = unsafe { GetCurrentThread() };
+    if let Err(error) = unsafe { SetThreadPriority(thread, THREAD_PRIORITY_LOWEST) } {
+        tracing::debug!(%error, "could not lower background telemetry thread priority");
+    }
+}
+
 /// Spawn a new elevated instance of the current exe (runas verb → UAC
 /// consent), passing `args` through, and return once it is spawning.
 /// Backs the "always start elevated" setting at startup; the interactive

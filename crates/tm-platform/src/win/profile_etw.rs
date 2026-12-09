@@ -484,12 +484,19 @@ pub(crate) fn sample_process_module_code(
     };
     let window = active.trace.take_window(modules)?;
     *slot = Some(active);
-    spawn_trace_watchdog(generation);
+    if !spawn_trace_watchdog(generation) {
+        tracing::error!("could not start the profile-trace watchdog; the session was not kept");
+        *slot = None;
+        return Err(TmError::platform(
+            "module code samples",
+            "could not start the idle watchdog for the system-profile trace",
+        ));
+    }
     Ok(Some(window))
 }
 
-fn spawn_trace_watchdog(generation: u64) {
-    let _ = std::thread::Builder::new()
+fn spawn_trace_watchdog(generation: u64) -> bool {
+    std::thread::Builder::new()
         .name("tm-profile-idle".into())
         .spawn(move || {
             loop {
@@ -514,7 +521,8 @@ fn spawn_trace_watchdog(generation: u64) {
                 };
                 std::thread::sleep(wait);
             }
-        });
+        })
+        .is_ok()
 }
 
 fn session_name(role: TraceRole) -> &'static str {
