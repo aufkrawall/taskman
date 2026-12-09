@@ -1,6 +1,6 @@
 # Current State
 
-Last cross-checked: 2026-11-29 (Linux per-file inline path walk, Linux parity suite + ELF64 core dumps, core-service protocol 7)
+Last cross-checked: 2026-12-10 (Linux CPU cost round); 2026-11-29 (Linux per-file inline path walk, Linux parity suite + ELF64 core dumps, core-service protocol 7)
 
 ## Summary
 
@@ -23,6 +23,33 @@ reached at all — sampling needs `CAP_PERFMON` even for one's own process at th
 default `kernel.perf_event_paranoid`. Linux also has a StatusNotifierItem
 tray, NVML-based NVIDIA telemetry, full hwmon/thermal/RAPL polling, a one-command
 installer and an Arch package — see `linux-core-service.md`.
+
+## Linux CPU cost round (2026-12-10)
+
+An external audit of Linux CPU spikes was checked claim by claim; the rules it left:
+
+- `LinuxActions::capabilities()` is called several times per frame, so anything it
+  probes goes through `systemd_surfaces()` (10 s cache, `linux/mod.rs`). Running
+  `systemctl`/`loginctl` still validates the tool's path every time.
+- `systemctl show` is the expensive call, not `list-units` (measured: 175 ms against
+  4 ms of CPU for 105 units, mostly PID 1). `services.rs` caches unit properties and
+  asks only for units whose state or main process (PID + start ticks) changed, at the
+  latest after `PROPERTIES_TTL` (60 s).
+- Icon directory listings live for `LISTING_TTL`. `xdg_icons::prune_transient_caches()`
+  keeps valid ones and says when to come back; only a hidden window releases them
+  (`release_transient_caches()`). One walk runs at a time, decoding stays parallel, and
+  `shared_indexes()` builds all three `.desktop` indexes from one scan.
+- `process_net.rs` retries an owner lookup that failed after 2 s, doubling to 60 s.
+  Sockets with inode 0 are dropped while decoding: no descriptor refers to them.
+- `file_trace.rs`: the shared `TraceStats` slot is written on first transfers and
+  failures only, never on repeated ones. The map is read with `BPF_MAP_LOOKUP_BATCH`
+  (per-key fallback before 5.6) and pruned when its insert counter says so: at 3/4
+  occupancy, or 10 s after the last prune if anything was inserted. If live processes
+  alone crowd it, the least recently used entries are evicted into a per-process sum
+  that stays in the totals and in the omitted remainder.
+- Frame pacing per backend: Wayland by frame callback, Windows by `WM_PAINT`, GPU by
+  vsync, and the CPU renderer on X11 by `next_frame_due`
+  (`vendor/egui/TASKMAN-FORK.md` #22).
 
 ## Processes findability round (2026-12-03)
 

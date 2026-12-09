@@ -2,8 +2,10 @@
 
 use super::launch;
 use crate::actions::ServiceAction;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tm_core::error::{Result, TmError};
 use tm_core::model::{ServiceInfo, ServiceStatus};
@@ -43,9 +45,50 @@ pub fn list_systemd_units() -> Result<Vec<ServiceInfo>> {
     Ok(units)
 }
 
+/// How long a unit's cached properties stand while nothing about the unit
+/// changed. It bounds the two facts no listing reveals: an enablement changed
+/// elsewhere, and a running unit that moved its main process without restarting.
+const PROPERTIES_TTL: Duration = Duration::from_secs(60);
+
+/// One unit's properties as last read, with what has to stay true for them to
+/// still describe it.
+#[derive(Debug, Clone)]
+struct CachedUnit {
+    status: ServiceStatus,
+    properties: UnitProperties,
+    /// Start ticks of the main process: a restart inside one refresh window
+    /// leaves the listed state unchanged, the process it leaves does not.
+    main_pid_start: Option<u64>,
+    read_at: Instant,
+}
+
+impl CachedUnit {
+    fn still_describes(
+        &self,
+        unit: &ServiceInfo,
+        now: Instant,
+        start_of: impl Fn(u32) -> Option<u64>,
+    ) -> bool {
+        self.status == unit.status
+            && now.saturating_duration_since(self.read_at) < PROPERTIES_TTL
+            && match self.properties.main_pid {
+                Some(pid) => self.main_pid_start.is_some() && start_of(pid) == self.main_pid_start,
+                // A unit on its way up has no main process *yet*.
+                None => unit.status != ServiceStatus::StartPending,
+            }
+    }
+}
+
+/// Unit name → properties from the last `systemctl show` that covered it.
+static UNIT_PROPERTIES: Mutex<Option<HashMap<String, CachedUnit>>> = Mutex::new(None);
+
 /// Properties `list-units` does not print: the main PID, the enablement state
-/// and the account. One `systemctl show` for every listed unit, so the cost is
-/// a second daemon round trip, not one per unit.
+/// and the account.
+///
+/// Only units that changed since the last call are asked for. `systemctl show`
+/// makes PID 1 serialize every property of every named unit: measured at 130 ms
+/// of its CPU time plus 45 ms of the client's for 105 units, on each refresh of
+/// a page where next to nothing changes. The listing itself costs 3 ms.
 ///
 /// A failed query keeps the list it enriches: the PID column then reads "—"
 /// for every row, which is true (it was not read), instead of losing the
@@ -54,8 +97,56 @@ fn attach_unit_properties(units: &mut [ServiceInfo]) {
     if units.is_empty() {
         return;
     }
+    let now = Instant::now();
+    let mut guard = tm_core::sync::lock(&UNIT_PROPERTIES);
+    let cache = guard.get_or_insert_default();
+    let stale: Vec<String> = units
+        .iter()
+        .filter(|unit| {
+            !cache.get(&unit.name).is_some_and(|cached| {
+                cached.still_describes(unit, now, super::process_start_ticks_optional)
+            })
+        })
+        .map(|unit| unit.name.clone())
+        .collect();
+    // Units that left the listing leave the cache, and a stale entry must not
+    // answer for its unit when the query below fails.
+    let current: std::collections::HashSet<&str> =
+        units.iter().map(|unit| unit.name.as_str()).collect();
+    cache.retain(|name, _| current.contains(name.as_str()));
+    for name in &stale {
+        cache.remove(name);
+    }
+    if !stale.is_empty() {
+        for (name, properties) in query_properties(&stale) {
+            let Some(unit) = units.iter().find(|unit| unit.name == name) else {
+                continue;
+            };
+            let main_pid_start = properties
+                .main_pid
+                .and_then(super::process_start_ticks_optional);
+            cache.insert(
+                name,
+                CachedUnit {
+                    status: unit.status,
+                    properties,
+                    main_pid_start,
+                    read_at: now,
+                },
+            );
+        }
+    }
+    for unit in units.iter_mut() {
+        if let Some(cached) = cache.get(&unit.name) {
+            apply_properties(unit, &cached.properties);
+        }
+    }
+}
+
+/// One `systemctl show` for every unit in `names`.
+fn query_properties(names: &[String]) -> HashMap<String, UnitProperties> {
     let Ok(systemctl) = systemctl_path() else {
-        return;
+        return HashMap::new();
     };
     let mut arguments: Vec<&str> = vec![
         "show",
@@ -69,22 +160,18 @@ fn attach_unit_properties(units: &mut [ServiceInfo]) {
         "--property=DynamicUser",
         "--",
     ];
-    arguments.extend(units.iter().map(|unit| unit.name.as_str()));
-    let output = match run_systemctl(&systemctl, &arguments, QUERY_DEADLINE, "systemctl show") {
-        Ok(output) if output.status.success() => output,
+    arguments.extend(names.iter().map(String::as_str));
+    match run_systemctl(&systemctl, &arguments, QUERY_DEADLINE, "systemctl show") {
+        Ok(output) if output.status.success() => {
+            parse_show(&String::from_utf8_lossy(&output.stdout))
+        }
         Ok(output) => {
             tracing::debug!(status = %output.status, "systemctl show failed; service PIDs stay unknown");
-            return;
+            HashMap::new()
         }
         Err(error) => {
             tracing::debug!(%error, "systemctl show failed; service PIDs stay unknown");
-            return;
-        }
-    };
-    let properties = parse_show(&String::from_utf8_lossy(&output.stdout));
-    for unit in units.iter_mut() {
-        if let Some(props) = properties.get(unit.name.as_str()) {
-            apply_properties(unit, props);
+            HashMap::new()
         }
     }
 }
@@ -100,8 +187,8 @@ struct UnitProperties {
 
 /// `systemctl show` output: one `Key=Value` block per unit, separated by
 /// blank lines, each carrying its `Id=`.
-fn parse_show(text: &str) -> std::collections::HashMap<String, UnitProperties> {
-    let mut out = std::collections::HashMap::new();
+fn parse_show(text: &str) -> HashMap<String, UnitProperties> {
+    let mut out = HashMap::new();
     let mut id: Option<String> = None;
     let mut props = UnitProperties::default();
     let mut flush = |id: &mut Option<String>, props: &mut UnitProperties| {
@@ -398,6 +485,40 @@ mod tests {
     fn listed_description_doubles_as_the_display_name() {
         let units = parse_units("dbus.service loaded active running D-Bus System Message Bus\n");
         assert_eq!(units[0].display_name, "D-Bus System Message Bus");
+    }
+
+    /// What lets a refresh skip a unit, and everything that must not be skipped.
+    #[test]
+    fn cached_properties_stand_only_while_the_unit_is_the_same() {
+        let now = Instant::now();
+        let unit = |line: &str| parse_units(line).remove(0);
+        let running = unit("a.service loaded active running A\n");
+        let mut cached = CachedUnit {
+            status: ServiceStatus::Running,
+            properties: UnitProperties {
+                main_pid: Some(10),
+                ..UnitProperties::default()
+            },
+            main_pid_start: Some(500),
+            read_at: now,
+        };
+        assert!(cached.still_describes(&running, now, |_| Some(500)));
+        // Restarted between two listings: same state, another process.
+        assert!(!cached.still_describes(&running, now, |_| None));
+        assert!(!cached.still_describes(&running, now, |_| Some(501)));
+        let stopped = unit("a.service loaded inactive dead A\n");
+        assert!(!cached.still_describes(&stopped, now, |_| Some(500)));
+        assert!(!cached.still_describes(&running, now + PROPERTIES_TTL, |_| Some(500)));
+        // A main process that had already exited when it was looked up proves
+        // nothing about the next one.
+        cached.main_pid_start = None;
+        assert!(!cached.still_describes(&running, now, |_| None));
+
+        cached.properties.main_pid = None;
+        assert!(cached.still_describes(&running, now, |_| None));
+        let starting = unit("a.service loaded activating start A\n");
+        cached.status = ServiceStatus::StartPending;
+        assert!(!cached.still_describes(&starting, now, |_| None));
     }
 
     #[test]

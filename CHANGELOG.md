@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **Lower CPU use while moving the mouse, hovering and opening context menus (Linux).** The window asked the filesystem which features this system supports several times per frame, about 40 system calls each time; the answer is now kept for 10 seconds. On Wayland every raw mouse movement also forced a full repaint, bypassing the pointer throttling; TaskMan no longer subscribes to those events.
+- **No more uncapped frame rates on X11 with the CPU renderer (Linux).** Dragging a scroll bar or column divider, or a fading scroll bar, redrew as fast as the processor allowed, because an X11 window has nothing that paces it. Frames now start at most once per display refresh.
+- **Smoother window resizing with the Vulkan renderer (Linux).** Every size step rebuilt the swapchain even when several arrived between two frames; only the size that is actually drawn is configured now.
+- **Started minimized to the tray, TaskMan now really idles (Linux).** On Wayland with the CPU renderer it kept running the whole interface and the foreground update rate until the window was opened for the first time. On X11 it was woken by every mouse movement and key press in any application until its window first got the focus.
+- **The Services and Process properties pages no longer load systemd every 5 seconds (Linux).** Each refresh made systemd collect every property of every unit: about 175 ms of CPU time for 105 units. Only units that changed are asked for now, so a refresh took 5 ms instead of 337 ms on the test machine. A startup type changed outside TaskMan can take up to a minute to appear. The Users page starts two `loginctl` processes per refresh instead of one per session.
+- **New processes no longer trigger a scan of the whole icon theme (Linux).** The directory listings behind the icon lookup were thrown away two seconds after each use, and every file in them was checked individually. They are now kept for their one-minute lifetime, read without the per-file checks, and shared between the icon threads; the `.desktop` files are read once at startup instead of three times.
+- **Per-process network no longer searches every process on every update (Linux).** A busy connection whose owner cannot be found, such as a root daemon's without `taskman-core.service`, made TaskMan read all open files of all processes each time. It now retries after 2 seconds and then less and less often, up to once a minute.
+- **`taskman-core.service` costs less in the background (Linux).** The per-file I/O tracer no longer updates one shared counter for every read and write on the system, reads its table in batches, and skips cleaning it up while nothing new was recorded. A table filled by programs that open ever new files, TaskMan's own window among them, now makes room by folding the longest unused files into the process total; before, newly opened files went uncounted from then on. The service is also no longer asked for all hardware sensors every 2 seconds by a window that only needed the memory module details once.
+- **Cheaper Process properties pages (Linux).** The I/O, Connections, Threads and Security pages skip reads whose result was never used, such as decoding every connection of the system for a process that has none.
+
 ## 0.1.39 - 2026-12-09
 
 ### Fixed

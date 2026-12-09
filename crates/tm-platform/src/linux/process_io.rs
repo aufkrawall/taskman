@@ -245,6 +245,11 @@ fn inspect_fd(
             return None;
         }
     };
+    if !target.is_absolute() {
+        // `socket:[123]`, `pipe:[123]`, `anon_inode:…`: no file to report, and
+        // a server holds thousands of them, so nothing more is asked.
+        return None;
+    }
     let metadata = match std::fs::metadata(entry.path()) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,

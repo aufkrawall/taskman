@@ -1,6 +1,6 @@
 # Linux Elevated Core Service and Desktop Integration
 
-Last cross-checked: 2026-11-29
+Last cross-checked: 2026-12-10
 
 Primary sources:
 
@@ -135,6 +135,9 @@ NVML access lives in `linux/sensors.rs`.
   link. This is what makes NVIDIA telemetry work at all; it works unelevated
   when `/dev/nvidiactl` is readable (the `video` group), and the root service
   supplies the same readings when it is not.
+- `Request::Sensors` is polled (2 s) only while the GUI needs those GPU
+  readings. The static RAM facts every unprivileged GUI lacks are settled by the
+  first answer, after which the worker ends.
 - `drm.rs` joins NVML readings to DRM cards by normalized PCI slot and keeps
   `util_pct_available`/`dedicated_mem_available` honest when no source exists.
 

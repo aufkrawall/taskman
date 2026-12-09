@@ -1,6 +1,6 @@
 # llm-wiki Index
 
-Last cross-checked: 2026-11-29 (Linux per-file last-transfer stamps, core-service protocol 6)
+Last cross-checked: 2026-12-10 (Linux CPU cost round, core-service protocol 7)
 
 Primary sources:
 

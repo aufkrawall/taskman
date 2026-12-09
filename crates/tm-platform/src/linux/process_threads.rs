@@ -202,9 +202,7 @@ pub(super) fn list_process_threads(
 
     let clk_tck = super::linux_clk_tck()
         .ok_or_else(|| TmError::platform("read clock ticks", "CLK_TCK is unavailable"))?;
-    let btime_s = std::fs::read_to_string("/proc/stat")
-        .ok()
-        .and_then(|text| super::parse_proc_stat_btime(&text));
+    let btime_s = super::boot_time_s();
 
     let mut threads = Vec::with_capacity(tids.len());
     for tid in tids {

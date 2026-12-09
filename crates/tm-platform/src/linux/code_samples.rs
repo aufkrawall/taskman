@@ -45,7 +45,6 @@ const PERF_SAMPLE_TIME: u64 = 1 << 2;
 
 const PERF_ATTR_EXCLUDE_KERNEL: u64 = 1 << 5;
 const PERF_ATTR_EXCLUDE_HV: u64 = 1 << 6;
-const PERF_ATTR_MMAP: u64 = 1 << 8;
 const PERF_FLAG_FD_CLOEXEC: u64 = 1 << 3;
 
 const PERF_RECORD_LOST: u32 = 2;
@@ -442,7 +441,7 @@ impl ThreadEvent {
             sample_period: SAMPLE_PERIOD_NS,
             sample_type: PERF_SAMPLE_IP | PERF_SAMPLE_TID | PERF_SAMPLE_TIME,
             read_format: 0,
-            flags: PERF_ATTR_EXCLUDE_KERNEL | PERF_ATTR_EXCLUDE_HV | PERF_ATTR_MMAP,
+            flags: PERF_ATTR_EXCLUDE_KERNEL | PERF_ATTR_EXCLUDE_HV,
             ..PerfEventAttr::default()
         };
         // SAFETY: `attr` is a fully initialized `perf_event_attr` of the size

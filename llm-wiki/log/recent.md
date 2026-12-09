@@ -1,3 +1,23 @@
+## 2026-12-10 - Linux CPU spikes: external audit verified and fixed
+
+- Input: another agent's list of Linux-only CPU hotspots. Confirmed and fixed: uncached
+  `capabilities()` probes (46 us per call, several per frame), Wayland raw motion and the
+  late X11 filter, uncapped X11 software frames, swapchain rebuild per resize event, the
+  full UI pass of a tray start on Wayland, icon listing wipe and per-file `stat`,
+  `systemctl show` for all units every 5 s, one `loginctl` per session, the owner walk for
+  unowned sockets, `/proc/stat` for `btime` each second, endless sensor polling, and the
+  tracer's shared counter, per-key map walks and permanently full map.
+- Overstated or deliberate, not changed: see `known-debt.md` (CPU costs left alone). The
+  sampler's "12,800 interrupts/s" needs 64 threads running at once: the perf clock counts
+  scheduled time only. `SensorSnapshot`'s poll was real but cheap next to the rest.
+- Measured in the Arch WSL distro (debug build): service list 337 ms -> 5 ms on the second
+  refresh, capability probes 46 us -> 91 ns, 60,000-entry map read 114 ms -> 10 ms.
+- Verification: full Linux `tm-platform` suite in WSL; as root also the new live tracer and
+  batched-read tests (verifier accepts the programs on 6.18). Two unrelated tests assume an
+  unprivileged user and fail as root (`failed_first_write_does_not_leave_a_placeholder_entry`,
+  `elevated_run_is_rejected_before_spawning_anything`).
+- Open: GUI behaviour on a real X11/Wayland session is for the user to confirm.
+
 ## 2026-12-09 - v0.1.39 released (CPU spike fix); two long-red CI failures fixed first
 
 - `main` had been red since 2026-11-29 (`81ba6fb3`) in both CI jobs, so the release was cut only after fixing them:

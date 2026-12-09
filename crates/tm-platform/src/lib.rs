@@ -850,7 +850,8 @@ pub mod taskbar_monitor {
         fn allocator_tuning_and_trim_hooks_are_safe() {
             crate::tune_process_allocator();
             crate::trim_process_memory();
-            crate::xdg_icons::shrink_transient_caches();
+            let _ = crate::xdg_icons::prune_transient_caches();
+            crate::xdg_icons::release_transient_caches();
         }
     }
 }

@@ -7,6 +7,7 @@
 //! `desktop_session`, so the collector does not reread procfs for them.
 
 use super::launch;
+use std::collections::HashMap;
 use std::path::Path;
 use std::process::{Command, Output};
 use std::sync::Mutex;
@@ -116,16 +117,22 @@ pub fn list_sessions() -> Result<Vec<UserSession>> {
     note_listing_success();
 
     let rows = parse_session_list(&String::from_utf8_lossy(&output.stdout));
-    let boot_epoch_s = system_boot_epoch_s();
+    let boot_epoch_s = super::boot_time_s();
+    let ids: Vec<u32> = rows.iter().map(|row| row.id).collect();
+    let mut shown = show_sessions(&loginctl, &ids, deadline);
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
         // A session can disappear between list-sessions and show-session.
         // Keep the stable list fields and report its state as unknown rather
         // than dropping a real session or failing the entire page.
-        let properties = if Instant::now() < deadline {
-            show_session(&loginctl, row.id, deadline).unwrap_or_default()
-        } else {
-            SessionProperties::default()
+        let properties = match shown.remove(&row.id) {
+            Some(properties) => properties,
+            // loginctl stops at a session it no longer knows, which costs the
+            // ones after it their properties, so those are asked one by one.
+            None if Instant::now() < deadline => show_sessions(&loginctl, &[row.id], deadline)
+                .remove(&row.id)
+                .unwrap_or_default(),
+            None => SessionProperties::default(),
         };
         if is_manager_class(properties.class.as_deref()) {
             continue;
@@ -157,33 +164,50 @@ pub fn list_sessions() -> Result<Vec<UserSession>> {
 /// One `--property` per field: current loginctl treats a comma list as ONE
 /// (unknown) property name and prints nothing at all, which left every
 /// session's state, logon time and class unread.
-const SHOW_SESSION_PROPERTIES: [&str; 4] = [
+const SHOW_SESSION_PROPERTIES: [&str; 5] = [
+    "--property=Id",
     "--property=Name",
     "--property=State",
     "--property=TimestampMonotonic",
     "--property=Class",
 ];
 
-fn show_session(loginctl: &Path, id: u32, deadline: Instant) -> Option<SessionProperties> {
-    let id = id.to_string();
-    let output = run_loginctl(
-        loginctl,
-        &[
-            "show-session",
-            "--no-pager",
-            SHOW_SESSION_PROPERTIES[0],
-            SHOW_SESSION_PROPERTIES[1],
-            SHOW_SESSION_PROPERTIES[2],
-            SHOW_SESSION_PROPERTIES[3],
-            &id,
-        ],
-        deadline,
-    )
-    .ok()?;
-    output
-        .status
-        .success()
-        .then(|| parse_session_properties(&String::from_utf8_lossy(&output.stdout)))
+/// The properties of every session in `ids` that loginctl still knows, from one
+/// process instead of one per session.
+fn show_sessions(
+    loginctl: &Path,
+    ids: &[u32],
+    deadline: Instant,
+) -> HashMap<u32, SessionProperties> {
+    if ids.is_empty() {
+        return HashMap::new();
+    }
+    let ids: Vec<String> = ids.iter().map(u32::to_string).collect();
+    let mut arguments = vec!["show-session", "--no-pager"];
+    arguments.extend(SHOW_SESSION_PROPERTIES);
+    arguments.extend(ids.iter().map(String::as_str));
+    // The exit status is not consulted: one session that ended since the listing
+    // fails the whole run, while every block printed is still a complete answer
+    // that names its own session.
+    run_loginctl(loginctl, &arguments, deadline)
+        .map(|output| parse_sessions(&String::from_utf8_lossy(&output.stdout)))
+        .unwrap_or_default()
+}
+
+/// `loginctl show-session` output: one `Key=Value` block per session, separated
+/// by blank lines, each carrying its `Id=`.
+fn parse_sessions(text: &str) -> HashMap<u32, SessionProperties> {
+    text.split("\n\n")
+        .filter_map(|block| {
+            let id = block
+                .lines()
+                .find_map(|line| line.strip_prefix("Id="))?
+                .trim()
+                .parse()
+                .ok()?;
+            Some((id, parse_session_properties(block)))
+        })
+        .collect()
 }
 
 fn run_loginctl(loginctl: &Path, args: &[&str], deadline: Instant) -> std::io::Result<Output> {
@@ -289,18 +313,6 @@ fn map_state(state: &str) -> UserSessionState {
     }
 }
 
-/// Wall-clock boot time used to turn logind's monotonic login timestamp into
-/// the model's Unix timestamp. Process-to-session joins are collected from the
-/// same validated cgroup evidence used for desktop-role classification.
-fn system_boot_epoch_s() -> Option<u64> {
-    let stat = std::fs::read_to_string("/proc/stat").ok()?;
-    stat.lines().find_map(|line| {
-        line.strip_prefix("btime ")
-            .and_then(|value| value.split_ascii_whitespace().next())
-            .and_then(|value| value.parse().ok())
-    })
-}
-
 fn logon_epoch_s(boot_epoch_s: Option<u64>, monotonic_us: Option<u64>) -> Option<i64> {
     let boot = i64::try_from(boot_epoch_s?).ok()?;
     let monotonic_us = monotonic_us.filter(|micros| *micros > 0)?;
@@ -324,6 +336,20 @@ fn loginctl_path() -> Option<std::path::PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_show_answers_every_session_it_names() {
+        let sessions = parse_sessions(
+            "Id=3\nName=ann\nTimestampMonotonic=10\nClass=user\nState=active\n\n\
+             Id=c1\nName=greeter\n\n\
+             Id=7\nName=bob\nClass=manager\nState=online\n",
+        );
+        assert_eq!(sessions.len(), 2, "{sessions:?}");
+        assert_eq!(sessions[&3].name.as_deref(), Some("ann"));
+        assert_eq!(sessions[&3].timestamp_monotonic_us, Some(10));
+        assert_eq!(sessions[&7].class.as_deref(), Some("manager"));
+        assert!(parse_sessions("").is_empty());
+    }
 
     /// systemd 256+ lists the user's service manager as session class
     /// `manager`; it must neither appear as a second row for the same user nor

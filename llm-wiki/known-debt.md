@@ -962,6 +962,18 @@ Found by the 2026-10-21 row-vs-total audit and deliberately not changed:
   history before the session started does not exist anywhere in Windows, so
   processes older than the service are counted from its start (stated on the
   page).
+- Linux CPU costs left alone on purpose (audit 2026-12-10): the second descriptor walk
+  of the Connections page and the double `readlink`/`stat` per open file prove that no
+  descriptor was reused mid-read; the file tracer stays attached without an open page
+  because its totals are session-long; each broker request keeps its own connection
+  (and its bounded-connect thread) and peer check. The X11 backend's synchronous round
+  trips per frame were not measured. The frame pacing, device-event and deferred-resize
+  changes of that round were compiled and unit-tested but not observed on a live
+  X11/Wayland session. A brokered `smaps_rollup` walk is not timed (the wire carries no
+  duration), so `brokered_walk_is_slow` goes by resident size (1 GiB).
+- The per-file tracer keys on the initial PID namespace's ids. In a nested one (WSL
+  distro, container) no entry matches the process the service asks about, so the page
+  shows no per-file bytes there (seen in WSL, 2026-12-10).
 - Linux per-file accounting (`linux/btf.rs` + `linux/file_trace.rs`, added
   2026-11-27, updated 2026-11-29) uses pure-Rust eBPF `fexit` trampolines on
   `vfs_read`, `vfs_write`, `vfs_readv`, and `vfs_writev` inside
@@ -985,7 +997,8 @@ Found by the 2026-10-21 row-vs-total audit and deliberately not changed:
   needs Linux 5.8+; on 5.5-5.7 the four programs are reattached without the
   stamp and only that column stays `—`. The programs are emitted as raw
   instruction arrays, so the widened 40-byte `IoVal`, the stamp stores and the
-  fallback are pinned by instruction-shape unit tests and by reading the
-  builder — not by a verifier run on a live kernel, which this project has no
-  way to automate. Watch the first run on an older kernel for a
+  fallback are pinned by instruction-shape unit tests. A verifier run needs a
+  root `cargo test` on Linux (`live_trace_counts_first_and_repeated_transfers`
+  skips without `CAP_BPF`); it passed on 6.18 in WSL on 2026-12-10, and no
+  older kernel was tried. Watch the first run on an older kernel for a
   `bpf_ktime_get_boot_ns unusable` warning, which is the fallback speaking.

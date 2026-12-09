@@ -24,7 +24,7 @@ use std::ffi::CString;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::btf::{self, KernelLayout};
 use super::process_io::{self, HandleCoverage, OpenHandleRow, ProcessIoCounters};
@@ -37,6 +37,7 @@ const BPF_MAP_CREATE: libc::c_long = 0;
 const BPF_MAP_LOOKUP_ELEM: libc::c_long = 1;
 const BPF_MAP_DELETE_ELEM: libc::c_long = 3;
 const BPF_MAP_GET_NEXT_KEY: libc::c_long = 4;
+const BPF_MAP_LOOKUP_BATCH: libc::c_long = 24;
 const BPF_PROG_LOAD: libc::c_long = 5;
 const BPF_RAW_TRACEPOINT_OPEN: libc::c_long = 17;
 const BPF_LINK_CREATE: libc::c_long = 28;
@@ -67,6 +68,18 @@ const BPF_FUNC_RINGBUF_RESERVE: i32 = 131;
 const BPF_FUNC_RINGBUF_SUBMIT: i32 = 132;
 
 const IO_MAP_MAX_ENTRIES: u32 = 65_536;
+/// Entries one batched map read returns. Any hash bucket has to fit, which a
+/// few thousand clears by far; the buffers are 72 bytes per entry.
+const MAP_BATCH_ENTRIES: usize = 4_096;
+/// How often entries of exited processes are cleared out while the map has room.
+/// They cost nothing but their slot, and looking for them reads the whole map
+/// and the start time of every process in it.
+const PRUNE_INTERVAL: Duration = Duration::from_secs(10);
+/// Occupancy that calls for a prune at once, and for evicting entries of live
+/// processes if that frees too little: a full map refuses every new file.
+const PRUNE_PRESSURE_ENTRIES: u64 = IO_MAP_MAX_ENTRIES as u64 / 4 * 3;
+/// Occupancy an eviction goes down to, far enough to not repeat soon.
+const EVICT_TARGET_ENTRIES: usize = IO_MAP_MAX_ENTRIES as usize / 2;
 /// Ring buffer for the path events emitted on first transfer, sized in RECORDS.
 ///
 /// Each `PathEvent` is 1064 bytes (1072 in the ring), and the buffer holds
@@ -144,7 +157,11 @@ struct IoVal {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct TraceStats {
-    total_transfers: u64,
+    /// Map entries the programs created, i.e. files seen for the first time in
+    /// a process. Repeat transfers are NOT counted here: this is one slot every
+    /// CPU writes, and an atomic on it for every `read` and `write` of the
+    /// machine bounced its cache line between all of them.
+    first_transfers: u64,
     dropped_updates: u64,
     /// Path events the ring refused because it was full. A refused event is a
     /// file whose bytes can never be named, so this counter is the only thing
@@ -215,6 +232,19 @@ struct BpfAttrMapElem {
     value_or_next_key: u64,
     flags: u64,
     _tail: [u8; 128],
+}
+
+#[repr(C)]
+struct BpfAttrMapBatch {
+    in_batch: u64,
+    out_batch: u64,
+    keys: u64,
+    values: u64,
+    count: u32,
+    map_fd: u32,
+    elem_flags: u64,
+    flags: u64,
+    _tail: [u8; 104],
 }
 
 #[repr(C)]
@@ -516,7 +546,7 @@ fn emit_vfs_fexit_program(
     let mut not_found = Label::new();
     let mut inserted = Label::new();
     let mut record_drop = Label::new();
-    let mut bump_total = Label::new();
+    let mut count_insert = Label::new();
 
     let (bytes_off, ops_off): (i16, i16) = if is_write { (8, 24) } else { (0, 16) };
 
@@ -552,7 +582,7 @@ fn emit_vfs_fexit_program(
     if stamp_ns {
         b.stx(BPF_DW, R0, R9, 32);
     }
-    b.jmp_to(BPF_JMP | BPF_JA, 0, 0, &mut bump_total);
+    b.jmp_to(BPF_JMP | BPF_JA, 0, 0, &mut exit);
 
     // Miss: build the 40-byte IoVal at STACK_VAL, abutting the key;
     // `last_ns` is the slot at STACK_VAL + 32.
@@ -588,7 +618,7 @@ fn emit_vfs_fexit_program(
     if stamp_ns {
         b.stx(BPF_DW, R0, R9, 32);
     }
-    b.jmp_to(BPF_JMP | BPF_JA, 0, 0, &mut bump_total);
+    b.jmp_to(BPF_JMP | BPF_JA, 0, 0, &mut exit);
 
     // Winning first-insert path: emit the file path once per (process, dev, ino)
     // by walking `file->f_path` directly in this VFS `fexit` context.
@@ -602,7 +632,7 @@ fn emit_vfs_fexit_program(
         b.stx(BPF_DW, R10, R8, -8);
         b.probe_read_kernel_to_stack(-8, 8, R6, layout.off_file_f_path + pw.off_path_dentry);
         b.ldx(BPF_DW, R7, R10, -8);
-        b.jmp_to(BPF_JMP | BPF_JEQ | BPF_K, R7, 0, &mut bump_total);
+        b.jmp_to(BPF_JMP | BPF_JEQ | BPF_K, R7, 0, &mut count_insert);
 
         // R9 = vfsmount = *(file + off_file_f_path + off_path_mnt)
         b.stx(BPF_DW, R10, R8, -8);
@@ -706,7 +736,7 @@ fn emit_vfs_fexit_program(
         b.mov64_imm(R2, 0);
         b.call(BPF_FUNC_RINGBUF_SUBMIT);
         b.mov64_imm(R8, 0);
-        b.jmp_to(BPF_JMP | BPF_JA, 0, 0, &mut bump_total);
+        b.jmp_to(BPF_JMP | BPF_JA, 0, 0, &mut count_insert);
 
         // Ring was full; increment TraceStats::refused_path_events (offset 16).
         b.bind(&mut refused_path);
@@ -715,12 +745,12 @@ fn emit_vfs_fexit_program(
         b.mov64_reg(R2, R10);
         b.add64_imm(R2, i32::from(STACK_SCRATCH));
         b.call(BPF_FUNC_MAP_LOOKUP_ELEM);
-        b.jmp_to(BPF_JMP | BPF_JEQ | BPF_K, R0, 0, &mut bump_total);
+        b.jmp_to(BPF_JMP | BPF_JEQ | BPF_K, R0, 0, &mut count_insert);
         b.mov64_imm(R1, 1);
         b.atomic_add64(R0, 16, R1);
-        b.jmp_to(BPF_JMP | BPF_JA, 0, 0, &mut bump_total);
+        b.jmp_to(BPF_JMP | BPF_JA, 0, 0, &mut count_insert);
     } else {
-        b.jmp_to(BPF_JMP | BPF_JA, 0, 0, &mut bump_total);
+        b.jmp_to(BPF_JMP | BPF_JA, 0, 0, &mut count_insert);
     }
 
     b.bind(&mut record_drop);
@@ -734,7 +764,7 @@ fn emit_vfs_fexit_program(
     b.atomic_add64(R0, 8, R1);
     b.jmp_to(BPF_JMP | BPF_JA, 0, 0, &mut exit);
 
-    b.bind(&mut bump_total);
+    b.bind(&mut count_insert);
     b.stx(BPF_W, R10, R8, STACK_SCRATCH);
     b.ld_map_fd(R1, state_map_fd);
     b.mov64_reg(R2, R10);
@@ -1119,7 +1149,112 @@ fn drain_ringbuf_slices(
     }
 }
 
+/// Hand every entry of the transfer map to `visit`.
+///
+/// Linux 5.6+ returns thousands per call. The walk it replaces needed two
+/// syscalls for every entry of every process on the machine, and started over
+/// whenever the entry it stood on was deleted under it.
+fn for_each_entry(io_map_fd: RawFd, mut visit: impl FnMut(IoKey, IoVal)) {
+    let mut keys = vec![IoKey::default(); MAP_BATCH_ENTRIES];
+    let mut values = vec![IoVal::default(); MAP_BATCH_ENTRIES];
+    // The kernel's cursor into a hash map: the next bucket.
+    let mut cursor = 0u32;
+    let mut first = true;
+    loop {
+        let mut next_cursor = 0u32;
+        let mut attr = BpfAttrMapBatch {
+            in_batch: if first {
+                0
+            } else {
+                &cursor as *const u32 as u64
+            },
+            out_batch: &mut next_cursor as *mut u32 as u64,
+            keys: keys.as_mut_ptr() as u64,
+            values: values.as_mut_ptr() as u64,
+            count: MAP_BATCH_ENTRIES as u32,
+            map_fd: io_map_fd as u32,
+            elem_flags: 0,
+            flags: 0,
+            _tail: [0; 104],
+        };
+        let result = sys_bpf(BPF_MAP_LOOKUP_BATCH, &mut attr);
+        // "No such entry" is how the kernel marks the batch that reached the
+        // end of the map; its entries are as valid as any other's.
+        let finished = match &result {
+            Ok(_) => false,
+            Err(error) if error.raw_os_error() == Some(libc::ENOENT) => true,
+            Err(_) if first => return for_each_entry_by_key(io_map_fd, visit),
+            Err(error) => {
+                tracing::debug!(%error, "batched read of the file-I/O map stopped early");
+                return;
+            }
+        };
+        let count = (attr.count as usize).min(MAP_BATCH_ENTRIES);
+        for (key, value) in keys[..count].iter().zip(&values[..count]) {
+            visit(*key, *value);
+        }
+        if finished {
+            return;
+        }
+        cursor = next_cursor;
+        first = false;
+    }
+}
+
+/// [`for_each_entry`] on a kernel without batched map reads.
+fn for_each_entry_by_key(io_map_fd: RawFd, mut visit: impl FnMut(IoKey, IoVal)) {
+    let mut prev: Option<IoKey> = None;
+    for _ in 0..IO_MAP_MAX_ENTRIES {
+        let Some(key) = map_next_key::<IoKey>(io_map_fd, prev.as_ref()) else {
+            break;
+        };
+        prev = Some(key);
+        if let Some(value) = map_lookup::<IoKey, IoVal>(io_map_fd, &key) {
+            visit(key, value);
+        }
+    }
+}
+
 // ------------------------------------------------------------------ tracer
+
+/// Transfers of one process whose map entries were evicted to make room.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Evicted {
+    transfers: IoVal,
+    files: u64,
+}
+
+impl Evicted {
+    fn add(&mut self, value: &IoVal) {
+        let sum = &mut self.transfers;
+        sum.read_bytes = sum.read_bytes.saturating_add(value.read_bytes);
+        sum.write_bytes = sum.write_bytes.saturating_add(value.write_bytes);
+        sum.read_ops = sum.read_ops.saturating_add(value.read_ops);
+        sum.write_ops = sum.write_ops.saturating_add(value.write_ops);
+        self.files = self.files.saturating_add(1);
+    }
+}
+
+/// When the transfer map was last pruned and what it held then.
+#[derive(Clone, Copy, Debug)]
+struct PruneState {
+    at: Instant,
+    /// [`TraceStats::first_transfers`] at that time.
+    inserts: u64,
+    /// Entries left in the map.
+    entries: u64,
+}
+
+impl PruneState {
+    /// Whether the map has to be pruned now, from counters alone: every entry
+    /// was an insert, so the inserts since the last prune bound what it holds.
+    fn due(&self, inserts: u64, now: Instant) -> bool {
+        let added = inserts.saturating_sub(self.inserts);
+        added > 0
+            && (self.entries.saturating_add(added) >= PRUNE_PRESSURE_ENTRIES
+                || now.saturating_duration_since(self.at) >= PRUNE_INTERVAL)
+    }
+}
 
 struct ActiveTracer {
     io_map: OwnedFd,
@@ -1133,7 +1268,10 @@ struct ActiveTracer {
     /// Whether the attached `fexit` programs stamp each transfer (Linux 5.8+).
     stamps_transfers: bool,
     closed_paths: HashMap<IoKey, String>,
-    last_prune: Instant,
+    last_prune: PruneState,
+    /// Per live process (`start_boottime`, `tgid`): what evicted entries had
+    /// counted, so its totals never shrink.
+    evicted: HashMap<(u64, u32), Evicted>,
     /// Refused path events already reported, so a full ring is one log line per
     /// change instead of one per maintenance tick.
     reported_refused: u64,
@@ -1246,7 +1384,12 @@ impl LinuxFileTrace {
                 tick_ns,
                 stamps_transfers,
                 closed_paths: HashMap::new(),
-                last_prune: now,
+                last_prune: PruneState {
+                    at: now,
+                    inserts: 0,
+                    entries: 0,
+                },
+                evicted: HashMap::new(),
                 reported_refused: 0,
                 refused_names: 0,
                 refused_names_since_report: 0,
@@ -1273,22 +1416,19 @@ impl LinuxFileTrace {
             return;
         };
         drain_closed_paths(tracer);
-        if tracer.last_prune.elapsed() >= std::time::Duration::from_secs(2) {
-            prune_exited_entries(tracer);
-            tracer.last_prune = Instant::now();
-        }
+        let stats =
+            map_lookup::<u32, TraceStats>(tracer.state_map.as_raw_fd(), &0).unwrap_or_default();
+        prune_if_due(tracer, &stats);
         // A refused path event is a file whose bytes can never be named, and
         // "no name" on screen cannot be told apart from a file that has no path
         // without this. One line per change, at debug: a healthy session stays
         // silent and a full ring leaves evidence.
-        let refused =
-            map_lookup::<u32, TraceStats>(tracer.state_map.as_raw_fd(), &0).unwrap_or_default();
-        if refused.refused_path_events > tracer.reported_refused {
+        if stats.refused_path_events > tracer.reported_refused {
             tracing::debug!(
-                refused = refused.refused_path_events,
+                refused = stats.refused_path_events,
                 "path ring full; these files stay unnamed"
             );
-            tracer.reported_refused = refused.refused_path_events;
+            tracer.reported_refused = stats.refused_path_events;
         }
         // The closed-path cache is the other way a name is lost for good, and it
         // used to refuse new keys without a word. Report the transition once at
@@ -1335,16 +1475,20 @@ impl LinuxFileTrace {
         };
 
         drain_closed_paths(tracer);
-        if tracer.last_prune.elapsed() >= std::time::Duration::from_secs(2) {
-            prune_exited_entries(tracer);
-            tracer.last_prune = Instant::now();
-        }
-
         let stats =
             map_lookup::<u32, TraceStats>(tracer.state_map.as_raw_fd(), &0).unwrap_or_default();
+        prune_if_due(tracer, &stats);
         let target_ticks = u64::try_from(start_ticks).unwrap_or(0);
         let entries =
             collect_process_entries(tracer.io_map.as_raw_fd(), pid, target_ticks, tracer.tick_ns);
+        let evicted = tracer
+            .evicted
+            .iter()
+            .find(|((start_boottime, tgid), _)| {
+                *tgid == pid && same_start(*start_boottime, target_ticks, tracer.tick_ns)
+            })
+            .map(|(_, evicted)| *evicted)
+            .unwrap_or_default();
 
         // Idle is measured against the same CLOCK_BOOTTIME the programs stamp
         // with, read once so every row of this answer shares one instant.
@@ -1355,6 +1499,7 @@ impl LinuxFileTrace {
             detailed.counters,
             handles_complete,
             &entries,
+            evicted,
             &tracer.closed_paths,
             stats,
             tracer
@@ -1495,61 +1640,108 @@ fn collect_process_entries(
     tick_ns: u64,
 ) -> Vec<(IoKey, IoVal)> {
     let mut out = Vec::new();
-    let mut prev: Option<IoKey> = None;
-    let mut seen = 0u32;
-    while seen < IO_MAP_MAX_ENTRIES {
-        let Some(key) = map_next_key::<IoKey>(io_map_fd, prev.as_ref()) else {
-            break;
-        };
-        seen += 1;
-        prev = Some(key);
-        if key.tgid != pid {
-            continue;
-        }
-        let key_ticks = key.start_boottime / tick_ns.max(1);
-        if key_ticks.abs_diff(target_ticks) > 1 {
-            continue;
-        }
-        if let Some(val) = map_lookup::<IoKey, IoVal>(io_map_fd, &key) {
+    for_each_entry(io_map_fd, |key, val| {
+        if key.tgid == pid && same_start(key.start_boottime, target_ticks, tick_ns) {
             out.push((key, val));
         }
-    }
+    });
     out
 }
 
-fn prune_exited_entries(tracer: &mut ActiveTracer) {
-    let io_fd = tracer.io_map.as_raw_fd();
-    let tick_ns = tracer.tick_ns.max(1);
-    let mut live_ticks_by_pid: HashMap<u32, Option<u64>> = HashMap::new();
-    let mut to_delete: Vec<IoKey> = Vec::new();
-    let mut prev: Option<IoKey> = None;
-    let mut seen = 0u32;
-    while seen < IO_MAP_MAX_ENTRIES {
-        let Some(key) = map_next_key::<IoKey>(io_fd, prev.as_ref()) else {
-            break;
-        };
-        seen += 1;
-        prev = Some(key);
-        let live_ticks = *live_ticks_by_pid
-            .entry(key.tgid)
-            .or_insert_with(|| super::process_start_ticks_optional(key.tgid));
-        let key_ticks = key.start_boottime / tick_ns;
-        let still_alive = live_ticks.is_some_and(|t| t.abs_diff(key_ticks) <= 1);
-        if !still_alive {
-            to_delete.push(key);
-        }
+/// Whether a kernel start stamp and a `/proc/<pid>/stat` start tick name the
+/// same moment, allowing for the rounding between them.
+fn same_start(start_boottime: u64, start_ticks: u64, tick_ns: u64) -> bool {
+    (start_boottime / tick_ns.max(1)).abs_diff(start_ticks) <= 1
+}
+
+fn prune_if_due(tracer: &mut ActiveTracer, stats: &TraceStats) {
+    let now = Instant::now();
+    if !tracer.last_prune.due(stats.first_transfers, now) {
+        return;
     }
-    for key in &to_delete {
+    let entries = prune_entries(tracer);
+    tracer.last_prune = PruneState {
+        at: now,
+        // Read before the map was, so an insert in between counts twice rather
+        // than never.
+        inserts: stats.first_transfers,
+        entries: entries as u64,
+    };
+}
+
+/// Drop the entries of exited processes and, if live ones alone still crowd the
+/// map, the least recently used of those. Returns how many entries are left.
+///
+/// Without the second step a process that keeps opening files it has never
+/// opened before - every `/proc` reader does, TaskMan's own GUI included - fills
+/// the map for good, and from then on no process gets a new file counted while
+/// every attempt still pays for the refused insert.
+fn prune_entries(tracer: &mut ActiveTracer) -> usize {
+    let io_fd = tracer.io_map.as_raw_fd();
+    let tick_ns = tracer.tick_ns;
+    let mut live_ticks_by_pid: HashMap<u32, Option<u64>> = HashMap::new();
+    let mut is_live = |start_boottime: u64, tgid: u32| {
+        live_ticks_by_pid
+            .entry(tgid)
+            .or_insert_with(|| super::process_start_ticks_optional(tgid))
+            .is_some_and(|ticks| same_start(start_boottime, ticks, tick_ns))
+    };
+    let mut exited: Vec<IoKey> = Vec::new();
+    let mut live: Vec<(IoKey, IoVal)> = Vec::new();
+    for_each_entry(io_fd, |key, val| {
+        if is_live(key.start_boottime, key.tgid) {
+            live.push((key, val));
+        } else {
+            exited.push(key);
+        }
+    });
+    for key in &exited {
+        map_delete(io_fd, key);
+    }
+    tracer
+        .evicted
+        .retain(|&(start_boottime, tgid), _| is_live(start_boottime, tgid));
+    let evict = partition_evictable(&mut live);
+    if evict > 0 {
+        tracing::debug!(
+            evicted = evict,
+            entries = live.len(),
+            "file-I/O map crowded; least recently used files folded into their process totals"
+        );
+    }
+    for (key, _) in &live[..evict] {
+        // Read again right before the delete: the batch above is already old.
+        let Some(value) = map_lookup::<IoKey, IoVal>(io_fd, key) else {
+            continue;
+        };
         map_delete(io_fd, key);
         tracer.closed_paths.remove(key);
+        tracer
+            .evicted
+            .entry((key.start_boottime, key.tgid))
+            .or_default()
+            .add(&value);
     }
-    tracer.closed_paths.retain(|key, _| {
-        let live_ticks = *live_ticks_by_pid
-            .entry(key.tgid)
-            .or_insert_with(|| super::process_start_ticks_optional(key.tgid));
-        let key_ticks = key.start_boottime / tick_ns;
-        live_ticks.is_some_and(|t| t.abs_diff(key_ticks) <= 1)
+    let left = live.len() - evict;
+    tracer
+        .closed_paths
+        .retain(|key, _| is_live(key.start_boottime, key.tgid));
+    left
+}
+
+/// Move the entries of live processes to give up to the front and return how
+/// many they are: none while the map has room, else the ones idle longest
+/// (smallest first where the trace cannot tell), down to
+/// [`EVICT_TARGET_ENTRIES`].
+fn partition_evictable(live: &mut [(IoKey, IoVal)]) -> usize {
+    if (live.len() as u64) < PRUNE_PRESSURE_ENTRIES {
+        return 0;
+    }
+    let count = live.len() - EVICT_TARGET_ENTRIES;
+    live.select_nth_unstable_by_key(count, |(_, val)| {
+        (val.last_ns, val.read_bytes.saturating_add(val.write_bytes))
     });
+    count
 }
 
 fn kernel_dev_to_userspace_dev(s_dev: u32) -> u64 {
@@ -1638,6 +1830,7 @@ fn build_measured_snapshot(
     counters: ProcessIoCounters,
     mut handles_complete: bool,
     ebpf_entries: &[(IoKey, IoVal)],
+    evicted: Evicted,
     closed_paths: &HashMap<IoKey, String>,
     stats: TraceStats,
     since_ms: u64,
@@ -1646,7 +1839,7 @@ fn build_measured_snapshot(
     now_boottime_ns: u64,
     stamps_transfers: bool,
 ) -> ProcessFileIoSnapshot {
-    let measured = stats.total_transfers > 0;
+    let measured = stats.first_transfers > 0;
     let state = if measured {
         FileIoAccountingState::Measured
     } else {
@@ -1670,16 +1863,19 @@ fn build_measured_snapshot(
         rows.push(open.file);
     }
 
-    let mut total_read_bytes = 0u64;
-    let mut total_write_bytes = 0u64;
-    let mut total_read_ops = 0u64;
-    let mut total_write_ops = 0u64;
+    // Evicted entries have no row any more, so they start out in the totals and
+    // in the remainder the page states, exactly like rows past the cap below.
+    let mut total_read_bytes = evicted.transfers.read_bytes;
+    let mut total_write_bytes = evicted.transfers.write_bytes;
+    let mut total_read_ops = evicted.transfers.read_ops;
+    let mut total_write_ops = evicted.transfers.write_ops;
     let mut unnamed_read_bytes = 0u64;
     let mut unnamed_write_bytes = 0u64;
-    let mut omitted_read_bytes = 0u64;
-    let mut omitted_write_bytes = 0u64;
+    let mut omitted_read_bytes = evicted.transfers.read_bytes;
+    let mut omitted_write_bytes = evicted.transfers.write_bytes;
     let mut unnamed_creates = 0u64;
-    let mut dropped_paths = stats.dropped_updates;
+    let mut dropped_paths = stats.dropped_updates.saturating_add(evicted.files);
+    handles_complete &= evicted.files == 0;
 
     // Closed files aggregate by path here and are cut to the per-process cap
     // only once every entry is in: the cap bounds the answer, not what it
@@ -1959,9 +2155,10 @@ mod tests {
             ProcessIoCounters::default(),
             true,
             &[(app_log_key(), read_io_val(4096, last_ns))],
+            Evicted::default(),
             &HashMap::new(),
             TraceStats {
-                total_transfers: 1,
+                first_transfers: 1,
                 dropped_updates: 0,
                 refused_path_events: 0,
             },
@@ -2321,9 +2518,10 @@ mod tests {
             },
             true,
             &ebpf_entries,
+            Evicted::default(),
             &closed_paths,
             TraceStats {
-                total_transfers: 6,
+                first_transfers: 6,
                 dropped_updates: 0,
                 refused_path_events: 0,
             },
@@ -2379,6 +2577,199 @@ mod tests {
         assert_eq!(app.idle_ms, Some(250));
     }
 
+    /// Evicting an entry must not make a process' totals shrink: its bytes move
+    /// to the remainder the page already states for rows past the cap.
+    #[test]
+    fn evicted_transfers_stay_in_the_totals_as_an_omitted_remainder() {
+        let mut evicted = Evicted::default();
+        evicted.add(&read_io_val(1_000, 1));
+        evicted.add(&read_io_val(24, 2));
+        let snap = build_measured_snapshot(
+            vec![app_log_open_row()],
+            ProcessIoCounters::default(),
+            true,
+            &[(app_log_key(), read_io_val(4096, 0))],
+            evicted,
+            &HashMap::new(),
+            TraceStats {
+                first_transfers: 3,
+                ..TraceStats::default()
+            },
+            1500,
+            1_000_000_000,
+            5_000_000_000,
+            0,
+            false,
+        );
+        assert_eq!(snap.accounting.read_bytes, 4096 + 1_024);
+        assert_eq!(snap.accounting.omitted_read_bytes, 1_024);
+        assert_eq!(snap.accounting.dropped_paths, 2);
+        assert!(!snap.accounting.handles_complete);
+    }
+
+    #[test]
+    fn the_map_is_pruned_for_new_entries_only_and_at_once_under_pressure() {
+        let start = Instant::now();
+        let state = PruneState {
+            at: start,
+            inserts: 1_000,
+            entries: 500,
+        };
+        let soon = start + Duration::from_millis(250);
+        // Nothing new: an idle machine never pays for a scan.
+        assert!(!state.due(1_000, start + PRUNE_INTERVAL * 100));
+        assert!(!state.due(1_001, soon));
+        assert!(state.due(1_001, start + PRUNE_INTERVAL));
+        let room = PRUNE_PRESSURE_ENTRIES - state.entries;
+        assert!(!state.due(state.inserts + room - 1, soon));
+        assert!(state.due(state.inserts + room, soon));
+    }
+
+    #[test]
+    fn a_crowded_map_gives_up_its_least_recently_used_entries() {
+        let entries = |count: usize| -> Vec<(IoKey, IoVal)> {
+            (0..count as u64)
+                .map(|i| {
+                    let key = IoKey {
+                        i_ino: i,
+                        ..app_log_key()
+                    };
+                    // The newest transfers come first, as a map may yield them.
+                    (key, read_io_val(1, count as u64 - i))
+                })
+                .collect()
+        };
+        let mut roomy = entries(PRUNE_PRESSURE_ENTRIES as usize - 1);
+        assert_eq!(partition_evictable(&mut roomy), 0);
+
+        let mut crowded = entries(PRUNE_PRESSURE_ENTRIES as usize);
+        let evict = partition_evictable(&mut crowded);
+        assert_eq!(crowded.len() - evict, EVICT_TARGET_ENTRIES);
+        let oldest_kept = crowded[evict..].iter().map(|(_, v)| v.last_ns).min();
+        let newest_evicted = crowded[..evict].iter().map(|(_, v)| v.last_ns).max();
+        assert!(newest_evicted < oldest_kept);
+    }
+
+    /// Both ways of reading the map return exactly what is in it, across more
+    /// than one batch. Creating a map needs CAP_BPF, so this is a no-op for an
+    /// unprivileged run; run the suite as root to exercise it.
+    #[test]
+    fn batched_and_per_key_reads_return_every_entry_once() {
+        let Ok(map) = create_map(
+            BPF_MAP_TYPE_HASH,
+            size_of::<IoKey>() as u32,
+            size_of::<IoVal>() as u32,
+            IO_MAP_MAX_ENTRIES,
+            "tm_test",
+        ) else {
+            return;
+        };
+        let count = MAP_BATCH_ENTRIES as u64 * 2 + 17;
+        for i in 0..count {
+            let key = IoKey {
+                i_ino: i,
+                ..app_log_key()
+            };
+            let value = read_io_val(i, 1);
+            let mut attr = BpfAttrMapElem {
+                map_fd: map.as_raw_fd() as u32,
+                _pad: 0,
+                key: &key as *const IoKey as u64,
+                value_or_next_key: &value as *const IoVal as u64,
+                flags: 0,
+                _tail: [0; 128],
+            };
+            const BPF_MAP_UPDATE_ELEM: libc::c_long = 2;
+            sys_bpf(BPF_MAP_UPDATE_ELEM, &mut attr).expect("insert");
+        }
+        let collect = |by_key: bool| {
+            let mut out: Vec<(u64, u64)> = Vec::new();
+            let visit = |key: IoKey, val: IoVal| out.push((key.i_ino, val.read_bytes));
+            if by_key {
+                for_each_entry_by_key(map.as_raw_fd(), visit);
+            } else {
+                for_each_entry(map.as_raw_fd(), visit);
+            }
+            out.sort_unstable();
+            out
+        };
+        let expected: Vec<(u64, u64)> = (0..count).map(|i| (i, i)).collect();
+        assert!(collect(false) == expected, "batched read differs");
+        assert!(collect(true) == expected, "per-key read differs");
+    }
+
+    /// The programs against the running kernel: the verifier accepts them, and
+    /// the first and every repeated transfer of a file land on its one entry.
+    /// Tracing needs CAP_BPF and CAP_PERFMON, so this is a no-op for an
+    /// unprivileged run; run the suite as root to exercise it.
+    ///
+    /// The entry is found by its file, not by process: the kernel reports the
+    /// initial PID namespace's ids, which a container or WSL does not share.
+    #[test]
+    fn live_trace_counts_first_and_repeated_transfers() {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(trace) = LinuxFileTrace::start() else {
+            return;
+        };
+        let path = std::env::temp_dir().join(format!("tm-live-trace-{}", std::process::id()));
+        std::fs::write(&path, "0123456789\n".repeat(100)).expect("test file");
+        let file = std::fs::metadata(&path).expect("test file metadata");
+        // One process reads the file three times, to its end.
+        let status = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("for i in 1 2 3; do while read -r l; do :; done < \"$1\"; done")
+            .arg("sh")
+            .arg(&path)
+            .status()
+            .expect("run sh");
+        let _ = std::fs::remove_file(&path);
+        assert!(status.success());
+
+        let mut readers = Vec::new();
+        let guard = tm_core::sync::lock(&trace.state);
+        let tracer = guard.as_ref().expect("active tracer");
+        for_each_entry(tracer.io_map.as_raw_fd(), |key, val| {
+            if key.i_ino == file.ino()
+                && kernel_dev_to_userspace_dev(key.s_dev) == file.dev()
+                && val.read_bytes > 0
+            {
+                readers.push(val);
+            }
+        });
+        let [reader] = readers[..] else {
+            panic!("one process read the file: {readers:?}");
+        };
+        assert!(reader.read_bytes >= 3 * file.len(), "{reader:?}");
+        assert!(reader.read_ops >= 3, "{reader:?}");
+    }
+
+    /// The counter slot is shared by every CPU, so the path each repeated
+    /// transfer takes must not write it: only the insert and the two failure
+    /// paths look the state map up.
+    #[test]
+    fn repeated_transfers_do_not_touch_the_shared_counters() {
+        let layout = sample_layout();
+        let insns = emit_vfs_fexit_program(&layout, 32, false, 999, 5, 6, true, None);
+        let is_call =
+            |insn: &BpfInsn, func: i32| insn.code == (BPF_JMP | BPF_CALL) && insn.imm == func;
+        let mut at = insns
+            .iter()
+            .position(|insn| is_call(insn, BPF_FUNC_MAP_LOOKUP_ELEM))
+            .expect("the transfer map lookup")
+            + 1;
+        // Follow the hit path: the null check falls through, jumps are taken.
+        assert_eq!(insns[at].code, BPF_JMP | BPF_JEQ | BPF_K);
+        at += 1;
+        while insns[at].code != BPF_JMP | BPF_EXIT {
+            let insn = &insns[at];
+            assert_ne!(insn.code, BPF_JMP | BPF_CALL, "helper call at {at}");
+            at += 1;
+            if insn.code == BPF_JMP | BPF_JA {
+                at = (at as isize + insn.off as isize) as usize;
+            }
+        }
+    }
+
     /// A process past the per-process row cap: thousands of tiny closed files
     /// the kernel map yields BEFORE the one big writer. The cap used to keep
     /// whichever paths came first, so the big writer's bytes landed in the
@@ -2429,9 +2820,10 @@ mod tests {
             ProcessIoCounters::default(),
             true,
             &entries,
+            Evicted::default(),
             &closed_paths,
             TraceStats {
-                total_transfers: 1,
+                first_transfers: 1,
                 dropped_updates: 0,
                 refused_path_events: 0,
             },
@@ -2523,9 +2915,10 @@ mod tests {
                 ProcessIoCounters::default(),
                 true,
                 &entries,
+                Evicted::default(),
                 closed_paths,
                 TraceStats {
-                    total_transfers: 2,
+                    first_transfers: 2,
                     dropped_updates: 0,
                     refused_path_events: 0,
                 },
@@ -2621,9 +3014,10 @@ mod tests {
                     read_io_val(2048, 19_900_000_000),
                 ),
             ],
+            Evicted::default(),
             &HashMap::new(),
             TraceStats {
-                total_transfers: 2,
+                first_transfers: 2,
                 dropped_updates: 0,
                 refused_path_events: 0,
             },

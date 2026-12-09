@@ -193,6 +193,13 @@ fn decode_socket(body: &[u8]) -> Option<TcpSocket> {
     let cookie_lo = u32_at(body, 4 + 40) as u64;
     let cookie_hi = u32_at(body, 4 + 44) as u64;
     let inode = u32_at(body, 68) as u64;
+    if inode == 0 {
+        // No descriptor refers to it: closed by its process and still draining,
+        // or not accepted yet. Nothing can own it, so reporting it as traffic
+        // without an owner only sent the caller looking through every process.
+        // An accepted connection gets its inode then and is counted in full.
+        return None;
+    }
     let mut offset = INET_DIAG_MSG_LEN;
     while offset + 4 <= body.len() {
         let length = u16_at(body, offset) as usize;

@@ -1600,8 +1600,10 @@ impl TaskManApp {
         } else if let Some(trim_at) = self.pending_idle_trim_at
             && now >= trim_at
         {
-            self.pending_idle_trim_at = None;
-            tm_platform::xdg_icons::shrink_transient_caches();
+            // Directory listings still inside their window serve the next new
+            // process; come back when the last of them has expired.
+            self.pending_idle_trim_at =
+                tm_platform::xdg_icons::prune_transient_caches().map(|left| now + left);
             tm_platform::trim_process_memory();
         }
         if let Some(trim_at) = self.pending_hidden_trim_at
@@ -1651,7 +1653,7 @@ impl TaskManApp {
                 // Release transient icon RGBA caches and return freed heap pages
                 // to the OS immediately, then trim again once eframe's 15 s
                 // hidden-residency grace drops GPU/SHM surfaces.
-                tm_platform::xdg_icons::shrink_transient_caches();
+                tm_platform::xdg_icons::release_transient_caches();
                 tm_platform::trim_process_memory();
                 self.pending_hidden_trim_at =
                     Some(std::time::Instant::now() + std::time::Duration::from_secs(16));

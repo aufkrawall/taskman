@@ -178,8 +178,25 @@ fn read_proc_i32(pid: u32, name: &str) -> Option<i32> {
     read_proc_text(pid, name)?.trim().parse().ok()
 }
 
+/// Whether the kernel keeps this process' ptrace-guarded facts (`cwd`, `ns`)
+/// from the current token.
+pub(super) fn withheld_from_this_token(pid: u32) -> bool {
+    std::fs::read_link(format!("/proc/{pid}/cwd"))
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied)
+}
+
 fn count_open_fds(pid: u32) -> Option<u32> {
-    let entries = std::fs::read_dir(format!("/proc/{pid}/fd")).ok()?;
+    let path = format!("/proc/{pid}/fd");
+    // Linux 6.2+ reports the number of open descriptors as the directory's
+    // size. Older kernels report 0, which the walk below then settles.
+    if let Some(count) = std::fs::metadata(&path)
+        .ok()
+        .and_then(|metadata| u32::try_from(metadata.len()).ok())
+        .filter(|count| *count > 0)
+    {
+        return Some(count);
+    }
+    let entries = std::fs::read_dir(&path).ok()?;
     let mut count = 0u32;
     for _ in entries.flatten() {
         count = count.saturating_add(1);
@@ -571,6 +588,29 @@ Max realtime timeout      unlimited            unlimited            us        \n
         assert_eq!(cut_last_line("Name:\tx\nState:\tS (slee"), "Name:\tx\n");
         assert_eq!(cut_last_line("Name:\tx\n"), "Name:\tx\n");
         assert_eq!(cut_last_line("no newline"), "");
+    }
+
+    /// The directory's size and its walk answer the same question, so whichever
+    /// this kernel offers has to follow the descriptors actually opened.
+    #[test]
+    fn open_descriptor_count_follows_the_descriptor_table() {
+        let (reader, _writer) = std::io::pipe().expect("pipe");
+        let mut child = std::process::Command::new("cat")
+            .stdin(reader)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn cat");
+        let listed = std::fs::read_dir(format!("/proc/{}/fd", child.id()))
+            .expect("own child's descriptors")
+            .count();
+        // `spawn` returns after the exec, and `cat` blocks on its pipe with
+        // the three standard descriptors.
+        let counted = count_open_fds(child.id());
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(listed >= 3, "{listed}");
+        assert!(counted.is_some_and(|count| count >= 3), "{counted:?}");
     }
 
     #[test]

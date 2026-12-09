@@ -62,8 +62,8 @@ pub(super) fn ram_static() -> Option<crate::smbios::RamStatic> {
     }
     let (start, hw) = {
         let mut readings = tm_core::sync::lock(broker_readings());
-        let start = !readings.started;
-        readings.started = true;
+        let start = !readings.started && !readings.memory_settled;
+        readings.started |= start;
         (start, readings.memory_hardware.clone())
     };
     if start {
@@ -145,9 +145,15 @@ pub fn nvml_available() -> bool {
 struct BrokerReadings {
     gpus: Vec<GpuSensors>,
     memory_hardware: Option<crate::smbios::RamStatic>,
+    /// Whether the broker answered at all, with or without RAM facts. They
+    /// never change while the machine runs, so one answer settles them.
+    memory_settled: bool,
+    /// Whether the GPU readings are wanted too, i.e. the driver refused this
+    /// token's own queries. Only they need polling.
+    gpus_wanted: bool,
     gate: BrokerGate,
-    /// Whether the worker was started, so one process runs one worker and a
-    /// failed spawn is not retried on every tick.
+    /// Whether the worker is running (or could not be started), so one process
+    /// runs one worker and a failed spawn is not retried on every tick.
     started: bool,
     /// Whether this run of failures was already reported, so an absent broker
     /// costs one log line instead of one per window.
@@ -160,6 +166,8 @@ fn broker_readings() -> &'static Mutex<BrokerReadings> {
         Mutex::new(BrokerReadings {
             gpus: Vec::new(),
             memory_hardware: None,
+            memory_settled: false,
+            gpus_wanted: false,
             gate: BrokerGate::Ask,
             started: false,
             reported: false,
@@ -184,6 +192,7 @@ fn brokered_gpus() -> Vec<GpuSensors> {
         let mut readings = tm_core::sync::lock(broker_readings());
         let start = !readings.started;
         readings.started = true;
+        readings.gpus_wanted = true;
         (start, readings.gpus.clone())
     };
     if start {
@@ -194,8 +203,8 @@ fn brokered_gpus() -> Vec<GpuSensors> {
 
 /// Start the one worker that asks the broker for sensor readings.
 ///
-/// It lives for the process: it owns the only sensor traffic on the client's
-/// single connection, is never joined (a sampling thread must not wait for a
+/// It owns the only sensor traffic on the client's single connection, is never
+/// joined (a sampling thread must not wait for a
 /// socket at exit either), and a failed spawn disables the fallback instead of
 /// letting a sampling tick ask inline.
 fn start_broker_worker() {
@@ -210,7 +219,13 @@ fn start_broker_worker() {
     }
 }
 
-/// Ask the broker for GPU readings, once per [`BROKER_TTL`], for the process.
+/// Ask the broker for sensor readings, once per [`BROKER_TTL`], for as long as
+/// anything polled is wanted.
+///
+/// GPU readings keep it running. A worker started only for the static RAM facts
+/// ends with the first answer: every unprivileged GUI needs those once, and
+/// polling on for them made the service walk all of hwmon every window for
+/// readings nobody used.
 ///
 /// The sleep at the end of each round is the broker's polling window, not a
 /// race workaround: the client bounds the request itself, so a wedged broker
@@ -233,6 +248,12 @@ fn broker_worker() {
             // observation, which leaves the gate exactly as it is.
             let liveness = liveness_of(&client::status());
             let mut readings = tm_core::sync::lock(broker_readings());
+            if polling_finished(&readings) {
+                // Under the same lock the starters take, so a caller that wants
+                // GPU readings from here on finds no worker and starts one.
+                readings.started = false;
+                return;
+            }
             let (gate, ask) = readings.gate.step(liveness, attempt);
             readings.gate = gate;
             ask
@@ -240,6 +261,11 @@ fn broker_worker() {
         attempt = ask.then(ask_broker);
         std::thread::sleep(BROKER_TTL);
     }
+}
+
+/// Whether no reading the worker polls for is wanted any more.
+fn polling_finished(readings: &BrokerReadings) -> bool {
+    readings.memory_settled && !readings.gpus_wanted
 }
 
 /// Ask the broker once, keep what it answered, and report what the attempt was.
@@ -250,6 +276,7 @@ fn ask_broker() -> BrokerAttempt {
     match outcome {
         Ok(Response::Sensors(snapshot)) => {
             readings.gpus = snapshot.gpus;
+            readings.memory_settled = true;
             if snapshot.memory_hardware.is_some() {
                 readings.memory_hardware = snapshot.memory_hardware;
             }
@@ -308,4 +335,31 @@ fn now_unix_ms() -> i64 {
         .ok()
         .and_then(|elapsed| i64::try_from(elapsed.as_millis()).ok())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The RAM facts are static: polling on after they arrived kept the service
+    /// collecting every hwmon chip for a GUI that used none of it.
+    #[test]
+    fn the_broker_is_polled_only_while_gpu_readings_are_wanted() {
+        let mut readings = BrokerReadings {
+            gpus: Vec::new(),
+            memory_hardware: None,
+            memory_settled: false,
+            gpus_wanted: false,
+            gate: BrokerGate::Ask,
+            started: true,
+            reported: false,
+        };
+        assert!(!polling_finished(&readings), "the RAM facts are still owed");
+        // Settled by the answer, not by its content: a host without SMBIOS
+        // tables has none to give.
+        readings.memory_settled = true;
+        assert!(polling_finished(&readings));
+        readings.gpus_wanted = true;
+        assert!(!polling_finished(&readings));
+    }
 }

@@ -1890,7 +1890,7 @@ fn connections_response(pid: u32, start_ticks: i64) -> Response {
 }
 
 fn run_file_trace_maintenance(trace: &LinuxFileTrace, stop: &(Mutex<bool>, Condvar)) {
-    // Drain often, prune on its own 2 s cadence inside `maintain`. A drain is
+    // Drain often; `maintain` prunes only when its counters call for it. A drain is
     // what empties the path ring, and the ring has to hold every file close on
     // the machine between two of them: one sampler tick reads several `/proc`
     // files of every process - about 8 800 opens and closes per second at the

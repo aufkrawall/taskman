@@ -54,8 +54,8 @@ use crate::linux_core_service::{
 use crate::linux_telemetry;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use sysinfo::{
     Disks, MemoryRefreshKind, Networks, ProcessRefreshKind, ProcessesToUpdate, RefreshKind, System,
@@ -81,6 +81,57 @@ pub fn prioritize_control_plane() {
         let error = std::io::Error::last_os_error();
         tracing::debug!(%error, "could not adjust Linux control-plane nice value");
     }
+}
+
+/// `probe`'s answer, reused for `ttl`.
+///
+/// The lock is held across the probe, so callers that arrive together share one.
+fn cached_for<T: Copy>(
+    cache: &Mutex<Option<(Instant, T)>>,
+    ttl: std::time::Duration,
+    probe: impl FnOnce() -> T,
+) -> T {
+    let mut cache = tm_core::sync::lock(cache);
+    if let Some((at, value)) = *cache
+        && at.elapsed() < ttl
+    {
+        return value;
+    }
+    let value = probe();
+    *cache = Some((Instant::now(), value));
+    value
+}
+
+/// Whether this host offers the systemd service list and login sessions.
+///
+/// `capabilities()` is asked several times per frame, and each of these probes
+/// resolves a tool and checks the owner and mode of every directory above it:
+/// some 40 syscalls per call, thousands per second while the pointer moves. The
+/// facts change when systemd or the bus starts, not between frames. Running
+/// either tool still validates its path every time, so a cached answer decides
+/// only what the GUI offers.
+fn systemd_surfaces() -> (bool, bool) {
+    const TTL: std::time::Duration = std::time::Duration::from_secs(10);
+    static CACHE: Mutex<Option<(Instant, (bool, bool))>> = Mutex::new(None);
+    cached_for(&CACHE, TTL, || {
+        (services::available(), sessions::available())
+    })
+}
+
+/// `btime` of `/proc/stat`: the wall-clock second this system booted.
+///
+/// The kernel renders every CPU's and every interrupt's counters to answer that
+/// read, so a page that refreshes each second does not ask for it each time. The
+/// value moves only when the wall clock is set, which the window bounds.
+fn boot_time_s() -> Option<u64> {
+    const TTL: std::time::Duration = std::time::Duration::from_secs(30);
+    static CACHE: Mutex<Option<(Instant, Option<u64>)>> = Mutex::new(None);
+    cached_for(&CACHE, TTL, || {
+        std::fs::read_to_string("/proc/stat")
+            .ok()
+            .as_deref()
+            .and_then(parse_proc_stat_btime)
+    })
 }
 
 /// The GUI's own main window as its shell last reported it: 0 = no report
@@ -185,6 +236,9 @@ const PRIVATE_WS_BASE_TTL_SECS: u64 = 8;
 /// (`>= PRIVATE_WS_SLOW_READ_THRESHOLD`), keeping the sampler responsive under
 /// heavy `mmap_lock` / memory-bandwidth contention.
 const PRIVATE_WS_SLOW_TTL_SECS: u64 = 60;
+/// Resident size from which a brokered walk is taken to exceed
+/// [`PRIVATE_WS_SLOW_READ_THRESHOLD`]: 256 Ki pages at roughly 50 ns each.
+const PRIVATE_WS_BROKER_SLOW_BYTES: u64 = 1024 * 1024 * 1024;
 const PRIVATE_WS_SLOW_READ_THRESHOLD: std::time::Duration = std::time::Duration::from_millis(15);
 /// Per-tick time budget for local `/proc/<pid>/smaps_rollup` reads. Remaining
 /// stale PIDs keep their clamped cached PWS (or live RSS) and refresh on
@@ -770,10 +824,8 @@ impl SystemCollector for LinuxCollector {
                     .and_then(|telem| telem.private_working_set_bytes)
                 {
                     if let Some(ticks) = entry.boot_start_ticks {
-                        let slow_read = self
-                            .private_ws
-                            .get(&entry.pid)
-                            .is_some_and(|prev| prev.start_ticks == ticks && prev.slow_read);
+                        let slow_read =
+                            brokered_walk_is_slow(entry.working_set_bytes.unwrap_or(pws));
                         self.private_ws.insert(
                             entry.pid,
                             PrivateWsEntry {
@@ -1047,6 +1099,16 @@ fn private_ws_rss_delta_threshold(rss: u64) -> u64 {
     } else {
         PRIVATE_WS_RSS_DELTA_BYTES
     }
+}
+
+/// Whether the service's `smaps_rollup` walk of a process this large counts as a
+/// slow read, i.e. belongs on the backed-off TTL.
+///
+/// Its duration does not travel with the answer, and the local attempt fails
+/// before walking anything, so neither can be timed here. The walk visits every
+/// mapped page, so resident size stands in for it.
+fn brokered_walk_is_slow(rss: u64) -> bool {
+    rss >= PRIVATE_WS_BROKER_SLOW_BYTES
 }
 
 fn private_ws_refresh_needed(
@@ -2304,13 +2366,14 @@ impl PlatformActions for LinuxActions {
         // service must neither blank a tab nor disable an action the direct
         // path still delivers, and no flag here promises something no path can
         // carry (module unloading, a whole-machine network view).
+        let (services, sessions) = systemd_surfaces();
         Capabilities {
-            services_list: services::available(),
-            services_control: services::available(),
+            services_list: services,
+            services_control: services,
             open_services_app: false,
             startup_toggle: true,
             end_process_tree: true,
-            users_sessions: sessions::available(),
+            users_sessions: sessions,
             user_disconnect: false,
             manage_user_accounts: false,
             end_process: true,
@@ -2889,13 +2952,21 @@ impl PlatformActions for LinuxActions {
         expected_start_epoch_s: Option<i64>,
     ) -> Result<crate::linux_core_service::ProcessEvidence> {
         let before = process_start_for_read(pid, expected_start_epoch_s)?;
-        let local = process_evidence::collect_evidence(pid, Some(before));
-        let needs_broker = match &local {
-            Ok(ev) => ev.cwd.is_none() || ev.namespaces.is_empty() || ev.oom_score.is_none(),
-            Err(err) => polkit::is_permission_denied(err),
-        };
-        if !needs_broker {
-            return local;
+        let collect = || process_evidence::collect_evidence(pid, Some(before));
+        // A withheld working directory already says the local answer would be
+        // discarded for the service's, so that collection only runs when there
+        // is no service to ask.
+        let mut local = None;
+        if !process_evidence::withheld_from_this_token(pid) {
+            let read = collect();
+            let needs_broker = match &read {
+                Ok(ev) => ev.cwd.is_none() || ev.namespaces.is_empty() || ev.oom_score.is_none(),
+                Err(err) => polkit::is_permission_denied(err),
+            };
+            if !needs_broker {
+                return read;
+            }
+            local = Some(read);
         }
         let request = Request::ProcessEvidence {
             pid,
@@ -2907,7 +2978,7 @@ impl PlatformActions for LinuxActions {
                 Ok(*ev)
             }
             Ok(other) => Err(unexpected_response(request.label(), &other)),
-            Err(ClientError::Unavailable(_)) => local,
+            Err(ClientError::Unavailable(_)) => local.unwrap_or_else(collect),
             Err(error) => Err(client_error(request.label(), &error)),
         }
     }
@@ -3521,6 +3592,24 @@ pub fn is_elevated() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `capabilities()` runs several times per frame; its filesystem probes must
+    /// not.
+    #[test]
+    fn a_cached_probe_runs_once_per_window() {
+        let cache = Mutex::new(None);
+        let runs = std::cell::Cell::new(0);
+        let probe = || {
+            runs.set(runs.get() + 1);
+            runs.get()
+        };
+        let hour = std::time::Duration::from_secs(3600);
+        assert_eq!(cached_for(&cache, hour, probe), 1);
+        assert_eq!(cached_for(&cache, hour, probe), 1);
+        // An expired answer is replaced, not kept.
+        assert_eq!(cached_for(&cache, std::time::Duration::ZERO, probe), 2);
+        assert_eq!(cached_for(&cache, hour, probe), 2);
+    }
 
     #[test]
     fn process_inspection_capabilities_match_the_read_only_procfs_backend() {

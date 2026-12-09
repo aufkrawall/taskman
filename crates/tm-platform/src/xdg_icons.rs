@@ -551,20 +551,22 @@ impl DirListing {
                     // The entry's own type costs no `stat`; only a symlink needs
                     // the follow-up, because a theme may ship a context dir as
                     // one, and every probe this replaces was an `is_file()`,
-                    // which follows the link.
-                    let is_dir = if file_type.is_symlink() {
-                        entry.path().is_dir()
+                    // which follows the link. A theme holds tens of thousands of
+                    // plain files, so one `stat` each was most of a walk's cost.
+                    // A broken link resolves to nothing and is neither.
+                    let target_type = if file_type.is_symlink() {
+                        std::fs::metadata(entry.path()).ok().map(|m| m.file_type())
                     } else {
-                        file_type.is_dir()
+                        Some(file_type)
                     };
-                    if is_dir {
+                    if target_type.is_some_and(|t| t.is_dir()) {
                         subdirs.push(entry.path());
                         continue;
                     }
                     // A symlink to a file is a file; a broken one is neither, and
                     // neither is a fifo, socket or device node that happens to be
                     // named `foo.png` — every probe this replaces was `is_file()`.
-                    if !entry.path().is_file() {
+                    if !target_type.is_some_and(|t| t.is_file()) {
                         continue;
                     }
                     if let Some(name) = entry.file_name().to_str() {
@@ -697,8 +699,12 @@ pub struct IconResolver {
     /// the user switches to at runtime is therefore picked up when TaskMan next
     /// starts, not mid-session.
     themes: Vec<String>,
-    /// Only the icon worker resolves icons, so this is never contended.
+    /// Shared by the icon workers; held for a map access, never across I/O.
     caches: Mutex<Caches>,
+    /// Held for one whole theme walk, so the workers do not read the same
+    /// directories side by side: the first walk of a burst fills the listings
+    /// and every later one is answered from them. Decoding stays parallel.
+    walk: Mutex<()>,
 }
 
 static SHARED_RESOLVER: OnceLock<IconResolver> = OnceLock::new();
@@ -707,17 +713,24 @@ impl IconResolver {
     /// Process-wide resolver built from the environment; icon extraction runs
     /// on a worker thread, so the index is built once and shared.
     pub fn shared() -> &'static Self {
-        SHARED_RESOLVER.get_or_init(|| Self::new(IconLookup::from_env()))
+        SHARED_RESOLVER.get_or_init(|| {
+            Self::with_desktop_index(IconLookup::from_env(), shared_indexes().icons.clone())
+        })
     }
 
     pub fn new(lookup: IconLookup) -> Self {
         let desktop_index = build_desktop_index(&lookup.data_dirs);
+        Self::with_desktop_index(lookup, desktop_index)
+    }
+
+    fn with_desktop_index(lookup: IconLookup, desktop_index: HashMap<String, String>) -> Self {
         let themes = theme_chain(&lookup.icon_dirs(), lookup.theme.as_deref());
         Self {
             lookup,
             desktop_index,
             themes,
             caches: Mutex::new(Caches::default()),
+            walk: Mutex::new(()),
         }
     }
 
@@ -778,19 +791,13 @@ impl IconResolver {
         if name.is_empty() {
             return None;
         }
-        {
-            let caches = tm_core::sync::lock(&self.caches);
-            if let Some(cached) = caches.files.get(name) {
-                return Some(cached.clone());
-            }
-            // A remembered miss is one hash lookup: the GUI asks again every
-            // `FAILURE_RETRY_TTL`, and the walk behind this answer cost thousands
-            // of probes.
-            if let Some(missed_at) = caches.misses.get(name)
-                && caches.age(*missed_at) < MISS_RETRY_TTL
-            {
-                return None;
-            }
+        if let Some(answer) = self.cached_icon_file(name) {
+            return answer;
+        }
+        let _walk = tm_core::sync::lock(&self.walk);
+        // Another worker may have settled this very name while this one waited.
+        if let Some(answer) = self.cached_icon_file(name) {
+            return answer;
         }
         match self.resolve_icon_file(name) {
             Resolution::Found(file) => {
@@ -808,6 +815,23 @@ impl IconResolver {
             }
             Resolution::Unsettled => None,
         }
+    }
+
+    /// The remembered answer for `name`: its file, a miss still inside its
+    /// window (`Some(None)`), or `None` when the name has to be walked.
+    fn cached_icon_file(&self, name: &str) -> Option<Option<PathBuf>> {
+        let caches = tm_core::sync::lock(&self.caches);
+        if let Some(cached) = caches.files.get(name) {
+            return Some(Some(cached.clone()));
+        }
+        // A remembered miss is one hash lookup: the GUI asks again every
+        // `FAILURE_RETRY_TTL`, and the walk behind this answer cost thousands
+        // of probes.
+        caches
+            .misses
+            .get(name)
+            .is_some_and(|missed_at| caches.age(*missed_at) < MISS_RETRY_TTL)
+            .then_some(None)
     }
 
     /// Uncached [`Self::find_icon_file`]: the walk over the theme chain, then
@@ -1063,29 +1087,54 @@ impl IconResolver {
         Some(decoded)
     }
 
-    fn shrink_caches(&self) {
+    /// Drop the decoded buffers and every expired entry. Returns how long until
+    /// the last directory listing still held expires, `None` when none is left.
+    fn prune_caches(&self) -> Option<Duration> {
         let mut caches = tm_core::sync::lock(&self.caches);
         caches.decoded.clear();
-        caches.listings.clear();
         let skew = caches.clock_skew;
         caches
             .theme_dirs
             .retain(|_, (_, read_at)| read_at.elapsed() + skew < LISTING_TTL);
-        caches
-            .listings
-            .retain(|_, listing| listing.read_at.elapsed() + skew < LISTING_TTL);
+        let mut left: Option<Duration> = None;
+        caches.listings.retain(|_, listing| {
+            let remaining = LISTING_TTL.saturating_sub(listing.read_at.elapsed() + skew);
+            let fresh = !remaining.is_zero();
+            if fresh {
+                left = left.max(Some(remaining));
+            }
+            fresh
+        });
         caches
             .misses
             .retain(|_, missed_at| missed_at.elapsed() + skew < MISS_RETRY_TTL);
+        left
+    }
+
+    /// [`Self::prune_caches`], and the still valid directory listings with it.
+    fn release_caches(&self) {
+        self.prune_caches();
+        tm_core::sync::lock(&self.caches).listings.clear();
     }
 }
 
 /// Drop transient decoded RGBA buffers (the UI's texture cache already owns the
-/// uploaded icons) and prune expired directory/miss entries. Does not initialize
-/// [`IconResolver::shared`] if icon resolution has never run.
-pub fn shrink_transient_caches() {
+/// uploaded icons) and prune expired directory/miss entries.
+///
+/// Directory listings inside their window stay: the next new process needs the
+/// same theme directories, and dropping the listings after each icon burst
+/// made every burst walk the whole theme tree again. The answer is when to call
+/// this once more to free what is still held now; `None` means nothing is.
+/// Does not initialize [`IconResolver::shared`] if icon resolution never ran.
+pub fn prune_transient_caches() -> Option<Duration> {
+    SHARED_RESOLVER.get().and_then(IconResolver::prune_caches)
+}
+
+/// [`prune_transient_caches`] for a window that went away: valid directory
+/// listings are released too, because no row asks for an icon while hidden.
+pub fn release_transient_caches() {
     if let Some(resolver) = SHARED_RESOLVER.get() {
-        resolver.shrink_caches();
+        resolver.release_caches();
     }
 }
 
@@ -1174,65 +1223,80 @@ fn scan_desktop_applications(data_dirs: &[PathBuf], mut visit: impl FnMut(&str, 
 /// ([`DesktopEntry::executable_names`]). Higher-precedence data dirs are
 /// scanned first and win.
 fn build_desktop_index(data_dirs: &[PathBuf]) -> HashMap<String, String> {
-    let mut index = HashMap::new();
-    scan_desktop_applications(data_dirs, |file_name, entry| {
-        let Some(icon) = entry.icon.as_deref() else {
-            return;
-        };
-        let stem = file_name.trim_end_matches(".desktop").to_ascii_lowercase();
-        index.entry(stem).or_insert_with(|| icon.to_string());
-        for exe_base in entry.executable_names() {
-            index.entry(exe_base).or_insert_with(|| icon.to_string());
-        }
-    });
-    index
+    DesktopIndexes::build(data_dirs).icons
 }
 
-#[cfg(any(target_os = "linux", test))]
-fn build_app_name_index(data_dirs: &[PathBuf]) -> HashMap<String, String> {
-    let mut best: HashMap<String, (String, bool)> = HashMap::new();
-    scan_desktop_applications(data_dirs, |_file_name, entry| {
-        if entry.hidden || entry.entry_type.as_deref() != Some("Application") {
-            return;
-        }
-        let Some(name) = entry.name.as_deref().filter(|n| !n.is_empty()) else {
-            return;
-        };
-        let visible = entry.is_visible_gui_app();
-        for exe_base in entry.executable_names() {
-            match best.get_mut(&exe_base) {
-                Some((existing_name, existing_visible)) => {
-                    if visible && !*existing_visible {
-                        *existing_name = name.to_string();
-                        *existing_visible = true;
-                    }
-                }
-                None => {
-                    best.insert(exe_base, (name.to_string(), visible));
+/// Every index the `.desktop` files feed, built from one scan of them.
+///
+/// The collector's first tick needs the names and the GUI ids while the icon
+/// workers need the icons; scanning per index read and parsed every installed
+/// `.desktop` file three times during startup.
+#[derive(Default)]
+struct DesktopIndexes {
+    /// Executable basename or desktop id → `Icon=`.
+    icons: HashMap<String, String>,
+    /// Executable basename → friendly `Name=`, visible GUI entries preferred.
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    names: HashMap<String, String>,
+    /// Executable basename → `.desktop` file name, for user-visible GUI entries
+    /// only (`Type=Application`, not `NoDisplay=true`, not `Hidden=true`, not
+    /// `Terminal=true`).
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    gui_ids: HashMap<String, String>,
+}
+
+impl DesktopIndexes {
+    fn build(data_dirs: &[PathBuf]) -> Self {
+        let mut out = Self::default();
+        let mut best_names: HashMap<String, (String, bool)> = HashMap::new();
+        scan_desktop_applications(data_dirs, |file_name, entry| {
+            let exe_names = entry.executable_names();
+            if let Some(icon) = entry.icon.as_deref() {
+                let stem = file_name.trim_end_matches(".desktop").to_ascii_lowercase();
+                out.icons.entry(stem).or_insert_with(|| icon.to_string());
+                for exe_base in &exe_names {
+                    out.icons
+                        .entry(exe_base.clone())
+                        .or_insert_with(|| icon.to_string());
                 }
             }
-        }
-    });
-    best.into_iter().map(|(k, (v, _))| (k, v)).collect()
+            let visible = entry.is_visible_gui_app();
+            if visible {
+                for exe_base in &exe_names {
+                    out.gui_ids
+                        .entry(exe_base.clone())
+                        .or_insert_with(|| file_name.to_string());
+                }
+            }
+            if entry.hidden || entry.entry_type.as_deref() != Some("Application") {
+                return;
+            }
+            let Some(name) = entry.name.as_deref().filter(|n| !n.is_empty()) else {
+                return;
+            };
+            for exe_base in exe_names {
+                match best_names.get_mut(&exe_base) {
+                    Some((existing_name, existing_visible)) => {
+                        if visible && !*existing_visible {
+                            *existing_name = name.to_string();
+                            *existing_visible = true;
+                        }
+                    }
+                    None => {
+                        best_names.insert(exe_base, (name.to_string(), visible));
+                    }
+                }
+            }
+        });
+        out.names = best_names.into_iter().map(|(k, (v, _))| (k, v)).collect();
+        out
+    }
 }
 
-/// Index user-visible GUI `.desktop` entries (`Type=Application`, not
-/// `NoDisplay=true`, not `Hidden=true`, not `Terminal=true`) by their declared
-/// non-wrapper executable basename → `.desktop` file name.
-#[cfg(any(target_os = "linux", test))]
-fn build_gui_desktop_index(data_dirs: &[PathBuf]) -> HashMap<String, String> {
-    let mut index = HashMap::new();
-    scan_desktop_applications(data_dirs, |file_name, entry| {
-        if !entry.is_visible_gui_app() {
-            return;
-        }
-        for exe_base in entry.executable_names() {
-            index
-                .entry(exe_base)
-                .or_insert_with(|| file_name.to_string());
-        }
-    });
-    index
+/// The process-wide [`DesktopIndexes`] of this environment's data dirs.
+fn shared_indexes() -> &'static DesktopIndexes {
+    static INDEXES: OnceLock<DesktopIndexes> = OnceLock::new();
+    INDEXES.get_or_init(|| DesktopIndexes::build(&IconLookup::from_env().data_dirs))
 }
 
 /// Parse a `.desktop` file's `[Desktop Entry]` for `Icon=` (plain key first,
@@ -1277,7 +1341,6 @@ struct DesktopEntry {
 }
 
 impl DesktopEntry {
-    #[cfg(any(target_os = "linux", test))]
     fn is_visible_gui_app(&self) -> bool {
         self.entry_type.as_deref() == Some("Application")
             && !self.no_display
@@ -2007,20 +2070,16 @@ pub fn default_app_icon_rgba() -> Option<(u32, u32, Vec<u8>)> {
 /// `Terminal=true`), without initializing icon themes or `fc-match`.
 #[cfg(target_os = "linux")]
 pub(crate) fn visible_gui_desktop_id(exe_path: &Path) -> Option<&'static str> {
-    static INDEX: OnceLock<HashMap<String, String>> = OnceLock::new();
-    let index = INDEX.get_or_init(|| build_gui_desktop_index(&IconLookup::from_env().data_dirs));
     let base = exe_path.file_name()?.to_str()?.to_ascii_lowercase();
-    index.get(&base).map(String::as_str)
+    shared_indexes().gui_ids.get(&base).map(String::as_str)
 }
 
 /// Match an executable path to its friendly `.desktop` `Name=` for process
 /// descriptions, preferring visible GUI entries over `NoDisplay=true` entries.
 #[cfg(target_os = "linux")]
 pub(crate) fn app_display_name(exe_path: &Path) -> Option<&'static str> {
-    static INDEX: OnceLock<HashMap<String, String>> = OnceLock::new();
-    let index = INDEX.get_or_init(|| build_app_name_index(&IconLookup::from_env().data_dirs));
     let base = exe_path.file_name()?.to_str()?.to_ascii_lowercase();
-    index.get(&base).map(String::as_str)
+    shared_indexes().names.get(&base).map(String::as_str)
 }
 
 #[cfg(test)]
@@ -2542,7 +2601,7 @@ mod tests {
             &sb.root.join("share/applications/hidden-app.desktop"),
             "[Desktop Entry]\nType=Application\nName=Hidden\nExec=/usr/bin/hidden-app\nHidden=true\n",
         );
-        let index = build_gui_desktop_index(&[sb.root.join("share")]);
+        let index = DesktopIndexes::build(&[sb.root.join("share")]).gui_ids;
         assert_eq!(
             index.get("brave").map(String::as_str),
             Some("brave-browser.desktop")
@@ -3396,6 +3455,48 @@ mod tests {
         assert!(late.ends_with("vendor/32x32/apps/late.png"), "{late:?}");
     }
 
+    /// The GUI prunes these caches two seconds after every icon burst. A prune
+    /// that dropped valid listings made the next new process walk the whole
+    /// theme tree again; one that never frees them would hold it for good.
+    #[test]
+    fn pruning_after_a_burst_keeps_valid_listings_and_says_when_they_expire() {
+        let sb = Sandbox::new("prune-keeps-listings");
+        write_desktop(
+            &sb.root.join("share/icons/hicolor/index.theme"),
+            HICOLOR_INDEX,
+        );
+        for name in ["first", "second"] {
+            write_png(
+                &sb.root
+                    .join(format!("share/icons/hicolor/32x32/apps/{name}.png")),
+                32,
+                32,
+                [1, 2, 3, 255],
+            );
+        }
+        let r = IconResolver::new(sb.lookup());
+        assert!(r.find_icon_file("first").is_some());
+        let probes = tm_core::sync::lock(&r.caches).fs_probes;
+        let left = r.prune_caches().expect("valid listings are still held");
+        assert!(left <= LISTING_TTL);
+        assert!(r.find_icon_file("second").is_some());
+        assert_eq!(
+            tm_core::sync::lock(&r.caches).fs_probes,
+            probes,
+            "a second icon inside the window must not read a directory again"
+        );
+
+        // Past the window nothing is held any more, so no further call is owed.
+        tm_core::sync::lock(&r.caches).clock_skew = LISTING_TTL;
+        assert_eq!(r.prune_caches(), None);
+
+        // A hidden window gives the valid listings back too.
+        tm_core::sync::lock(&r.caches).clock_skew = Duration::ZERO;
+        assert_eq!(r.find_icon_file("absent"), None);
+        r.release_caches();
+        assert_eq!(r.prune_caches(), None);
+    }
+
     /// A themed icon name is one path component: it is joined onto every icon
     /// dir, so a relative `..` reads — and paints — a file outside them. The
     /// plain name must keep resolving, or the guard would have removed the
@@ -3924,7 +4025,7 @@ mod tests {
         )
         .unwrap();
 
-        let index = build_app_name_index(std::slice::from_ref(&dir));
+        let index = DesktopIndexes::build(std::slice::from_ref(&dir)).names;
         assert_eq!(
             index.get("firefox").map(String::as_str),
             Some("Mozilla Firefox")
