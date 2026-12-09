@@ -199,6 +199,14 @@ is compiled by nothing on this host, and a broken Linux test would only
 surface on a Linux machine. It still skips a target whose std is not
 installed (CI installs them), and it never links.
 
+The check covers `CROSS_CHECK_TARGETS` only, so the **musl fallback is never
+compiled on a Windows host** — and `libc` structures differ by target: musl's
+`sched_param` keeps the deprecated sporadic-server fields, so naming only
+`sched_priority` broke that build while every gnu target stayed green (v0.1.39,
+fixed by zeroing the struct). Type-check `cargo check -p tm-platform --target
+x86_64-unknown-linux-musl --all-targets` after touching `libc` types that the
+musl artifact builds.
+
 The glibc Linux artifact needs `cross` or `cargo-zigbuild`+`zig`; without
 either, `build.py` produces only the headless musl fallback. That fallback no
 longer deletes a GUI-capable gnu archive already in `dist/`: the host cannot

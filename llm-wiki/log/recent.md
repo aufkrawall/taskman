@@ -1,3 +1,11 @@
+## 2026-12-09 - v0.1.39 released (CPU spike fix); two long-red CI failures fixed first
+
+- `main` had been red since 2026-11-29 (`81ba6fb3`) in both CI jobs, so the release was cut only after fixing them:
+  1. `libc::sched_param { sched_priority: 0 }` fails with E0063 on musl (deprecated sporadic-server fields survive there), which broke the static Linux fallback and CI's Linux artifact step. Fixed by zeroing the struct and setting the field; `cargo check -p tm-platform --target x86_64-unknown-linux-musl --all-targets` is the check to run (`CROSS_CHECK_TARGETS` does not cover musl — noted in `build.md`).
+  2. `linux::tests::efficiency_mode_toggles_sched_idle_on_child` asserted a full unprivileged round trip. The kernel allows lowering a task to `SCHED_IDLE` but refuses to raise it back without `CAP_SYS_NICE` (verified with a ctypes probe as uid 1000 in WSL: enable rc 0, disable EPERM), and that denial is what `may_escalate` forwards to the root broker. The test now accepts the denial only when `polkit::is_permission_denied` holds and the task is still idle, and still requires `SCHED_OTHER` when the privilege is present. Full Linux `tm-platform` lib suite green in WSL (504 passed).
+- Release: `ccbafeea` (version bump), tag `v0.1.39`, 22 assets (Windows x86_64/arm64 zip+setup, Linux x86_64/arm64 tarballs, Arch + 2 deb + 2 rpm, each with a `.sha256`). `python build.py --check` green, distro half via `tools/linux_packages.py` in the Arch WSL distro, `--finalize-dist` complete; published binaries re-downloaded and `--selfcheck`-verified (Windows `--mock`, glibc tarball under WSL).
+- Still open: `python build.py --audit` fails on three `serde_json 1.0.151` advisories (RUSTSEC-2026-0649/0650/0659; `cargo update -p serde_json` resolves 1.0.157 and was deliberately reverted to keep this release's scope). The 10 auditor warnings (unmaintained `zbus_names`/`zvariant` chain, `rustix` unsoundness) are unchanged.
+
 ## 2026-12-09 - High CPU in `taskman-service.exe` on weak 2-core CPU after cold boot / updates (Windows)
 
 - Symptom: on a 2-core Gemini Lake notebook (Intel Celeron N4000), `taskman-service.exe` showed high CPU after cold boot; stopping and later resuming/restarting it cleared the issue temporarily before it eventually recurred (correlating with Windows / Office background updates).
