@@ -3161,7 +3161,11 @@ pub(super) fn set_efficiency_mode_direct(
     } else {
         libc::SCHED_OTHER
     };
-    let param = libc::sched_param { sched_priority: 0 };
+    // Zeroed rather than named: `libc::sched_param` carries private trailing
+    // members on some targets (musl keeps the deprecated sporadic-server
+    // fields), and the kernel reads `sched_priority` only.
+    let mut param: libc::sched_param = unsafe { std::mem::zeroed() };
+    param.sched_priority = 0;
     // `IOPRIO_WHO_PROCESS = 1`, `IOPRIO_CLASS_IDLE = 3` (encoded as `3 << 13`),
     // `0` resets to `IOPRIO_CLASS_NONE`.
     let ioprio: libc::c_long = if enabled { 3 << 13 } else { 0 };
