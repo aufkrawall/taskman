@@ -4521,12 +4521,33 @@ mod tests {
             Some(libc::SCHED_IDLE as u32)
         );
 
-        set_efficiency_mode_direct(pid, Some(start_ticks), false).expect("disable efficiency mode");
-        let stat_off = std::fs::read(&stat_path).expect("read stat after disable");
-        assert_eq!(
-            linux_telemetry::parse_proc_stat_policy(&stat_off),
-            Some(libc::SCHED_OTHER as u32)
-        );
+        // Restoring the priority is a promotion: the kernel lets an unprivileged
+        // caller lower a task to SCHED_IDLE, then refuses to raise it back
+        // (EPERM) unless it may change nice. That denial is exactly what the
+        // elevation policy forwards to the root broker, so both outcomes are
+        // pinned here — a privileged round trip must restore SCHED_OTHER, and an
+        // unprivileged one must leave the task idle and fail for a reason
+        // escalation recognizes, never with a silently unchanged policy.
+        match set_efficiency_mode_direct(pid, Some(start_ticks), false) {
+            Ok(()) => {
+                let stat_off = std::fs::read(&stat_path).expect("read stat after disable");
+                assert_eq!(
+                    linux_telemetry::parse_proc_stat_policy(&stat_off),
+                    Some(libc::SCHED_OTHER as u32)
+                );
+            }
+            Err(error) => {
+                assert!(
+                    polkit::is_permission_denied(&error),
+                    "only a permission denial may reach the broker: {error}"
+                );
+                let stat_off = std::fs::read(&stat_path).expect("read stat after refusal");
+                assert_eq!(
+                    linux_telemetry::parse_proc_stat_policy(&stat_off),
+                    Some(libc::SCHED_IDLE as u32)
+                );
+            }
+        }
 
         let _ = child.kill();
         let _ = child.wait();
