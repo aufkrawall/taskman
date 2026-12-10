@@ -1136,10 +1136,13 @@ def wsl_path(wsl: str, distro: str, path: Path) -> str | None:
     arguments into a command line the distro re-parses, and there a backslash is
     an escape character — `wslpath -u C:\\Users\\...` arrives as
     `C:Users...` and fails. This is not cosmetic: it is the difference between
-    finding the checkout and reporting it missing.
+    finding the checkout and reporting it missing. The separators are rewritten
+    here rather than with `Path.as_posix()`, which converts them only for a
+    Windows-flavoured path and leaves a Windows path parsed on another host
+    unchanged.
     """
     proc = subprocess.run(
-        [wsl, "-d", distro, "--", "wslpath", "-a", "-u", path.as_posix()],
+        [wsl, "-d", distro, "--", "wslpath", "-a", "-u", str(path).replace("\\", "/")],
         capture_output=True,
         text=True,
         encoding="utf-8",
