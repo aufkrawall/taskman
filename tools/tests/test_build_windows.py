@@ -134,7 +134,7 @@ class WindowsCrossTests(unittest.TestCase):
         run.assert_not_called()
         self.assertTrue(any("skipping" in line and "no tool" in line for line in logs))
 
-    def build(self, toolchain, run_ok=True):
+    def build(self, toolchain, run_ok=True, target=build.WINDOWS_X64_TARGET):
         calls = []
 
         def run(command, env=None, cwd=None):
@@ -145,7 +145,7 @@ class WindowsCrossTests(unittest.TestCase):
             patch.object(build, "windows_cross_toolchain", return_value=(toolchain, None)),
             patch.object(build, "run", side_effect=run),
         ):
-            result = build.build_windows_cross("release")
+            result = build.build_windows_cross("release", target)
         return result, calls
 
     def test_build_runs_cargo_xwin_for_the_msvc_target_with_hardening_flags(self):
@@ -172,10 +172,60 @@ class WindowsCrossTests(unittest.TestCase):
         _, ((_, env),) = self.build(toolchain)
         self.assertNotIn("CARGO_TARGET_DIR", env)
 
+    def test_arm64_cross_build_targets_msvc_arm64_with_its_own_sdk_arch(self):
+        target_dir = self.root / "target"
+        out = target_dir / build.WINDOWS_ARM64_TARGET / "release"
+        out.mkdir(parents=True)
+        (out / "taskman.exe").write_bytes(b"MZ")
+        toolchain = build.WindowsCross("/x/cargo-xwin", {}, target_dir, "ambient")
+        (exe, attempted), ((command, env),) = self.build(
+            toolchain, target=build.WINDOWS_ARM64_TARGET
+        )
+        self.assertEqual((exe, attempted), (out / "taskman.exe", True))
+        self.assertEqual(command[:3], ["/x/cargo-xwin", "xwin", "build"])
+        self.assertIn(build.WINDOWS_ARM64_TARGET, command)
+        # One CRT/SDK set per architecture: an ARM64 build must not demand x86_64.
+        self.assertEqual(env["XWIN_ARCH"], "aarch64")
+        self.assertIn("-Ccontrol-flow-guard=yes", env["RUSTFLAGS"])
+        # ARM64's linker rejects /CETCOMPAT (LNK1246).
+        self.assertNotIn("/CETCOMPAT", env["RUSTFLAGS"])
+
+    def test_arm64_needs_its_own_sdk_and_names_it(self):
+        self.cache_sdk(arches="x86_64")
+        self.ambient()
+        with patch.object(
+            build,
+            "installed_rust_targets",
+            return_value={build.WINDOWS_X64_TARGET, build.WINDOWS_ARM64_TARGET},
+        ):
+            toolchain, reason = build.windows_cross_toolchain(build.WINDOWS_ARM64_TARGET)
+        self.assertIsNone(toolchain)
+        self.assertIn(build.WINDOWS_ARM64_TARGET, reason)
+        self.assertIn("not cached", reason)
+
     def test_failed_build_is_reported_as_attempted(self):
         toolchain = build.WindowsCross("/x", {}, self.root / "target", "ambient")
         result, _ = self.build(toolchain, run_ok=False)
         self.assertEqual(result, (None, True))
+
+
+class WindowsArm64Tests(unittest.TestCase):
+    """The ARM64 artifact is native on Windows and a cross build everywhere else."""
+
+    def test_off_windows_there_is_nothing_to_build_natively(self):
+        with patch.object(build.platform, "system", return_value="Linux"):
+            self.assertEqual(build.build_windows_arm64("release"), (None, False))
+
+    def test_a_missing_std_is_reported_without_a_build(self):
+        with (
+            patch.object(build.platform, "system", return_value="Windows"),
+            patch.object(build, "host_target", return_value="x86_64-pc-windows-msvc"),
+            patch.object(build, "ensure_rust_target", return_value=False),
+            patch.object(build, "log"),
+            patch.object(build, "run") as run,
+        ):
+            self.assertEqual(build.build_windows_arm64("release"), (None, False))
+        run.assert_not_called()
 
 
 class SysrootTargetTests(unittest.TestCase):

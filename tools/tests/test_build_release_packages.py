@@ -2,7 +2,6 @@
 
 import importlib.util
 from pathlib import Path
-import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -55,22 +54,6 @@ class ReleasePackageNamesTests(unittest.TestCase):
             ),
             ["taskman-v0.1.36-arch-x86_64.pkg.tar.zst"],
         )
-
-
-class MissingReleasePackagesTests(unittest.TestCase):
-    def test_names_absent_from_dist_are_reported(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            dist = Path(tmp)
-            names = ["taskman-v0.1.36-debian-ubuntu-x86_64.deb", "a.rpm"]
-            self.assertEqual(build.missing_release_packages(names, dist), names)
-            (dist / names[0]).write_bytes(b"deb")
-            self.assertEqual(build.missing_release_packages(names, dist), ["a.rpm"])
-
-    def test_a_complete_dist_reports_nothing(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            dist = Path(tmp)
-            (dist / "a.deb").write_bytes(b"deb")
-            self.assertEqual(build.missing_release_packages(["a.deb"], dist), [])
 
 
 if __name__ == "__main__":

@@ -2,7 +2,13 @@
 
 ## Unreleased
 
+### Changed
+
+- **One build command now produces the whole release, from any host.** `python build.py` builds the Windows x86_64 and ARM64 zips with their setup installers, the Linux x86_64 and ARM64 tarballs, the pacman package and both deb/rpm sets, writes a `.sha256` sidecar for each, and then fails, naming what is missing, unless every one of them is in `dist/` — instead of quietly skipping whatever the host could not build. ARM64 is part of every run (`--all-targets` is accepted and ignored), the Windows cross build covers both architectures, and a Windows host stages the pacman package and the deb/rpm payload through `wsl.exe` itself, so no second command is needed. `--allow-missing`, and every narrowing switch (`--host-only`, `--windows-only`, `--linux-only`, `--no-package`, `--no-arm64`, `--no-windows`, `--no-arch-package`, `--no-distro-packages`), still produce a partial `dist/` without failing.
+
 ### Fixed
+
+- **The pacman package can be built through WSL from a checkout under `C:\`.** The checkout path reached the distro with its backslashes eaten (`C:Users...`), so the translation failed and the package was skipped as if the distro were missing; the path is now passed with forward slashes.
 
 - **Lower CPU use while moving the mouse, hovering and opening context menus (Linux).** The window asked the filesystem which features this system supports several times per frame, about 40 system calls each time; the answer is now kept for 10 seconds. On Wayland every raw mouse movement also forced a full repaint, bypassing the pointer throttling; TaskMan no longer subscribes to those events.
 - **No more uncapped frame rates on X11 with the CPU renderer (Linux).** Dragging a scroll bar or column divider, or a fading scroll bar, redrew as fast as the processor allowed, because an X11 window has nothing that paces it. Frames now start at most once per display refresh.

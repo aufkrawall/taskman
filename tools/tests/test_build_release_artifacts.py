@@ -1,5 +1,6 @@
 """`--finalize-dist` writes usable sidecars and refuses an incomplete release."""
 
+import argparse
 import hashlib
 import importlib.util
 from pathlib import Path
@@ -95,6 +96,43 @@ class MissingReleaseArtifactsTests(unittest.TestCase):
 
             # The musl artifact is present, so the slot is filled.
             self.assertEqual(build.missing_release_artifacts(VERSION, dist), [])
+
+
+class CompletenessRequiredTests(unittest.TestCase):
+    """A bare `python build.py` has to leave the whole release behind."""
+
+    NARROWING = (
+        "host_only",
+        "linux_only",
+        "windows_only",
+        "no_package",
+        "no_windows",
+        "no_arm64",
+        "no_arch_package",
+        "no_distro_packages",
+        "allow_missing",
+    )
+
+    @staticmethod
+    def args(**overrides) -> argparse.Namespace:
+        flags = dict.fromkeys((*CompletenessRequiredTests.NARROWING, "require_all_targets"), False)
+        flags.update(overrides)
+        return argparse.Namespace(**flags)
+
+    def test_a_bare_run_requires_the_whole_release(self):
+        self.assertTrue(build.completeness_required(self.args()))
+
+    def test_every_switch_that_leaves_an_artifact_out_drops_the_requirement(self):
+        for switch in self.NARROWING:
+            with self.subTest(switch=switch):
+                self.assertFalse(build.completeness_required(self.args(**{switch: True})))
+
+    def test_require_all_targets_wins_over_allow_missing(self):
+        self.assertTrue(
+            build.completeness_required(
+                self.args(require_all_targets=True, allow_missing=True)
+            )
+        )
 
 
 class SidecarTests(unittest.TestCase):

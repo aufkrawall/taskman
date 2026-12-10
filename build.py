@@ -1,36 +1,47 @@
 #!/usr/bin/env python3
 """Release build driver for taskman.
 
-Default behavior (`python build.py`): build the host and Linux x86_64 release
-(where a cross toolchain is available), then package platform artifacts.
-`--all-targets` additionally builds Windows ARM64 and Linux ARM64.
+`python build.py` builds the whole release, whichever host it starts on
+(native Windows, a WSL2 distro, or native Linux): both Windows artifacts, both
+Linux artifacts and the three Linux package kinds, then writes a `.sha256`
+sidecar for each and refuses to finish while one of them is missing. A run that
+exits successfully has left a complete release in `dist/`.
 
-Windows builds also produce the self-contained setup installer
+Each artifact is built by the environment that can produce it. A Windows host
+builds its own binaries and cross-builds the Linux ones with `zig` (unpacked
+below `.zig` when the host has none); a Linux or WSL host builds the Linux ones
+natively and the Windows ones by cross-compiling `x86_64-pc-windows-msvc` and
+`aarch64-pc-windows-msvc` with `cargo-xwin`. The packages that need a POSIX
+filesystem — the pacman package through `makepkg`, and the deb/rpm payload
+`install-linux.sh --packaged` stages — run in a WSL distro when the host is
+Windows, so nothing depends on starting the build from the right shell.
+
+`--allow-missing` restores the old best-effort behavior (log a skip and finish),
+and each narrowing switch (`--host-only`, `--windows-only`, `--linux-only`,
+`--no-package`, `--no-windows`, `--no-arm64`, `--no-arch-package`,
+`--no-distro-packages`) drops the completeness requirement with it.
+
+Windows builds produce the self-contained setup installer
 (`dist/taskman-v<version>-windows-<arch>-setup.exe`): a single 100%-Rust
-`taskman-setup.exe` with the application payload embedded and SHA-256
-verified at install time. A Linux or macOS host produces the same Windows
-x86_64 zip and installer by cross-compiling `x86_64-pc-windows-msvc` with
-`cargo-xwin`; a host without that toolchain logs a skip (fatal with
-`--require-all-targets`), `--host-only` and `--no-windows` leave it out.
+`taskman-setup.exe` with the application payload embedded and SHA-256 verified
+at install time.
 
 Linux builds produce a self-contained install tarball: `bin/taskman`,
 `bin/taskman-service` and the `packaging/linux` tree (installer, systemd unit,
 manifest template, desktop entry, icon, AppStream metadata), so the archive is
 installable by extracting it and running `install-linux.sh`.
 
-Every packaging run also builds the pacman package
-(`dist/taskman-v<version>-arch-x86_64.pkg.tar.zst`) from
-`packaging/arch`. `makepkg` runs natively on an Arch host and through `wsl.exe`
-in an Arch WSL distro on Windows, where pacman is not installed at all; a host
-with neither is a documented skip, never a failure. `--no-arch-package` skips
-it on purpose.
+The pacman package (`dist/taskman-v<version>-arch-x86_64.pkg.tar.zst`) is built
+from `packaging/arch` by `makepkg`, natively on an Arch host and through
+`wsl.exe` in an Arch WSL distro anywhere else.
 
-Linux builds with a glibc binary also produce a Debian/Ubuntu package
+A glibc Linux build also produces a Debian/Ubuntu package
 (`taskman-v<version>-debian-ubuntu-<arch>.deb`) and a Fedora package
 (`taskman-v<version>-fedora-<arch>.rpm`), written by `tools/distpkg.py` from
-the payload `install-linux.sh --packaged` stages. `--no-distro-packages` skips
-them. Their scriptlets run `install-linux.sh --post-install`, which restarts
-the core service and relaunches any running GUI.
+the payload `install-linux.sh --packaged` stages. The static musl fallback is
+headless and produces neither. Their scriptlets run
+`install-linux.sh --post-install`, which restarts the core service and
+relaunches any running GUI.
 """
 
 from __future__ import annotations
@@ -425,6 +436,27 @@ def host_target() -> str:
     return f"{arch}-unknown-linux-gnu"
 
 
+@cache
+def host_kind() -> str:
+    """`windows`, `wsl` or `linux`: what this run starts on.
+
+    A label for the log, and the reason a WSL2 run is not mistaken for a native
+    Linux one when an artifact cannot be built: the routes themselves are
+    picked by the capability they need (a native Linux build for the tarballs
+    and the deb/rpm, `wsl.exe` for a `makepkg`), not by this name.
+    """
+    system = platform.system()
+    if system != "Linux":
+        return system.lower()
+    if os.environ.get("WSL_DISTRO_NAME") or os.environ.get("WSL_INTEROP"):
+        return "wsl"
+    try:
+        version = Path("/proc/version").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return "linux"
+    return "wsl" if "microsoft" in version.lower() else "linux"
+
+
 def find_rustc() -> str | None:
     rustc = shutil.which("rustc")
     if rustc is None:
@@ -669,35 +701,35 @@ def xwin_cache_dir() -> Path:
     return base / "cargo-xwin"
 
 
-def xwin_sdk_cached(cache_dir: Path) -> bool:
-    """True when `cargo-xwin` already holds the x86_64 CRT and SDK in `cache_dir`.
+def xwin_sdk_cached(cache_dir: Path, target: str = WINDOWS_X64_TARGET) -> bool:
+    """True when `cargo-xwin` already holds `target`'s CRT and SDK in `cache_dir`.
 
     `cargo-xwin` downloads them from Microsoft on first use. That download is
     large and carries Microsoft's license terms, so the driver never starts it
     on its own: it is a one-time step the user takes, and until then the
-    Windows build is a logged skip. The `DONE` marker is the one `cargo-xwin`
-    itself writes after a complete download; its first line lists the
-    architectures present.
+    Windows build is a logged skip with the setup command. The `DONE` marker is
+    the one `cargo-xwin` itself writes after a complete download; its first
+    line lists the architectures present.
     """
     try:
         lines = (cache_dir / "xwin" / "DONE").read_text(encoding="utf-8").splitlines()
     except OSError:
         return False
-    return bool(lines) and "x86_64" in lines[0].split()
+    return bool(lines) and target.split("-", 1)[0] in lines[0].split()
 
 
-def private_windows_cross() -> WindowsCross | None:
-    """The `.cross` toolchain, when `tools/setup-windows-cross.py` has completed."""
+def private_windows_cross(target: str = WINDOWS_X64_TARGET) -> WindowsCross | None:
+    """The `.cross` toolchain for `target`, when `tools/setup-windows-cross.py` ran."""
     cargo_home = CROSS_DIR / "cargo-home"
     rustup_home = CROSS_DIR / "rustup"
     xwin = cargo_home / "bin" / "cargo-xwin"
-    if not xwin.is_file() or not xwin_sdk_cached(CROSS_DIR / "xwin"):
+    if not xwin.is_file() or not xwin_sdk_cached(CROSS_DIR / "xwin", target):
         return None
     toolchain = next(
         (
             lib.parents[3].name
             for lib in sorted(
-                (rustup_home / "toolchains").glob(f"*/lib/rustlib/{WINDOWS_X64_TARGET}/lib")
+                (rustup_home / "toolchains").glob(f"*/lib/rustlib/{target}/lib")
             )
             if any(lib.glob("libstd-*.rlib"))
         ),
@@ -716,31 +748,33 @@ def private_windows_cross() -> WindowsCross | None:
     return WindowsCross(str(xwin), env, CROSS_TARGET_DIR, f"private toolchain {CROSS_DIR}")
 
 
-def ambient_windows_cross() -> tuple[WindowsCross | None, str]:
+def ambient_windows_cross(target: str = WINDOWS_X64_TARGET) -> tuple[WindowsCross | None, str]:
     """A `cargo-xwin` the host already has (PATH, `~/.cargo/bin`), or why not."""
     xwin = find_cargo_tool("cargo-xwin")
     if xwin is None:
         return None, "cargo-xwin is not installed"
-    if not ensure_rust_target(WINDOWS_X64_TARGET):
-        return None, f"the {WINDOWS_X64_TARGET} standard library is not installed"
-    if not xwin_sdk_cached(xwin_cache_dir()):
-        return None, "the Microsoft CRT/Windows SDK is not cached"
+    if not ensure_rust_target(target):
+        return None, f"the {target} standard library is not installed"
+    if not xwin_sdk_cached(xwin_cache_dir(), target):
+        return None, f"the {target} Microsoft CRT/Windows SDK is not cached"
     return WindowsCross(xwin, {}, ROOT / "target", "cargo-xwin on this host"), ""
 
 
-def windows_cross_toolchain() -> tuple[WindowsCross | None, str | None]:
+def windows_cross_toolchain(
+    target: str = WINDOWS_X64_TARGET,
+) -> tuple[WindowsCross | None, str | None]:
     """Resolve the Windows cross toolchain: ``(toolchain, None)`` or ``(None, why not)``.
 
     Everything checked here is a tool or component the driver cannot supply
     itself, so a missing one is a reason to skip with instructions rather than
-    a build failure: that is how a missing Arch `makepkg` is treated on
-    Windows. The private `.cross` toolchain wins over an ambient one because
-    it is complete by construction.
+    a build failure — unless the run is a release run, which refuses to finish
+    without the artifact. The private `.cross` toolchain wins over an ambient
+    one because it is complete by construction.
     """
-    private = private_windows_cross()
+    private = private_windows_cross(target)
     if private is not None:
         return private, None
-    ambient, why = ambient_windows_cross()
+    ambient, why = ambient_windows_cross(target)
     if ambient is not None:
         return ambient, None
     return None, (
@@ -751,8 +785,10 @@ def windows_cross_toolchain() -> tuple[WindowsCross | None, str | None]:
     )
 
 
-def build_windows_cross(profile: str) -> tuple[Path | None, bool]:
-    """Cross-build the Windows x86_64 GUI, service and setup (non-Windows host).
+def build_windows_cross(
+    profile: str, target: str = WINDOWS_X64_TARGET
+) -> tuple[Path | None, bool]:
+    """Cross-build one Windows GUI, service and setup (non-Windows host).
 
     Returns ``(taskman.exe, attempted)``; ``attempted`` is False when the host
     lacks the toolchain, so the caller can tell a skip from a failed build.
@@ -760,13 +796,16 @@ def build_windows_cross(profile: str) -> tuple[Path | None, bool]:
     links with lld-link, which understands the same hardening and installer
     arguments (`/CETCOMPAT`, `/DELAYLOAD`, `/MANIFESTUAC`) the MSVC linker gets
     on a Windows host, so the result is the artifact a Windows host builds and
-    not a degraded stand-in.
+    not a degraded stand-in. Both architectures go through here: `XWIN_ARCH`
+    pins the one CRT/SDK set this build needs, so an ARM64 build never demands
+    the x86_64 one (or the other way round).
     """
-    toolchain, reason = windows_cross_toolchain()
+    arch = target.split("-", 1)[0]
+    toolchain, reason = windows_cross_toolchain(target)
     if toolchain is None:
-        log(f"windows x86_64 cross build unavailable: {reason} - skipping")
+        log(f"windows {arch} cross build unavailable: {reason} - skipping")
         return None, False
-    log(f"building windows x86_64 with {toolchain.label}")
+    log(f"building windows {arch} with {toolchain.label}")
     # The binary found above is run directly: a `~/.cargo/bin` that is not on
     # PATH would hide it from `cargo xwin`'s subcommand lookup. It expects the
     # subcommand name as its first argument, exactly as cargo passes it.
@@ -777,37 +816,42 @@ def build_windows_cross(profile: str) -> tuple[Path | None, bool]:
         "--profile",
         profile,
         "--target",
-        WINDOWS_X64_TARGET,
+        target,
         "--workspace",
     ]
-    # Only x86_64 is built, so only x86_64 may be fetched or demanded: the
-    # default also wants aarch64, which would start a second SDK download.
-    env = {**toolchain.env, "XWIN_ARCH": "x86_64"}
+    env = {**toolchain.env, "XWIN_ARCH": arch}
     if toolchain.target_dir != ROOT / "target":
         env["CARGO_TARGET_DIR"] = str(toolchain.target_dir)
     if profile != "dev":
-        env.update(release_rustflags(True) or {})
+        env.update(release_rustflags(True, arm64=target.startswith("aarch64-")) or {})
     if not run(command, env=env):
         return None, True
-    out_dir = toolchain.target_dir / WINDOWS_X64_TARGET / ("debug" if profile == "dev" else profile)
+    out_dir = toolchain.target_dir / target / ("debug" if profile == "dev" else profile)
     exe = out_dir / "taskman.exe"
     if not exe.exists():
-        log(f"windows x86_64 binary missing after build: {exe}")
+        log(f"windows {arch} binary missing after build: {exe}")
         return None, True
     return exe, True
 
 
-def build_windows_arm64(profile: str) -> Path | None:
-    """Cross-build the Windows ARM64 GUI + service (Windows host only)."""
+def build_windows_arm64(profile: str) -> tuple[Path | None, bool]:
+    """Build the Windows ARM64 GUI + service natively (Windows x86_64 host).
+
+    Returns ``(taskman.exe, attempted)``. An x86_64 Windows host builds it with
+    the ARM64 MSVC toolset of the same Visual Studio/SDK installation; only the
+    target's Rust std may be missing, and rustup installs that.
+    """
     if platform.system() != "Windows":
-        log("windows arm64 build requires a Windows host - skipping")
-        return None
+        return None, False
     if host_target().startswith("aarch64-"):
         # The host build already produced the ARM64 binaries.
-        return None
-    if WINDOWS_ARM64_TARGET not in installed_rust_targets():
-        log(f"target {WINDOWS_ARM64_TARGET} not installed - skipping windows arm64")
-        return None
+        return None, False
+    if not ensure_rust_target(WINDOWS_ARM64_TARGET):
+        log(
+            f"windows arm64 needs the {WINDOWS_ARM64_TARGET} standard library and "
+            "rustup could not install it - install it by hand or pass --no-arm64"
+        )
+        return None, False
     env = release_rustflags(True, arm64=True) if profile != "dev" else None
     if not run(
         [
@@ -821,12 +865,12 @@ def build_windows_arm64(profile: str) -> Path | None:
         ],
         env=env,
     ):
-        return None
+        return None, True
     exe = ROOT / "target" / WINDOWS_ARM64_TARGET / profile / "taskman.exe"
     if not exe.exists():
         log(f"windows arm64 binary missing after build: {exe}")
-        return None
-    return exe
+        return None, True
+    return exe, True
 
 
 def build_host(profile: str) -> Path | None:
@@ -1070,15 +1114,32 @@ class ArchPackageHost(NamedTuple):
         return run(self.argv(args, env))
 
 
+def wsl_exe() -> str | None:
+    """The `wsl.exe` this host can start, or None when it is not a WSL machine.
+
+    Windows has it on PATH. A WSL distro only reaches the sibling distros when
+    interop is enabled (`/etc/wsl.conf`, `[interop] enabled=true`); with interop
+    off — the default in hardened setups — there is no `wsl.exe` inside the
+    distro and the driver stays with what that distro can build itself.
+    """
+    return shutil.which("wsl.exe") or shutil.which("wsl")
+
+
 def wsl_path(wsl: str, distro: str, path: Path) -> str | None:
     """`path` as that distro spells it, or None when the translation fails.
 
     `/mnt/c/...` is only the default: a distro that sets `root=` in
     /etc/wsl.conf mounts the Windows drives somewhere else, and `wslpath` is
     the only authority on the spelling that distro actually resolves.
+
+    The path goes in with forward slashes on purpose: `wsl.exe` joins its
+    arguments into a command line the distro re-parses, and there a backslash is
+    an escape character — `wslpath -u C:\\Users\\...` arrives as
+    `C:Users...` and fails. This is not cosmetic: it is the difference between
+    finding the checkout and reporting it missing.
     """
     proc = subprocess.run(
-        [wsl, "-d", distro, "--", "wslpath", "-a", "-u", str(path)],
+        [wsl, "-d", distro, "--", "wslpath", "-a", "-u", path.as_posix()],
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -1147,24 +1208,45 @@ def wsl_has_makepkg(wsl: str, distro: str) -> bool:
     return proc.returncode == 0
 
 
+def wsl_has_posix_packaging(wsl: str, distro: str) -> bool:
+    """True when the distro can stage a package payload: `bash` and `python3`.
+
+    `tools/linux_packages.py` is the only part of the packaging that has to run
+    on a POSIX filesystem (it stamps the modes `install-linux.sh --packaged`
+    reads back), and it needs nothing else: the deb/rpm writer is pure Python.
+    """
+    proc = subprocess.run(
+        [
+            wsl,
+            "-d",
+            distro,
+            "--",
+            "bash",
+            "-lc",
+            "command -v bash >/dev/null && command -v python3 >/dev/null",
+        ],
+        capture_output=True,
+    )
+    return proc.returncode == 0
+
+
 @cache
 def arch_package_host() -> ArchPackageHost | None:
-    """The `makepkg` this run packages with, or None when the host has none.
+    """The `makepkg` this run packages with, or None when this host has none.
 
     A native `makepkg` wins: on an Arch machine the package builds without
-    crossing another filesystem layer. Windows has no pacman, so there the only
-    `makepkg` lives in an Arch WSL distro, and this driver reaches it with
-    `wsl.exe` instead of giving up — the package is one of the artifacts a
-    release ships, not an extra step someone has to remember.
+    crossing another filesystem layer. A non-Arch host reaches an Arch WSL
+    distro through `wsl.exe` instead of giving up — the package is one of the
+    artifacts a release ships, not an extra step someone has to remember. That
+    holds on Windows, where pacman does not exist at all, and inside a non-Arch
+    WSL distro whose sibling is Arch.
     """
     native = shutil.which("makepkg")
     if native:
         return ArchPackageHost(
             native, str(ARCH_PACKAGING), str(DIST), {"PKGDEST": str(DIST)}
         )
-    if platform.system() != "Windows":
-        return None
-    wsl = shutil.which("wsl.exe") or shutil.which("wsl")
+    wsl = wsl_exe()
     if wsl is None:
         return None
     for distro in wsl_distro_names(wsl):
@@ -1313,8 +1395,8 @@ def release_package_names(
     """The Linux packages every release ships, by file name.
 
     They are not extras: a release without the pacman package and the deb/rpm
-    pair is incomplete, which is why `--require-all-targets` refuses to finish
-    when one of these is missing from `dist/`.
+    pair is incomplete, which is why a release run refuses to finish when one of
+    these is missing from `dist/`.
     """
     names: list[str] = []
     if arch_package:
@@ -1324,11 +1406,6 @@ def release_package_names(
             names.append(distro_package_name(version, "debian-ubuntu", arch, "deb"))
             names.append(distro_package_name(version, "fedora", arch, "rpm"))
     return names
-
-
-def missing_release_packages(names: list[str], dist: Path) -> list[str]:
-    """The names of `names` that `dist` does not carry."""
-    return [name for name in names if not (dist / name).is_file()]
 
 
 def release_artifact_names(version: str) -> list[list[str]]:
@@ -1399,7 +1476,8 @@ def finalize_dist(version: str) -> bool:
         log(
             "release incomplete - not in dist/: "
             + ", ".join(missing)
-            + " (build the missing half, then run this again)"
+            + " (each one was logged with the toolchain it needs; --allow-missing "
+            "finishes without them)"
         )
         return False
     log("release complete: archives, installers and distribution packages all present")
@@ -1415,21 +1493,76 @@ def load_distpkg():
     return module
 
 
-def build_distro_packages(version: str, gui_exe: Path, arch: str) -> bool:
-    """Write the Debian/Ubuntu `.deb` and the Fedora `.rpm` for one Linux target.
+class LinuxPackageHost(NamedTuple):
+    """Where the deb/rpm payload can be staged, and the checkout's spelling there.
+
+    `wsl is None` is this host: `_write_distro_packages` runs in-process. Every
+    other field is only set for the WSL route, where `tools/linux_packages.py`
+    runs inside that distro because `install-linux.sh --packaged` and
+    `tools/distpkg.py` need POSIX file modes a Windows filesystem does not have.
+    """
+
+    wsl: str | None = None
+    distro: str | None = None
+    root: str = ""
+
+    @property
+    def label(self) -> str:
+        if self.wsl is None or self.distro is None:
+            return "this host"
+        return f"WSL distro {self.distro}"
+
+    def argv(self, args: list[str], env: dict[str, str] | None = None) -> list[str]:
+        """`tools/linux_packages.py args` as that distro runs it from anywhere.
+
+        `wsl.exe` has no environment of its own, so the variables are handed to
+        `env` — a single argv element each, so a value with spaces cannot be
+        split by a shell.
+        """
+        return [
+            str(self.wsl),
+            "-d",
+            str(self.distro),
+            "--",
+            "env",
+            *(f"{name}={value}" for name, value in (env or {}).items()),
+            "python3",
+            f"{self.root}/tools/linux_packages.py",
+            *args,
+        ]
+
+
+@cache
+def linux_package_host() -> LinuxPackageHost | None:
+    """Where the deb/rpm packages can be written, or None when nowhere can.
+
+    A Linux host is the direct route. A Windows host delegates to a WSL distro
+    that has `bash` and `python3` — the only two things the staging needs — and
+    reaches the checkout through that distro's own spelling of the path, so the
+    packages land in the same `dist/` as the other artifacts.
+    """
+    if platform.system() == "Linux":
+        return LinuxPackageHost()
+    wsl = wsl_exe()
+    if wsl is None:
+        return None
+    for distro in wsl_distro_names(wsl):
+        if not wsl_has_posix_packaging(wsl, distro):
+            continue
+        root = wsl_path(wsl, distro, ROOT)
+        if root is None:
+            continue
+        return LinuxPackageHost(wsl, distro, root)
+    return None
+
+
+def _write_distro_packages(version: str, gui_exe: Path, arch: str) -> bool:
+    """Write the `.deb` and the `.rpm` for one Linux target on a POSIX host.
 
     `arch` is the release naming (`x86_64` or `arm64`). The payload is staged by
     `install-linux.sh --packaged`, the installer every other artifact uses, so
-    the layout is described exactly once. Needs a POSIX `bash`: a Windows host
-    logs a skip, like a missing makepkg.
+    the layout is described exactly once.
     """
-    if platform.system() != "Linux":
-        log(
-            "deb/rpm packages need a Linux host with POSIX file modes - skipping; "
-            "they are part of every release, so build them in a Linux/WSL distro "
-            "(see llm-wiki/build.md, 'Release artifact set')"
-        )
-        return True
     service_exe = gui_exe.with_name(LINUX_SERVICE_BINARY)
     if not service_exe.exists():
         log(f"core service binary missing for the deb/rpm packages: {service_exe}")
@@ -1481,6 +1614,45 @@ def build_distro_packages(version: str, gui_exe: Path, arch: str) -> bool:
         (DIST / name).write_bytes(data)
         log(f"packaged: {DIST / name}")
     return True
+
+
+def build_distro_packages(
+    version: str, targets: list[tuple[Path, str]], profile: str = "release"
+) -> bool:
+    """Write the Debian/Ubuntu `.deb` and the Fedora `.rpm` for every Linux target.
+
+    `targets` is one `(gui binary, release arch)` per built Linux artifact. The
+    payload needs POSIX file modes, so a Windows host runs the staging in a WSL
+    distro (`tools/linux_packages.py`) instead of skipping the packages: like
+    the pacman package they are part of the release, not an extra step.
+    """
+    if not targets:
+        return True
+    host = linux_package_host()
+    if host is None:
+        # A skip, like a missing makepkg: `--allow-missing` finishes without the
+        # packages, and a release run fails at the completeness check that names
+        # them. A real staging error below is a failure either way.
+        log(
+            "no Linux host and no WSL distro with bash + python3 - cannot stage "
+            "the deb/rpm payload (it needs POSIX file modes); install a WSL "
+            "distro (see llm-wiki/build.md, 'Release artifact set')"
+        )
+        return True
+    if host.wsl is None:
+        ok = True
+        for gui_exe, arch in targets:
+            ok &= _write_distro_packages(version, gui_exe, arch)
+        return ok
+    args = ["--version", version, "--profile", profile, "--no-arch-package"]
+    for _gui_exe, arch in targets:
+        args += ["--arch", arch]
+    env = {}
+    epoch = os.environ.get("SOURCE_DATE_EPOCH", "").strip()
+    if epoch:
+        env["SOURCE_DATE_EPOCH"] = epoch
+    log(f"staging the deb/rpm packages in {host.label}")
+    return run(host.argv(args, env))
 
 
 def package_zip(name: str, files: list[tuple[Path, str]]) -> Path:
@@ -1581,6 +1753,29 @@ def package_setup(
         discard(f"cannot move verified setup into {dest}: {error}")
         return None
     return dest
+
+
+def windows_artifact(
+    version: str, profile: str, exe: Path, label: str, package: bool
+) -> tuple[str, list[tuple[Path, str]]] | None:
+    """One Windows build's archive entry, and its setup installer unless told not to.
+
+    `label` is the release tag (`windows-x86_64`, `windows-arm64`). Returns the
+    entry for the packaging loop, or None when the core service binary is
+    missing — an archive without the broker is not installable, so that fails
+    the artifact instead of shipping half a product.
+    """
+    service_exe = exe.with_name("taskman-service.exe")
+    if not service_exe.exists():
+        log(f"core service binary missing after build: {service_exe}")
+        return None
+    files = [(exe, "taskman.exe"), (service_exe, "taskman-service.exe")]
+    if package:
+        setup = package_setup(profile, exe, service_exe, label, version)
+        if setup is None:
+            return None
+        log(f"setup installer ready: {setup}")
+    return f"taskman-v{version}-{label}", files
 
 
 def audit_scan() -> bool:
@@ -1767,17 +1962,52 @@ def live_tests() -> bool:
     )
 
 
+def completeness_required(args: argparse.Namespace) -> bool:
+    """True when this run has to leave the whole release in `dist/`.
+
+    A bare `python build.py` is a release run. `--allow-missing` and every
+    switch that leaves an artifact out (`--host-only`, `--linux-only`,
+    `--windows-only`, `--no-package`, `--no-windows`, `--no-arm64`,
+    `--no-arch-package`, `--no-distro-packages`) say this run is not one, so
+    the completeness check is not applied to it. `--require-all-targets` is the
+    older spelling of the same requirement and still wins over `--allow-missing`.
+    """
+    narrowed = (
+        args.host_only
+        or args.linux_only
+        or args.windows_only
+        or args.no_package
+        or args.no_windows
+        or args.no_arm64
+        or args.no_arch_package
+        or args.no_distro_packages
+    )
+    return bool(args.require_all_targets) or (not narrowed and not args.allow_missing)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--debug", action="store_true", help="build the dev profile instead of release")
     ap.add_argument(
-        "--host-only", action="store_true", help="skip the linux and windows cross builds"
+        "--host-only",
+        action="store_true",
+        help="build this host's artifact only (no cross builds, no packages)",
     )
-    ap.add_argument("--linux-only", action="store_true", help="skip the host build")
+    ap.add_argument(
+        "--linux-only", action="store_true", help="build the Linux artifacts only"
+    )
+    ap.add_argument(
+        "--windows-only", action="store_true", help="build the Windows artifacts only"
+    )
     ap.add_argument(
         "--all-targets",
         action="store_true",
-        help="also build Windows ARM64 and Linux ARM64 artifacts",
+        help="accepted for compatibility: ARM64 is part of every run",
+    )
+    ap.add_argument(
+        "--no-arm64",
+        action="store_true",
+        help="skip the Windows and Linux ARM64 artifacts",
     )
     ap.add_argument(
         "--no-package", action="store_true", help="build but skip dist/ packaging"
@@ -1795,7 +2025,12 @@ def main() -> int:
     ap.add_argument(
         "--require-all-targets",
         action="store_true",
-        help="fail when a requested target has to be skipped for missing tooling",
+        help="kept for compatibility: a complete release is required unless the run is narrowed",
+    )
+    ap.add_argument(
+        "--allow-missing",
+        action="store_true",
+        help="finish successfully with a partial dist/ instead of failing",
     )
     ap.add_argument(
         "--no-provision",
@@ -1870,8 +2105,18 @@ def main() -> int:
 
     failures = 0
     artifacts: list[tuple[str, list[tuple[Path, str]]]] = []
-    host_requested = not args.linux_only
-    linux_requested = not args.host_only
+    host_is_windows = platform.system() == "Windows"
+    # `--windows-only`/`--linux-only` pick one family of artifacts. The native
+    # build belongs to whichever family the host is: on Windows it is the
+    # Windows x86_64 build, on Linux it is the x86_64 glibc build the tarball
+    # and the deb/rpm packages are made from.
+    windows_requested = not args.linux_only and not args.host_only
+    linux_requested = not args.host_only and not args.windows_only
+    host_requested = not args.linux_only and (host_is_windows or not args.windows_only)
+    include_arm64 = not args.no_arm64
+    # A run that was told to leave an artifact out cannot be asked for the
+    # whole set; see `completeness_required`.
+    expect_complete = completeness_required(args)
 
     # Only when `cargo-zigbuild` is the backend that will be picked: it needs a
     # zig binary, and a host without one would otherwise skip both Linux
@@ -1890,99 +2135,72 @@ def main() -> int:
             failures += 1
         else:
             log(f"host binary ready: {exe}")
-            arc = "taskman.exe" if exe.suffix == ".exe" else "taskman"
-            host_files = [(exe, arc)]
-            windows_service_exe: Path | None = None
-            if platform.system() == "Windows":
-                service_exe = exe.with_name("taskman-service.exe")
-                if not service_exe.exists():
-                    log(f"core service binary missing after build: {service_exe}")
+            if host_is_windows:
+                entry = windows_artifact(
+                    version, profile, exe, host_tag(), not args.no_package
+                )
+                if entry is None:
                     failures += 1
                 else:
-                    host_files.append((service_exe, "taskman-service.exe"))
-                    windows_service_exe = service_exe
-            if platform.system() != "Linux" or not linux_requested:
+                    artifacts.append(entry)
+            elif platform.system() != "Linux" or not linux_requested:
+                # macOS, or a Linux `--host-only` run: the binary as a bare
+                # archive. A Linux host that also builds the Linux payload folds
+                # its binaries into that tarball, so they ship only once.
+                host_files = [(exe, "taskman")]
                 if platform.system() == "Linux" and LINUX_DESKTOP.exists():
                     host_files.append(
-                        (LINUX_DESKTOP, "share/applications/io.github.aufkrawall.Taskman.desktop")
+                        (
+                            LINUX_DESKTOP,
+                            "share/applications/io.github.aufkrawall.Taskman.desktop",
+                        )
                     )
                 artifacts.append((f"taskman-v{version}-{host_tag()}", host_files))
-            if windows_service_exe is not None and not args.no_package:
-                setup = package_setup(
-                    profile, exe, windows_service_exe, host_tag(), version
-                )
-                if setup is None:
-                    failures += 1
-                else:
-                    log(f"setup installer ready: {setup}")
 
-    # Windows ARM64: a Windows x64 host cross-builds it with the MSVC ARM64
-    # toolset. On an ARM64 host the host artifact already IS the ARM64 build.
-    windows_arm64_possible = (
-        platform.system() == "Windows"
+    # Windows ARM64 on a Windows host: the same Visual Studio/SDK installation
+    # carries the ARM64 MSVC toolset, so an x86_64 host builds it here. On an
+    # ARM64 host the host build already IS the ARM64 artifact.
+    if (
+        include_arm64
+        and windows_requested
+        and host_is_windows
         and not host_target().startswith("aarch64-")
-    )
-    if args.all_targets and host_requested and windows_arm64_possible:
-        exe = build_windows_arm64(profile)
+    ):
+        exe, attempted = build_windows_arm64(profile)
         if exe is None:
-            if args.require_all_targets:
-                log("windows arm64 build required (--require-all-targets)")
+            if attempted or expect_complete:
                 failures += 1
         else:
             log(f"windows arm64 binary ready: {exe}")
-            files = [(exe, "taskman.exe")]
-            service_exe = exe.with_name("taskman-service.exe")
-            if not service_exe.exists():
-                log(f"core service binary missing after build: {service_exe}")
+            entry = windows_artifact(
+                version, profile, exe, "windows-arm64", not args.no_package
+            )
+            if entry is None:
                 failures += 1
             else:
-                files.append((service_exe, "taskman-service.exe"))
-            artifacts.append((f"taskman-v{version}-windows-arm64", files))
-            if service_exe.exists() and not args.no_package:
-                setup = package_setup(profile, exe, service_exe, "windows-arm64", version)
-                if setup is None:
+                artifacts.append(entry)
+
+    # Windows x86_64 and ARM64 from a non-Windows host. They are cross builds
+    # like the Linux ones, so `--host-only` leaves them out, and a host without
+    # the toolchain skips them — which a release run then fails on.
+    if windows_requested and not host_is_windows and not args.no_windows:
+        wanted = [(WINDOWS_X64_TARGET, "windows-x86_64")]
+        if include_arm64:
+            wanted.append((WINDOWS_ARM64_TARGET, "windows-arm64"))
+        for target, label in wanted:
+            exe, attempted = build_windows_cross(profile, target)
+            if exe is None:
+                if attempted or expect_complete:
+                    failures += 1
+            else:
+                log(f"{label} binary ready: {exe}")
+                entry = windows_artifact(
+                    version, profile, exe, label, not args.no_package
+                )
+                if entry is None:
                     failures += 1
                 else:
-                    log(f"setup installer ready: {setup}")
-
-    # Windows x86_64 from a non-Windows host. It is a cross build like the
-    # Linux one, so `--host-only` leaves it out, and like the Linux one a host
-    # without the toolchain skips it unless `--require-all-targets` is given.
-    windows_cross_requested = (
-        platform.system() != "Windows"
-        and not args.host_only
-        and not args.linux_only
-        and not args.no_windows
-    )
-    if windows_cross_requested:
-        exe, attempted = build_windows_cross(profile)
-        if exe is None:
-            if attempted:
-                failures += 1
-            elif args.require_all_targets:
-                log("windows build required (--require-all-targets) but no toolchain")
-                failures += 1
-        else:
-            log(f"windows x86_64 binary ready: {exe}")
-            service_exe = exe.with_name("taskman-service.exe")
-            if not service_exe.exists():
-                log(f"core service binary missing after build: {service_exe}")
-                failures += 1
-            else:
-                artifacts.append(
-                    (
-                        f"taskman-v{version}-windows-x86_64",
-                        [(exe, "taskman.exe"), (service_exe, "taskman-service.exe")],
-                    )
-                )
-                if not args.no_package:
-                    setup = package_setup(
-                        profile, exe, service_exe, "windows-x86_64", version
-                    )
-                    if setup is None:
-                        failures += 1
-                    else:
-                        log(f"setup installer ready: {setup}")
+                    artifacts.append(entry)
 
     linux_x86_64_flavor: str | None = None
     linux_distro_exes: list[tuple[Path, str]] = []
@@ -2001,13 +2219,15 @@ def main() -> int:
             else:
                 suffix = "" if flavor == "gnu" else f"-{flavor}"
                 artifacts.append((f"taskman-v{version}-linux-x86_64{suffix}", files))
-        elif attempted:
-            failures += 1
-        elif args.require_all_targets:
-            log("linux build required (--require-all-targets) but no toolchain")
+        elif attempted or expect_complete:
+            if not attempted:
+                log(
+                    "linux x86_64 release artifact required but this host has no "
+                    "cross, no cargo-zigbuild + zig and no musl std to build with"
+                )
             failures += 1
 
-    if linux_requested and args.all_targets:
+    if linux_requested and include_arm64:
         exe, attempted, flavor = build_linux(profile, LINUX_ARM64_TARGET)
         if exe is not None:
             log(f"linux arm64 binary ready ({flavor}): {exe}")
@@ -2017,10 +2237,12 @@ def main() -> int:
                 failures += 1
             else:
                 artifacts.append((f"taskman-v{version}-linux-arm64", files))
-        elif attempted:
-            failures += 1
-        elif args.require_all_targets:
-            log("linux arm64 build required (--require-all-targets) but no toolchain")
+        elif attempted or expect_complete:
+            if not attempted:
+                log(
+                    f"linux arm64 release artifact required but {LINUX_ARM64_TARGET} "
+                    "has no cross toolchain on this host"
+                )
             failures += 1
 
     if not args.no_package:
@@ -2041,27 +2263,15 @@ def main() -> int:
             failures += 1
 
     if not args.no_package and not args.no_distro_packages:
-        for gui_exe, arch in linux_distro_exes:
-            if not build_distro_packages(version, gui_exe, arch):
-                failures += 1
+        if not build_distro_packages(version, linux_distro_exes, profile):
+            failures += 1
 
-    # The packages above are part of the release, not an extra: the release
-    # switch (`--require-all-targets`) therefore also refuses to finish without
-    # them, instead of leaving a published release that quietly lacks them.
-    if args.require_all_targets and not args.no_package:
-        expected = release_package_names(
-            version,
-            [arch for _exe, arch in linux_distro_exes],
-            arch_package=linux_requested and not args.no_arch_package,
-            distro_packages=not args.no_distro_packages,
-        )
-        missing = missing_release_packages(expected, DIST)
-        if missing:
-            log(
-                "missing release packages (--require-all-targets): "
-                + ", ".join(missing)
-            )
-            failures += len(missing)
+    # The sidecars are written last and the run refuses to finish while any
+    # artifact of the set is missing. This is what a bare `python build.py`
+    # means: if it succeeded, `dist/` holds the whole release.
+    if expect_complete and not args.no_package:
+        if not finalize_dist(version):
+            failures += 1
 
     if failures:
         log(f"DONE with {failures} failure(s)")

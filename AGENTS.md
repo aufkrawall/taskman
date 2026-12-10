@@ -16,9 +16,9 @@
   - Ordinary change → `cargo test -p <touched-crate>`.
   - Cross-crate changes, engine/model/settings/platform changes, or anything
     startup-sensitive → full gate: `python build.py --check` — fmt --check,
-    clippy `-D warnings`, workspace tests, then the host and Linux artifact
-    build and packaging (`--host-only` skips Linux; `--require-all-targets`
-    makes a skipped Linux build fatal).
+    clippy `-D warnings`, workspace tests, then the complete release set and
+    the completeness check (see the release bullet below). `--host-only`
+    narrows it to the host artifact.
 - The light gate does NOT cover lint or cross-crate breakage.
 - The heavy gate covers formatting, clippy with warnings-as-errors, all
   workspace tests (incl. Windows integration tests), and release packaging.
@@ -28,26 +28,38 @@
   `cargo +stable clippy --workspace --all-targets --all-features --target-dir target/clippy-stable -- -D warnings`
   — see `llm-wiki/build.md` § CI.
 - **Always end a code-change session with a release build**
-  (`python build.py --host-only`; already covered when the heavy gate ran)
-  so `target/release/taskman.exe` — the binary the user actually launches —
-  is never stale relative to the commit. The dev loop above only refreshes
+  (`python build.py`; already covered when the heavy gate ran) so
+  `target/release/taskman.exe` — the binary the user actually launches — is
+  never stale relative to the commit, and `dist/` holds the complete release.
+  `--host-only` is enough when only that binary matters, but it leaves `dist/`
+  partial and skips the completeness check. The dev loop above only refreshes
   `target/debug`; a warm incremental release rebuild is cheap by design
   (thin LTO, parallel codegen).
-- **Release/deployment:** `python build.py` produces host + Linux x86_64
-  release artifacts into `dist/` by default. See `llm-wiki/build.md`. The
-  Linux build always runs: `cross` or `cargo-zigbuild` is preferred for a
-  glibc binary, and without either the self-contained `rust-lld` musl path is
-  used (rustup std component only). `--host-only` skips Linux;
-  `--require-all-targets` makes a skipped Linux build fatal.
+- **Release/deployment:** `python build.py` builds the WHOLE release, on any
+  host — native Windows, a WSL2 distro or native Linux: Windows x86_64 and
+  ARM64 zips plus setup installers, Linux x86_64 and ARM64 tarballs, the
+  pacman/deb/rpm packages, a `.sha256` sidecar each, then it fails while
+  anything is missing. **A successful `python build.py` means `dist/` holds the
+  complete release**; that is the expected end state of an agent session, so do
+  not report success on a partial `dist/`. Each artifact comes from the
+  environment that can build it (see `llm-wiki/build.md` § Release artifact
+  set): the Linux build uses `cross` or `cargo-zigbuild` and falls back to the
+  self-contained `rust-lld` musl path (x86_64, headless); the Windows build is
+  native on Windows and `cargo-xwin` elsewhere; `makepkg` and the deb/rpm
+  staging run in a WSL distro when the host is Windows. A missing toolchain
+  fails the run with the command to fix it instead of skipping silently:
+  `--allow-missing` (and every narrowing switch: `--host-only`,
+  `--windows-only`, `--linux-only`, `--no-package`, `--no-arm64`,
+  `--no-windows`, `--no-arch-package`, `--no-distro-packages`) opts out of the
+  completeness requirement.
 - **Every release ships the Linux packages too, always:** the pacman package
   and the Debian/Ubuntu and Fedora packages belong to the release artifact set
   next to the tarballs and installers — a release missing any of them is
-  incomplete and must not be published. They need `makepkg` (Arch host or Arch
-  WSL distro) and a Linux host with POSIX file modes for `install-linux.sh
-  --packaged`, so a Windows-only run does not produce them: run the packaging
-  step inside the distro before tagging. `--require-all-targets` fails when a
-  package is missing from `dist/`. See `llm-wiki/build.md` § Release artifact
-  set for the asset list and the exact commands.
+  incomplete and must not be published. `python build.py` builds them itself:
+  `makepkg` natively on an Arch host or through `wsl.exe` in an Arch WSL
+  distro, and the deb/rpm payload in a WSL distro when the host is Windows
+  (`install-linux.sh --packaged` needs POSIX file modes). See
+  `llm-wiki/build.md` § Release artifact set for the asset list.
 - Compile-time policy: profiles are tuned for fast iteration and fast
   releases (thin LTO, parallel codegen units, line-tables-only debuginfo).
   Do NOT reintroduce fat LTO / `codegen-units = 1`; the measured benefit was
@@ -89,15 +101,17 @@
     and on Windows wrap the command as
     `python tools/offline-crates.py -- cargo test -p tm-app`; see
     `llm-wiki/build.md` § "Building where cargo cannot reach crates.io".
-  - The release artifact set builds under the sandbox in three steps: `python
-    build.py --all-targets`; then the distro half as its own command
-    (`wsl.exe -d <distro> -- python3 /mnt/c/<checkout>/tools/linux_packages.py`,
-    prefixed with `MSYS_NO_PATHCONV=1` in Git Bash, because a sandboxed child
-    cannot start `wsl.exe` and Git Bash rewrites the `/mnt/c` argument); then
-    `python build.py --finalize-dist` for the `.sha256` sidecars and the
-    completeness check. `build.py` unpacks zig into `.zig/` and keeps the
-    `cargo-zigbuild` and zig caches in `target/`, so nothing it runs writes
-    outside the checkout. See `llm-wiki/build.md` § "Release artifact set".
+  - The release artifact set is one command: `python build.py`. `build.py`
+    starts `wsl.exe` itself for the packages that need POSIX, so the old
+    three-step split is gone. If a sandbox does refuse that child process, the
+    run fails naming the missing package instead of shipping a partial release;
+    then run
+    `wsl.exe -d <distro> -- python3 /mnt/c/<checkout>/tools/linux_packages.py`
+    by hand (prefix `MSYS_NO_PATHCONV=1` in Git Bash) and
+    `python build.py --finalize-dist`. `build.py` unpacks zig into `.zig/` and
+    keeps the `cargo-zigbuild` and zig caches in `target/`, so nothing it runs
+    writes outside the checkout. See `llm-wiki/build.md` § "Release artifact
+    set".
   - Write multi-line scripts with the Write tool and change them with Edit;
     avoid `sed -i` for replacements that contain backslashes or quotes
     (Git Bash escaping mangles them).

@@ -23,7 +23,12 @@ jobs:
         with:
           python-version: '3.12'
       - name: Full quality gate
-        run: python build.py --check
+        # The runner has no WSL distro, so the pacman package and the deb/rpm
+        # staging cannot be built here: `--allow-missing` keeps the completeness
+        # check out of CI without hiding a build failure (a toolchain that is
+        # present and fails still fails the job). Releases are cut on a machine
+        # that has the distro (llm-wiki/build.md, "Release artifact set").
+        run: python build.py --check --allow-missing
 
   # The Windows gate can type-check the Linux backend but it cannot RUN any of
   # it: every `#[cfg(target_os = "linux")]` test is compiled away, and two
@@ -62,7 +67,7 @@ jobs:
           # about correctness instead of formatting taste.
           shellcheck -x -S warning packaging/linux/install-linux.sh packaging/linux/uninstall-linux.sh packaging/linux/build-artifact.sh
       - name: Python build tests
-        run: python tools/tests/test_build_linux.py && python tools/tests/test_build_host.py && python tools/tests/test_build_arch.py && python tools/tests/test_distpkg.py
+        run: python tools/tests/test_build_linux.py && python tools/tests/test_build_host.py && python tools/tests/test_build_arch.py && python tools/tests/test_build_distro_packages.py && python tools/tests/test_distpkg.py
       - name: glibc GUI artifact (build.py cannot make this on Windows)
         run: packaging/linux/build-artifact.sh --verify
       - uses: actions/upload-artifact@v4

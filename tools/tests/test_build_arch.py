@@ -193,6 +193,24 @@ class ArchPackageHostTests(unittest.TestCase):
             self.assertIsNone(build.arch_package_host())
 
 
+class WslPathTests(unittest.TestCase):
+    def test_the_path_goes_in_with_forward_slashes(self):
+        # `wsl.exe` joins its arguments into a command line the distro
+        # re-parses; a backslash would be eaten there and the checkout would
+        # look missing.
+        calls = []
+
+        def fake_run(cmd, **_kwargs):
+            calls.append(cmd)
+            return completed(cmd, 0, "/mnt/c/repo\n")
+
+        with patch.object(build.subprocess, "run", side_effect=fake_run):
+            translated = build.wsl_path(WSL, "arch", Path(r"C:\repo"))
+
+        self.assertEqual(translated, "/mnt/c/repo")
+        self.assertEqual(calls[0][-1], "C:/repo")
+
+
 class FakeHost:
     label = "fake makepkg"
     dist_dir = "/mnt/c/repo/dist"

@@ -20,6 +20,8 @@ Usage, from the checkout (Windows paths work through /mnt/c):
 Options:
 
     --version <v>      package this version instead of the workspace one
+    --profile <p>      the cargo profile whose Linux binaries are packaged
+                       (release, dev; default release)
     --arch <arch>      only this release architecture (x86_64, arm64; repeatable)
     --no-distro        skip the .deb/.rpm
     --no-arch-package  skip the pacman package
@@ -188,6 +190,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--version", default=None, help="defaults to Cargo.toml")
     parser.add_argument(
+        "--profile",
+        default="release",
+        choices=("release", "dev", "debug"),
+        help="cargo profile whose Linux binaries are packaged (default: release)",
+    )
+    parser.add_argument(
         "--arch",
         action="append",
         choices=sorted(TARGETS),
@@ -216,7 +224,11 @@ def main(argv: list[str] | None = None) -> int:
     if not args.no_distro:
         distpkg = load_distpkg()
         for arch in args.arch or sorted(TARGETS):
-            binary_dir = ROOT / "target" / TARGETS[arch][0] / "release"
+            # cargo names the dev profile's directory `debug`, and the release
+            # profile's `release`; `--profile dev` means that directory.
+            binary_dir = (
+                ROOT / "target" / TARGETS[arch][0] / ("debug" if args.profile == "dev" else args.profile)
+            )
             if not (binary_dir / "taskman").is_file():
                 if args.arch:
                     log(f"{arch}: no binaries in {binary_dir}")

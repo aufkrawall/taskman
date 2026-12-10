@@ -51,5 +51,46 @@ class HostDetectionTests(unittest.TestCase):
                     build.host_target()
 
 
+class HostKindTests(unittest.TestCase):
+    """WSL2 is named as such, so a WSL run is not mistaken for a native Linux one."""
+
+    def setUp(self):
+        build.host_kind.cache_clear()
+
+    def tearDown(self):
+        build.host_kind.cache_clear()
+
+    @patch.object(build.platform, "system", return_value="Windows")
+    def test_windows(self, *_):
+        self.assertEqual(build.host_kind(), "windows")
+
+    @patch.object(build.platform, "system", return_value="Linux")
+    def test_wsl_is_recognised_by_its_environment(self, *_):
+        with patch.object(build.os, "environ", {"WSL_DISTRO_NAME": "Arch"}):
+            self.assertEqual(build.host_kind(), "wsl")
+
+    @patch.object(build.platform, "system", return_value="Linux")
+    def test_a_microsoft_kernel_string_is_wsl(self, *_):
+        with (
+            patch.object(build.os, "environ", {}),
+            patch.object(
+                build.Path,
+                "read_text",
+                return_value="Linux version 6.6.0-microsoft-standard-WSL2 (gcc)\n",
+            ),
+        ):
+            self.assertEqual(build.host_kind(), "wsl")
+
+    @patch.object(build.platform, "system", return_value="Linux")
+    def test_a_plain_linux_kernel_is_not_wsl(self, *_):
+        with (
+            patch.object(build.os, "environ", {}),
+            patch.object(
+                build.Path, "read_text", return_value="Linux version 6.6.0-arch1\n"
+            ),
+        ):
+            self.assertEqual(build.host_kind(), "linux")
+
+
 if __name__ == "__main__":
     unittest.main()

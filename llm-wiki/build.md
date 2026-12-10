@@ -41,7 +41,8 @@ selection use the same host target. Regression: `python tools/tests/test_build_h
    It creates an empty `target/cross-stubs/libdl.a`
    because `libloading` emits `-ldl`, which musl folds into libc. The Linux
    step is skipped only when neither path is available (or with
-   `--host-only`); `--require-all-targets` makes a skip fatal. Regression:
+   `--host-only`); a release run refuses to finish without the artifact, and
+   `--allow-missing` tolerates the skip. Regression:
    `python tools/tests/test_build_linux.py`.
 3. Packaging into `dist/`: Windows → `.zip` containing the GUI and service
    plus the self-contained setup installer
@@ -74,9 +75,9 @@ yields `taskman-v<version>-debian-ubuntu-<arch>.deb` and
 `tools/distpkg.py` (pure Python: `build.py` runs on hosts without `dpkg-deb`
 and `rpmbuild`; structure covered by `tools/tests/test_distpkg.py`, but a real
 `apt`/`dnf` install is NOT verified in CI -- open question). The payload is the
-tree `install-linux.sh --packaged --root` stages, so the packaging needs a Linux
-host with POSIX file modes; a Windows host logs a skip and the packages are
-built inside the Arch WSL distro instead (`tools/linux_packages.py`, see
+tree `install-linux.sh --packaged --root` stages, so the packaging needs a
+POSIX filesystem: a Windows host stages it in a WSL distro instead
+(`tools/linux_packages.py`, which `build.py` calls there -- see
 § Release artifact set). The arch package is renamed to
 `taskman-v<version>-arch-x86_64.pkg.tar.zst`. `--no-distro-packages` skips the
 deb/rpm; the musl flavor never produces them. Scriptlets of all three call
@@ -87,44 +88,64 @@ dlopen'd libraries as soname capabilities, the deb by package name.
 
 ### Release artifact set
 
-Every release carries all of these, and one of them missing makes the release
-incomplete: `--require-all-targets` (the release switch) fails the run when a
-release package is not in `dist/`, instead of finishing quietly.
+Every release carries all of these, and a bare `python build.py` refuses to
+finish while one of them is missing. The run writes the `.sha256` sidecars and
+then fails, naming each artifact that is not in `dist/`; a run that exits 0 has
+left the complete set behind.
 
 | artifact | produced by | needs |
 | --- | --- | --- |
-| `taskman-v<version>-windows-<arch>.zip` + `-setup.exe` | `build.py` | the host build; ARM64 under `--all-targets` |
-| `taskman-v<version>-linux-<arch>.tar.gz` | `build.py` | `cross`/`cargo-zigbuild`, or the musl fallback; ARM64 under `--all-targets` |
-| `taskman-v<version>-arch-x86_64.pkg.tar.zst` | `makepkg` | an Arch host, or an Arch WSL distro on Windows |
-| `taskman-v<version>-debian-ubuntu-<arch>.deb` | `tools/distpkg.py` | a Linux host: `install-linux.sh --packaged` needs POSIX modes |
+| `taskman-v<version>-windows-<arch>.zip` + `-setup.exe` | `build.py` | the native build on Windows; `cargo-xwin` on Linux/WSL |
+| `taskman-v<version>-linux-<arch>.tar.gz` | `build.py` | native on Linux/WSL; `cargo-zigbuild` + zig on Windows (musl fallback for x86_64) |
+| `taskman-v<version>-arch-x86_64.pkg.tar.zst` | `makepkg` | an Arch host, or any host that has an Arch WSL distro |
+| `taskman-v<version>-debian-ubuntu-<arch>.deb` | `tools/distpkg.py` | a POSIX filesystem: the host itself on Linux, a WSL distro on Windows |
 | `taskman-v<version>-fedora-<arch>.rpm` | `tools/distpkg.py` | same |
 
 Every artifact ships a `<artifact>.sha256` sidecar in `sha256sum` format
 (`<hex>  <file name>`), which `sha256sum -c` consumes as-is.
 
-A Windows host produces the Windows installers and the Linux tarballs itself.
-The three distribution packages need a Linux filesystem, so that half runs in
-the distro `arch_package_host()` already looks for, with the checkout still on
-the Windows side. The sequence is the same whether or not the agent sandbox is
-active — `wsl.exe` has to be its own command there (the sandbox refuses one a
-child process starts), so `build.py` logs a skip for the packages it cannot
-reach and the distro step is run directly:
+The driver picks a route per artifact, not per host, so the same command works
+from native Windows, a WSL2 distro or a native Linux machine. A Windows host
+builds its own binaries and cross-builds the Linux ones with zig; a Linux or
+WSL host builds the Linux ones natively and the Windows ones with `cargo-xwin`
+(`x86_64-pc-windows-msvc` and `aarch64-pc-windows-msvc`, one CRT/SDK set per
+architecture). The pacman package and the deb/rpm payload need POSIX
+(`makepkg`, and the file modes `install-linux.sh --packaged` stamps), so on
+Windows both run through `wsl.exe` in a distro the driver finds itself —
+`arch_package_host()` for `makepkg`, `linux_package_host()` for a distro with
+`bash` + `python3`. `TASKMAN_ARCH_WSL_DISTRO` names the distro instead of
+discovering one.
 
-    python build.py --all-targets            # host, Linux tarballs, Windows ARM64
-    wsl.exe -d <distro> -- python3 /mnt/c/<checkout>/tools/linux_packages.py
-    python build.py --finalize-dist          # .sha256 sidecars + completeness check
+Two consequences are worth knowing:
 
-`--finalize-dist` writes `<hex>  <name>` beside every `dist/taskman-v<version>-*`
-file and then fails, naming each one, when the set above is incomplete. It must
-be the last step that touches `dist/`: the staged manifest carries the install
-time, so rebuilding the same version changes the package bytes and invalidates
-every sidecar written before that run.
+- A host without the toolchain for a half now **fails the release run** instead
+  of logging a skip; `--allow-missing` is the explicit opt-out. The failure
+  always names what to install: `python tools/setup-windows-cross.py
+  --accept-microsoft-license` for the Windows cross builds, an Arch host or Arch
+  WSL distro for `makepkg`, a WSL distro for the deb/rpm staging.
+- Inside WSL the *native* route is the Linux one, so the Windows half needs
+  `cargo-xwin` there; a distro with interop disabled has no `wsl.exe` and cannot
+  hand the work back to the Windows side. `host_kind()` reports `wsl` so the log
+  says which half is native.
+
+`--finalize-dist` is still available to run just the last step (sidecars plus
+the completeness check) after a shortfall was fixed by hand. It must be the last
+step that touches `dist/`: the staged manifest carries the install time, so
+rebuilding the same version changes the package bytes and invalidates every
+sidecar written before that run.
 
 `tools/linux_packages.py` stages the payload with the installer, writes the
 deb/rpm through `tools/distpkg.py` for every architecture whose cross-built
-binaries exist, and runs `makepkg` for the pacman package. `--no-distro` and
-`--no-arch-package` narrow it to one half; `--arch` narrows the deb/rpm to one
-release architecture.
+binaries exist, and runs `makepkg` for the pacman package. `build.py` delegates
+to it verbatim on Windows (`--no-arch-package`, since it builds the pacman
+package itself). `--profile` selects the cargo profile whose binaries are
+packaged, `--no-distro` and `--no-arch-package` narrow it to one half, and
+`--arch` narrows the deb/rpm to one release architecture.
+
+Running it by hand inside the distro stays possible, for a host whose `wsl.exe`
+cannot be started from a child process:
+
+    wsl.exe -d <distro> -- python3 /mnt/c/<checkout>/tools/linux_packages.py
 
 Under Git Bash the `/mnt/c/...` argument is rewritten into a Windows path before
 `wsl.exe` sees it, and the distro then reports the script as missing; prefix the
@@ -156,7 +177,8 @@ Toolchain resolution (`windows_cross_toolchain()`): the **private toolchain
 in `<checkout>/.cross`** first, then an ambient `cargo-xwin` (PATH or
 `~/.cargo/bin`, std via `ensure_rust_target`, SDK cache in `$XWIN_CACHE_DIR` or
 `~/.cache/cargo-xwin`). A missing piece is a logged skip naming the fix, like a
-missing `makepkg`, and fatal only under `--require-all-targets`. The driver never
+missing `makepkg`, and fatal in a release run unless `--allow-missing` is given.
+The driver never
 installs a toolchain or downloads the Microsoft CRT/SDK (about 1 GB, Microsoft's
 license terms); the build's own crate downloads go to `.cross/cargo-home`.
 
@@ -190,8 +212,9 @@ directory (`target/release/taskman-payload`, runnable on the build machine); onl
 `taskman-setup.exe` and the two app binaries come from the cross target
 directory (`target/windows-cross/x86_64-pc-windows-msvc/<profile>/` with the
 private toolchain). `--host-only`, `--linux-only` and
-`--no-windows` leave the step out; `--all-targets` does not add Windows ARM64
-on a non-Windows host. Regression: `python tools/tests/test_build_windows.py`.
+`--no-windows` leave the step out. Both architectures are cross-built, each
+with its own `XWIN_ARCH` so only the CRT/SDK set it needs is fetched. Regression:
+`python tools/tests/test_build_windows.py`.
 
 `cross_check()` type-checks every non-host target with `--all-targets` on
 purpose: without it, `#[cfg(test)]` code behind `cfg(target_os = "linux")`
@@ -227,42 +250,42 @@ Windows gate can type-check that code but can never run it: a packaged service
 that refused to start, and two Linux-only test fixtures, all survived the
 Windows-only gate.
 
-Flags: `--host-only`, `--linux-only`, `--all-targets`, `--debug`,
-`--no-package`, `--no-windows`, `--require-all-targets`, `--check`, `--audit`,
-`--live-tests`.
+Flags: `--host-only`, `--windows-only`, `--linux-only`, `--no-arm64`,
+`--debug`, `--no-package`, `--no-windows`, `--no-arch-package`,
+`--no-distro-packages`, `--allow-missing`, `--check`, `--audit`,
+`--live-tests`. `--all-targets` and `--require-all-targets` are accepted for
+compatibility: ARM64 is part of every run and a complete release is required
+unless the run is narrowed.
 
-`--all-targets` adds two cross-built artifacts:
+Both ARM64 artifacts are built by default:
 
-- **Windows ARM64** (`aarch64-pc-windows-msvc`, Windows host only): needs the
-  Rust target std and the MSVC ARM64 toolset
-  (`Microsoft.VisualStudio.Component.VC.Tools.ARM64`) plus the Windows SDK
-  arm64 libs. `/CETCOMPAT` is x86_64-only (ARM64's linker rejects it with
-  LNK1246), so the ARM64 build gets Control Flow Guard without the CET marker.
+- **Windows ARM64** (`aarch64-pc-windows-msvc`): natively on a Windows x86_64
+  host, which needs the Rust target std (installed on demand) and the MSVC
+  ARM64 toolset (`Microsoft.VisualStudio.Component.VC.Tools.ARM64`) plus the
+  Windows SDK arm64 libs; through `cargo-xwin` on Linux/WSL. `/CETCOMPAT` is
+  x86_64-only (ARM64's linker rejects it with LNK1246), so the ARM64 build gets
+  Control Flow Guard without the CET marker.
 - **Linux ARM64** (`aarch64-unknown-linux-gnu`): same cross/zigbuild
   resolution as x86_64 (glibc 2.17 floor). There is no rust-lld/musl fallback
-  for ARM64; without `cross`/`cargo-zigbuild` the artifact is skipped (fatal
-  with `--require-all-targets`).
+  for ARM64; without `cross`/`cargo-zigbuild` the artifact is skipped, which a
+  release run fails on.
 
 ## Publishing a release
 
 1. `main` must be green: `python build.py --check` locally (the CI workflow
-   runs the same command) plus `python build.py --audit` for the advisory and
-   secrets scan. Without `--host-only`, `--check` also builds both artifacts.
+   runs the same command with `--allow-missing`, because a GitHub runner has no
+   WSL distro for the distro packages and is not expected to leave a complete
+   `dist/`) plus `python build.py --audit` for the advisory and secrets scan.
+   `--check` ends with the same full artifact set a bare run builds.
 2. Bump `[workspace.package] version` in `Cargo.toml`, run any cargo command
    so `Cargo.lock` follows, and commit as
    `chore(release): bump version to X.Y.Z`. Push `main`; the tag points at
    this commit.
-3. `python build.py --all-targets` produces
-   `dist/taskman-vX.Y.Z-windows-x86_64.zip`,
-   `dist/taskman-vX.Y.Z-windows-arm64.zip`,
-   `dist/taskman-vX.Y.Z-linux-x86_64[-musl].tar.gz` and
-   `dist/taskman-vX.Y.Z-linux-arm64.tar.gz`, plus the Windows setup
-   installers `dist/taskman-vX.Y.Z-windows-x86_64-setup.exe` and
-   `dist/taskman-vX.Y.Z-windows-arm64-setup.exe`. The three distribution
-   packages (`.pkg.tar.zst`, `.deb`, `.rpm`) come from the distro step in
-   § Release artifact set; publish them too. Then
-   `python build.py --finalize-dist` writes the `.sha256` sidecars and fails
-   unless every one of them is present.
+3. `python build.py` produces the whole set in § Release artifact set and
+   fails unless it is complete: the two Windows zips and their setup
+   installers, the two Linux tarballs, the three distribution packages and a
+   `.sha256` sidecar for each. No second command is needed, and `dist/` holds
+   no half-built release if it exits non-zero.
 4. Publish with the GitHub CLI:
    `gh release create vX.Y.Z --target <bump-sha> --title 'TaskMan vX.Y.Z'
    --notes-file <notes> --latest <archives + .sha256 files>`. This creates

@@ -1,3 +1,42 @@
+## 2026-12-10 - `python build.py` now always builds the whole release
+
+- Contract change, requested by the user: a bare `python build.py` must produce every Windows
+  and Linux artifact from native Windows, a WSL2 distro or native Linux, and a successful run
+  must leave a complete `dist/`. Previously the default built the host plus Linux x86_64 only,
+  ARM64 needed `--all-targets`, a missing toolchain was a silent skip, and the pacman/deb/rpm
+  half was a separate hand-run command.
+- What changed in `build.py`: ARM64 is always built (Windows ARM64 natively on an x86_64
+  Windows host, both Windows targets through `cargo-xwin` elsewhere, `XWIN_ARCH` per
+  architecture); `build_distro_packages()` delegates the deb/rpm staging to
+  `tools/linux_packages.py` in a WSL distro on Windows (`linux_package_host()`, bash+python3
+  probe); `completeness_required()` makes the release set mandatory, ending every complete run
+  with the sidecars and `missing_release_artifacts()`; `--allow-missing` and the narrowing
+  switches opt out; `arch_package_host()` now also reaches a sibling Arch WSL distro from
+  inside a non-Arch WSL distro.
+- Root cause found on the way: `wsl_path()` passed the checkout to `wslpath` with Windows
+  backslashes, which `wsl.exe` re-parses on the Linux side and strips (`C:Users...`), so the
+  WSL `makepkg` route silently reported the checkout as missing on every
+  checkout under `C:/`.
+  The path is now sent with `Path.as_posix()`. This was why no pacman package ever appeared
+  from a local `build.py` run; v0.1.39 had it built by `tools/linux_packages.py` instead.
+- Verified on this machine (Git Bash, Arch WSL `rusty-route-arch`, zig in `.zig`): one
+  `python build.py` exited 0 and left 11 artifacts + 11 `.sha256` in `dist/` (Windows x86_64
+  and arm64 zip + setup, Linux x86_64 and arm64 tarballs, pacman package, deb and rpm for both
+  architectures), `sha256sum -c` green on all of them, `--finalize-dist` reports the release
+  complete. `--host-only` still exits 0 without the completeness check. All
+  `tools/tests/test_*.py` modules pass, including the new `test_build_distro_packages.py`.
+- WSL2 start probed directly in the Arch distro: `host_kind()` reports `wsl`, `makepkg` and
+  the deb/rpm staging are native there, and `windows_cross_toolchain()` names
+  `tools/setup-windows-cross.py --accept-microsoft-license`. That distro has neither
+  `cargo-zigbuild` nor `cargo-xwin`, so a bare `python build.py` inside it fails naming both
+  instead of shipping a partial release; install those two once for the same complete `dist/`
+  from WSL. The driver does not install tools outside the checkout (the private `.cross`
+  toolchain is the script's job, not its own).
+- Not run: the full `--check` gate (no Rust source changed, and its artifact phase is the run
+  above). CI keeps `--allow-missing` because a GitHub runner has no WSL distro.
+- Open: a non-Arch Linux host with no `wsl.exe` still cannot build the pacman package (no
+  container route); it now fails the release run with the remedy instead of skipping.
+
 ## 2026-12-10 - Linux CPU spikes: external audit verified and fixed
 
 - Input: another agent's list of Linux-only CPU hotspots. Confirmed and fixed: uncached
