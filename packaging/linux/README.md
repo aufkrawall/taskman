@@ -66,9 +66,9 @@ interchangeable: both end in the same `install-linux.sh` layout.
 The archives have no top-level directory, so extract into one:
 
 ```sh
-mkdir -p taskman-0.1.39
-tar xzf taskman-v0.1.39-linux-x86_64.tar.gz -C taskman-0.1.39
-sudo taskman-0.1.39/install-linux.sh
+mkdir -p taskman-0.1.40
+tar xzf taskman-v0.1.40-linux-x86_64.tar.gz -C taskman-0.1.40
+sudo taskman-0.1.40/install-linux.sh
 ```
 
 The tarball keeps the two binaries under `bin/` and this packaging's files next
