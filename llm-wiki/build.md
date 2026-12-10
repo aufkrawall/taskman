@@ -116,6 +116,14 @@ Windows both run through `wsl.exe` in a distro the driver finds itself —
 `bash` + `python3`. `TASKMAN_ARCH_WSL_DISTRO` names the distro instead of
 discovering one.
 
+Every path handed to `wsl.exe` goes through `wsl_path()`. The separators are
+rewritten there explicitly, because `wsl.exe` re-parses its argument list inside
+the distro, where a backslash is an escape character: a path like
+`C:\Users\...` arrives as `C:Users...`. Do not use `Path.as_posix()` for that:
+it rewrites separators only for a Windows-flavoured path, so the same Windows
+path parsed on a POSIX host keeps its backslashes — which is how the Linux CI
+job's python build tests failed while the Windows job passed (v0.1.40).
+
 Two consequences are worth knowing:
 
 - A host without the toolchain for a half now **fails the release run** instead

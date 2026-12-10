@@ -1,3 +1,22 @@
+## 2026-12-10 - v0.1.40 released (Linux polling and frame pacing); the red CI job fixed first
+
+- `main` was red on `35d50beb`: the Linux CI job's `Python build tests` step failed
+  `test_build_arch.py::test_the_path_goes_in_with_forward_slashes` (`C:\repo` vs `C:/repo`)
+  while the Windows `build.py --check` job passed. Cause: `wsl_path()` used `Path.as_posix()`,
+  which rewrites separators only for a Windows-flavoured path, so the Windows literal the test
+  builds from keeps its backslashes when a POSIX host parses it. The test was right and is
+  unchanged; `b6f880ef` rewrites the separators explicitly, which is byte-identical on Windows.
+  Verified in the Arch WSL distro (all five `tools/tests/test_*.py` modules green) and by the
+  following CI run.
+- Release: `2b73250a` (version bump), tag `v0.1.40`, 22 assets (Windows x86_64/arm64 zip+setup,
+  Linux x86_64/arm64 tarballs, Arch + 2 deb + 2 rpm, each with a `.sha256` sidecar).
+  `python build.py --check` green locally and left the complete set, CI green on `main`.
+- Published binaries re-downloaded from the release: all 11 `sha256sum -c` green, Windows
+  `--selfcheck --mock` ok, glibc tarball `--selfcheck` ok (real backend, logs `version="0.1.40"`).
+- Still open, unchanged by this release: `python build.py --audit` fails on the three
+  `serde_json 1.0.151` advisories (RUSTSEC-2026-0649/0650/0659) and the 10 allowed warnings
+  recorded for v0.1.39; the secrets scan in the same run is clean.
+
 ## 2026-12-10 - `python build.py` now always builds the whole release
 
 - Contract change, requested by the user: a bare `python build.py` must produce every Windows
@@ -17,8 +36,11 @@
   backslashes, which `wsl.exe` re-parses on the Linux side and strips (`C:Users...`), so the
   WSL `makepkg` route silently reported the checkout as missing on every
   checkout under `C:/`.
-  The path is now sent with `Path.as_posix()`. This was why no pacman package ever appeared
-  from a local `build.py` run; v0.1.39 had it built by `tools/linux_packages.py` instead.
+  The path is now sent with its separators rewritten explicitly
+  (`str(path).replace("\\", "/")`, see `build.md`); `Path.as_posix()` was used first and only
+  converted them on a Windows host, which broke CI (v0.1.40). This was why no pacman package
+  ever appeared from a local `build.py` run; v0.1.39 had it built by `tools/linux_packages.py`
+  instead.
 - Verified on this machine (Git Bash, Arch WSL `rusty-route-arch`, zig in `.zig`): one
   `python build.py` exited 0 and left 11 artifacts + 11 `.sha256` in `dist/` (Windows x86_64
   and arm64 zip + setup, Linux x86_64 and arm64 tarballs, pacman package, deb and rpm for both
