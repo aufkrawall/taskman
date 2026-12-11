@@ -227,47 +227,51 @@ pub fn list_process_file_io(
     pid: u32,
     expected_start_epoch_s: Option<i64>,
 ) -> Result<ProcessFileIoSnapshot> {
-    super::process_ops::enable_debug_privilege();
-
-    let open_result = if pid <= 4 {
-        Err(TmError::platform(
-            "OpenProcess",
-            "system process is protected",
-        ))
+    let is_protected = if pid <= 4 {
+        true
     } else {
-        super::process_ops::open_process_verified(
-            pid,
-            th::PROCESS_QUERY_INFORMATION | th::PROCESS_DUP_HANDLE,
-            expected_start_epoch_s,
-        )
+        super::process_ops::check_protected_process(pid, expected_start_epoch_s)?
     };
 
-    let (files, counter_read_bytes, counter_write_bytes, handles_complete) = match open_result {
-        Ok(h_process) => {
-            let mut io_counters = th::IO_COUNTERS::default();
-            let has_counters =
-                unsafe { th::GetProcessIoCounters(h_process, &mut io_counters) }.is_ok();
-            let (cr, cw) = if has_counters {
-                (
-                    Some(io_counters.ReadTransferCount),
-                    Some(io_counters.WriteTransferCount),
-                )
-            } else {
-                (None, None)
-            };
-            let result = enumerate_process_files(h_process);
-            unsafe {
-                let _ = CloseHandle(h_process);
+    let (files, counter_read_bytes, counter_write_bytes, handles_complete) = if is_protected {
+        let (cr, cw) = query_process_io_fallback(pid, expected_start_epoch_s)?;
+        (Vec::new(), cr, cw, false)
+    } else {
+        let open_result = {
+            let _debug_priv = super::process_ops::acquire_debug_privilege();
+            super::process_ops::open_process_verified(
+                pid,
+                th::PROCESS_QUERY_INFORMATION | th::PROCESS_DUP_HANDLE,
+                expected_start_epoch_s,
+            )
+        };
+        match open_result {
+            Ok(h_process) => {
+                let mut io_counters = th::IO_COUNTERS::default();
+                let has_counters =
+                    unsafe { th::GetProcessIoCounters(h_process, &mut io_counters) }.is_ok();
+                let (cr, cw) = if has_counters {
+                    (
+                        Some(io_counters.ReadTransferCount),
+                        Some(io_counters.WriteTransferCount),
+                    )
+                } else {
+                    (None, None)
+                };
+                let result = enumerate_process_files(h_process);
+                unsafe {
+                    let _ = CloseHandle(h_process);
+                }
+                let result = result?;
+                (result.files, cr, cw, result.complete)
             }
-            let result = result?;
-            (result.files, cr, cw, result.complete)
-        }
-        Err(error) => {
-            if is_access_denied_or_system(&error, pid) {
-                let (cr, cw) = query_process_io_fallback(pid, expected_start_epoch_s)?;
-                (Vec::new(), cr, cw, false)
-            } else {
-                return Err(error);
+            Err(error) => {
+                if is_access_denied_or_system(&error, pid) {
+                    let (cr, cw) = query_process_io_fallback(pid, expected_start_epoch_s)?;
+                    (Vec::new(), cr, cw, false)
+                } else {
+                    return Err(error);
+                }
             }
         }
     };
@@ -738,7 +742,12 @@ pub(super) fn name_file_objects(
     if pid <= 4 || wanted.is_some_and(|wanted| wanted.is_empty()) {
         return Vec::new();
     }
-    super::process_ops::enable_debug_privilege();
+    if super::process_ops::check_protected_process(pid, Some(expected_start_epoch_s))
+        .unwrap_or(true)
+    {
+        return Vec::new();
+    }
+    let _debug_priv = super::process_ops::acquire_debug_privilege();
     // A handle of our own to a file whose type index we can find in the table:
     // the File type's index differs between Windows builds, so it is read from
     // the table rather than hard-coded.

@@ -1,6 +1,6 @@
 # Protected Core Service
 
-Last cross-checked: 2026-12-09
+Last cross-checked: 2026-12-11
 
 Primary sources:
 
@@ -214,11 +214,16 @@ protected target as exited. Protocol v13 adds the per-file trace's coverage
 to `FileIoAccounting` (`traced_since_process_start`,
 `counter_window_read_bytes`/`counter_window_write_bytes`). Protocol v14 adds
 `ProcessFileIo::idle_ms`, the time from a row's last measured transfer to the
-answer. The per-file trace
-itself is NOT idle-stopped any more: the service starts it right after
-`on_ready` (thread `tm-file-start`) and keeps it for its whole life, with a
-60 s maintenance thread (`tm-file-maint`) that restarts a session stopped
-underneath it and prunes exited processes (exit records do this first). The
+answer. The per-file trace starts lazily on the first `ProcessFileIo` request
+and stops after `FILE_TRACE_IDLE` (60 s) without a request (watchdog thread
+`tm-file-maint` / `tm-file-app-maint`, 15 s poll), so neither the service nor
+an elevated GUI holds a kernel file-I/O ETW session (or `NT Kernel Logger`
+fallback) while idle or gaming. The service and elevated GUI also keep
+`SeDebugPrivilege` and `SeSystemProfilePrivilege` disabled while idle,
+enabling them only inside ref-counted RAII guards (`acquire_debug_privilege` /
+`acquire_system_profile_privilege`) for operations that require them, and fail
+closed on Protected Process (PPL) targets using minimal
+`PROCESS_QUERY_LIMITED_INFORMATION` before requesting intrusive rights. The
 counter
 endpoints take no parameters, can change nothing, drain or prune server-side
 against the service's own idea of which PIDs are live, are capped per
@@ -342,7 +347,7 @@ the old service before calling the shared protected-copy routine. See `installer
   telemetry never preempts boot, updates, or interactive workloads on
   low-core-count CPUs.
 - Shutdown coordinates `BROKER_STOPPING` between `run_broker`, `TraceCleanup`,
-  `tm-file-start`, and `tm-file-maint` so teardown clears service-hosted trace
+  and `tm-file-maint` so teardown clears service-hosted trace
   slots cleanly and cannot race into starting an orphaned kernel ETW session;
   the Windows service panic hook also calls `stop_live_etw_sessions()` before
   aborting and flushes the file appender on orderly exit.

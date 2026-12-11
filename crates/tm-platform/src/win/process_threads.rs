@@ -91,8 +91,8 @@ pub fn list_process_threads(
 ) -> Result<ProcessThreads> {
     // Opening another user's or an elevated process's threads needs the
     // caller's SeDebugPrivilege to be enabled even when the token owns it.
-    // This is best-effort for the ordinary GUI and effective in the broker.
-    super::process_ops::enable_debug_privilege();
+    // Scoped to this call so SeDebugPrivilege is never held while idle.
+    let _debug_priv = super::process_ops::acquire_debug_privilege();
     let mut buf = vec![0u8; 1024 * 1024];
     let written = CpuLoadAccountant::nt_query(&mut buf, SYSTEM_EXTENDED_PROCESS_INFORMATION)
         .ok_or_else(|| {

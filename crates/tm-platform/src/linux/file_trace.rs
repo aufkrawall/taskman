@@ -1404,10 +1404,6 @@ impl LinuxFileTrace {
         }
     }
 
-    pub(crate) fn is_active(&self) -> bool {
-        tm_core::sync::lock(&self.state).is_some()
-    }
-
     /// Periodic maintenance: drain closed-file path events and prune exited PIDs
     /// from the kernel map so `io_map` stays bounded to live processes.
     pub(crate) fn maintain(&self) {

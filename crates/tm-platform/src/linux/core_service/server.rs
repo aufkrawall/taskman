@@ -215,19 +215,8 @@ pub fn run_service(dev: bool) -> Result<(), String> {
     };
     let (service_image, install_verified) = verify_service_image(dev)?;
     let listener = prepare_listener()?;
-    let file_trace = match LinuxFileTrace::start() {
-        Ok(trace) => {
-            tracing::info!("linux per-file eBPF tracer started");
-            Arc::new(trace)
-        }
-        Err(error) => {
-            tracing::warn!(
-                %error,
-                "linux per-file eBPF tracer unavailable; per-file byte counts will remain unavailable"
-            );
-            Arc::new(LinuxFileTrace::disabled())
-        }
-    };
+    let file_trace = Arc::new(LazyFileTrace::new());
+    let trace_wake = Arc::new((Mutex::new(false), Condvar::new()));
 
     let state = Arc::new(ServiceState {
         manifest,
@@ -242,26 +231,29 @@ pub fn run_service(dev: bool) -> Result<(), String> {
         sensor_sample_unix_ms: AtomicI64::new(0),
         sensor_available: AtomicBool::new(false),
         file_trace: Arc::clone(&file_trace),
+        file_trace_wake: Arc::clone(&trace_wake),
         code_samples: Arc::new(LinuxCodeSamples::new()),
         units_in_flight: Mutex::new(HashSet::new()),
         requests_served: AtomicU64::new(0),
         refusals: AtomicU64::new(0),
     });
 
-    let trace_stop = Arc::new((Mutex::new(false), Condvar::new()));
-    let trace_worker = if file_trace.is_active() {
+    // The per-file eBPF tracer starts lazily on the first `ProcessFileIo`
+    // request and detaches after `FILE_TRACE_IDLE_TIMEOUT` without a request,
+    // so no kernel `fexit` trampolines stay attached to VFS while idle or
+    // gaming. This worker sleeps on the condvar until a trace is started.
+    let trace_stop = Arc::clone(&trace_wake);
+    let trace_worker = {
         let trace = Arc::clone(&file_trace);
-        let stop = Arc::clone(&trace_stop);
+        let wake = Arc::clone(&trace_wake);
         Some(
             std::thread::Builder::new()
                 .name("tm-file-trace".into())
-                .spawn(move || run_file_trace_maintenance(&trace, &stop))
+                .spawn(move || run_file_trace_maintenance(&trace, &wake))
                 .map_err(|error| {
                     format!("could not start file trace maintenance thread: {error}")
                 })?,
         )
-    } else {
-        None
     };
 
     // Sampler events are kernel resources attached to other people's threads,
@@ -450,8 +442,11 @@ struct ServiceState {
     /// Published after every poll so `Status` cannot block behind sysfs + NVML.
     sensor_sample_unix_ms: AtomicI64,
     sensor_available: AtomicBool,
-    /// System-wide eBPF per-file I/O tracer (disabled gracefully when kernel/caps disallow).
-    file_trace: Arc<LinuxFileTrace>,
+    /// Root eBPF per-file byte tracer started lazily on demand and detached
+    /// after [`FILE_TRACE_IDLE_TIMEOUT`] without a request.
+    file_trace: Arc<LazyFileTrace>,
+    /// Shared shutdown/wakeup condvar for `tm-file-trace`.
+    file_trace_wake: Arc<(Mutex<bool>, Condvar)>,
     /// Demand-only `perf_event_open` sample sessions, one per process page.
     code_samples: Arc<LinuxCodeSamples>,
     /// Unit names with a verb in flight, so one unit's action can never be
@@ -459,6 +454,126 @@ struct ServiceState {
     units_in_flight: Mutex<HashSet<String>>,
     requests_served: AtomicU64,
     refusals: AtomicU64,
+}
+
+/// Idle timeout after the last `ProcessFileIo` request before the root eBPF
+/// `fexit` file tracer detaches its kernel trampolines and closes its maps.
+const FILE_TRACE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Minimum backoff after a failed eBPF tracer start (e.g. missing BTF or
+/// `CAP_BPF`/`CAP_PERFMON`) so polls do not retry every second.
+const FILE_TRACE_START_RETRY: Duration = Duration::from_secs(30);
+
+struct ActiveFileTrace {
+    trace: Arc<LinuxFileTrace>,
+    last_used: Instant,
+}
+
+#[derive(Default)]
+struct LazyFileTraceState {
+    active: Option<ActiveFileTrace>,
+    failed_at: Option<Instant>,
+}
+
+/// On-demand holder for [`LinuxFileTrace`].
+///
+/// Attaches kernel eBPF `fexit` trampolines (`vfs_read`/`vfs_write` etc.) only
+/// while Process Properties -> I/O is actively requesting snapshots, and
+/// detaches them after [`FILE_TRACE_IDLE_TIMEOUT`] of inactivity so the kernel
+/// carries no TaskMan eBPF tracing hooks during normal desktop use or gaming.
+struct LazyFileTrace {
+    inner: Mutex<LazyFileTraceState>,
+}
+
+impl LazyFileTrace {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(LazyFileTraceState::default()),
+        }
+    }
+
+    fn snapshot_process(
+        &self,
+        pid: u32,
+        start_ticks: i64,
+        wake: &(Mutex<bool>, Condvar),
+    ) -> tm_core::error::Result<crate::actions::ProcessFileIoSnapshot> {
+        let trace = self.ensure_or_disabled(Instant::now(), wake);
+        trace.snapshot_process(pid, start_ticks)
+    }
+
+    fn ensure_or_disabled(
+        &self,
+        now: Instant,
+        wake: &(Mutex<bool>, Condvar),
+    ) -> Arc<LinuxFileTrace> {
+        {
+            let mut guard = tm_core::sync::lock(&self.inner);
+            if let Some(active) = guard.active.as_mut() {
+                active.last_used = now;
+                return Arc::clone(&active.trace);
+            }
+            if guard
+                .failed_at
+                .is_some_and(|at| now.saturating_duration_since(at) < FILE_TRACE_START_RETRY)
+            {
+                return Arc::new(LinuxFileTrace::disabled());
+            }
+        }
+        let started = LinuxFileTrace::start();
+        let mut guard = tm_core::sync::lock(&self.inner);
+        if let Some(active) = guard.active.as_mut() {
+            active.last_used = Instant::now();
+            return Arc::clone(&active.trace);
+        }
+        match started {
+            Ok(trace) => {
+                tracing::info!("linux per-file eBPF tracer started on demand");
+                let trace = Arc::new(trace);
+                guard.active = Some(ActiveFileTrace {
+                    trace: Arc::clone(&trace),
+                    last_used: Instant::now(),
+                });
+                guard.failed_at = None;
+                drop(guard);
+                wake.1.notify_all();
+                trace
+            }
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "linux per-file eBPF tracer unavailable; per-file byte counts will remain unavailable"
+                );
+                guard.failed_at = Some(Instant::now());
+                Arc::new(LinuxFileTrace::disabled())
+            }
+        }
+    }
+
+    fn current_active(&self) -> Option<Arc<LinuxFileTrace>> {
+        tm_core::sync::lock(&self.inner)
+            .active
+            .as_ref()
+            .map(|active| Arc::clone(&active.trace))
+    }
+
+    /// Reap an active tracer whose last request is older than
+    /// [`FILE_TRACE_IDLE_TIMEOUT`]. Returns whether a tracer remains active.
+    fn reap_if_idle(&self, now: Instant) -> bool {
+        let mut guard = tm_core::sync::lock(&self.inner);
+        if let Some(active) = guard.active.as_ref()
+            && file_trace_is_idle(active.last_used, now)
+        {
+            guard.active = None;
+            drop(guard);
+            tracing::info!("linux per-file eBPF tracer detached after idle timeout");
+            return false;
+        }
+        guard.active.is_some()
+    }
+}
+
+fn file_trace_is_idle(last_used: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(last_used) >= FILE_TRACE_IDLE_TIMEOUT
 }
 
 /// The one polled sensor snapshot, so a burst of GUI requests is one sysfs +
@@ -1663,7 +1778,11 @@ fn dispatch(
         Request::ProcessTelemetry {
             targets,
             wanted_socket_inodes,
-        } => Response::Telemetry(collect_process_telemetry(&targets, &wanted_socket_inodes)),
+        } => Response::Telemetry(collect_process_telemetry(
+            peer.uid,
+            &targets,
+            &wanted_socket_inodes,
+        )),
         Request::Action { action } => run_action(state, peer.pid, action),
         Request::CreateProcessDump {
             pid,
@@ -1889,29 +2008,44 @@ fn connections_response(pid: u32, start_ticks: i64) -> Response {
     )
 }
 
-fn run_file_trace_maintenance(trace: &LinuxFileTrace, stop: &(Mutex<bool>, Condvar)) {
-    // Drain often; `maintain` prunes only when its counters call for it. A drain is
-    // what empties the path ring, and the ring has to hold every file close on
-    // the machine between two of them: one sampler tick reads several `/proc`
-    // files of every process - about 8 800 opens and closes per second at the
-    // 250 ms interval - so a 2 s drain needed tens of thousands of records and
-    // lost most closes to a full buffer. Those losses are files whose names can
-    // never be recovered, which is what made a written total look impossible
-    // next to a table of named rows.
+fn run_file_trace_maintenance(trace: &LazyFileTrace, wake: &(Mutex<bool>, Condvar)) {
+    // Drain every 250 ms ONLY while an eBPF tracer is active, and sleep on the
+    // condvar with zero wakeups while idle. Once `FILE_TRACE_IDLE_TIMEOUT`
+    // elapses with no `ProcessFileIo` requests, `reap_if_idle` drops the active
+    // tracer and detaches all kernel `fexit` trampolines.
     const DRAIN: Duration = Duration::from_millis(250);
-    let mut guard = tm_core::sync::lock(&stop.0);
+    let mut guard = tm_core::sync::lock(&wake.0);
     while !*guard {
         drop(guard);
-        trace.maintain();
-        guard = tm_core::sync::lock(&stop.0);
-        if *guard {
-            break;
+        let active = if trace.reap_if_idle(Instant::now()) {
+            trace.current_active()
+        } else {
+            None
+        };
+        if let Some(live) = active {
+            live.maintain();
+            guard = tm_core::sync::lock(&wake.0);
+            if *guard {
+                break;
+            }
+            let (next, _) = wake
+                .1
+                .wait_timeout(guard, DRAIN)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard = next;
+        } else {
+            guard = tm_core::sync::lock(&wake.0);
+            if *guard {
+                break;
+            }
+            if trace.current_active().is_some() {
+                continue;
+            }
+            guard = wake
+                .1
+                .wait(guard)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
         }
-        let (next, _) = stop
-            .1
-            .wait_timeout(guard, DRAIN)
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard = next;
     }
 }
 
@@ -1987,7 +2121,10 @@ fn code_samples_response(state: &ServiceState, pid: u32, start_ticks: i64) -> Re
 /// Combines generation-bracketed procfs open handles and counters with the
 /// root eBPF per-file byte trace when active.
 fn file_io_response(state: &ServiceState, pid: u32, start_ticks: i64) -> Response {
-    match state.file_trace.snapshot_process(pid, start_ticks) {
+    match state
+        .file_trace
+        .snapshot_process(pid, start_ticks, &state.file_trace_wake)
+    {
         Ok(snapshot) => {
             let acc = snapshot.accounting;
             Response::FileIo(Box::new(WireFileIo {
@@ -2321,7 +2458,29 @@ const TELEMETRY_SMAPS_BUDGET: Duration = Duration::from_millis(120);
 ///
 /// Each target is bracketed individually by its `start_ticks`; a vanished or
 /// recycled target is simply omitted rather than failing the whole batch.
+/// True when `pid` runs as `caller_uid` (non-root) yet the kernel marked its
+/// `/proc/<pid>/mem` root-owned (`PR_SET_DUMPABLE=0`).
+///
+/// Anti-cheat-protected games (e.g. EAC v2 on Linux) and credential agents set
+/// `PR_SET_DUMPABLE=0` specifically to block cross-process procfs inspection.
+/// Background broker telemetry refuses to bypass that hardening with root
+/// `CAP_SYS_PTRACE`, while still serving genuine other-user / root system
+/// services (whose `/proc/<pid>` is not owned by `caller_uid`).
+fn is_same_uid_non_dumpable(pid: u32, caller_uid: u32) -> bool {
+    if caller_uid == 0 {
+        return false;
+    }
+    let Ok(proc_meta) = std::fs::metadata(format!("/proc/{pid}")) else {
+        return false;
+    };
+    if proc_meta.uid() != caller_uid {
+        return false;
+    }
+    std::fs::metadata(format!("/proc/{pid}/mem")).is_ok_and(|meta| meta.uid() != caller_uid)
+}
+
 fn collect_process_telemetry(
+    caller_uid: u32,
     targets: &[TelemetryTarget],
     wanted_socket_inodes: &[u64],
 ) -> Vec<ProcessTelemetryEntry> {
@@ -2332,6 +2491,9 @@ fn collect_process_telemetry(
         let Ok(before) = process_start_for_read(target.pid, Some(target.start_ticks)) else {
             continue;
         };
+        if is_same_uid_non_dumpable(target.pid, caller_uid) {
+            continue;
+        }
         let io = if target.need_io {
             read_proc_text(target.pid, "io")
                 .as_deref()
@@ -2878,6 +3040,7 @@ mod tests {
         let pid = std::process::id();
         let start_ticks = crate::linux::read_proc_start_ticks(pid).expect("own start ticks");
         let entries = collect_process_telemetry(
+            unsafe { libc::getuid() },
             &[
                 TelemetryTarget {
                     pid,
@@ -2903,6 +3066,17 @@ mod tests {
         assert_eq!(entries[0].fd_readable, Some(true));
         assert!(entries[0].socket_inodes.is_empty());
         assert!(entries[0].private_working_set_bytes.is_some());
+    }
+
+    #[test]
+    fn lazy_file_trace_idle_predicate_expires_after_timeout() {
+        let start = Instant::now();
+        assert!(!file_trace_is_idle(start, start));
+        assert!(!file_trace_is_idle(
+            start,
+            start + FILE_TRACE_IDLE_TIMEOUT - Duration::from_secs(1)
+        ));
+        assert!(file_trace_is_idle(start, start + FILE_TRACE_IDLE_TIMEOUT));
     }
 
     // ------------------------------------------------------------- tempdirs

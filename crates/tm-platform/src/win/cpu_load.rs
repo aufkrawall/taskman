@@ -125,6 +125,31 @@ struct ProcRaw {
     io_other_ops: Option<u64>,
 }
 
+/// One process row from the newest handle-free `SystemProcessInformation` table.
+///
+/// Used by the Windows sampler to enumerate processes without `sysinfo` opening
+/// and retaining `PROCESS_QUERY_INFORMATION | PROCESS_VM_READ` handles to every
+/// process on the machine.
+#[derive(Debug, Clone)]
+pub struct KernelProcessRow {
+    pub pid: u32,
+    pub name: String,
+    pub parent_pid: Option<u32>,
+    pub start_epoch_s: Option<i64>,
+    pub thread_count: u32,
+    pub working_set: u64,
+    pub working_set_private: u64,
+    pub peak_working_set: u64,
+    pub commit: u64,
+    pub suspended: bool,
+    pub io_read_total: Option<u64>,
+    pub io_write_total: Option<u64>,
+    pub io_other_total: Option<u64>,
+    pub io_read_ops: Option<u64>,
+    pub io_write_ops: Option<u64>,
+    pub io_other_ops: Option<u64>,
+}
+
 /// Per-process load for one sampling window.
 ///
 /// CPU plus the two disk-pressure rates, because all three come out of the
@@ -233,26 +258,6 @@ impl CpuLoadAccountant {
         }
     }
 
-    /// Process creation time from a process table refreshed within
-    /// [`PROC_TABLE_MAX_AGE`].
-    ///
-    /// sysinfo reads the creation time through a process HANDLE and reports 0
-    /// when it cannot open one — roughly half the process list for an
-    /// unelevated session. The kernel table carries a time for every process,
-    /// so this turns a fabricated `Some(0)` into either the real identity or
-    /// an honest `None`. A stale table can still describe the previous
-    /// occupant of a recycled PID, so it is not identity evidence: callers
-    /// fall back to a handle-bound read or sysinfo instead.
-    /// `is_process_live` checks the same age for the same reason.
-    pub fn start_epoch_of(&self, pid: u32) -> Option<i64> {
-        let prev = self.prev.as_ref()?;
-        if prev.at.elapsed() > PROC_TABLE_MAX_AGE {
-            return None;
-        }
-        let raw = prev.procs.get(&pid)?;
-        filetime_to_unix_ticks(raw.create_time)
-    }
-
     /// Whether the newest native process table (from `NtQuerySystemInformation(SystemProcessInformation)`)
     /// contains this exact process identity.
     ///
@@ -318,6 +323,7 @@ impl CpuLoadAccountant {
     /// Every Windows process has this recorded by the kernel; handle-based queries
     /// return nothing for elevated/protected processes, whereas the kernel table
     /// answers for all processes. Identity-guarded like [`Self::base_priority`].
+    #[cfg(test)]
     pub fn parent_pid_of(&self, pid: u32, start_epoch_s: Option<i64>) -> Option<u32> {
         let raw = self.prev.as_ref()?.procs.get(&pid)?;
         if !matches_start_epoch(start_epoch_s, raw.create_time) {
@@ -327,39 +333,13 @@ impl CpuLoadAccountant {
     }
 
     /// Process working set (in bytes) from the newest native process table.
+    #[cfg(test)]
     pub fn working_set_of(&self, pid: u32, start_epoch_s: Option<i64>) -> Option<u64> {
         let raw = self.prev.as_ref()?.procs.get(&pid)?;
         if !matches_start_epoch(start_epoch_s, raw.create_time) {
             return None;
         }
         Some(raw.working_set)
-    }
-
-    /// Process private working set (in bytes) from the newest native process table.
-    pub fn working_set_private_of(&self, pid: u32, start_epoch_s: Option<i64>) -> Option<u64> {
-        let raw = self.prev.as_ref()?.procs.get(&pid)?;
-        if !matches_start_epoch(start_epoch_s, raw.create_time) {
-            return None;
-        }
-        Some(raw.working_set_private)
-    }
-
-    /// Process peak working set (in bytes) from the newest native process table.
-    pub fn peak_working_set_of(&self, pid: u32, start_epoch_s: Option<i64>) -> Option<u64> {
-        let raw = self.prev.as_ref()?.procs.get(&pid)?;
-        if !matches_start_epoch(start_epoch_s, raw.create_time) {
-            return None;
-        }
-        Some(raw.peak_working_set)
-    }
-
-    /// Process commit size (PagefileUsage / private bytes) from the newest native process table.
-    pub fn commit_of(&self, pid: u32, start_epoch_s: Option<i64>) -> Option<u64> {
-        let raw = self.prev.as_ref()?.procs.get(&pid)?;
-        if !matches_start_epoch(start_epoch_s, raw.create_time) {
-            return None;
-        }
-        Some(raw.commit)
     }
 
     /// Process handle count from the newest native process table.
@@ -372,6 +352,7 @@ impl CpuLoadAccountant {
     }
 
     /// Process thread count from the newest native process table.
+    #[cfg(test)]
     pub fn thread_count_of(&self, pid: u32, start_epoch_s: Option<i64>) -> Option<u32> {
         let raw = self.prev.as_ref()?.procs.get(&pid)?;
         if !matches_start_epoch(start_epoch_s, raw.create_time) {
@@ -404,6 +385,47 @@ impl CpuLoadAccountant {
         }
     }
 
+    /// Return every process in the newest handle-free kernel process table.
+    ///
+    /// Returns an empty vector only if no kernel table has been read yet.
+    pub fn live_processes(&self) -> Vec<KernelProcessRow> {
+        let Some(prev) = self.prev.as_ref() else {
+            return Vec::new();
+        };
+        let mut rows = Vec::with_capacity(prev.procs.len());
+        for (&pid, raw) in &prev.procs {
+            let start_epoch_s = filetime_to_unix_ticks(raw.create_time);
+            let name = if !raw.name.is_empty() {
+                raw.name.to_string()
+            } else if pid == 0 {
+                "System Idle Process".to_string()
+            } else if pid == 4 {
+                "System".to_string()
+            } else {
+                String::new()
+            };
+            rows.push(KernelProcessRow {
+                pid,
+                name,
+                parent_pid: (raw.parent_pid > 0).then_some(raw.parent_pid),
+                start_epoch_s,
+                thread_count: raw.thread_count,
+                working_set: raw.working_set,
+                working_set_private: raw.working_set_private,
+                peak_working_set: raw.peak_working_set,
+                commit: raw.commit,
+                suspended: self.is_suspended(pid, start_epoch_s),
+                io_read_total: raw.io_read_bytes,
+                io_write_total: raw.io_write_bytes,
+                io_other_total: raw.io_other_bytes,
+                io_read_ops: raw.io_read_ops,
+                io_write_ops: raw.io_write_ops,
+                io_other_ops: raw.io_other_ops,
+            });
+        }
+        rows
+    }
+
     /// Take one sample. Returns `None` for the first call (no reference
     /// window yet) or when the window is too short / the kernel refused to
     /// answer; in those cases internal state is resynced so the next call
@@ -412,21 +434,22 @@ impl CpuLoadAccountant {
         let now = Instant::now();
 
         // Query cores first, then the process table: keeps the bracket
-        // between the two tables tight.
-        let Some(cores) = self.query_cores() else {
-            // The process table was not refreshed either, so an older
-            // suspended label is no longer trustworthy.
-            self.suspended.clear();
-            return None;
-        };
+        // between the two tables tight. Still refresh the process table even
+        // when the per-core query fails so `live_processes()` stays current.
+        let cores = self.query_cores();
         let Some(procs) = self.query_procs() else {
             self.suspended.clear();
             return None;
         };
 
-        if cores.is_empty() {
+        let Some(cores) = cores.filter(|c| !c.is_empty()) else {
+            self.prev = Some(PrevSample {
+                at: now,
+                cores: Vec::new(),
+                procs,
+            });
             return None;
-        }
+        };
 
         let Some(prev) = self.prev.take() else {
             self.prev = Some(PrevSample {
@@ -436,6 +459,15 @@ impl CpuLoadAccountant {
             });
             return None;
         };
+
+        if prev.cores.is_empty() {
+            self.prev = Some(PrevSample {
+                at: now,
+                cores,
+                procs,
+            });
+            return None;
+        }
 
         let dt_s = now.duration_since(prev.at).as_secs_f64();
 

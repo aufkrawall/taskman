@@ -119,7 +119,7 @@ mod process_threads;
 mod profile_etw;
 pub use process_ops::{
     ProcessMachineType, ProcessParentInfo, ProcessProtectionLevel, ProcessSecurityInfo,
-    command_line_of, enable_debug_privilege, resolve_parent_process_info,
+    acquire_debug_privilege, command_line_of, resolve_parent_process_info,
 };
 mod sampler;
 mod services;
@@ -814,7 +814,9 @@ impl PlatformActions for WinActions {
         process_ops::is_elevated()
     }
     fn start_background_accounting(&self) {
-        core_service::ensure_app_file_trace_unless_served();
+        // Per-file I/O ETW is started lazily on the first Process Properties ->
+        // I/O query and idle-reaped afterwards so no kernel file logger runs
+        // continuously in the background while gaming.
     }
     fn elevation_status(&self) -> Option<bool> {
         process_ops::elevation_status()

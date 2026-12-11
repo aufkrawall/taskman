@@ -77,10 +77,14 @@ authorization decisions are unit-tested there.
   RAM facts in v7), `ProcessModules`, `ProcessThreads` (includes `name` and
   `wait_channel` in v7), `ProcessConnections`, `ProcessFileIo` (combines
   `/proc/<pid>/fd` open handles with the root eBPF VFS tracer in
-  `linux/file_trace.rs` using `CAP_BPF` + `CAP_PERFMON` + `bpf` syscall; v6
-  adds `WireFileIoEntry::idle_ms`), `ProcessCodeSamples`, `ProcessEvidence`,
-  `ProcessTelemetry` (batched `/proc/<pid>/io` and `/proc/<pid>/fd`
-  socket-inode ownership for root and `PR_SET_DUMPABLE=0` processes), `Action`,
+  `linux/file_trace.rs` using `CAP_BPF` + `CAP_PERFMON` + `bpf` syscall,
+  started lazily on demand and detached after 60 s idle so no kernel `fexit`
+  trampolines stay attached while idle or gaming; v6 adds
+  `WireFileIoEntry::idle_ms`), `ProcessCodeSamples`, `ProcessEvidence`,
+  `ProcessTelemetry` (batched `/proc/<pid>/io`, `/proc/<pid>/smaps_rollup`, and
+  `/proc/<pid>/fd` socket-inode ownership for other-user/root services;
+  same-UID `PR_SET_DUMPABLE=0` processes are skipped rather than bypassed with
+  `CAP_SYS_PTRACE`), `Action`,
   and `CreateProcessDump` (`SCM_RIGHTS` FD-passing for same-UID dumpable
   ELF64 core dumps in v7).
 - Actions (`ActionRequest`): `kill` (optionally the descendant tree),

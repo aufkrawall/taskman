@@ -25,9 +25,7 @@
 
 use std::sync::Arc;
 
-use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, GetLastError, HANDLE, WIN32_ERROR,
-};
+use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_SUCCESS, GetLastError, WIN32_ERROR};
 use windows::Win32::System::Diagnostics::Etw::{
     CONTROLTRACE_HANDLE, CloseTrace, ControlTraceW, EVENT_CONTROL_CODE_ENABLE_PROVIDER,
     EVENT_RECORD, EVENT_TRACE_CONTROL_QUERY, EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_FLAG,
@@ -416,9 +414,8 @@ impl<T: TraceContext> Session<T> {
         thread_name: &str,
     ) -> std::result::Result<Self, StartError> {
         let name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
-        if kind == LoggerKind::SystemProfile {
-            enable_system_profile_privilege();
-        }
+        let _profile_priv = (kind == LoggerKind::SystemProfile)
+            .then(super::process_ops::acquire_system_profile_privilege);
         let (session, mut properties) = start_session(&name, kind).map_err(start_error)?;
 
         for provider in providers {
@@ -536,47 +533,6 @@ impl<T: TraceContext> Session<T> {
         }
         let properties = properties.as_ptr().cast::<EVENT_TRACE_PROPERTIES>();
         Some(unsafe { (*properties).EventsLost.into() })
-    }
-}
-
-/// Enable `SeSystemProfilePrivilege` before the profile provider is enabled.
-///
-/// `StartTrace` succeeds without it, but `EnableTraceEx2` for
-/// `SystemProfileProviderGuid` returns `ERROR_PRIVILEGE_NOT_HELD` when the
-/// token merely holds the privilege disabled. Elevated administrators and
-/// members of Performance Log Users commonly start with it disabled.
-fn enable_system_profile_privilege() {
-    use windows::Win32::Security::{
-        AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED,
-        TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
-    };
-    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-    use windows::core::w;
-
-    unsafe {
-        let mut token = HANDLE::default();
-        if OpenProcessToken(
-            GetCurrentProcess(),
-            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
-            &mut token,
-        )
-        .is_err()
-        {
-            return;
-        }
-        let mut luid = Default::default();
-        if LookupPrivilegeValueW(PCWSTR::null(), w!("SeSystemProfilePrivilege"), &mut luid).is_ok()
-        {
-            let privileges = TOKEN_PRIVILEGES {
-                PrivilegeCount: 1,
-                Privileges: [LUID_AND_ATTRIBUTES {
-                    Luid: luid,
-                    Attributes: SE_PRIVILEGE_ENABLED,
-                }],
-            };
-            let _ = AdjustTokenPrivileges(token, false, Some(&privileges), 0, None, None);
-        }
-        let _ = CloseHandle(token);
     }
 }
 

@@ -132,14 +132,24 @@ impl DesktopEvidenceCache {
     /// collector reads that record once per tick and calls only with a
     /// generation the bracket around sysinfo's refresh confirmed, so a cache
     /// hit needs no third read of the same file.
-    pub(super) fn evidence(&mut self, pid: u32, start_ticks: i64, now: Instant) -> DesktopEvidence {
+    ///
+    /// When `allow_environ` is `false` (for `PR_SET_DUMPABLE=0` processes such
+    /// as anti-cheat-protected games), `/proc/<pid>/environ` is never opened so
+    /// the kernel's `PTRACE_MODE_READ_FSCREDS` check is not triggered.
+    pub(super) fn evidence(
+        &mut self,
+        pid: u32,
+        start_ticks: i64,
+        now: Instant,
+        allow_environ: bool,
+    ) -> DesktopEvidence {
         self.evidence_with(
             pid,
             start_ticks,
             now,
             move |_| Some(start_ticks),
             systemd_system_manager_available,
-            inspect,
+            move |pid, ticks, system_manager| inspect(pid, ticks, system_manager, allow_environ),
         )
     }
 
@@ -226,7 +236,12 @@ fn evidence_ttl(pid: u32, start_ticks: i64) -> Duration {
 /// Read role evidence after the collector validated the expected generation.
 /// One final post-read identity check discards every role, session and
 /// grouping fact if the PID was reused while cgroup/environ were read.
-fn inspect(pid: u32, expected_start_ticks: i64, system_manager: bool) -> DesktopEvidence {
+fn inspect(
+    pid: u32,
+    expected_start_ticks: i64,
+    system_manager: bool,
+    allow_environ: bool,
+) -> DesktopEvidence {
     let Some(raw) = read_bounded_file(&format!("/proc/{pid}/cgroup"), MAX_CGROUP_BYTES) else {
         return DesktopEvidence::default();
     };
@@ -236,9 +251,15 @@ fn inspect(pid: u32, expected_start_ticks: i64, system_manager: bool) -> Desktop
 
     // Environment reads are only useful for a weak user-session role, a
     // validated app.slice unit awaiting its graphical gate, or a fallback
-    // launcher identity. Authoritative Background/System roles never read it.
+    // launcher identity. Authoritative Background/System roles and
+    // non-dumpable (`PR_SET_DUMPABLE=0`) processes never open `/proc/<pid>/environ`.
     if evidence.user_session && evidence.environment_eligible && evidence.role.is_none() {
-        match read_environment_hints(pid) {
+        let hints = if allow_environ {
+            read_environment_hints(pid)
+        } else {
+            None
+        };
+        match hints {
             Some(hints) => apply_environment_hints(&mut evidence, hints),
             None => {
                 evidence.environ_unreadable = true;
@@ -1584,6 +1605,9 @@ mod tests {
     fn evidence_from_an_old_process_generation_is_discarded() {
         let pid = std::process::id();
         let ticks = super::super::linux_proc_start_ticks(pid).expect("own start ticks");
-        assert_eq!(inspect(pid, ticks + 1, true), DesktopEvidence::default());
+        assert_eq!(
+            inspect(pid, ticks + 1, true, true),
+            DesktopEvidence::default()
+        );
     }
 }

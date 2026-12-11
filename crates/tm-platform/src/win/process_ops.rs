@@ -153,7 +153,7 @@ fn open_destructive_process_verified(
     access: th::PROCESS_ACCESS_RIGHTS,
     expected_start_epoch_s: Option<i64>,
 ) -> Result<HANDLE> {
-    enable_debug_privilege();
+    let _debug_priv = acquire_debug_privilege();
     let process = open_process_verified(
         pid,
         access | th::PROCESS_QUERY_LIMITED_INFORMATION,
@@ -322,17 +322,69 @@ fn mitigation_flags(process: HANDLE, policy: th::PROCESS_MITIGATION_POLICY) -> O
     .map(|()| flags)
 }
 
+pub(crate) fn is_protected_level(level: Option<ProcessProtectionLevel>) -> bool {
+    matches!(level, Some(l) if l != ProcessProtectionLevel::None)
+}
+
+/// Check whether `pid` (proven by `expected_start_epoch_s`) is a Windows
+/// Protected Process / PPL using only `PROCESS_QUERY_LIMITED_INFORMATION` and
+/// without enabling `SeDebugPrivilege`.
+///
+/// Returns `Ok(true)` when the kernel reports a non-`None` protection level,
+/// `Ok(false)` when unprotected or when `OpenProcess` itself was denied
+/// (caller may still attempt its normal fallback), and `Err(ProcessNotFound)`
+/// when the process exited or its creation time mismatched.
+pub(crate) fn check_protected_process(
+    pid: u32,
+    expected_start_epoch_s: Option<i64>,
+) -> Result<bool> {
+    match open_process_verified(
+        pid,
+        th::PROCESS_QUERY_LIMITED_INFORMATION,
+        expected_start_epoch_s,
+    ) {
+        Ok(handle) => {
+            let protected = is_protected_level(process_protection_level(handle));
+            let _ = unsafe { CloseHandle(handle) };
+            Ok(protected)
+        }
+        Err(TmError::ProcessNotFound { pid }) => Err(TmError::ProcessNotFound { pid }),
+        Err(_) => Ok(false),
+    }
+}
+
+/// Fail closed before enabling `SeDebugPrivilege` or requesting intrusive
+/// process rights (`PROCESS_CREATE_THREAD`, `PROCESS_VM_READ`,
+/// `PROCESS_VM_WRITE`, `PROCESS_DUP_HANDLE`) against a Protected Process / PPL.
+///
+/// The kernel refuses those rights against PPL targets anyway; checking with
+/// `PROCESS_QUERY_LIMITED_INFORMATION` first avoids triggering anti-cheat /
+/// EDR handle-creation alerts on protected targets.
+pub(crate) fn refuse_protected_process_for_invasive_op(
+    pid: u32,
+    expected_start_epoch_s: Option<i64>,
+    operation: &'static str,
+) -> Result<()> {
+    if check_protected_process(pid, expected_start_epoch_s)? {
+        return Err(TmError::platform(
+            operation,
+            "target is a protected process (PPL)",
+        ));
+    }
+    Ok(())
+}
+
 /// Read the exact live process's hardening state. The identity check happens
 /// on the SAME handle that is queried, so a recycled PID can never hand the
 /// dialog security data for another process. SeDebugPrivilege is enabled on a
-/// best-effort basis to make elevated diagnostics as useful as System
+/// best-effort, scoped basis to make elevated diagnostics as useful as System
 /// Informer, but the query remains read-only and honestly leaves inaccessible
 /// individual policies as None.
 pub fn process_security_info(
     pid: u32,
     expected_start_epoch_s: Option<i64>,
 ) -> Result<ProcessSecurityInfo> {
-    enable_debug_privilege();
+    let _debug_priv = acquire_debug_privilege();
     // Full query access unlocks GetProcessMitigationPolicy for normal
     // services when the LocalSystem broker performs the query. Protected
     // targets may grant only LIMITED_INFORMATION, so degrade to that handle
@@ -628,8 +680,9 @@ pub fn list_process_modules(
 ) -> Result<Vec<ProcessModule>> {
     // ToolHelp module snapshots of SYSTEM/service processes may require the
     // caller's SeDebugPrivilege to be enabled even when the token owns it.
-    // This is best-effort and does not weaken the creation-time identity gate.
-    enable_debug_privilege();
+    // This is best-effort and scoped to this call so SeDebugPrivilege is never
+    // held while idle.
+    let _debug_priv = acquire_debug_privilege();
     let process = open_process_verified(
         pid,
         th::PROCESS_QUERY_LIMITED_INFORMATION,
@@ -758,10 +811,14 @@ pub fn unload_process_module(
         ));
     }
 
+    // Check protection level with minimal rights before enabling
+    // SeDebugPrivilege or requesting PROCESS_CREATE_THREAD / PROCESS_VM_*.
+    refuse_protected_process_for_invasive_op(pid, Some(expected_start_epoch_s), "unload module")?;
+
     // Best effort only: this cannot grant a token a privilege it does not
-    // already hold, but makes elevated/local and LocalSystem execution
-    // reliable for targets whose VM/thread rights require SeDebugPrivilege.
-    enable_debug_privilege();
+    // already hold, and the guard drops it immediately once the handle is
+    // opened / used.
+    let _debug_priv = acquire_debug_privilege();
     let process = open_destructive_process_verified(
         pid,
         th::PROCESS_CREATE_THREAD
@@ -1505,8 +1562,12 @@ pub fn command_line_from_handle(pid: u32) -> Option<String> {
 /// back to the Service Control Manager catalog which records the exact command line
 /// arguments configured for the service host.
 pub fn command_line_of(pid: u32) -> Option<String> {
-    enable_debug_privilege();
-    command_line_from_handle(pid).or_else(|| service_command_line_of(pid))
+    command_line_from_handle(pid)
+        .or_else(|| {
+            let _debug_priv = acquire_debug_privilege();
+            command_line_from_handle(pid)
+        })
+        .or_else(|| service_command_line_of(pid))
 }
 
 /// Command line of a running Windows service from the SCM catalog.
@@ -2203,41 +2264,82 @@ pub struct ProcessTokenIdentity {
 /// Token identity of the EXACT live process `expected_start_epoch_s` names.
 /// The identity check happens on the same handle the token is read from, so a
 /// recycled PID can never hand over another process's account.
+///
+/// Opens with `PROCESS_QUERY_LIMITED_INFORMATION` without enabling
+/// `SeDebugPrivilege` first; `SeDebugPrivilege` is only acquired briefly as a
+/// fallback for non-PPL targets whose DACL denies ordinary access. Protected
+/// (PPL) targets are never escalated against.
 pub fn process_identity_checked(
     pid: u32,
     expected_start_epoch_s: Option<i64>,
 ) -> Result<ProcessTokenIdentity> {
-    enable_debug_privilege();
-    let process = open_process_verified(
+    let read_token = |process: HANDLE| -> Result<ProcessTokenIdentity> {
+        unsafe {
+            match open_query_token(process) {
+                Some(token) => {
+                    let identity = token_user_of(token);
+                    let security = token_security_of(token);
+                    let _ = CloseHandle(token);
+                    identity
+                        .map(|identity| ProcessTokenIdentity {
+                            name: identity.name,
+                            sid: identity.sid,
+                            elevated: security.elevated,
+                            virtualization: security.virtualization,
+                        })
+                        .ok_or_else(|| {
+                            TmError::platform(
+                                "GetTokenInformation",
+                                "the token user cannot be read",
+                            )
+                        })
+                }
+                None => Err(TmError::platform(
+                    "OpenProcessToken",
+                    "the process token cannot be queried",
+                )),
+            }
+        }
+    };
+
+    match open_process_verified(
         pid,
         th::PROCESS_QUERY_LIMITED_INFORMATION,
         expected_start_epoch_s,
-    )?;
-    let result = unsafe {
-        match open_query_token(process) {
-            Some(token) => {
-                let identity = token_user_of(token);
-                let security = token_security_of(token);
-                let _ = CloseHandle(token);
-                identity
-                    .map(|identity| ProcessTokenIdentity {
-                        name: identity.name,
-                        sid: identity.sid,
-                        elevated: security.elevated,
-                        virtualization: security.virtualization,
-                    })
-                    .ok_or_else(|| {
-                        TmError::platform("GetTokenInformation", "the token user cannot be read")
-                    })
+    ) {
+        Ok(process) => {
+            let first = read_token(process);
+            if first.is_ok() {
+                let _ = unsafe { CloseHandle(process) };
+                return first;
             }
-            None => Err(TmError::platform(
-                "OpenProcessToken",
-                "the process token cannot be queried",
-            )),
+            // PPL processes refuse token queries even with SeDebugPrivilege;
+            // do not escalate against them.
+            if is_protected_level(process_protection_level(process)) {
+                let _ = unsafe { CloseHandle(process) };
+                return Err(TmError::platform(
+                    "OpenProcessToken",
+                    "protected process token cannot be queried",
+                ));
+            }
+            let _debug_priv = acquire_debug_privilege();
+            let retry = read_token(process);
+            let _ = unsafe { CloseHandle(process) };
+            retry
         }
-    };
-    let _ = unsafe { CloseHandle(process) };
-    result
+        Err(TmError::ProcessNotFound { pid }) => Err(TmError::ProcessNotFound { pid }),
+        Err(_) => {
+            let _debug_priv = acquire_debug_privilege();
+            let process = open_process_verified(
+                pid,
+                th::PROCESS_QUERY_LIMITED_INFORMATION,
+                expected_start_epoch_s,
+            )?;
+            let result = read_token(process);
+            let _ = unsafe { CloseHandle(process) };
+            result
+        }
+    }
 }
 
 /// Memo for SID → account name. `LookupAccountSidW` can reach out to a domain
@@ -2296,6 +2398,7 @@ pub fn well_known_sid_for_account(account: &str) -> Option<&'static str> {
 }
 
 /// Resolve a SID string ("S-1-5-18") to a canonical account name.
+#[cfg(test)]
 pub fn account_name_of_sid_string(sid_str: &str) -> Option<String> {
     if let Some(name) = well_known_sid_name(sid_str) {
         return Some(name.to_string());
@@ -2735,12 +2838,15 @@ pub fn create_dump_file_with_progress(
         return Err(TmError::Canceled);
     }
 
+    // Fail closed against PPL targets before requesting PROCESS_VM_READ /
+    // PROCESS_DUP_HANDLE or enabling SeDebugPrivilege.
+    refuse_protected_process_for_invasive_op(pid, expected_start_epoch_s, "create dump")?;
+
     // A full-memory dump reads the target's whole address space, so
     // PROCESS_VM_READ is not optional and PROCESS_QUERY_INFORMATION (not the
     // LIMITED variant) is what dbghelp needs to enumerate it. Debug privilege
-    // is what makes this work across integrity levels at all; asking for it
-    // is a no-op for a token that does not hold it.
-    enable_debug_privilege();
+    // is enabled only for the duration of this operation.
+    let _debug_priv = acquire_debug_privilege();
     let hproc = open_process_verified(
         pid,
         th::PROCESS_QUERY_INFORMATION | th::PROCESS_VM_READ | th::PROCESS_DUP_HANDLE,
@@ -2900,19 +3006,81 @@ pub fn create_dump_file_with_progress(
     result
 }
 
-/// Best-effort `SeDebugPrivilege` enable on the current token.
+struct PrivilegeRefState {
+    active: usize,
+    enabled_by_us: bool,
+}
+
+impl PrivilegeRefState {
+    const fn new() -> Self {
+        Self {
+            active: 0,
+            enabled_by_us: false,
+        }
+    }
+}
+
+static DEBUG_PRIV_STATE: std::sync::Mutex<PrivilegeRefState> =
+    std::sync::Mutex::new(PrivilegeRefState::new());
+static SYSTEM_PROFILE_PRIV_STATE: std::sync::Mutex<PrivilegeRefState> =
+    std::sync::Mutex::new(PrivilegeRefState::new());
+
+/// Ref-counted RAII guard for a Windows token privilege.
 ///
-/// Only an elevated token holds the privilege at all; for everyone else this
-/// fails and changes nothing, which is exactly the intended behavior — it
-/// grants no access, it only stops Windows from withholding access the token
-/// was already entitled to.
-pub fn enable_debug_privilege() {
+/// Enables the privilege on the process token when the active count moves from
+/// `0 -> 1` and disables it again when the last concurrent guard drops
+/// (`1 -> 0`) — only if this guard was the one that enabled it. Idle GUI and
+/// LocalSystem service tokens therefore hold `SeDebugPrivilege` and
+/// `SeSystemProfilePrivilege` disabled instead of permanently enabled.
+pub struct ScopedPrivilege {
+    state: &'static std::sync::Mutex<PrivilegeRefState>,
+    name: PCWSTR,
+}
+
+// SAFETY: `name` always points to a `'static` null-terminated UTF-16 literal.
+unsafe impl Send for ScopedPrivilege {}
+
+impl Drop for ScopedPrivilege {
+    fn drop(&mut self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.active = state.active.saturating_sub(1);
+        if state.active == 0 && state.enabled_by_us {
+            let _ = adjust_process_privilege(self.name, false);
+            state.enabled_by_us = false;
+        }
+    }
+}
+
+fn acquire_scoped_privilege(
+    state: &'static std::sync::Mutex<PrivilegeRefState>,
+    name: PCWSTR,
+) -> ScopedPrivilege {
+    let mut guard = state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if guard.active == 0 {
+        guard.enabled_by_us = adjust_process_privilege(name, true);
+    }
+    guard.active = guard.active.saturating_add(1);
+    drop(guard);
+    ScopedPrivilege { state, name }
+}
+
+/// Enable or disable `privilege_name` on the current process token.
+///
+/// When `enable` is `true`, returns `true` only if the kernel granted the
+/// privilege AND it was previously disabled (so dropping the last guard should
+/// restore it to disabled). When `enable` is `false`, returns `false`.
+fn adjust_process_privilege(privilege_name: PCWSTR, enable: bool) -> bool {
+    use windows::Win32::Foundation::{ERROR_SUCCESS, GetLastError};
     use windows::Win32::Security::{
         AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED,
-        TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+        TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_PRIVILEGES_ATTRIBUTES, TOKEN_QUERY,
     };
     use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-    use windows::core::w;
 
     unsafe {
         let mut token = HANDLE::default();
@@ -2923,21 +3091,61 @@ pub fn enable_debug_privilege() {
         )
         .is_err()
         {
-            return;
+            return false;
         }
+        let mut enabled_from_disabled = false;
         let mut luid = Default::default();
-        if LookupPrivilegeValueW(PCWSTR::null(), w!("SeDebugPrivilege"), &mut luid).is_ok() {
+        if LookupPrivilegeValueW(PCWSTR::null(), privilege_name, &mut luid).is_ok() {
+            let attributes = if enable {
+                SE_PRIVILEGE_ENABLED
+            } else {
+                TOKEN_PRIVILEGES_ATTRIBUTES(0)
+            };
             let privileges = TOKEN_PRIVILEGES {
                 PrivilegeCount: 1,
                 Privileges: [LUID_AND_ATTRIBUTES {
                     Luid: luid,
-                    Attributes: SE_PRIVILEGE_ENABLED,
+                    Attributes: attributes,
                 }],
             };
-            let _ = AdjustTokenPrivileges(token, false, Some(&privileges), 0, None, None);
+            let mut previous = TOKEN_PRIVILEGES::default();
+            let mut return_len = 0u32;
+            let ok = AdjustTokenPrivileges(
+                token,
+                false,
+                Some(&privileges),
+                std::mem::size_of::<TOKEN_PRIVILEGES>() as u32,
+                Some(&mut previous),
+                Some(&mut return_len),
+            )
+            .is_ok();
+            let last_error = GetLastError();
+            if enable && ok && last_error == ERROR_SUCCESS {
+                let was_enabled = previous.PrivilegeCount > 0
+                    && (previous.Privileges[0].Attributes.0 & SE_PRIVILEGE_ENABLED.0) != 0;
+                enabled_from_disabled = !was_enabled;
+            }
         }
         let _ = CloseHandle(token);
+        enabled_from_disabled
     }
+}
+
+/// Best-effort scoped `SeDebugPrivilege` guard on the current process token.
+///
+/// Only an elevated or LocalSystem token holds the privilege at all; for
+/// ordinary tokens this is a no-op. Overlapping guards keep the privilege
+/// active until the last guard drops.
+pub fn acquire_debug_privilege() -> ScopedPrivilege {
+    use windows::core::w;
+    acquire_scoped_privilege(&DEBUG_PRIV_STATE, w!("SeDebugPrivilege"))
+}
+
+/// Best-effort scoped `SeSystemProfilePrivilege` guard on the current process
+/// token (used only while starting/enabling an ETW profile session).
+pub(crate) fn acquire_system_profile_privilege() -> ScopedPrivilege {
+    use windows::core::w;
+    acquire_scoped_privilege(&SYSTEM_PROFILE_PRIV_STATE, w!("SeSystemProfilePrivilege"))
 }
 
 fn shell_execute(file: &str, params: Option<&str>, elevate: bool) -> Result<()> {
@@ -3699,5 +3907,49 @@ mod tests {
             assert!(ttl >= SERVICE_CONFIG_TTL);
             assert!(ttl < SERVICE_CONFIG_TTL + std::time::Duration::from_secs(30));
         }
+    }
+
+    #[test]
+    fn protected_level_predicate_identifies_all_ppl_levels() {
+        assert!(!is_protected_level(None));
+        assert!(!is_protected_level(Some(ProcessProtectionLevel::None)));
+        assert!(is_protected_level(Some(
+            ProcessProtectionLevel::AntimalwareLight
+        )));
+        assert!(is_protected_level(Some(
+            ProcessProtectionLevel::WinTcbLight
+        )));
+        assert!(is_protected_level(Some(ProcessProtectionLevel::PplApp)));
+        assert!(is_protected_level(Some(ProcessProtectionLevel::Unknown(
+            99
+        ))));
+    }
+
+    #[test]
+    fn check_protected_process_reports_own_process_unprotected() {
+        let me = std::process::id();
+        assert!(!check_protected_process(me, None).unwrap());
+        assert!(
+            check_protected_process(me, Some(1)).is_err(),
+            "mismatched creation time must fail closed before invasive ops"
+        );
+    }
+
+    #[test]
+    fn scoped_privilege_refcount_balances_overlapping_guards() {
+        use windows::core::w;
+        static TEST_PRIV_STATE: std::sync::Mutex<PrivilegeRefState> =
+            std::sync::Mutex::new(PrivilegeRefState::new());
+
+        let g1 = acquire_scoped_privilege(&TEST_PRIV_STATE, w!("SeDebugPrivilege"));
+        assert_eq!(TEST_PRIV_STATE.lock().unwrap().active, 1);
+        let g2 = acquire_scoped_privilege(&TEST_PRIV_STATE, w!("SeDebugPrivilege"));
+        assert_eq!(TEST_PRIV_STATE.lock().unwrap().active, 2);
+        drop(g2);
+        assert_eq!(TEST_PRIV_STATE.lock().unwrap().active, 1);
+        drop(g1);
+        let state = TEST_PRIV_STATE.lock().unwrap();
+        assert_eq!(state.active, 0);
+        assert!(!state.enabled_by_us);
     }
 }

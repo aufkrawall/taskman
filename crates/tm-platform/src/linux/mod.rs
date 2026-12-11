@@ -474,6 +474,8 @@ impl SystemCollector for LinuxCollector {
         let mut need_broker_private_ws: HashSet<u32> = HashSet::new();
         // One logind record read per user per tick, not per process.
         let mut display_sessions: HashMap<u32, Option<u32>> = HashMap::new();
+        // SAFETY: getuid has no preconditions and cannot fail.
+        let current_uid = unsafe { libc::getuid() };
         let mut thread_total = 0usize;
         let mut smaps_budget_used = std::time::Duration::ZERO;
         for (pid, p) in self.sys.processes() {
@@ -490,6 +492,7 @@ impl SystemCollector for LinuxCollector {
             let pid_u = pid.as_u32();
             live_pids.insert(pid_u);
             let name = p.name().to_string_lossy().into_owned();
+            let proc_uid = p.user_id().map(|uid| **uid);
 
             // One `/proc/<pid>/stat` read feeds both the identity bracket and
             // the CPU accountant, so the counters can only describe the record
@@ -504,13 +507,26 @@ impl SystemCollector for LinuxCollector {
                 .and_then(process_cpu::parse_pid_cpu_stat)
                 .map(|stat| self.process_cpu.observe(pid_u, stat));
             let is_kthread = stat_slice.is_some_and(parse_proc_stat_is_kthread);
+            // One `stat("/proc/<pid>/fd")` both gives the handle count on Linux
+            // 6.2+ AND reveals `PR_SET_DUMPABLE=0` (same-UID process whose
+            // `/proc/<pid>/fd` is root-owned) without triggering kernel
+            // `ptrace_may_access` checks. Anti-cheat-protected games (such as
+            // EAC v2 on Linux) and credential agents set `PR_SET_DUMPABLE=0`;
+            // we respect it and skip ptrace-guarded procfs reads and root
+            // broker escalation for those processes.
+            let (fd_handles, is_non_dumpable) = if is_kthread {
+                (None, false)
+            } else {
+                fd_info(pid_u, proc_uid, current_uid)
+            };
             let desktop_evidence = if is_kthread {
                 let mut evidence = desktop_session::DesktopEvidence::default();
                 evidence.role = Some(classify::DesktopRoleEvidence::System);
                 evidence
             } else {
                 boot_start_ticks.map_or_else(desktop_session::DesktopEvidence::default, |ticks| {
-                    self.desktop_evidence.evidence(pid_u, ticks, started)
+                    self.desktop_evidence
+                        .evidence(pid_u, ticks, started, !is_non_dumpable)
                 })
             };
             // Only a process whose generation this tick bracketed (or a kernel
@@ -550,7 +566,7 @@ impl SystemCollector for LinuxCollector {
             entry.cpu_pct = proc_cpu.and_then(|cpu| cpu.pct);
             let rss = p.memory();
             entry.working_set_bytes = Some(rss);
-            if !is_kthread && rss > 0 {
+            if !is_kthread && !is_non_dumpable && rss > 0 {
                 if let Some(ticks) = boot_start_ticks {
                     let cached = self
                         .private_ws
@@ -679,7 +695,7 @@ impl SystemCollector for LinuxCollector {
             entry.cpu_time_s = proc_cpu.and_then(|cpu| cpu.cpu_time_s);
             let proc_idx = processes.len();
             let faults = stat_slice.and_then(linux_telemetry::parse_proc_stat_faults);
-            if is_kthread {
+            if is_kthread || is_non_dumpable {
                 apply_activity(&mut self.activity, &mut entry, faults, None, interval_s);
             } else {
                 match read_local_proc_io_into(pid_u, &mut text_buf) {
@@ -705,7 +721,7 @@ impl SystemCollector for LinuxCollector {
                     }
                 }
             }
-            if providers.process_net {
+            if providers.process_net && !is_non_dumpable {
                 if descriptors_listable(pid_u) {
                     attributable_net_pids.insert(pid_u);
                 } else if !is_kthread && boot_start_ticks.is_some() {
@@ -752,7 +768,7 @@ impl SystemCollector for LinuxCollector {
             }
             entry.threads = stat_slice.and_then(linux_telemetry::parse_proc_stat_num_threads);
             thread_total += entry.threads.map_or(1, |n| n as usize);
-            entry.handles = fd_count(pid_u);
+            entry.handles = fd_handles;
             entry.command_line = command_line;
             entry.priority = proc_priority(stat_slice);
             entry.power_throttled = if is_kthread {
@@ -774,8 +790,6 @@ impl SystemCollector for LinuxCollector {
         self.activity.retain(|pid, _| live_pids.contains(pid));
         self.elf_classes.retain(|pid, _| live_pids.contains(pid));
         let mut graphical_uids: HashSet<u32> = HashSet::new();
-        // SAFETY: getuid has no preconditions and cannot fail.
-        let current_uid = unsafe { libc::getuid() };
         if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
             || std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
         {
@@ -1974,20 +1988,45 @@ pub(super) fn descriptors_listable(pid: u32) -> bool {
     unsafe { libc::access(path.as_cstr().as_ptr(), libc::R_OK | libc::X_OK) == 0 }
 }
 
-fn fd_count(pid: u32) -> Option<u32> {
-    let path = ProcPath::for_pid(pid, "fd")?;
+fn is_same_uid_non_dumpable_owner(proc_uid: Option<u32>, fd_uid: u32, current_uid: u32) -> bool {
+    current_uid != 0 && proc_uid == Some(current_uid) && fd_uid != current_uid
+}
+
+/// Inspect `/proc/<pid>/fd` with one `stat` call to return `(fd_count, is_non_dumpable)`.
+///
+/// On Linux, a process that sets `prctl(PR_SET_DUMPABLE, 0)` (such as
+/// anti-cheat-protected games and credential agents) has its `/proc/<pid>/fd`
+/// inode owned by `root` even while `/proc/<pid>` belongs to `current_uid`.
+/// Detecting that from `stat` avoids triggering kernel `ptrace_may_access`
+/// checks on `smaps_rollup`, `io`, `environ`, and `fd` listings.
+fn fd_info(pid: u32, proc_uid: Option<u32>, current_uid: u32) -> (Option<u32>, bool) {
+    use std::os::unix::fs::MetadataExt;
+    let Some(path) = ProcPath::for_pid(pid, "fd") else {
+        return (None, false);
+    };
     let dir = path.as_path();
+    let Ok(meta) = std::fs::metadata(dir) else {
+        return (None, false);
+    };
+    let non_dumpable = is_same_uid_non_dumpable_owner(proc_uid, meta.uid(), current_uid);
     // Linux 6.2+ reports the number of open descriptors as the directory's
     // size, one `stat` instead of listing every descriptor. Older kernels
     // report 0, which is also what a process with no descriptors shows, so 0
-    // falls back to counting.
-    let size = std::fs::metadata(dir).ok()?.len();
+    // falls back to counting only for dumpable processes.
+    let size = meta.len();
     let count = if size > 0 {
-        usize::try_from(size).ok()?
+        usize::try_from(size).ok()
+    } else if non_dumpable {
+        None
     } else {
-        std::fs::read_dir(dir).ok()?.count()
+        std::fs::read_dir(dir).ok().map(Iterator::count)
     };
-    u32::try_from(count).ok()
+    (count.and_then(|c| u32::try_from(c).ok()), non_dumpable)
+}
+
+#[cfg(test)]
+fn fd_count(pid: u32) -> Option<u32> {
+    fd_info(pid, None, 0).0
 }
 
 fn proc_cmdline(pid: u32) -> Option<String> {
@@ -4640,5 +4679,21 @@ mod tests {
 
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    #[test]
+    fn non_dumpable_owner_predicate_flags_same_uid_root_fd_only() {
+        // Same-UID process whose /proc/<pid>/fd is owned by root (PR_SET_DUMPABLE=0).
+        assert!(is_same_uid_non_dumpable_owner(Some(1000), 0, 1000));
+        // Ordinary same-UID user process.
+        assert!(!is_same_uid_non_dumpable_owner(Some(1000), 1000, 1000));
+        // Genuine root/system service (still eligible for root broker telemetry).
+        assert!(!is_same_uid_non_dumpable_owner(Some(0), 0, 1000));
+        // Other non-root user's process.
+        assert!(!is_same_uid_non_dumpable_owner(Some(1001), 1001, 1000));
+        // Caller itself is root.
+        assert!(!is_same_uid_non_dumpable_owner(Some(0), 0, 0));
+        // Unknown UID stays conservative.
+        assert!(!is_same_uid_non_dumpable_owner(None, 0, 1000));
     }
 }

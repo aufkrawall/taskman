@@ -1,3 +1,11 @@
+## 2026-12-11 - Anti-cheat false-positive hardening (Windows + Linux)
+
+- Eliminated the highest-signal background anti-cheat triggers across both platforms with minimal UX trade-offs:
+  - **Windows process enumeration:** `win/sampler.rs` now enumerates live processes from `CpuLoadAccountant::live_processes()` (`NtQuerySystemInformation(SystemProcessInformation)`) + `image_path::ImagePaths` (`SystemProcessIdInformation`) + `process_ops::token_identity` (`PROCESS_QUERY_LIMITED_INFORMATION`), completely dropping `sysinfo::System::refresh_processes_specifics(...)` and its persistent `PROCESS_QUERY_INFORMATION | PROCESS_VM_READ` handles.
+  - **Windows scoped privileges & PPL guards:** removed global `enable_debug_privilege()` from `Sampler::lazy_init()` and `tm-service` startup; added thread-safe ref-counted RAII guards (`acquire_debug_privilege` / `acquire_system_profile_privilege`); added minimal-access PPL fail-fast checks before `CreateRemoteThread` module unload, `MiniDumpWriteDump`, `DuplicateHandle` file I/O, and broker identity lookups; stopped 60 s broker identity retries against permanently refused/PPL targets.
+  - **Windows hotkey hook & file ETW:** `hotkey_hook.rs` now moves `WH_KEYBOARD_LL` to the head of the chain at most once per foreground window (`LAST_MOVED_FOREGROUND`) instead of reinstalling on every `Ctrl+Shift` press during gameplay; Windows `FileTrace` now starts lazily on demand and idle-reaps after 60 s.
+  - **Linux `PR_SET_DUMPABLE=0` & lazy eBPF:** `linux/mod.rs` and `linux/core_service/server.rs` detect same-UID non-dumpable processes (e.g. EAC v2 on Linux, credential agents) via `stat` metadata without triggering `ptrace_may_access`, skipping `/proc/<pid>/{smaps_rollup,io,environ,fd}` reads and root `CAP_SYS_PTRACE` broker telemetry while still serving ordinary user processes and root services. `LinuxFileTrace` (`vfs_read`/`vfs_write`/`vfs_readv`/`vfs_writev` eBPF `fexit` trampolines) now starts lazily on first `ProcessFileIo` and detaches after 60 s idle.
+
 ## 2026-12-10 - v0.1.40 released (Linux polling and frame pacing); the red CI job fixed first
 
 - `main` was red on `35d50beb`: the Linux CI job's `Python build tests` step failed

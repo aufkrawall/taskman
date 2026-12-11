@@ -2447,24 +2447,29 @@ fn spawn_net_trace_watchdog() -> bool {
 /// The per-file `FileIo` trace, hosted either by the broker or by the GUI.
 ///
 /// It runs for as long as its HOST does — started with the service, or with
-/// an elevated GUI that has no service — and is not idled out with the page:
-/// per-file counts that only accumulate while a dialog is open answer "what did
-/// this process do while I watched", which is not the question. Its measured
-/// cost is small (see `file_etw`'s lifetime docs). A first request still
-/// starts it when it is not running yet. The GUI only hosts one when its own
-/// token is elevated and the broker is not there, which is why the two hosts
-/// keep separate sessions under separate names: an elevated GUI must never
-/// join, stop, or double-count the service's.
+/// Per-file I/O ETW trace hosted on demand for Process Properties -> I/O.
+///
+/// Started lazily on the first `ProcessFileIo` request and stopped by its
+/// watchdog after [`FILE_TRACE_IDLE`] without a request, so neither the
+/// LocalSystem service nor an elevated GUI keeps a machine-wide kernel file
+/// I/O ETW session (or the singleton NT Kernel Logger fallback) running while
+/// idle or gaming. The GUI only hosts one when its own token is elevated and
+/// the broker is not there, keeping separate session names per host.
 struct FileTrace {
     usage: super::file_etw::FileEtw,
+    last_used: std::time::Instant,
 }
 
-/// How often a running per-file trace is maintained: restarted when it was
-/// stopped underneath us, and pruned of processes whose exit record ETW
-/// dropped. Once a minute keeps a LocalSystem service from waking often for
-/// housekeeping that is only a backstop — exits arrive as records, and a
-/// request restarts a dead session at once.
-const FILE_TRACE_MAINTENANCE: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long an active per-file trace stays alive after the last `ProcessFileIo`
+/// request before its watchdog stops the kernel ETW session.
+const FILE_TRACE_IDLE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Watchdog wakeup cadence while a per-file trace is active.
+const FILE_TRACE_POLL: std::time::Duration = std::time::Duration::from_secs(15);
+
+fn file_trace_is_idle(last_used: std::time::Instant, now: std::time::Instant) -> bool {
+    now.saturating_duration_since(last_used) >= FILE_TRACE_IDLE
+}
 
 /// Which process the trace runs in, and therefore which session it owns.
 #[derive(Clone, Copy)]
@@ -2518,20 +2523,24 @@ fn broker_is_stopping(host: FileTraceHost) -> bool {
         && BROKER_STOPPING.load(std::sync::atomic::Ordering::Acquire)
 }
 
-/// Maintain a host's trace for as long as the slot holds it; see
-/// [`FILE_TRACE_MAINTENANCE`].
+/// Maintain and idle-reap a host's on-demand per-file trace.
 ///
 /// Returns whether the thread was started: a session is only kept with its
-/// maintenance ([`keep_watched`]), so one stopped underneath us is restarted
-/// even when no page asks.
+/// watchdog ([`keep_watched`]) so it is always stopped after
+/// [`FILE_TRACE_IDLE`] without a request.
 fn spawn_file_trace_maintenance(host: FileTraceHost) -> bool {
     std::thread::Builder::new()
         .name(host.watchdog_thread().into())
         .spawn(move || {
             super::set_background_telemetry_thread_priority();
             loop {
-                std::thread::sleep(FILE_TRACE_MAINTENANCE);
+                std::thread::sleep(FILE_TRACE_POLL);
                 if broker_is_stopping(host) {
+                    let mut slot = match host.slot().lock() {
+                        Ok(slot) => slot,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    *slot = None;
                     return;
                 }
                 let mut slot = match host.slot().lock() {
@@ -2545,40 +2554,22 @@ fn spawn_file_trace_maintenance(host: FileTraceHost) -> bool {
                 let Some(trace) = slot.as_mut() else {
                     return;
                 };
-                if trace.usage.is_running() {
-                    trace.usage.maintain(&live_pids());
-                    continue;
+                if file_trace_is_idle(trace.last_used, std::time::Instant::now())
+                    || !trace.usage.is_running()
+                {
+                    *slot = None;
+                    return;
                 }
-                match start_file_trace(host.role()) {
-                    Ok(usage) => {
-                        if broker_is_stopping(host) {
-                            drop(usage);
-                            *slot = None;
-                            return;
-                        }
-                        tracing::warn!(
-                            host = host.watchdog_thread(),
-                            "per-file I/O trace was stopped underneath us; restarted"
-                        );
-                        trace.usage = usage;
-                    }
-                    Err(refusal) => tracing::debug!(
-                        host = host.watchdog_thread(),
-                        ?refusal,
-                        "per-file I/O trace restart refused; retrying at the next maintenance"
-                    ),
-                }
+                trace.usage.maintain(&live_pids());
             }
         })
         .is_ok()
 }
 
-/// Start `host`'s per-file trace if it is not running yet, and keep it.
+/// Start `host`'s per-file trace if it is not running yet.
 ///
-/// What the service does as soon as it is ready, and what an elevated GUI with
-/// no service does at start-up, so per-file counts cover the host's whole
-/// lifetime instead of the time a dialog was open. Returns whether a session is
-/// now held. An app-side refusal is throttled like a request's.
+/// Used by tests and on-demand callers; returns whether a session is held.
+#[cfg(test)]
 fn ensure_file_trace(host: FileTraceHost, start: &FileTraceStarter<'_>) -> bool {
     if broker_is_stopping(host) {
         return false;
@@ -2604,9 +2595,14 @@ fn ensure_file_trace(host: FileTraceHost, start: &FileTraceStarter<'_>) -> bool 
                 drop(usage);
                 return false;
             }
-            let kept = keep_watched(&mut slot, FileTrace { usage }, || {
-                spawn_file_trace_maintenance(host)
-            });
+            let kept = keep_watched(
+                &mut slot,
+                FileTrace {
+                    usage,
+                    last_used: std::time::Instant::now(),
+                },
+                || spawn_file_trace_maintenance(host),
+            );
             if !kept {
                 tracing::error!(
                     host = host.watchdog_thread(),
@@ -2627,24 +2623,6 @@ fn ensure_file_trace(host: FileTraceHost, start: &FileTraceStarter<'_>) -> bool 
             false
         }
     }
-}
-
-/// Start the GUI's own per-file trace for the rest of its run, when it can
-/// host one (elevated) and the service is not there to host it instead.
-///
-/// Called once, off the UI thread, after start-up: probing the broker is a
-/// pipe round trip, and starting a session is a few kernel calls plus a
-/// process-table snapshot.
-pub(super) fn ensure_app_file_trace_unless_served() {
-    if !super::process_ops::is_elevated() {
-        return;
-    }
-    if BrokerClient.call(BrokerRequest::Ping).is_ok() {
-        // The service runs its own always-on session and answers the
-        // requests; a second one here would double the machine-wide cost.
-        return;
-    }
-    let _ = ensure_file_trace(FileTraceHost::App, &start_file_trace);
 }
 
 /// Put `session` in `slot` and start the watchdog that will stop it, or leave
@@ -2732,19 +2710,27 @@ fn file_trace_sample(
     start_epoch_s: i64,
     start: &FileTraceStarter<'_>,
 ) -> FileTraceAnswer {
+    if broker_is_stopping(host) {
+        return FileTraceAnswer {
+            sample: None,
+            start_refused: false,
+            refusal: None,
+        };
+    }
     let mut slot = match host.slot().lock() {
         Ok(slot) => slot,
         Err(poisoned) => poisoned.into_inner(),
     };
+    if broker_is_stopping(host) {
+        return FileTraceAnswer {
+            sample: None,
+            start_refused: false,
+            refusal: None,
+        };
+    }
     let mut refused = false;
     let mut refusal = None;
     if slot.as_ref().is_some_and(|trace| !trace.usage.is_running()) {
-        // Stopped underneath us: its counters are frozen. Replace the session
-        // in place so the slot's one watchdog keeps covering it, then report
-        // from the replacement below — its state says "nothing delivered yet",
-        // and a replacement that cannot be started keeps the dead session's,
-        // which says the source is gone. This is safe because a slot only ever
-        // holds a session whose watchdog is running; see [`keep_watched`].
         match host {
             FileTraceHost::Service => {
                 tracing::warn!("broker file trace ended unexpectedly; restarting it");
@@ -2757,6 +2743,7 @@ fn file_trace_sample(
             Ok(usage) => {
                 if let Some(trace) = slot.as_mut() {
                     trace.usage = usage;
+                    trace.last_used = std::time::Instant::now();
                 }
             }
             Err(reason) => {
@@ -2768,13 +2755,15 @@ fn file_trace_sample(
     if slot.is_none() {
         match start(host.role()) {
             Ok(usage) => {
-                let kept = keep_watched(&mut slot, FileTrace { usage }, || {
-                    spawn_file_trace_maintenance(host)
-                });
+                let kept = keep_watched(
+                    &mut slot,
+                    FileTrace {
+                        usage,
+                        last_used: std::time::Instant::now(),
+                    },
+                    || spawn_file_trace_maintenance(host),
+                );
                 if !kept {
-                    // Nothing would stop this session, and a per-file
-                    // session left running traces the machine for the life of
-                    // the process. Report no source instead of a leak.
                     tracing::error!(
                         host = host.watchdog_thread(),
                         "could not start the per-file I/O maintenance thread; the session was not kept"
@@ -2782,17 +2771,11 @@ fn file_trace_sample(
                     return FileTraceAnswer {
                         sample: None,
                         start_refused: true,
-                        // The session DID start; it just was not kept. That is
-                        // not something the snapshot should attribute to an
-                        // owner.
                         refusal: None,
                     };
                 }
             }
             Err(reason) => {
-                // LocalSystem should always be able to start a session; if it
-                // cannot, report unavailable rather than a fabricated zero.
-                // An unelevated GUI cannot, and that is its ordinary state.
                 match host {
                     FileTraceHost::Service => {
                         tracing::warn!("broker could not start the per-file I/O trace");
@@ -2818,6 +2801,7 @@ fn file_trace_sample(
             refusal,
         };
     };
+    trace.last_used = std::time::Instant::now();
     let live = live_pids();
     FileTraceAnswer {
         sample: Some(trace.usage.sample(pid, start_epoch_s, &live)),
@@ -3459,21 +3443,11 @@ pub fn run_broker(
     }
 
     // Report SERVICE_RUNNING only after the manifest, ACL, workers, and first
-    // listening pipe have all been established.
+    // listening pipe have all been established. Per-file I/O ETW starts lazily
+    // on the first `ProcessFileIo` request and stops after `FILE_TRACE_IDLE`
+    // so the service holds no idle kernel file-I/O logger while gaming.
     let mut listener = Some(create_pipe_instance(PIPE_NAME, &sddl, true)?);
     on_ready()?;
-    // The per-file trace runs for the service's whole life, so a process's
-    // per-file counts do not depend on when a dialog was first opened. Off the
-    // accept loop: starting it snapshots the process table.
-    if let Err(error) = std::thread::Builder::new()
-        .name("tm-file-start".into())
-        .spawn(|| {
-            super::set_background_telemetry_thread_priority();
-            let _ = ensure_file_trace(FileTraceHost::Service, &start_file_trace);
-        })
-    {
-        tracing::warn!(%error, "could not start the per-file I/O trace thread");
-    }
     let mut consecutive_failures = 0u32;
     while !stopped.load(std::sync::atomic::Ordering::Acquire) {
         let pipe = match listener.take() {
@@ -6373,5 +6347,16 @@ mod tests {
             0,
             "shutdown must short-circuit before starting a new ETW session"
         );
+    }
+
+    #[test]
+    fn file_trace_idle_predicate_expires_after_idle_window() {
+        let start = std::time::Instant::now();
+        assert!(!file_trace_is_idle(start, start));
+        assert!(!file_trace_is_idle(
+            start,
+            start + FILE_TRACE_IDLE - std::time::Duration::from_secs(1)
+        ));
+        assert!(file_trace_is_idle(start, start + FILE_TRACE_IDLE));
     }
 }

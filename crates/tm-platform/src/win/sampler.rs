@@ -17,10 +17,7 @@ use crate::win::{
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use sysinfo::{
-    Disks, MemoryRefreshKind, Networks, ProcessRefreshKind, ProcessesToUpdate, RefreshKind, System,
-    UpdateKind, Users,
-};
+use sysinfo::{Disks, MemoryRefreshKind, Networks, RefreshKind, System};
 use tm_core::classify;
 use tm_core::demand::TelemetryDemand;
 use tm_core::engine::SystemCollector;
@@ -88,6 +85,27 @@ struct PseudoRowHold {
     terminated: Option<HeldPseudoRow>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum IdentityBrokerState {
+    #[default]
+    Ready,
+    /// Broker was unreachable or busy; retry after [`IDENTITY_BROKER_RETRY`].
+    RetryAfter(Instant),
+    /// Target is protected (PPL) or refused by a live broker for this process
+    /// generation; never probe this `(pid, start_epoch_s)` again.
+    PermanentlyRefused,
+}
+
+impl IdentityBrokerState {
+    fn may_probe(self, now: Instant) -> bool {
+        match self {
+            Self::Ready => true,
+            Self::RetryAfter(at) => now.saturating_duration_since(at) >= IDENTITY_BROKER_RETRY,
+            Self::PermanentlyRefused => false,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct PidAttrs {
     session_id: Option<u32>,
@@ -118,12 +136,11 @@ struct PidAttrs {
     start_epoch_s: Option<i64>,
     /// When these values were last queried natively.
     refreshed_at: Instant,
-    /// Earliest time the LocalSystem broker may be asked for this process's
-    /// identity again after it had no answer. Identity cannot change while a
-    /// process lives, so a successful answer never repeats; a failed one is
-    /// retried only after [`IDENTITY_BROKER_RETRY`] (a service may appear or
-    /// be upgraded later, and a busy telemetry lane can also miss once).
-    identity_retry_at: Option<Instant>,
+    /// Broker probe state for this process's token identity. Identity cannot
+    /// change while a process lives, so a successful answer or a permanent
+    /// protected-process refusal never repeats; only transient broker
+    /// unavailability retries after [`IDENTITY_BROKER_RETRY`].
+    identity_broker: IdentityBrokerState,
     /// Efficiency mode flips whenever a browser backgrounds a tab, so it
     /// gets its own short TTL — a single cheap
     /// OpenProcess/GetProcessInformation pair, unlike the PEB and token
@@ -185,33 +202,11 @@ impl NotRespondingHold {
     }
 }
 
-/// Shortest interval between two releases of sysinfo's process handles. One
-/// release costs a full re-enumeration on the next tick; a machine that keeps
-/// producing zombies must not pay that on every tick.
-const SYS_RESET_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(15);
-
-/// Whether this tick should drop sysinfo's process handles.
-///
-/// Both guards matter. `new_zombie` is false while the SAME zombie is
-/// enumerated tick after tick (something other than us pins it), and the
-/// cooldown bounds the cost when zombies keep appearing — releasing on every
-/// tick is what froze the sampler before.
-fn should_release_handles(new_zombie: bool, last_reset: Option<Instant>) -> bool {
-    new_zombie && last_reset.is_none_or(|at| at.elapsed() >= SYS_RESET_COOLDOWN)
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct CachedUser {
-    pub name: String,
-    pub sid: String,
-}
-
 /// Everything that carries state between ticks.
 pub struct Sampler {
     sys: System,
     disks: Disks,
     networks: Networks,
-    user_names: HashMap<sysinfo::Uid, CachedUser>,
     cpu_static: Option<cpu_info::CpuStatic>,
     prev_net_totals: HashMap<String, (u64, u64)>,
     last_tick: Option<Instant>,
@@ -268,12 +263,6 @@ pub struct Sampler {
     /// too short to measure carries these forward for one tick instead of
     /// blanking the whole column; see [`Sampler::apply_process_disk`].
     last_proc_disk: HashMap<u32, ProcDiskSample>,
-    /// Pids evicted as zombies and still enumerated by Toolhelp. Tracked so a
-    /// zombie that persists tick after tick is recognised as one we already
-    /// answered for, instead of re-triggering the handle release below.
-    zombie_pids: HashSet<u32>,
-    /// When sysinfo's handles were last released (see [`SYS_RESET_COOLDOWN`]).
-    last_sys_reset: Option<Instant>,
     /// How long each process has been continuously hung, so a momentary pump
     /// gap is not reported as "Not responding" (see [`NOT_RESPONDING_GRACE`]).
     not_responding_hold: NotRespondingHold,
@@ -526,7 +515,6 @@ impl Sampler {
         );
 
         Self {
-            user_names: HashMap::new(),
             sys,
             disks: Disks::new(),
             networks: Networks::new(),
@@ -558,8 +546,6 @@ impl Sampler {
             image_paths: image_path::ImagePaths::default(),
             prev_proc_net: HashMap::new(),
             last_proc_disk: HashMap::new(),
-            zombie_pids: HashSet::new(),
-            last_sys_reset: None,
             identity_rejection_logged: false,
             not_responding_hold: NotRespondingHold::default(),
         }
@@ -577,10 +563,10 @@ impl Sampler {
         self.static_os_name = System::name().unwrap_or_else(|| "Windows".into());
         self.static_os_version = System::long_os_version().unwrap_or_default();
         self.static_kernel_version = System::kernel_version().unwrap_or_default();
-        process_ops::enable_debug_privilege();
-        // `new_with_refreshed_list` already performs the first enumeration.
-        let users = Users::new_with_refreshed_list();
-        self.user_names = build_user_map(&users);
+        // Do NOT enable SeDebugPrivilege globally here: background sampling is
+        // handle-free or uses PROCESS_QUERY_LIMITED_INFORMATION only, and
+        // holding SeDebugPrivilege idle on a sampler process is an unnecessary
+        // anti-cheat / EDR heuristic signal.
         self.disks = Disks::new_with_refreshed_list();
         self.disks_refreshed_at = Some(Instant::now());
         self.networks = Networks::new_with_refreshed_list();
@@ -588,24 +574,17 @@ impl Sampler {
     }
 
     fn refresh_raw(&mut self, started: Instant) {
-        // NOTE: no `.with_cpu_usage()` / `.with_cpu()` / `.with_memory()` /
-        // `.with_disk_usage()` here — CPU, Working Set, Private Working Set,
-        // Commit, Peak Working Set, and process I/O counters all come from
-        // `cpu_load` (one handle-free NtQuerySystemInformation call). Dropping
-        // sysinfo's redundant per-process GetProcessMemoryInfo and
-        // GetProcessIoCounters calls saves hundreds of handle-bound syscalls
-        // per tick and avoids VM-lock contention under heavy RAM testers.
+        // NOTE: Do NOT call `self.sys.refresh_processes_specifics(...)` on
+        // Windows. `sysinfo` opens and retains `PROCESS_QUERY_INFORMATION |
+        // PROCESS_VM_READ` handles to every enumerated process, which pins
+        // crashed EPROCESS objects and triggers anti-cheat ObRegisterCallbacks
+        // handle monitoring. Process enumeration, CPU, memory, I/O counters,
+        // threads, handles, session IDs, and base priorities all come from
+        // `cpu_load` (one handle-free NtQuerySystemInformation call).
         self.sys.refresh_specifics(
             RefreshKind::nothing()
                 .with_cpu(sysinfo::CpuRefreshKind::nothing().with_frequency())
                 .with_memory(MemoryRefreshKind::nothing().with_ram().with_swap()),
-        );
-        self.sys.refresh_processes_specifics(
-            ProcessesToUpdate::All,
-            true,
-            ProcessRefreshKind::nothing()
-                .with_user(UpdateKind::OnlyIfNotSet)
-                .with_exe(UpdateKind::OnlyIfNotSet),
         );
         if self
             .disks_refreshed_at
@@ -641,7 +620,7 @@ impl Sampler {
         // while a process lives, so a TTL refresh of the mutable attributes
         // must not pay for token/PEB/PE-header queries again. Only a different
         // identity forces a re-read.
-        let (known_user, known_sid, known_cmd, known_cmd_queried, known_wow64, known_retry_at) =
+        let (known_user, known_sid, known_cmd, known_cmd_queried, known_wow64, known_broker_state) =
             self.attrs
                 .get(&pid)
                 .filter(|a| a.start_epoch_s == start_epoch_s)
@@ -652,10 +631,10 @@ impl Sampler {
                         a.command_line.clone(),
                         a.cmd_queried,
                         a.wow64,
-                        a.identity_retry_at,
+                        a.identity_broker,
                     )
                 })
-                .unwrap_or((None, None, None, false, None, None));
+                .unwrap_or((None, None, None, false, None, IdentityBrokerState::Ready));
         // Read with the command line: both are fixed at process creation, so a
         // generation that was already asked never pays for the handle again.
         let known_package = self
@@ -685,44 +664,52 @@ impl Sampler {
         let wants_security = self.demand.wants(TelemetryDemand::TOKEN_SECURITY)
             && security.elevated.is_none()
             && security.virtualization.is_none();
-        let mut identity_retry_at = known_retry_at;
+        let mut identity_broker = known_broker_state;
         let broker_budget_available = *broker_calls_used < IDENTITY_BROKER_MAX_PER_TICK
             && *broker_time_used < IDENTITY_BROKER_BUDGET_PER_TICK;
         if (wants_identity || wants_security)
+            && pid > 4
             && start_epoch_s.is_some()
-            && identity_retry_at.is_none_or(|at| at.elapsed() >= IDENTITY_BROKER_RETRY)
+            && identity_broker.may_probe(Instant::now())
             && broker_budget_available
         {
-            *broker_calls_used += 1;
-            let broker_started = Instant::now();
-            match core_service::brokered_process_identity(pid, start_epoch_s) {
-                core_service::BrokeredIdentity::Token(token) => {
-                    identity_retry_at = None;
-                    if wants_identity {
-                        identity = Some(process_ops::TokenIdentity {
-                            name: token.name.clone(),
-                            sid: token.sid.clone(),
-                        });
+            // Protected (PPL) targets refuse token queries even from
+            // LocalSystem; detect them locally with minimal rights so the
+            // broker never repeatedly probes anti-cheat / PPL services.
+            if process_ops::check_protected_process(pid, start_epoch_s).unwrap_or(false) {
+                identity_broker = IdentityBrokerState::PermanentlyRefused;
+            } else {
+                *broker_calls_used += 1;
+                let broker_started = Instant::now();
+                match core_service::brokered_process_identity(pid, start_epoch_s) {
+                    core_service::BrokeredIdentity::Token(token) => {
+                        identity_broker = IdentityBrokerState::Ready;
+                        if wants_identity {
+                            identity = Some(process_ops::TokenIdentity {
+                                name: token.name.clone(),
+                                sid: token.sid.clone(),
+                            });
+                        }
+                        if security.elevated.is_none() {
+                            security.elevated = token.elevated;
+                        }
+                        if security.virtualization.is_none() {
+                            security.virtualization = token.virtualization;
+                        }
                     }
-                    if security.elevated.is_none() {
-                        security.elevated = token.elevated;
+                    core_service::BrokeredIdentity::Unavailable => {
+                        identity_broker = IdentityBrokerState::RetryAfter(Instant::now());
                     }
-                    if security.virtualization.is_none() {
-                        security.virtualization = token.virtualization;
+                    core_service::BrokeredIdentity::Rejected(detail) => {
+                        if !self.identity_rejection_logged {
+                            self.identity_rejection_logged = true;
+                            tracing::debug!(%detail, "broker refused a process identity read");
+                        }
+                        identity_broker = IdentityBrokerState::PermanentlyRefused;
                     }
                 }
-                core_service::BrokeredIdentity::Unavailable => {
-                    identity_retry_at = Some(Instant::now());
-                }
-                core_service::BrokeredIdentity::Rejected(detail) => {
-                    if !self.identity_rejection_logged {
-                        self.identity_rejection_logged = true;
-                        tracing::debug!(%detail, "broker refused a process identity read");
-                    }
-                    identity_retry_at = Some(Instant::now());
-                }
+                *broker_time_used = broker_time_used.saturating_add(broker_started.elapsed());
             }
-            *broker_time_used = broker_time_used.saturating_add(broker_started.elapsed());
         }
         // Prefer the handle-free kernel table for session_id and handle count
         // when available, avoiding redundant OpenProcess calls per PID.
@@ -757,7 +744,7 @@ impl Sampler {
             start_epoch_s,
             refreshed_at: Instant::now(),
             power_refreshed_at: Instant::now(),
-            identity_retry_at,
+            identity_broker,
         };
         self.attrs.insert(pid, fresh.clone());
         fresh
@@ -1576,11 +1563,12 @@ impl Sampler {
         };
 
         // ---- processes ------------------------------------------------------------
-        let n_procs = self.sys.processes().len();
+        let kernel_procs = self.cpu_load.live_processes();
+        let n_procs = kernel_procs.len();
 
         // Purge attribute-cache entries of processes that no longer exist.
         if self.tick_no.is_multiple_of(16) {
-            let alive: HashSet<u32> = self.sys.processes().keys().map(|p| p.as_u32()).collect();
+            let alive: HashSet<u32> = kernel_procs.iter().map(|p| p.pid).collect();
             self.attrs.retain(|pid, _| alive.contains(pid));
             // A recycled PID must never inherit the previous process's path.
             self.image_paths.retain_live(&alive);
@@ -1602,30 +1590,46 @@ impl Sampler {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
-        let mut evicted_now: HashSet<u32> = HashSet::new();
-        let mut new_zombie = false;
-        for (pid, p) in self.sys.processes() {
-            let pid_u = pid.as_u32();
-            // Single owned copy of the name per process (reused everywhere).
-            let name = p.name().to_string_lossy().into_owned();
-            let exe_owned = p
-                .exe()
-                .map(|e| e.to_path_buf())
-                .or_else(|| service_catalog.paths_by_pid.get(&pid_u).cloned());
+        for kp in kernel_procs {
+            let pid_u = kp.pid;
+            let start_epoch_s = kp
+                .start_epoch_s
+                .or_else(|| super::process_ops::creation_epoch_of_pid(pid_u));
+            let threads = Some(kp.thread_count);
+
+            let is_dead = is_zombie(
+                pid_u,
+                threads,
+                start_epoch_s,
+                now_s,
+                || is_process_terminated(pid_u),
+                || self.cpu_load.is_process_live(pid_u, start_epoch_s),
+            );
+
+            if is_dead {
+                self.attrs.remove(&pid_u);
+                self.image_paths.remove(pid_u);
+                self.prev_proc_net.remove(&pid_u);
+                self.last_proc_disk.remove(&pid_u);
+                continue;
+            }
+
+            let exe_owned = service_catalog
+                .paths_by_pid
+                .get(&pid_u)
+                .cloned()
+                .or_else(|| self.image_paths.get(pid_u, start_epoch_s))
+                .filter(|p| !p.as_os_str().is_empty());
+            let name = if !kp.name.is_empty() {
+                kp.name
+            } else if let Some(file_name) = exe_owned.as_ref().and_then(|p| p.file_name()) {
+                file_name.to_string_lossy().into_owned()
+            } else {
+                format!("pid {pid_u}")
+            };
             let has_window = window_owners.visible.contains(&pid_u);
 
-            let cached_user = p.user_id().and_then(|uid| self.user_names.get(uid));
-            let mut user = cached_user.map(|u| u.name.clone());
-            let mut user_sid = cached_user.map(|u| u.sid.clone());
-            if let Some(u) = user.as_deref()
-                && u.ends_with('$')
-            {
-                user = Some("SYSTEM".to_string());
-                user_sid = Some("S-1-5-18".to_string());
-            }
-            let du = p.disk_usage();
-
-            let mut entry = ProcessEntry::new(pid_u, name.clone());
+            let mut entry = ProcessEntry::new(pid_u, name);
             // Friendly name (FileDescription) like TM: "Windows-Explorer".
             if let Some(exe) = exe_owned.as_ref() {
                 let exe_str = exe.to_string_lossy();
@@ -1637,54 +1641,10 @@ impl Sampler {
                     entry.company = Some(ver[1].clone());
                 }
             }
-            // sysinfo reads the creation time through a process handle and
-            // yields 0 when it cannot open one — about half the process list
-            // for an unelevated session. A `Some(0)` is a FABRICATED identity
-            // that no later handle check can ever match, so fall back to the
-            // kernel process table, which reports a creation time for every
-            // process, and leave it unknown when even that has none.
-            let sysinfo_start = p.start_time();
-            entry.start_epoch_s = self
-                .cpu_load
-                .start_epoch_of(pid_u)
-                .or_else(|| super::process_ops::creation_epoch_of_pid(pid_u))
-                .or_else(|| (sysinfo_start > 0).then_some(sysinfo_start as i64));
-            entry.ppid = p
-                .parent()
-                .map(|x| x.as_u32())
-                .or_else(|| self.cpu_load.parent_pid_of(pid_u, entry.start_epoch_s));
+            entry.start_epoch_s = start_epoch_s;
+            entry.ppid = kp.parent_pid;
 
-            // From the kernel process table `cpu_load` refreshed at the top
-            // of this tick. A Toolhelp thread snapshot used to lead here; it
-            // walks every thread in the system one mapped-section call at a
-            // time (~30 ms per tick on a 5,000-thread desktop) to count what
-            // `SYSTEM_PROCESS_INFORMATION::NumberOfThreads` already states.
-            let threads = self.cpu_load.thread_count_of(pid_u, entry.start_epoch_s);
-
-            let is_dead = is_zombie(
-                pid_u,
-                threads,
-                entry.start_epoch_s,
-                now_s,
-                || is_process_terminated(pid_u),
-                || self.cpu_load.is_process_live(pid_u, entry.start_epoch_s),
-            );
-
-            if is_dead {
-                self.attrs.remove(&pid_u);
-                self.image_paths.remove(pid_u);
-                self.prev_proc_net.remove(&pid_u);
-                self.last_proc_disk.remove(&pid_u);
-                // First sighting of THIS zombie: a handle release is worth one
-                // re-enumeration (see below). A zombie already known keeps
-                // costing nothing — one that some OTHER process pins is
-                // enumerated forever and must not retrigger the release.
-                new_zombie |= !self.zombie_pids.contains(&pid_u);
-                evicted_now.insert(pid_u);
-                continue;
-            }
-
-            entry.status = map_status(p.status());
+            entry.status = ProcStatus::Running;
             // The hung observation is folded in for EVERY process, not only the
             // ones about to be labelled: a process that pumped again this tick
             // has to clear its hold, or the next hang would inherit the old
@@ -1695,44 +1655,23 @@ impl Sampler {
                 window_owners.not_responding.contains(&pid_u),
                 started,
             );
-            if self.cpu_load.is_suspended(pid_u, entry.start_epoch_s) {
+            if kp.suspended {
                 entry.status = ProcStatus::Suspended;
             } else if hung_long_enough {
                 entry.status = ProcStatus::NotResponding;
             }
-            entry.user = user;
-            entry.user_sid = user_sid;
             // Time-based share of total machine capacity + absolute CPU time,
             // both straight from the kernel's accumulators (cpu_load.rs).
             let pc = load.as_ref().and_then(|l| l.procs.get(&pid_u));
             entry.cpu_pct = pc.map(|c| c.pct);
-            let ws_total = self
-                .cpu_load
-                .working_set_of(pid_u, entry.start_epoch_s)
-                .or_else(|| {
-                    let m = p.memory();
-                    (m > 0).then_some(m)
-                });
+            let ws_total = Some(kp.working_set);
             entry.working_set_bytes = ws_total;
 
-            let ws_private = self
-                .cpu_load
-                .working_set_private_of(pid_u, entry.start_epoch_s);
+            let ws_private = Some(kp.working_set_private);
             entry.private_working_set_bytes = ws_private;
-            entry.mem_bytes = ws_private.or(ws_total).unwrap_or(0);
-            // Neither source answering means unknown: "0 K" would claim a
-            // measurement nobody made. Prefer the handle-free kernel process
-            // table (which covers protected/SYSTEM processes too).
-            entry.commit_bytes =
-                self.cpu_load
-                    .commit_of(pid_u, entry.start_epoch_s)
-                    .or_else(|| {
-                        let virt = p.virtual_memory();
-                        (virt > 0).then_some(virt)
-                    });
-            entry.peak_mem_bytes = self
-                .cpu_load
-                .peak_working_set_of(pid_u, entry.start_epoch_s);
+            entry.mem_bytes = kp.working_set_private;
+            entry.commit_bytes = Some(kp.commit);
+            entry.peak_mem_bytes = Some(kp.peak_working_set);
             entry.cpu_time_s = pc.map(|c| c.total_time_100ns as f64 / 10_000_000.0);
             // The honest disk-pressure pair, straight from the same kernel
             // table as the CPU times: how many requests this process issued,
@@ -1740,30 +1679,21 @@ impl Sampler {
             // counters below cannot answer either question.
             entry.io_ops_per_s = pc.and_then(|c| c.io_ops_per_s);
             entry.hard_faults_per_s = pc.and_then(|c| c.hard_faults_per_s);
-            // I/O bytes come from the kernel table first. sysinfo reads them
-            // through `GetProcessIoCounters`, which needs a process HANDLE, so
-            // it reports a flat ZERO for every SYSTEM or elevated process an
-            // unelevated session cannot open — about half the list. That is
-            // how the Disk column showed "0 MB/s" for a downloader moving
-            // 200 KB/s. sysinfo stays as the fallback for the handful of
-            // records the table cannot reach that far into.
-            entry.disk_read_bps = pc
-                .and_then(|c| c.io_read_bps)
-                .unwrap_or_else(|| du.read_bytes as f64 / interval_s);
-            entry.disk_write_bps = pc
-                .and_then(|c| c.io_write_bps)
-                .unwrap_or_else(|| du.written_bytes as f64 / interval_s);
+            entry.disk_read_bps = pc.and_then(|c| c.io_read_bps).unwrap_or(0.0);
+            entry.disk_write_bps = pc.and_then(|c| c.io_write_bps).unwrap_or(0.0);
             entry.disk_read_total = pc
                 .and_then(|c| c.io_read_total)
-                .unwrap_or(du.total_read_bytes);
+                .or(kp.io_read_total)
+                .unwrap_or(0);
             entry.disk_write_total = pc
                 .and_then(|c| c.io_write_total)
-                .unwrap_or(du.total_written_bytes);
+                .or(kp.io_write_total)
+                .unwrap_or(0);
             entry.io_other_bps = pc.and_then(|c| c.io_other_bps);
-            entry.io_other_total = pc.and_then(|c| c.io_other_total);
-            entry.io_read_ops = pc.and_then(|c| c.io_read_ops);
-            entry.io_write_ops = pc.and_then(|c| c.io_write_ops);
-            entry.io_other_ops = pc.and_then(|c| c.io_other_ops);
+            entry.io_other_total = pc.and_then(|c| c.io_other_total).or(kp.io_other_total);
+            entry.io_read_ops = pc.and_then(|c| c.io_read_ops).or(kp.io_read_ops);
+            entry.io_write_ops = pc.and_then(|c| c.io_write_ops).or(kp.io_write_ops);
+            entry.io_other_ops = pc.and_then(|c| c.io_other_ops).or(kp.io_other_ops);
             entry.io_read_bytes_delta = pc.and_then(|c| c.io_read_bytes_delta);
             entry.io_write_bytes_delta = pc.and_then(|c| c.io_write_bytes_delta);
             entry.io_other_bytes_delta = pc.and_then(|c| c.io_other_bytes_delta);
@@ -1778,30 +1708,9 @@ impl Sampler {
                 .names_by_pid
                 .get(&pid_u)
                 .map(|names| names.join(", "));
-            // A path that is not a path is not identity: an empty image path
-            // (sysinfo can yield one for a process it cannot query) would
-            // otherwise be persisted and handed to the shell, which answers an
-            // empty name with the CURRENT DIRECTORY's icon.
-            entry.exe_path = exe_owned.filter(|p| !p.as_os_str().is_empty());
+            entry.exe_path = exe_owned;
             entry.threads = threads;
             processes.push(entry);
-        }
-
-        // Exactly the pids evicted THIS tick: a zombie Toolhelp stopped
-        // enumerating is forgotten, so a recycled pid is judged on its own
-        // evidence and the set stays bounded by the process list.
-        self.zombie_pids = evicted_now;
-
-        // sysinfo keeps open handles (PROCESS_VM_READ among them) per
-        // enumerated process. On Windows NT the kernel cannot finish
-        // address-space and driver rundown while such a handle is open, so OUR
-        // handle is part of what keeps a crashed process's EPROCESS alive —
-        // omitting the row from the snapshot hides the symptom but leaves the
-        // object pinned. Recreating `System` drops every handle sysinfo holds;
-        // `should_release_handles` is what keeps that off the per-tick path.
-        if should_release_handles(new_zombie, self.last_sys_reset) {
-            self.sys = System::new();
-            self.last_sys_reset = Some(Instant::now());
         }
 
         // ---- slow-changing native attributes (cached, staggered TTL) ----------
@@ -2781,38 +2690,7 @@ fn refine_categories_and_group_apps(processes: &mut [ProcessEntry], window_scan_
     }
 }
 
-fn build_user_map(users: &Users) -> HashMap<sysinfo::Uid, CachedUser> {
-    let mut m = HashMap::new();
-
-    // Pre-seed canonical well-known service accounts so that processes running
-    // under these accounts resolve immediately even if sysinfo's initial user
-    // enumeration missed them or produced localized / machine-account names.
-    for (sid, name) in [
-        ("S-1-5-18", "SYSTEM"),
-        ("S-1-5-19", "LOCAL SERVICE"),
-        ("S-1-5-20", "NETWORK SERVICE"),
-        ("S-1-5-6", "SERVICE"),
-    ] {
-        if let Ok(uid) = std::str::FromStr::from_str(sid) {
-            m.insert(
-                uid,
-                CachedUser {
-                    name: name.to_string(),
-                    sid: sid.to_string(),
-                },
-            );
-        }
-    }
-
-    for u in users.list() {
-        let sid_str = format!("{}", **u.id());
-        let raw_name = u.name();
-        let name = canonical_account_name(&sid_str, raw_name);
-        m.insert(u.id().clone(), CachedUser { name, sid: sid_str });
-    }
-    m
-}
-
+#[cfg(test)]
 pub(crate) fn canonical_account_name(sid_str: &str, raw_name: &str) -> String {
     if let Some(canonical) = process_ops::well_known_sid_name(sid_str) {
         canonical.to_string()
@@ -2824,14 +2702,6 @@ pub(crate) fn canonical_account_name(sid_str: &str, raw_name: &str) -> String {
         }
     } else {
         process_ops::account_name_of_sid_string(sid_str).unwrap_or_else(|| raw_name.to_string())
-    }
-}
-
-fn map_status(s: sysinfo::ProcessStatus) -> ProcStatus {
-    use sysinfo::ProcessStatus::*;
-    match s {
-        Stop | Zombie | Dead => ProcStatus::Suspended,
-        _ => ProcStatus::Running,
     }
 }
 
@@ -3233,23 +3103,46 @@ mod tests {
     }
 
     #[test]
-    fn handle_release_needs_a_new_zombie_and_respects_the_cooldown() {
-        // Nothing evicted: never.
-        assert!(!should_release_handles(false, None));
-        assert!(!should_release_handles(
-            false,
-            Some(Instant::now() - SYS_RESET_COOLDOWN * 2)
-        ));
-        // First zombie of the session releases immediately.
-        assert!(should_release_handles(true, None));
-        // A zombie sighted again inside the cooldown does not: this is the
-        // per-tick release that previously froze the sampler.
-        assert!(!should_release_handles(true, Some(Instant::now())));
-        // Once the cooldown has passed, a NEW zombie may release again.
-        assert!(should_release_handles(
-            true,
-            Some(Instant::now() - SYS_RESET_COOLDOWN - std::time::Duration::from_secs(1))
-        ));
+    fn sampler_enumerates_processes_without_sysinfo_holding_handles() {
+        let mut sampler = Sampler::new();
+        let snap = sampler.sample(Instant::now()).expect("sampler tick");
+        let self_pid = std::process::id();
+        let own = snap
+            .processes
+            .iter()
+            .find(|p| p.pid == self_pid)
+            .expect("handle-free kernel table must enumerate the current process");
+        assert!(
+            own.exe_path.is_some(),
+            "current process exe_path must still resolve via handle-free SystemProcessIdInformation"
+        );
+        assert!(
+            own.user.is_some(),
+            "current process user must still resolve via PROCESS_QUERY_LIMITED_INFORMATION"
+        );
+        assert!(
+            own.working_set_bytes.is_some_and(|ws| ws > 0),
+            "current process working set must come from kernel table"
+        );
+        assert!(
+            sampler.sys.processes().is_empty(),
+            "sysinfo must never enumerate processes or retain PROCESS_VM_READ handles on Windows"
+        );
+    }
+
+    #[test]
+    fn identity_broker_state_stops_retrying_permanently_refused_targets() {
+        let now = Instant::now();
+        assert!(IdentityBrokerState::Ready.may_probe(now));
+        assert!(!IdentityBrokerState::RetryAfter(now).may_probe(now));
+        assert!(
+            IdentityBrokerState::RetryAfter(now)
+                .may_probe(now + IDENTITY_BROKER_RETRY + Duration::from_secs(1))
+        );
+        assert!(
+            !IdentityBrokerState::PermanentlyRefused.may_probe(now + IDENTITY_BROKER_RETRY * 100),
+            "protected or rejected targets must never be re-probed"
+        );
     }
 
     #[test]

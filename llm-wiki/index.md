@@ -1,6 +1,6 @@
 # llm-wiki Index
 
-Last cross-checked: 2026-12-10 (Linux CPU cost round, core-service protocol 7)
+Last cross-checked: 2026-12-11 (Windows + Linux anti-cheat false-positive hardening)
 
 Primary sources:
 

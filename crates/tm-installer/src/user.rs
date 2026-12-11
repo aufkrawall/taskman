@@ -56,8 +56,8 @@ impl InstallUser {
                     .map_err(|e| error("setup user token", e))?;
             } else {
                 // Credential-based UAC can put setup and the shell under
-                // different accounts. This only adjusts setup's own token.
-                tm_platform::win::enable_debug_privilege();
+                // different accounts. Scoped to this lookup only.
+                let _debug_priv = tm_platform::win::acquire_debug_privilege();
                 let mut pid = 0;
                 GetWindowThreadProcessId(shell, Some(&mut pid));
                 let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)

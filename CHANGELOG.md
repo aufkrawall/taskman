@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Improved
+
+- **Reduced anti-cheat false-positive surface during background monitoring (Windows).**
+  - Replaced `sysinfo`-driven Windows process enumeration with the handle-free `NtQuerySystemInformation(SystemProcessInformation)` table (`cpu_load`), eliminating persistent `PROCESS_QUERY_INFORMATION | PROCESS_VM_READ` handles held on every running process (including games and anti-cheat services).
+  - Scoped `SeDebugPrivilege` and `SeSystemProfilePrivilege` to ref-counted RAII guards instead of enabling `SeDebugPrivilege` globally at GUI and service startup, so idle GUI and LocalSystem service tokens hold neither privilege active.
+  - Added minimal-access Protected Process (PPL) checks before broker identity escalation and before invasive user-triggered actions (`CreateRemoteThread` module unload, `MiniDumpWriteDump`, `DuplicateHandle` file I/O), and stopped 60-second background broker retries against protected/refused targets.
+  - Eliminated repeated `SetWindowsHookExW`/`UnhookWindowsHookEx` (`WH_KEYBOARD_LL`) hook churn on `Ctrl+Shift` presses while staying in the same foreground game window (the hook still moves to the head of the chain once per foreground window).
+  - Switched Windows per-file I/O ETW tracing to start lazily on the first Process Properties → I/O request and stop after 60 seconds of inactivity, avoiding a 24/7 kernel file logger (and potential `NT Kernel Logger` fallback) while idle or gaming.
+- **Reduced anti-cheat false-positive surface on Linux (including EAC v2 / Proton).**
+  - Both the Linux GUI sampler and `taskman-core.service` now detect and respect same-UID `PR_SET_DUMPABLE=0` processes via `/proc/<pid>/fd` / `/proc/<pid>/mem` metadata without invoking kernel `ptrace_may_access` checks: background sampling skips `/proc/<pid>/{smaps_rollup,io,environ,fd}` reads (avoiding `mmap_lock` stalls and `CAP_SYS_PTRACE` broker bypass) while continuing to serve ordinary user processes and root/system services.
+  - Switched the Linux `taskman-core.service` eBPF `fexit` VFS file tracer (`vfs_read`/`vfs_write`/`vfs_readv`/`vfs_writev`) to start lazily on demand when Process Properties → I/O is opened and detach all kernel trampolines after 60 seconds of inactivity.
+
 ## 0.1.40 - 2026-12-10
 
 ### Changed

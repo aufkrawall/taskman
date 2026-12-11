@@ -65,10 +65,14 @@ platform boundary (`tm-core` ← `tm-platform` ← `tm-app` / `tm-service`), and
   - OS collectors/actions behind traits (`actions.rs`, including explicit
     native-shell, elevation, login-start, and process-tree capabilities;
     `command_line.rs` provides shell-free argv parsing for Linux Run). Windows
-    stack under `win/`: `sampler.rs` (sysinfo + NtQuerySystemInformation CPU accountant,
-    time-based attr TTL cache with token security + command-line queries and a
-    brokered token-identity fallback (bounded retry per process) for the
-    SYSTEM/service processes no local token read reaches, plus role fallbacks
+    stack under `win/`: `sampler.rs` (handle-free NtQuerySystemInformation
+    process enumeration and CPU accountant via `cpu_load.rs` — never calls
+    `sysinfo::System::refresh_processes_specifics` on Windows so zero
+    `PROCESS_VM_READ` handles are opened or retained; time-based attr TTL cache
+    with `PROCESS_QUERY_LIMITED_INFORMATION` token security + command-line
+    queries and a bounded brokered token-identity fallback that detects PPL
+    targets locally and caches permanent refusals instead of retrying every 60 s,
+    plus role fallbacks
     with explicit identity evidence — verified Windows image or the kernel's
     own bare pseudo-process name — never a name match),
     measured CPU speed from PDH `% Processor Performance`, interrupt-time

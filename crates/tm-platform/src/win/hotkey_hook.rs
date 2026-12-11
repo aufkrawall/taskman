@@ -133,6 +133,25 @@ static CURRENT_HOOK: AtomicIsize = AtomicIsize::new(0);
 /// waiting for the message loop to remove it. While it is set no further move
 /// starts, so a key event that reaches both copies cannot move twice.
 static RETIRING_HOOK: AtomicIsize = AtomicIsize::new(0);
+/// Foreground HWND for which the hook was last moved to the head of the chain.
+///
+/// Games built on the "disable shortcut keys" pattern install their keyboard
+/// hook once at startup; moving our hook to the head ONCE per foreground window
+/// still beats them on the first `Ctrl+Shift+Esc` while preventing repeated
+/// `SetWindowsHookExW`/`UnhookWindowsHookEx` churn whenever a player presses
+/// `Ctrl+Shift` (e.g. crouch+sprint) during gameplay.
+static LAST_MOVED_FOREGROUND: AtomicIsize = AtomicIsize::new(0);
+
+/// Whether a fresh `Ctrl+Shift` chord for `foreground_hwnd` should move the
+/// hook to the head of the chain.
+fn should_move_to_front_for_foreground(foreground_hwnd: isize) -> bool {
+    if foreground_hwnd == 0 {
+        LAST_MOVED_FOREGROUND.store(0, Ordering::Release);
+        return true;
+    }
+    LAST_MOVED_FOREGROUND.swap(foreground_hwnd, Ordering::AcqRel) != foreground_hwnd
+}
+
 /// How often the hook re-installed itself at the head of the chain; reported
 /// with every press the worker serves.
 static MOVES_TO_FRONT: AtomicU64 = AtomicU64::new(0);
@@ -419,6 +438,7 @@ fn set_hook(wanted: bool) {
             // after this must pass through instead of being swallowed.
             CONSUMED_DOWN.store(false, Ordering::SeqCst);
             LAST_DOWN_TICK.store(0, Ordering::Relaxed);
+            LAST_MOVED_FOREGROUND.store(0, Ordering::Release);
             // Safe to log here: the hook is already gone, so this thread is
             // off the input path before `tracing` can take a lock.
             tracing::info!("WH_KEYBOARD_LL hook removed");
@@ -485,6 +505,7 @@ fn finish_move_to_front() {
 /// hook Windows removed silently after a `LowLevelHooksTimeout` miss. A no-op
 /// while no hook is installed.
 pub(crate) fn request_move_to_front() {
+    LAST_MOVED_FOREGROUND.store(0, Ordering::Release);
     let thread_id = HOOK_THREAD_ID.load(Ordering::Acquire);
     if thread_id == 0 {
         return;
@@ -914,7 +935,10 @@ unsafe extern "system" fn low_level_keyboard_proc(
         if completes_chord(kbd.vkCode, |key| {
             (unsafe { GetAsyncKeyState(i32::from(key.0)) }) < 0
         }) {
-            begin_move_to_front();
+            let fg = unsafe { GetForegroundWindow() }.0 as isize;
+            if should_move_to_front_for_foreground(fg) {
+                begin_move_to_front();
+            }
         }
     }
 
@@ -1423,5 +1447,24 @@ mod tests {
         };
         assert_eq!(res, LRESULT(0), "Escape must not be swallowed");
         assert!(!CONSUMED_DOWN.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn repeated_ctrl_shift_in_same_foreground_does_not_churn_hook() {
+        let _serial = serialize();
+        LAST_MOVED_FOREGROUND.store(0, Ordering::Release);
+
+        // First chord in a game window moves the hook once.
+        assert!(should_move_to_front_for_foreground(0x1001));
+        // Repeated Ctrl+Shift presses (e.g. crouch+sprint) in the same window do not reinstall.
+        assert!(!should_move_to_front_for_foreground(0x1001));
+        assert!(!should_move_to_front_for_foreground(0x1001));
+        // Switching to a different foreground window allows one move for that window.
+        assert!(should_move_to_front_for_foreground(0x2002));
+        assert!(!should_move_to_front_for_foreground(0x2002));
+        // Clearing on explicit recovery re-arms the same window.
+        LAST_MOVED_FOREGROUND.store(0, Ordering::Release);
+        assert!(should_move_to_front_for_foreground(0x2002));
+        LAST_MOVED_FOREGROUND.store(0, Ordering::Release);
     }
 }
