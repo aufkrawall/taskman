@@ -294,9 +294,20 @@ Both ARM64 artifacts are built by default:
    installers, the two Linux tarballs, the three distribution packages and a
    `.sha256` sidecar for each. No second command is needed, and `dist/` holds
    no half-built release if it exits non-zero.
-4. Publish with the GitHub CLI:
-   `gh release create vX.Y.Z --target <bump-sha> --title 'TaskMan vX.Y.Z'
-   --notes-file <notes> --latest <archives + .sha256 files>`. This creates
+4. Publish with the GitHub CLI, naming the repository: the checkout also holds
+   the `egui-upstream` remote the `git subtree` pulls use, so `gh` has no
+   default repository to infer and stops with "No default remote repository
+   has been set". Naming it once per checkout with
+   `gh repo set-default aufkrawall/taskman` records the default and keeps
+   `-R` optional afterwards.
+
+   ```
+   gh release create -R aufkrawall/taskman vX.Y.Z --target <bump-sha> \
+       --title 'TaskMan vX.Y.Z' -F <notes> --latest <archive>... <sidecar>...
+   ```
+
+   The archives and their `.sha256` files are positional arguments; `--latest`
+   is a flag of its own (it only marks the release as Latest). This creates
    the remote tag on the bump commit.
 5. Verify the PUBLISHED archives, not only `target/release`: the Windows zip
    must contain `taskman.exe` + `taskman-service.exe`, and both binaries
