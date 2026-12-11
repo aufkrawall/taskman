@@ -1,4 +1,5 @@
-//! sysinfo-driven sampler producing full `Snapshot`s on Windows.
+//! Windows sampler producing full `Snapshot`s from handle-free NT kernel
+//! queries (`cpu_load`), PDH counters, and `sysinfo` memory/disk/network facts.
 //!
 //! Performance notes:
 //! * Construction is intentionally cheap — the expensive first refresh runs
@@ -48,7 +49,7 @@ const IDENTITY_BROKER_MAX_PER_TICK: usize = 8;
 const IDENTITY_BROKER_BUDGET_PER_TICK: Duration = Duration::from_millis(40);
 
 /// Retry horizon for a broker identity read that produced no answer. See
-/// [`PidAttrs::identity_retry_at`].
+/// [`PidAttrs::identity_broker`].
 const IDENTITY_BROKER_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
 /// Efficiency mode (EcoQoS) is a live status column, not a slow-changing
 /// attribute: browsers toggle it as tabs go background. Refresh it on its own
@@ -124,8 +125,8 @@ struct PidAttrs {
     /// Package identity; immutable for a process generation, read once.
     package: Option<super::package::ProcessPackage>,
     /// Owning account ("DOMAIN\\user" / "SYSTEM"); immutable after process
-    /// start. sysinfo leaves this unset for every process it cannot open,
-    /// which is most of session 0 — see [`process_ops::token_identity`].
+    /// start. Read with minimal `PROCESS_QUERY_LIMITED_INFORMATION` rights
+    /// locally, with broker / elevated fallback for other accounts' processes.
     user: Option<String>,
     /// String form of the token user SID; immutable like `user`.
     user_sid: Option<String>,
@@ -272,6 +273,9 @@ pub struct Sampler {
     /// Whether the one-time "broker refused identity reads" line was written.
     /// One refusal explains the state; one per process does not.
     identity_rejection_logged: bool,
+    /// Whether this sampler process itself runs elevated (cached once in
+    /// `lazy_init`), used only as a fallback when no core service is available.
+    self_elevated: bool,
 }
 
 /// One process's disk values from the last window that was long enough to
@@ -434,6 +438,34 @@ fn physical_disk_active(disk_perf: &[perfcounters::DiskPerf]) -> HashMap<u32, f3
         .collect()
 }
 
+/// Whether a PID-keyed entry in the cached SCM service catalog still describes
+/// this live process rather than a stopped service whose PID was recycled.
+///
+/// The SCM catalog is refreshed asynchronously (every 2 s) and keyed by PID
+/// alone (no process creation time). Comparing the service's configured image
+/// filename against the live kernel image name / resolved `exe_path` prevents a
+/// recycled PID from inheriting a stopped service's path, service name, account
+/// or command line during that refresh window.
+fn service_entry_matches_process(
+    service_path: Option<&std::path::Path>,
+    proc_name: &str,
+    proc_exe: Option<&std::path::Path>,
+) -> bool {
+    let Some(service_file) = service_path.and_then(|p| p.file_name()) else {
+        return true;
+    };
+    let service_file = service_file.to_string_lossy();
+    if let Some(live_file) = proc_exe.and_then(|p| p.file_name()) {
+        return live_file
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&service_file);
+    }
+    if !proc_name.is_empty() {
+        return proc_name.eq_ignore_ascii_case(&service_file);
+    }
+    true
+}
+
 /// What identifies a process as one of the fixed Windows system roles whose
 /// account cannot be read from a token.
 ///
@@ -547,6 +579,7 @@ impl Sampler {
             prev_proc_net: HashMap::new(),
             last_proc_disk: HashMap::new(),
             identity_rejection_logged: false,
+            self_elevated: false,
             not_responding_hold: NotRespondingHold::default(),
         }
     }
@@ -567,6 +600,7 @@ impl Sampler {
         // handle-free or uses PROCESS_QUERY_LIMITED_INFORMATION only, and
         // holding SeDebugPrivilege idle on a sampler process is an unnecessary
         // anti-cheat / EDR heuristic signal.
+        self.self_elevated = process_ops::is_elevated();
         self.disks = Disks::new_with_refreshed_list();
         self.disks_refreshed_at = Some(Instant::now());
         self.networks = Networks::new_with_refreshed_list();
@@ -665,6 +699,12 @@ impl Sampler {
             && security.elevated.is_none()
             && security.virtualization.is_none();
         let mut identity_broker = known_broker_state;
+        let mut is_protected_cached: Option<bool> = None;
+        let mut is_protected = || -> bool {
+            *is_protected_cached.get_or_insert_with(|| {
+                process_ops::check_protected_process(pid, start_epoch_s).unwrap_or(false)
+            })
+        };
         let broker_budget_available = *broker_calls_used < IDENTITY_BROKER_MAX_PER_TICK
             && *broker_time_used < IDENTITY_BROKER_BUDGET_PER_TICK;
         if (wants_identity || wants_security)
@@ -674,9 +714,9 @@ impl Sampler {
             && broker_budget_available
         {
             // Protected (PPL) targets refuse token queries even from
-            // LocalSystem; detect them locally with minimal rights so the
-            // broker never repeatedly probes anti-cheat / PPL services.
-            if process_ops::check_protected_process(pid, start_epoch_s).unwrap_or(false) {
+            // LocalSystem; detect them locally with minimal rights so neither
+            // the broker nor an elevated GUI probes anti-cheat / PPL services.
+            if is_protected() {
                 identity_broker = IdentityBrokerState::PermanentlyRefused;
             } else {
                 *broker_calls_used += 1;
@@ -697,8 +737,46 @@ impl Sampler {
                             security.virtualization = token.virtualization;
                         }
                     }
+                    core_service::BrokeredIdentity::Busy => {
+                        // Broker is live but its work queue was momentarily
+                        // full: never fall back locally and never mark
+                        // permanently refused; the next staggered attribute
+                        // TTL refresh (10-16 s) retries cleanly.
+                        identity_broker = IdentityBrokerState::Ready;
+                    }
                     core_service::BrokeredIdentity::Unavailable => {
-                        identity_broker = IdentityBrokerState::RetryAfter(Instant::now());
+                        if self.self_elevated {
+                            // No core service is available, but this GUI is
+                            // elevated: read the non-PPL target's token once
+                            // under a scoped SeDebugPrivilege guard so other
+                            // accounts' User / Elevated columns still resolve
+                            // without holding SeDebugPrivilege idle.
+                            match process_ops::process_identity_checked(pid, start_epoch_s) {
+                                Ok(token) => {
+                                    identity_broker = IdentityBrokerState::Ready;
+                                    if wants_identity {
+                                        identity = Some(process_ops::TokenIdentity {
+                                            name: token.name.clone(),
+                                            sid: token.sid.clone(),
+                                        });
+                                    }
+                                    if security.elevated.is_none() {
+                                        security.elevated = token.elevated;
+                                    }
+                                    if security.virtualization.is_none() {
+                                        security.virtualization = token.virtualization;
+                                    }
+                                }
+                                Err(tm_core::error::TmError::ProcessNotFound { .. }) => {
+                                    identity_broker = IdentityBrokerState::Ready;
+                                }
+                                Err(_) => {
+                                    identity_broker = IdentityBrokerState::PermanentlyRefused;
+                                }
+                            }
+                        } else {
+                            identity_broker = IdentityBrokerState::RetryAfter(Instant::now());
+                        }
                     }
                     core_service::BrokeredIdentity::Rejected(detail) => {
                         if !self.identity_rejection_logged {
@@ -725,7 +803,14 @@ impl Sampler {
         let command_line = if known_cmd.is_some() || known_cmd_queried {
             known_cmd
         } else {
-            process_ops::command_line_from_handle(pid)
+            process_ops::command_line_from_handle(pid).or_else(|| {
+                if self.self_elevated && pid > 4 && !is_protected() {
+                    let _debug_priv = process_ops::acquire_debug_privilege();
+                    process_ops::command_line_from_handle(pid)
+                } else {
+                    None
+                }
+            })
         };
         let fresh = PidAttrs {
             session_id,
@@ -1476,6 +1561,12 @@ impl Sampler {
         if let Some(s) = self.cpu_load.sample() {
             self.last_load = Some(s);
         }
+        if !self.cpu_load.last_process_table_fresh() {
+            return Err(tm_core::error::TmError::platform(
+                "NtQuerySystemInformation(SystemProcessInformation)",
+                "kernel process table query failed; refusing to publish a stale process list",
+            ));
+        }
         let load = self.last_load.clone();
 
         // ---- refresh raw data --------------------------------------------------
@@ -1614,11 +1705,18 @@ impl Sampler {
                 continue;
             }
 
-            let exe_owned = service_catalog
-                .paths_by_pid
-                .get(&pid_u)
-                .cloned()
-                .or_else(|| self.image_paths.get(pid_u, start_epoch_s))
+            let service_path = service_catalog.paths_by_pid.get(&pid_u);
+            let kernel_exe = self
+                .image_paths
+                .get(pid_u, start_epoch_s)
+                .filter(|p| !p.as_os_str().is_empty());
+            let service_matches = service_entry_matches_process(
+                service_path.map(std::path::PathBuf::as_path),
+                &kp.name,
+                kernel_exe.as_deref(),
+            );
+            let exe_owned = kernel_exe
+                .or_else(|| service_matches.then(|| service_path.cloned()).flatten())
                 .filter(|p| !p.as_os_str().is_empty());
             let name = if !kp.name.is_empty() {
                 kp.name
@@ -1704,9 +1802,9 @@ impl Sampler {
             if let Some(windows) = window_owners.windows.get(&pid_u) {
                 entry.windows = windows.clone();
             }
-            entry.service_name = service_catalog
-                .names_by_pid
-                .get(&pid_u)
+            entry.service_name = service_matches
+                .then(|| service_catalog.names_by_pid.get(&pid_u))
+                .flatten()
                 .map(|names| names.join(", "));
             entry.exe_path = exe_owned;
             entry.threads = threads;
@@ -1714,8 +1812,8 @@ impl Sampler {
         }
 
         // ---- slow-changing native attributes (cached, staggered TTL) ----------
-        // Applied in a separate pass so the &mut self cache never overlaps
-        // the immutable sysinfo iteration above.
+        // Applied in a separate pass to keep `&mut self` attribute caching
+        // separate from the kernel process-table construction pass above.
         let mut broker_calls_used = 0usize;
         let mut broker_time_used = Duration::ZERO;
         let mut packages: HashMap<u32, super::package::ProcessPackage> = HashMap::new();
@@ -1804,8 +1902,16 @@ impl Sampler {
             p.elevated = a.elevated;
             p.uac_virtualization = a.uac_virtualization;
             p.power_throttled = a.power_throttled;
+            let service_matches = service_entry_matches_process(
+                service_catalog
+                    .paths_by_pid
+                    .get(&p.pid)
+                    .map(std::path::PathBuf::as_path),
+                &p.name,
+                p.exe_path.as_deref(),
+            );
             p.command_line = a.command_line;
-            if p.command_line.is_none() {
+            if p.command_line.is_none() && service_matches {
                 p.command_line = service_catalog.command_lines_by_pid.get(&p.pid).cloned();
                 if p.command_line.is_some()
                     && let Some(entry) = self.attrs.get_mut(&p.pid)
@@ -1817,18 +1923,17 @@ impl Sampler {
             if p.user_sid.is_none() {
                 p.user_sid = a.user_sid.clone();
             }
-            // The User column is filled from four sources, strongest first:
-            // sysinfo's own token read, our narrower token read (which
-            // succeeds for the session-0 service hosts sysinfo cannot open),
-            // the per-PID service account from the SCM catalog (the only
-            // source that tells a NETWORK SERVICE host apart from a SYSTEM
-            // one when the token cannot be opened), and known system/kernel
-            // session roles. Anything else stays unknown; a guessed account
-            // is worse than "—".
+            // The User column is filled from strongest to weakest source:
+            // local `PROCESS_QUERY_LIMITED_INFORMATION` token read (plus
+            // LocalSystem broker / elevated fallback for other accounts'
+            // processes), the per-PID service account from the SCM catalog
+            // (guarded against PID reuse via image-name matching), and known
+            // system/kernel session roles. Anything else stays unknown; a
+            // guessed account is worse than "—".
             if p.user.is_none() {
                 p.user = a.user.clone();
             }
-            if p.user.is_none() {
+            if p.user.is_none() && service_matches {
                 p.user = service_catalog.accounts_by_pid.get(&p.pid).cloned();
             }
             if p.user.is_none() {
@@ -3143,6 +3248,37 @@ mod tests {
             !IdentityBrokerState::PermanentlyRefused.may_probe(now + IDENTITY_BROKER_RETRY * 100),
             "protected or rejected targets must never be re-probed"
         );
+    }
+
+    #[test]
+    fn service_entry_matches_process_rejects_recycled_pid_with_different_image() {
+        let svc_path = std::path::Path::new(r"C:\Windows\System32\svchost.exe");
+        let matching_exe = std::path::Path::new(r"C:\WINDOWS\system32\SVCHOST.EXE");
+        let recycled_exe = std::path::Path::new(r"C:\Windows\System32\notepad.exe");
+
+        assert!(service_entry_matches_process(
+            Some(svc_path),
+            "svchost.exe",
+            Some(matching_exe)
+        ));
+        assert!(service_entry_matches_process(
+            Some(svc_path),
+            "svchost.exe",
+            None
+        ));
+        assert!(
+            !service_entry_matches_process(Some(svc_path), "notepad.exe", Some(recycled_exe)),
+            "a recycled PID running notepad.exe must not inherit a stopped svchost service entry"
+        );
+        assert!(
+            !service_entry_matches_process(Some(svc_path), "notepad.exe", None),
+            "even without a resolved kernel path, kernel image name mismatch must reject stale SCM path"
+        );
+        assert!(service_entry_matches_process(
+            None,
+            "notepad.exe",
+            Some(recycled_exe)
+        ));
     }
 
     #[test]

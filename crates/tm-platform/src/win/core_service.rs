@@ -915,12 +915,22 @@ pub(crate) fn brokered_process_disk() -> BrokeredDisk {
     }
 }
 
-/// Outcome of asking the broker for one process's token identity. The three
-/// cases mean exactly what [`BrokeredNetwork`]'s do.
+/// Outcome of asking the broker for one process's token identity.
+///
+/// `Busy` (the broker's work queue was momentarily full) is kept separate from
+/// `Rejected` so callers neither fall back to a local token nor cache a
+/// permanent refusal for a target the broker never actually rejected.
 pub(crate) enum BrokeredIdentity {
     Token(super::process_ops::ProcessTokenIdentity),
     Unavailable,
+    Busy,
     Rejected(String),
+}
+
+const WORK_QUEUE_FULL_DETAIL: &str = "core service work queue is full";
+
+fn is_transient_queue_full_refusal(detail: &str) -> bool {
+    detail.eq_ignore_ascii_case(WORK_QUEUE_FULL_DETAIL)
 }
 
 /// Ask the protected service for the token identity of one exact process.
@@ -934,14 +944,23 @@ pub(crate) fn brokered_process_identity(
     pid: u32,
     expected_start_epoch_s: Option<i64>,
 ) -> BrokeredIdentity {
-    match telemetry_broker_call(BrokerRequest::ProcessIdentity {
+    classify_brokered_identity_result(telemetry_broker_call(BrokerRequest::ProcessIdentity {
         pid,
         expected_start_epoch_s,
-    }) {
+    }))
+}
+
+fn classify_brokered_identity_result(
+    result: std::result::Result<BrokerValue, BrokerCallError>,
+) -> BrokeredIdentity {
+    match result {
         Ok(BrokerValue::ProcessIdentity(identity)) => BrokeredIdentity::Token(identity),
         Ok(_) => BrokeredIdentity::Rejected("unexpected response type".into()),
         Err(BrokerCallError::Unavailable(_) | BrokerCallError::NoAnswer(_)) => {
             BrokeredIdentity::Unavailable
+        }
+        Err(BrokerCallError::Rejected(detail)) if is_transient_queue_full_refusal(&detail) => {
+            BrokeredIdentity::Busy
         }
         Err(BrokerCallError::Rejected(detail)) => BrokeredIdentity::Rejected(detail),
     }
@@ -2444,9 +2463,6 @@ fn spawn_net_trace_watchdog() -> bool {
     )
 }
 
-/// The per-file `FileIo` trace, hosted either by the broker or by the GUI.
-///
-/// It runs for as long as its HOST does — started with the service, or with
 /// Per-file I/O ETW trace hosted on demand for Process Properties -> I/O.
 ///
 /// Started lazily on the first `ProcessFileIo` request and stopped by its
@@ -3549,7 +3565,7 @@ pub fn run_broker(
                 if broker_warning_allowed() {
                     tracing::warn!("broker work queue full; rejecting client");
                 }
-                reject_client(work.pipe, "core service work queue is full");
+                reject_client(work.pipe, WORK_QUEUE_FULL_DETAIL);
             }
             Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
                 return Err(TmError::ChannelClosed);
@@ -6358,5 +6374,25 @@ mod tests {
             start + FILE_TRACE_IDLE - std::time::Duration::from_secs(1)
         ));
         assert!(file_trace_is_idle(start, start + FILE_TRACE_IDLE));
+    }
+
+    #[test]
+    fn work_queue_full_refusal_is_classified_as_busy_not_permanent_rejection() {
+        assert!(matches!(
+            classify_brokered_identity_result(Err(BrokerCallError::Rejected(
+                WORK_QUEUE_FULL_DETAIL.into()
+            ))),
+            BrokeredIdentity::Busy
+        ));
+        assert!(matches!(
+            classify_brokered_identity_result(Err(BrokerCallError::Rejected(
+                "protected process token cannot be queried".into()
+            ))),
+            BrokeredIdentity::Rejected(_)
+        ));
+        assert!(matches!(
+            classify_brokered_identity_result(Err(BrokerCallError::Unavailable("stopped".into()))),
+            BrokeredIdentity::Unavailable
+        ));
     }
 }

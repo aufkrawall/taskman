@@ -508,16 +508,18 @@ impl SystemCollector for LinuxCollector {
                 .map(|stat| self.process_cpu.observe(pid_u, stat));
             let is_kthread = stat_slice.is_some_and(parse_proc_stat_is_kthread);
             // One `stat("/proc/<pid>/fd")` both gives the handle count on Linux
-            // 6.2+ AND reveals `PR_SET_DUMPABLE=0` (same-UID process whose
+            // 6.2+ AND reveals same-UID non-dumpable processes (whose
             // `/proc/<pid>/fd` is root-owned) without triggering kernel
-            // `ptrace_may_access` checks. Anti-cheat-protected games (such as
-            // EAC v2 on Linux) and credential agents set `PR_SET_DUMPABLE=0`;
-            // we respect it and skip ptrace-guarded procfs reads and root
-            // broker escalation for those processes.
+            // `ptrace_may_access` checks. When a same-UID process has root-owned
+            // `fd`, we inspect world-readable `/proc/<pid>/status` to distinguish
+            // unprivileged `PR_SET_DUMPABLE=0` hardening (e.g. EAC v2 on Linux)
+            // from setuid/setgid/file-capability binaries (`sudo`, `kwin_wayland`,
+            // `gamescope`, `ping`), skipping ptrace-guarded reads and broker
+            // escalation only for the former.
             let (fd_handles, is_non_dumpable) = if is_kthread {
                 (None, false)
             } else {
-                fd_info(pid_u, proc_uid, current_uid)
+                fd_info(pid_u, proc_uid, current_uid, &mut text_buf)
             };
             let desktop_evidence = if is_kthread {
                 let mut evidence = desktop_session::DesktopEvidence::default();
@@ -1992,14 +1994,23 @@ fn is_same_uid_non_dumpable_owner(proc_uid: Option<u32>, fd_uid: u32, current_ui
     current_uid != 0 && proc_uid == Some(current_uid) && fd_uid != current_uid
 }
 
-/// Inspect `/proc/<pid>/fd` with one `stat` call to return `(fd_count, is_non_dumpable)`.
+/// Inspect `/proc/<pid>/fd` with one `stat` call to return
+/// `(fd_count, is_unprivileged_non_dumpable)`.
 ///
 /// On Linux, a process that sets `prctl(PR_SET_DUMPABLE, 0)` (such as
 /// anti-cheat-protected games and credential agents) has its `/proc/<pid>/fd`
 /// inode owned by `root` even while `/proc/<pid>` belongs to `current_uid`.
-/// Detecting that from `stat` avoids triggering kernel `ptrace_may_access`
-/// checks on `smaps_rollup`, `io`, `environ`, and `fd` listings.
-fn fd_info(pid: u32, proc_uid: Option<u32>, current_uid: u32) -> (Option<u32>, bool) {
+/// Detecting that from `stat` + world-readable `/proc/<pid>/status` avoids
+/// triggering kernel `ptrace_may_access` checks on `smaps_rollup`, `io`,
+/// `environ`, and `fd` listings, while still letting setuid, setgid, and
+/// file-capability binaries (`sudo`, `kwin_wayland`, `gamescope`, `ping`)
+/// route through `taskman-core.service` as before.
+fn fd_info(
+    pid: u32,
+    proc_uid: Option<u32>,
+    current_uid: u32,
+    status_buf: &mut String,
+) -> (Option<u32>, bool) {
     use std::os::unix::fs::MetadataExt;
     let Some(path) = ProcPath::for_pid(pid, "fd") else {
         return (None, false);
@@ -2008,25 +2019,32 @@ fn fd_info(pid: u32, proc_uid: Option<u32>, current_uid: u32) -> (Option<u32>, b
     let Ok(meta) = std::fs::metadata(dir) else {
         return (None, false);
     };
-    let non_dumpable = is_same_uid_non_dumpable_owner(proc_uid, meta.uid(), current_uid);
+    let same_uid_root_fd = is_same_uid_non_dumpable_owner(proc_uid, meta.uid(), current_uid);
+    let unprivileged_non_dumpable = same_uid_root_fd
+        && read_proc_string(pid, "status", status_buf).is_ok()
+        && linux_telemetry::status_is_unprivileged_same_uid(status_buf, current_uid);
     // Linux 6.2+ reports the number of open descriptors as the directory's
     // size, one `stat` instead of listing every descriptor. Older kernels
     // report 0, which is also what a process with no descriptors shows, so 0
-    // falls back to counting only for dumpable processes.
+    // falls back to counting only when `fd` is not root-restricted.
     let size = meta.len();
     let count = if size > 0 {
         usize::try_from(size).ok()
-    } else if non_dumpable {
+    } else if same_uid_root_fd {
         None
     } else {
         std::fs::read_dir(dir).ok().map(Iterator::count)
     };
-    (count.and_then(|c| u32::try_from(c).ok()), non_dumpable)
+    (
+        count.and_then(|c| u32::try_from(c).ok()),
+        unprivileged_non_dumpable,
+    )
 }
 
 #[cfg(test)]
 fn fd_count(pid: u32) -> Option<u32> {
-    fd_info(pid, None, 0).0
+    let mut buf = String::new();
+    fd_info(pid, None, 0, &mut buf).0
 }
 
 fn proc_cmdline(pid: u32) -> Option<String> {

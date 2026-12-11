@@ -1,6 +1,6 @@
 # Linux Elevated Core Service and Desktop Integration
 
-Last cross-checked: 2026-12-10
+Last cross-checked: 2026-12-11
 
 Primary sources:
 
@@ -82,9 +82,10 @@ authorization decisions are unit-tested there.
   trampolines stay attached while idle or gaming; v6 adds
   `WireFileIoEntry::idle_ms`), `ProcessCodeSamples`, `ProcessEvidence`,
   `ProcessTelemetry` (batched `/proc/<pid>/io`, `/proc/<pid>/smaps_rollup`, and
-  `/proc/<pid>/fd` socket-inode ownership for other-user/root services;
-  same-UID `PR_SET_DUMPABLE=0` processes are skipped rather than bypassed with
-  `CAP_SYS_PTRACE`), `Action`,
+  `/proc/<pid>/fd` socket-inode ownership for other-user/root services and
+  setuid/setgid/file-capability binaries; unprivileged same-UID
+  `PR_SET_DUMPABLE=0` processes are distinguished via `/proc/<pid>/status` and
+  skipped rather than bypassed with `CAP_SYS_PTRACE`), `Action`,
   and `CreateProcessDump` (`SCM_RIGHTS` FD-passing for same-UID dumpable
   ELF64 core dumps in v7).
 - Actions (`ActionRequest`): `kill` (optionally the descendant tree),

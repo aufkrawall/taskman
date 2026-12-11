@@ -535,7 +535,11 @@ impl LazyFileTrace {
                 });
                 guard.failed_at = None;
                 drop(guard);
-                wake.1.notify_all();
+                // Lock the condvar mutex before notifying (strict lock order:
+                // `wake.0` -> `self.inner`) so `run_file_trace_maintenance`
+                // cannot miss the wakeup between checking `current_active()`
+                // and entering `wake.1.wait(guard)`.
+                notify_file_trace_wake(wake);
                 trace
             }
             Err(error) => {
@@ -570,6 +574,11 @@ impl LazyFileTrace {
         }
         guard.active.is_some()
     }
+}
+
+fn notify_file_trace_wake(wake: &(Mutex<bool>, Condvar)) {
+    let _guard = tm_core::sync::lock(&wake.0);
+    wake.1.notify_all();
 }
 
 fn file_trace_is_idle(last_used: Instant, now: Instant) -> bool {
@@ -2458,14 +2467,16 @@ const TELEMETRY_SMAPS_BUDGET: Duration = Duration::from_millis(120);
 ///
 /// Each target is bracketed individually by its `start_ticks`; a vanished or
 /// recycled target is simply omitted rather than failing the whole batch.
-/// True when `pid` runs as `caller_uid` (non-root) yet the kernel marked its
-/// `/proc/<pid>/mem` root-owned (`PR_SET_DUMPABLE=0`).
+/// True when `pid` is an unprivileged process running strictly as `caller_uid`
+/// (non-root, no setuid/setgid, zero permitted/effective capabilities) whose
+/// `/proc/<pid>/mem` is root-owned (`PR_SET_DUMPABLE=0`).
 ///
 /// Anti-cheat-protected games (e.g. EAC v2 on Linux) and credential agents set
 /// `PR_SET_DUMPABLE=0` specifically to block cross-process procfs inspection.
 /// Background broker telemetry refuses to bypass that hardening with root
-/// `CAP_SYS_PTRACE`, while still serving genuine other-user / root system
-/// services (whose `/proc/<pid>` is not owned by `caller_uid`).
+/// `CAP_SYS_PTRACE`, while still serving genuine other-user/root services and
+/// setuid/setgid/file-capability programs (`sudo`, `kwin_wayland`, `gamescope`,
+/// `ping`).
 fn is_same_uid_non_dumpable(pid: u32, caller_uid: u32) -> bool {
     if caller_uid == 0 {
         return false;
@@ -2476,7 +2487,11 @@ fn is_same_uid_non_dumpable(pid: u32, caller_uid: u32) -> bool {
     if proc_meta.uid() != caller_uid {
         return false;
     }
-    std::fs::metadata(format!("/proc/{pid}/mem")).is_ok_and(|meta| meta.uid() != caller_uid)
+    if !std::fs::metadata(format!("/proc/{pid}/mem")).is_ok_and(|meta| meta.uid() != caller_uid) {
+        return false;
+    }
+    read_proc_text(pid, "status")
+        .is_some_and(|status| linux_telemetry::status_is_unprivileged_same_uid(&status, caller_uid))
 }
 
 fn collect_process_telemetry(
@@ -3415,5 +3430,44 @@ mod tests {
         received_file.write_all(b"ok").expect("write to passed fd");
         assert_eq!(std::fs::read(&tmp_path).expect("read back"), b"ok");
         let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[test]
+    fn lazy_file_trace_maintenance_wakes_and_reaps_idle_tracer_without_lost_wakeup() {
+        let trace = Arc::new(LazyFileTrace::new());
+        let wake = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let worker_trace = Arc::clone(&trace);
+        let worker_wake = Arc::clone(&wake);
+        let handle = std::thread::spawn(move || {
+            run_file_trace_maintenance(&worker_trace, &worker_wake);
+        });
+
+        // Repeatedly insert an already-idle tracer and signal via
+        // `notify_file_trace_wake`; without holding `wake.0` around notify,
+        // rapid cycles can lose the wakeup and strand the maintenance thread.
+        for _ in 0..32 {
+            {
+                let mut guard = tm_core::sync::lock(&trace.inner);
+                guard.active = Some(ActiveFileTrace {
+                    trace: Arc::new(LinuxFileTrace::disabled()),
+                    last_used: Instant::now() - FILE_TRACE_IDLE_TIMEOUT - Duration::from_secs(1),
+                });
+            }
+            notify_file_trace_wake(&wake);
+
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while trace.current_active().is_some() {
+                assert!(
+                    Instant::now() < deadline,
+                    "maintenance thread missed wakeup and failed to reap idle file tracer"
+                );
+                std::thread::yield_now();
+            }
+        }
+
+        *tm_core::sync::lock(&wake.0) = true;
+        wake.1.notify_all();
+        handle.join().expect("maintenance thread exits cleanly");
     }
 }

@@ -70,8 +70,10 @@ platform boundary (`tm-core` ← `tm-platform` ← `tm-app` / `tm-service`), and
     `sysinfo::System::refresh_processes_specifics` on Windows so zero
     `PROCESS_VM_READ` handles are opened or retained; time-based attr TTL cache
     with `PROCESS_QUERY_LIMITED_INFORMATION` token security + command-line
-    queries and a bounded brokered token-identity fallback that detects PPL
-    targets locally and caches permanent refusals instead of retrying every 60 s,
+    queries and a bounded brokered token-identity fallback (with an elevated
+    scoped-`SeDebugPrivilege` local fallback when no core service is installed)
+    that detects PPL targets locally, keeps transient queue-full refusals
+    retryable, and caches permanent refusals instead of retrying every 60 s,
     plus role fallbacks
     with explicit identity evidence — verified Windows image or the kernel's
     own bare pseudo-process name — never a name match),

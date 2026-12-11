@@ -238,6 +238,11 @@ pub struct CpuLoadAccountant {
     /// Suspended processes from the newest successful kernel table, keyed by
     /// PID and creation time so PID reuse cannot inherit stale state.
     suspended: HashMap<u32, i64>,
+    /// Whether the most recent `sample()` call refreshed the kernel process
+    /// table (`SystemProcessInformation`). `false` before the first sample or
+    /// whenever the kernel query failed, so callers never silently serve a
+    /// stale cached process list.
+    last_proc_table_fresh: bool,
 }
 
 impl Default for CpuLoadAccountant {
@@ -255,7 +260,14 @@ impl CpuLoadAccountant {
             // Generous for up to 640 logical processors (24 B each).
             core_buf: vec![0u8; 16 * 1024],
             suspended: HashMap::new(),
+            last_proc_table_fresh: false,
         }
+    }
+
+    /// Whether the most recent [`sample`](Self::sample) call successfully
+    /// refreshed the kernel process table.
+    pub fn last_process_table_fresh(&self) -> bool {
+        self.last_proc_table_fresh
     }
 
     /// Whether the newest native process table (from `NtQuerySystemInformation(SystemProcessInformation)`)
@@ -438,9 +450,11 @@ impl CpuLoadAccountant {
         // when the per-core query fails so `live_processes()` stays current.
         let cores = self.query_cores();
         let Some(procs) = self.query_procs() else {
+            self.last_proc_table_fresh = false;
             self.suspended.clear();
             return None;
         };
+        self.last_proc_table_fresh = true;
 
         let Some(cores) = cores.filter(|c| !c.is_empty()) else {
             self.prev = Some(PrevSample {
@@ -2108,5 +2122,19 @@ mod tests {
         accountant.suspended.insert(42, ts_a);
         assert!(accountant.is_suspended(42, Some(ts_a)));
         assert!(!accountant.is_suspended(42, Some(ts_b)));
+    }
+
+    #[test]
+    fn process_table_freshness_starts_false_and_tracks_successful_sample() {
+        let mut accountant = CpuLoadAccountant::new();
+        assert!(
+            !accountant.last_process_table_fresh(),
+            "before any query, process table must not claim freshness"
+        );
+        let _ = accountant.sample();
+        assert!(
+            accountant.last_process_table_fresh(),
+            "after a successful SystemProcessInformation query, freshness must be true even on tick 1"
+        );
     }
 }

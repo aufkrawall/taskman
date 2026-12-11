@@ -272,6 +272,81 @@ pub fn virtualization_from_cpuinfo(cpuinfo: &str) -> &'static str {
     if enabled { "Enabled" } else { "Unknown" }
 }
 
+/// Whether a `/proc/<pid>/status` record describes an unprivileged process
+/// running strictly as `caller_uid` (no setuid, no setgid, and zero permitted
+/// or effective capabilities).
+///
+/// Linux marks `/proc/<pid>/{fd,mem,io,smaps_rollup}` root-owned for two
+/// distinct reasons:
+/// 1. An unprivileged process explicitly opted into `prctl(PR_SET_DUMPABLE, 0)`
+///    (e.g. anti-cheat-protected games such as EAC v2 on Linux, or credential
+///    agents).
+/// 2. The kernel automatically cleared dumpability on `execve` because the
+///    binary is setuid, setgid, or carries file capabilities (e.g. `sudo`,
+///    `kwin_wayland`, `gamescope`, `gnome-keyring-daemon`, `ping`).
+///
+/// Inspecting `/proc/<pid>/status` (world-readable `0444`, never triggers
+/// `ptrace_may_access`) separates the two so background telemetry respects
+/// unprivileged `PR_SET_DUMPABLE=0` hardening while still letting
+/// `taskman-core.service` serve setuid, setgid, and file-capability programs.
+pub fn status_is_unprivileged_same_uid(status: &str, caller_uid: u32) -> bool {
+    let mut uids_ok = false;
+    let mut gids_ok = false;
+    let mut cap_prm_zero = false;
+    let mut cap_eff_zero = false;
+
+    for line in status.lines() {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        match key {
+            "Uid" => {
+                let mut parts = value.split_whitespace();
+                let parsed: Option<[u32; 4]> = (|| {
+                    Some([
+                        parts.next()?.parse().ok()?,
+                        parts.next()?.parse().ok()?,
+                        parts.next()?.parse().ok()?,
+                        parts.next()?.parse().ok()?,
+                    ])
+                })();
+                uids_ok = parsed.is_some_and(|[r, e, s, fs]| {
+                    r == caller_uid && e == caller_uid && s == caller_uid && fs == caller_uid
+                });
+            }
+            "Gid" => {
+                let mut parts = value.split_whitespace();
+                let parsed: Option<[u32; 4]> = (|| {
+                    Some([
+                        parts.next()?.parse().ok()?,
+                        parts.next()?.parse().ok()?,
+                        parts.next()?.parse().ok()?,
+                        parts.next()?.parse().ok()?,
+                    ])
+                })();
+                gids_ok = parsed.is_some_and(|[r, e, s, fs]| r == e && e == s && s == fs);
+            }
+            "CapPrm" => {
+                cap_prm_zero = value
+                    .split_whitespace()
+                    .next()
+                    .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+                    == Some(0);
+            }
+            "CapEff" => {
+                cap_eff_zero = value
+                    .split_whitespace()
+                    .next()
+                    .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+                    == Some(0);
+            }
+            _ => {}
+        }
+    }
+
+    uids_ok && gids_ok && cap_prm_zero && cap_eff_zero
+}
+
 /// Parse `Private_Clean + Private_Dirty` (in bytes) from `/proc/<pid>/smaps_rollup`.
 ///
 /// This is the Linux kernel equivalent of Windows Private Working Set:
@@ -1011,5 +1086,55 @@ VmStk:\t     132 kB
             parse_proc_status_bytes("VmData: not-a-number kB\n", "VmData"),
             None
         );
+    }
+
+    #[test]
+    fn status_unprivileged_same_uid_separates_pr_set_dumpable_from_setuid_and_file_caps() {
+        let plain_user_game = "\
+Name:\tFortniteClient
+Uid:\t1000\t1000\t1000\t1000
+Gid:\t1000\t1000\t1000\t1000
+CapPrm:\t0000000000000000
+CapEff:\t0000000000000000
+";
+        assert!(status_is_unprivileged_same_uid(plain_user_game, 1000));
+        assert!(!status_is_unprivileged_same_uid(plain_user_game, 1001));
+
+        // Setuid-root program launched by uid 1000 (e.g. sudo, pkexec, passwd).
+        let setuid_root = "\
+Name:\tsudo
+Uid:\t1000\t0\t0\t0
+Gid:\t1000\t1000\t1000\t1000
+CapPrm:\t000001ffffffffff
+CapEff:\t000001ffffffffff
+";
+        assert!(!status_is_unprivileged_same_uid(setuid_root, 1000));
+
+        // Setgid helper launched by uid 1000.
+        let setgid_helper = "\
+Name:\tunix_chkpwd
+Uid:\t1000\t1000\t1000\t1000
+Gid:\t1000\t42\t42\t42
+CapPrm:\t0000000000000000
+CapEff:\t0000000000000000
+";
+        assert!(!status_is_unprivileged_same_uid(setgid_helper, 1000));
+
+        // File-capability program (e.g. kwin_wayland / gamescope with cap_sys_nice,
+        // gnome-keyring-daemon with cap_ipc_lock, or ping with cap_net_raw).
+        let file_cap = "\
+Name:\tkwin_wayland
+Uid:\t1000\t1000\t1000\t1000
+Gid:\t1000\t1000\t1000\t1000
+CapPrm:\t0000000000800000
+CapEff:\t0000000000800000
+";
+        assert!(!status_is_unprivileged_same_uid(file_cap, 1000));
+
+        // Incomplete status text must fail conservatively (do not suppress telemetry).
+        assert!(!status_is_unprivileged_same_uid(
+            "Uid:\t1000\t1000\t1000\t1000\n",
+            1000
+        ));
     }
 }
