@@ -1,3 +1,24 @@
+## 2026-12-11 - v0.1.42 released (serde_json advisories fixed, `--audit` passes again)
+
+- `python build.py --audit` had failed on the three `serde_json 1.0.151` advisories since v0.1.39
+  recorded them. `serde_json` 1.0.157 is the first release carrying all three fixes
+  (RUSTSEC-2026-0649 and RUSTSEC-2026-0650 need >= 1.0.157, RUSTSEC-2026-0659 >= 1.0.156); every
+  workspace crate takes `serde_json` from the workspace dependency, so only `Cargo.lock` moved.
+  `cargo audit` now exits 0 and reports the 10 pre-existing warnings (yanked transitive crates and
+  the `rustix` unsound advisory) without failing; the secrets scan stays clean.
+- Release: `11d70d28` (bump), tag `v0.1.42`, 22 assets. One `python build.py --check --audit` run
+  on the bump commit covers the audit, the whole gate and the complete artifact set. Published
+  copies re-downloaded: 11/11 `sha256sum -c` green, Windows `taskman.exe --selfcheck --mock` and
+  `taskman-service.exe --selfcheck` ok (`protocol_version` 14), the glibc tarball's `--selfcheck`
+  ok (`version="0.1.42"`, real backend under WSL), deb `0.1.42-1`.
+- Two `gh` traps hit while publishing, both now in the publish docs: `gh release create` needs
+  `-R aufkrawall/taskman` (or `gh repo set-default`, which this checkout records) because the
+  `egui-upstream` remote leaves no default, and `--target` must be the FULL commit SHA - a short
+  one fails with `HTTP 422 ... Release.target_commitish is invalid`.
+- `--audit` does not stop after the audit: `build.py` continues into the full release build when it
+  passes, so wrapping it in a `timeout` kills a build in progress (the interrupted run left a
+  `taskman-v0.1.42-windows-x86_64-setup.exe` in `dist/`, overwritten by the next run).
+
 ## 2026-12-11 - v0.1.41 released (anti-cheat false-positive hardening)
 
 - Release: `e6c699a6` (version bump), tag `v0.1.41`, 22 assets (Windows x86_64/arm64 zip+setup,
