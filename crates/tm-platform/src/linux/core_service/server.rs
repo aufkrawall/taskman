@@ -49,7 +49,7 @@ use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
@@ -63,13 +63,13 @@ use crate::actions::{
 use crate::linux_core_service::{
     ACTION_DEADLINE_MS, ActionRequest, ClientImage, DUMP_DEADLINE_MS, INSTALL_ROOT,
     InstalledClient, MANIFEST_PATH, MAX_MANIFEST_BYTES, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES,
-    Manifest, PROTOCOL_VERSION, PeerCredentials, PeerVerdict, ProcessTelemetryEntry, Refusal,
-    Request, RequestEnvelope, Response, ResponseEnvelope, SERVICE_UNIT, SOCKET_DIR, SOCKET_PATH,
-    ServiceStatusInfo, ServiceVerb, TelemetryTarget, WireCodeSamples, WireConnection, WireDumpType,
-    WireFileIo, WireFileIoAccounting, WireFileIoEntry, WireFileIoState, WireModule,
-    WireModuleSamples, WireProcIo, WireThread, WireThreadState, WireThreads, decode_frame,
-    encode_frame, evaluate_peer, is_inside_install_root, manifest_protection_problem,
-    service_image_protection_problem,
+    Manifest, POLICY_PATH, PROTOCOL_VERSION, PeerCredentials, PeerVerdict, ProcessTelemetryEntry,
+    Refusal, Request, RequestEnvelope, Response, ResponseEnvelope, SERVICE_UNIT, SOCKET_DIR,
+    SOCKET_PATH, STATE_DIR, ServiceStatusInfo, ServiceVerb, TelemetryTarget, WireCodeSamples,
+    WireConnection, WireDumpType, WireFileIo, WireFileIoAccounting, WireFileIoEntry,
+    WireFileIoState, WireFileIoTrackingAction, WireModule, WireModuleSamples, WireProcIo,
+    WireThread, WireThreadState, WireThreads, decode_frame, encode_frame, evaluate_peer,
+    is_inside_install_root, manifest_protection_problem, service_image_protection_problem,
 };
 use crate::linux_sensors::SensorSnapshot;
 use crate::linux_telemetry;
@@ -215,7 +215,8 @@ pub fn run_service(dev: bool) -> Result<(), String> {
     };
     let (service_image, install_verified) = verify_service_image(dev)?;
     let listener = prepare_listener()?;
-    let file_trace = Arc::new(LazyFileTrace::new());
+    let policy = load_service_policy();
+    let file_trace = Arc::new(LazyFileTrace::new_with_always_on(policy.background_file_io));
     let trace_wake = Arc::new((Mutex::new(false), Condvar::new()));
 
     let state = Arc::new(ServiceState {
@@ -238,10 +239,12 @@ pub fn run_service(dev: bool) -> Result<(), String> {
         refusals: AtomicU64::new(0),
     });
 
-    // The per-file eBPF tracer starts lazily on the first `ProcessFileIo`
-    // request and detaches after `FILE_TRACE_IDLE_TIMEOUT` without a request,
-    // so no kernel `fexit` trampolines stay attached to VFS while idle or
-    // gaming. This worker sleeps on the condvar until a trace is started.
+    // The per-file eBPF tracer follows the user's `FileIoTrackingMode`:
+    // * `OnDemand`: starts on first `ProcessFileIo` and detaches after 60 s idle.
+    // * `WhileRunning`: kept alive by a GUI session lease and detached immediately
+    //   on clean exit (or after 60 s if the GUI dies).
+    // * `Always`: persisted in `/var/lib/taskman/service-policy.json` and started
+    //   by this maintenance thread right after startup.
     let trace_stop = Arc::clone(&trace_wake);
     let trace_worker = {
         let trace = Arc::clone(&file_trace);
@@ -456,38 +459,162 @@ struct ServiceState {
     refusals: AtomicU64,
 }
 
-/// Idle timeout after the last `ProcessFileIo` request before the root eBPF
-/// `fexit` file tracer detaches its kernel trampolines and closes its maps.
+/// Idle timeout after the last `ProcessFileIo` request or `WhileRunning` lease
+/// renewal before the root eBPF `fexit` file tracer detaches its kernel
+/// trampolines and closes its maps.
 const FILE_TRACE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Minimum backoff after a failed eBPF tracer start (e.g. missing BTF or
 /// `CAP_BPF`/`CAP_PERFMON`) so polls do not retry every second.
 const FILE_TRACE_START_RETRY: Duration = Duration::from_secs(30);
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServicePolicy {
+    #[serde(default)]
+    background_file_io: bool,
+}
+
+fn load_service_policy_from(path: &Path, require_root_owner: bool) -> ServicePolicy {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(_) => return ServicePolicy::default(),
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        tracing::warn!(
+            path = %path.display(),
+            "ignoring non-regular or symlink service policy"
+        );
+        return ServicePolicy::default();
+    }
+    if require_root_owner && (meta.uid() != 0 || (meta.mode() & 0o022) != 0) {
+        tracing::warn!(
+            path = %path.display(),
+            uid = meta.uid(),
+            mode = format_args!("{:o}", meta.mode() & 0o7777),
+            "ignoring unprotected service policy"
+        );
+        return ServicePolicy::default();
+    }
+    if meta.len() > 4 * 1024 {
+        tracing::warn!(
+            path = %path.display(),
+            len = meta.len(),
+            "ignoring oversized service policy"
+        );
+        return ServicePolicy::default();
+    }
+    let mut file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) => {
+            tracing::warn!(%error, path = %path.display(), "cannot open service policy");
+            return ServicePolicy::default();
+        }
+    };
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    if let Err(error) = file.read_to_end(&mut bytes) {
+        tracing::warn!(%error, path = %path.display(), "cannot read service policy");
+        return ServicePolicy::default();
+    }
+    match serde_json::from_slice(&bytes) {
+        Ok(policy) => policy,
+        Err(error) => {
+            tracing::warn!(%error, path = %path.display(), "service policy is malformed");
+            ServicePolicy::default()
+        }
+    }
+}
+
+fn load_service_policy() -> ServicePolicy {
+    load_service_policy_from(Path::new(POLICY_PATH), true)
+}
+
+fn save_service_policy_to(destination: &Path, policy: &ServicePolicy) -> Result<(), String> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    if let Some(parent) = destination.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("create {}: {error}", parent.display()))?;
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(destination)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!("{} is a symlink", destination.display()));
+    }
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let temp = destination.with_extension(format!("new-{}-{seq}", std::process::id()));
+    let bytes = serde_json::to_vec_pretty(policy)
+        .map_err(|error| format!("encode service policy: {error}"))?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o644)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&temp)
+        .map_err(|error| format!("create {}: {error}", temp.display()))?;
+    let write_res = (|| -> io::Result<()> {
+        file.write_all(&bytes)?;
+        file.sync_all()
+    })();
+    drop(file);
+    if let Err(error) = write_res {
+        let _ = std::fs::remove_file(&temp);
+        return Err(format!("write {}: {error}", temp.display()));
+    }
+    if let Err(error) = std::fs::rename(&temp, destination) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(format!("rename {}: {error}", destination.display()));
+    }
+    Ok(())
+}
+
+fn save_service_policy(policy: &ServicePolicy) -> Result<(), String> {
+    if let Ok(meta) = std::fs::symlink_metadata(STATE_DIR)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!("{STATE_DIR} is a symlink"));
+    }
+    save_service_policy_to(Path::new(POLICY_PATH), policy)
+}
+
 struct ActiveFileTrace {
     trace: Arc<LinuxFileTrace>,
-    last_used: Instant,
+    last_sample: Option<Instant>,
+    last_lease: Option<Instant>,
 }
 
 #[derive(Default)]
 struct LazyFileTraceState {
     active: Option<ActiveFileTrace>,
     failed_at: Option<Instant>,
+    always_on: bool,
 }
 
-/// On-demand holder for [`LinuxFileTrace`].
+/// Lifecycle holder for [`LinuxFileTrace`].
 ///
-/// Attaches kernel eBPF `fexit` trampolines (`vfs_read`/`vfs_write` etc.) only
-/// while Process Properties -> I/O is actively requesting snapshots, and
-/// detaches them after [`FILE_TRACE_IDLE_TIMEOUT`] of inactivity so the kernel
-/// carries no TaskMan eBPF tracing hooks during normal desktop use or gaming.
+/// Attaches kernel eBPF `fexit` trampolines (`vfs_read`/`vfs_write` etc.) when
+/// `always_on` is persisted, while a GUI holds a `WhileRunning` session lease,
+/// or while Process Properties -> I/O is polling, and detaches them as soon as
+/// none of those holds remain active.
 struct LazyFileTrace {
     inner: Mutex<LazyFileTraceState>,
 }
 
 impl LazyFileTrace {
+    #[cfg(test)]
     fn new() -> Self {
+        Self::new_with_always_on(false)
+    }
+
+    fn new_with_always_on(always_on: bool) -> Self {
         Self {
-            inner: Mutex::new(LazyFileTraceState::default()),
+            inner: Mutex::new(LazyFileTraceState {
+                active: None,
+                failed_at: None,
+                always_on,
+            }),
         }
     }
 
@@ -497,19 +624,98 @@ impl LazyFileTrace {
         start_ticks: i64,
         wake: &(Mutex<bool>, Condvar),
     ) -> tm_core::error::Result<crate::actions::ProcessFileIoSnapshot> {
-        let trace = self.ensure_or_disabled(Instant::now(), wake);
+        let trace = self.ensure_or_disabled(Instant::now(), false, true, wake);
         trace.snapshot_process(pid, start_ticks)
+    }
+
+    fn start_if_always_on(&self, wake: &(Mutex<bool>, Condvar)) {
+        if tm_core::sync::lock(&self.inner).always_on {
+            let _ = self.ensure_or_disabled(Instant::now(), false, false, wake);
+        }
+    }
+
+    fn sync_tracking(
+        &self,
+        action: WireFileIoTrackingAction,
+        wake: &(Mutex<bool>, Condvar),
+    ) -> Result<(), String> {
+        let now = Instant::now();
+        match action {
+            WireFileIoTrackingAction::OnDemand => {
+                let was_always = tm_core::sync::lock(&self.inner).always_on;
+                if was_always {
+                    save_service_policy(&ServicePolicy {
+                        background_file_io: false,
+                    })?;
+                }
+                let mut guard = tm_core::sync::lock(&self.inner);
+                guard.always_on = false;
+                if let Some(active) = guard.active.as_mut() {
+                    active.last_lease = None;
+                    if file_trace_should_stop(false, active.last_sample, None, now) {
+                        guard.active = None;
+                        drop(guard);
+                        tracing::info!("linux per-file eBPF tracer detached (on-demand mode)");
+                    }
+                }
+                Ok(())
+            }
+            WireFileIoTrackingAction::RenewLease => {
+                let was_always = tm_core::sync::lock(&self.inner).always_on;
+                if was_always {
+                    save_service_policy(&ServicePolicy {
+                        background_file_io: false,
+                    })?;
+                    tm_core::sync::lock(&self.inner).always_on = false;
+                }
+                let _ = self.ensure_or_disabled(now, true, false, wake);
+                Ok(())
+            }
+            WireFileIoTrackingAction::EnableAlways => {
+                let was_always = tm_core::sync::lock(&self.inner).always_on;
+                if !was_always {
+                    save_service_policy(&ServicePolicy {
+                        background_file_io: true,
+                    })?;
+                    tm_core::sync::lock(&self.inner).always_on = true;
+                }
+                let _ = self.ensure_or_disabled(now, false, false, wake);
+                Ok(())
+            }
+            WireFileIoTrackingAction::ReleaseLease => {
+                let mut guard = tm_core::sync::lock(&self.inner);
+                let always_on = guard.always_on;
+                if let Some(active) = guard.active.as_mut() {
+                    active.last_lease = None;
+                    if file_trace_should_stop(always_on, active.last_sample, None, now) {
+                        guard.active = None;
+                        drop(guard);
+                        tracing::info!(
+                            "linux per-file eBPF tracer detached (session lease released)"
+                        );
+                    }
+                }
+                Ok(())
+            }
+        }
     }
 
     fn ensure_or_disabled(
         &self,
         now: Instant,
+        as_lease: bool,
+        as_sample: bool,
         wake: &(Mutex<bool>, Condvar),
     ) -> Arc<LinuxFileTrace> {
         {
             let mut guard = tm_core::sync::lock(&self.inner);
             if let Some(active) = guard.active.as_mut() {
-                active.last_used = now;
+                if as_sample {
+                    active.last_sample = Some(now);
+                }
+                if as_lease {
+                    active.last_lease = Some(now);
+                }
                 return Arc::clone(&active.trace);
             }
             if guard
@@ -521,17 +727,24 @@ impl LazyFileTrace {
         }
         let started = LinuxFileTrace::start();
         let mut guard = tm_core::sync::lock(&self.inner);
+        let ready_now = Instant::now();
         if let Some(active) = guard.active.as_mut() {
-            active.last_used = Instant::now();
+            if as_sample {
+                active.last_sample = Some(ready_now);
+            }
+            if as_lease {
+                active.last_lease = Some(ready_now);
+            }
             return Arc::clone(&active.trace);
         }
         match started {
             Ok(trace) => {
-                tracing::info!("linux per-file eBPF tracer started on demand");
+                tracing::info!("linux per-file eBPF tracer started");
                 let trace = Arc::new(trace);
                 guard.active = Some(ActiveFileTrace {
                     trace: Arc::clone(&trace),
-                    last_used: Instant::now(),
+                    last_sample: as_sample.then_some(ready_now),
+                    last_lease: as_lease.then_some(ready_now),
                 });
                 guard.failed_at = None;
                 drop(guard);
@@ -560,12 +773,14 @@ impl LazyFileTrace {
             .map(|active| Arc::clone(&active.trace))
     }
 
-    /// Reap an active tracer whose last request is older than
-    /// [`FILE_TRACE_IDLE_TIMEOUT`]. Returns whether a tracer remains active.
+    /// Reap an active tracer when `always_on` is false and neither a dialog
+    /// sample nor a GUI session lease is fresh within [`FILE_TRACE_IDLE_TIMEOUT`].
+    /// Returns whether a tracer remains active.
     fn reap_if_idle(&self, now: Instant) -> bool {
         let mut guard = tm_core::sync::lock(&self.inner);
+        let always_on = guard.always_on;
         if let Some(active) = guard.active.as_ref()
-            && file_trace_is_idle(active.last_used, now)
+            && file_trace_should_stop(always_on, active.last_sample, active.last_lease, now)
         {
             guard.active = None;
             drop(guard);
@@ -583,6 +798,20 @@ fn notify_file_trace_wake(wake: &(Mutex<bool>, Condvar)) {
 
 fn file_trace_is_idle(last_used: Instant, now: Instant) -> bool {
     now.saturating_duration_since(last_used) >= FILE_TRACE_IDLE_TIMEOUT
+}
+
+fn file_trace_should_stop(
+    always_on: bool,
+    last_sample: Option<Instant>,
+    last_lease: Option<Instant>,
+    now: Instant,
+) -> bool {
+    if always_on {
+        return false;
+    }
+    let sample_active = last_sample.is_some_and(|at| !file_trace_is_idle(at, now));
+    let lease_active = last_lease.is_some_and(|at| !file_trace_is_idle(at, now));
+    !sample_active && !lease_active
 }
 
 /// The one polled sensor snapshot, so a burst of GUI requests is one sysfs +
@@ -1798,6 +2027,15 @@ fn dispatch(
             start_ticks,
             dump_type,
         } => create_process_dump_response(peer.uid, pid, start_ticks, dump_type, attached_fd),
+        Request::SyncFileIoTracking { action } => {
+            match state
+                .file_trace
+                .sync_tracking(action, &state.file_trace_wake)
+            {
+                Ok(()) => Response::Done,
+                Err(detail) => Response::error(Refusal::Failed, detail),
+            }
+        }
     }
 }
 
@@ -2019,10 +2257,11 @@ fn connections_response(pid: u32, start_ticks: i64) -> Response {
 
 fn run_file_trace_maintenance(trace: &LazyFileTrace, wake: &(Mutex<bool>, Condvar)) {
     // Drain every 250 ms ONLY while an eBPF tracer is active, and sleep on the
-    // condvar with zero wakeups while idle. Once `FILE_TRACE_IDLE_TIMEOUT`
-    // elapses with no `ProcessFileIo` requests, `reap_if_idle` drops the active
-    // tracer and detaches all kernel `fexit` trampolines.
+    // condvar with zero wakeups while idle. When `always_on` was persisted from
+    // an earlier `Always` setting, attach right away on this worker so startup
+    // socket readiness is never delayed by eBPF loading.
     const DRAIN: Duration = Duration::from_millis(250);
+    trace.start_if_always_on(wake);
     let mut guard = tm_core::sync::lock(&wake.0);
     while !*guard {
         drop(guard);
@@ -3094,6 +3333,48 @@ mod tests {
         assert!(file_trace_is_idle(start, start + FILE_TRACE_IDLE_TIMEOUT));
     }
 
+    #[test]
+    fn lazy_file_trace_should_stop_respects_always_sample_and_lease() {
+        let start = Instant::now();
+        let fresh = start + Duration::from_secs(10);
+        let expired = start + FILE_TRACE_IDLE_TIMEOUT;
+
+        assert!(!file_trace_should_stop(true, None, None, expired));
+        assert!(file_trace_should_stop(false, None, None, start));
+        assert!(!file_trace_should_stop(false, None, Some(start), fresh));
+        assert!(file_trace_should_stop(false, None, Some(start), expired));
+        assert!(!file_trace_should_stop(false, Some(start), None, fresh));
+        assert!(file_trace_should_stop(false, Some(start), None, expired));
+    }
+
+    #[test]
+    fn linux_service_policy_round_trips_and_defaults_safely() {
+        let dir = TestDirectory::new("policy");
+        let path = dir.path().join("service-policy.json");
+        assert!(!load_service_policy_from(&path, false).background_file_io);
+
+        save_service_policy_to(
+            &path,
+            &ServicePolicy {
+                background_file_io: true,
+            },
+        )
+        .expect("save true");
+        assert!(load_service_policy_from(&path, false).background_file_io);
+
+        save_service_policy_to(
+            &path,
+            &ServicePolicy {
+                background_file_io: false,
+            },
+        )
+        .expect("save false");
+        assert!(!load_service_policy_from(&path, false).background_file_io);
+
+        std::fs::write(&path, r#"{"unknown_field":true}"#).expect("write malformed");
+        assert!(!load_service_policy_from(&path, false).background_file_io);
+    }
+
     // ------------------------------------------------------------- tempdirs
 
     /// A unique directory under the system temp dir, removed on drop.
@@ -3451,7 +3732,10 @@ mod tests {
                 let mut guard = tm_core::sync::lock(&trace.inner);
                 guard.active = Some(ActiveFileTrace {
                     trace: Arc::new(LinuxFileTrace::disabled()),
-                    last_used: Instant::now() - FILE_TRACE_IDLE_TIMEOUT - Duration::from_secs(1),
+                    last_sample: Some(
+                        Instant::now() - FILE_TRACE_IDLE_TIMEOUT - Duration::from_secs(1),
+                    ),
+                    last_lease: None,
                 });
             }
             notify_file_trace_wake(&wake);

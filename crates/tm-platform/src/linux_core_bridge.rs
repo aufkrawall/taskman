@@ -257,9 +257,23 @@ pub(crate) fn request_deadline(request: &Request) -> Duration {
         Request::Action { .. } => ACTION_DEADLINE_MS,
         Request::CreateProcessDump { .. } => crate::linux_core_service::DUMP_DEADLINE_MS,
         Request::ProcessTelemetry { .. } => TELEMETRY_DEADLINE_MS,
+        Request::SyncFileIoTracking {
+            action: crate::linux_core_service::WireFileIoTrackingAction::ReleaseLease,
+        } => 250,
         _ => CLIENT_DEADLINE_MS,
     };
     Duration::from_millis(millis)
+}
+
+pub(crate) fn file_io_tracking_action_for(
+    mode: tm_core::settings::FileIoTrackingMode,
+) -> crate::linux_core_service::WireFileIoTrackingAction {
+    use crate::linux_core_service::WireFileIoTrackingAction;
+    match mode {
+        tm_core::settings::FileIoTrackingMode::OnDemand => WireFileIoTrackingAction::OnDemand,
+        tm_core::settings::FileIoTrackingMode::WhileRunning => WireFileIoTrackingAction::RenewLease,
+        tm_core::settings::FileIoTrackingMode::Always => WireFileIoTrackingAction::EnableAlways,
+    }
 }
 
 /// Whether a failed exchange may still be attempted under another token.
@@ -1463,6 +1477,37 @@ mod tests {
                     samples: 179,
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn file_io_tracking_mode_maps_and_release_uses_short_deadline() {
+        use crate::linux_core_service::WireFileIoTrackingAction;
+        use tm_core::settings::FileIoTrackingMode;
+
+        assert_eq!(
+            file_io_tracking_action_for(FileIoTrackingMode::OnDemand),
+            WireFileIoTrackingAction::OnDemand
+        );
+        assert_eq!(
+            file_io_tracking_action_for(FileIoTrackingMode::WhileRunning),
+            WireFileIoTrackingAction::RenewLease
+        );
+        assert_eq!(
+            file_io_tracking_action_for(FileIoTrackingMode::Always),
+            WireFileIoTrackingAction::EnableAlways
+        );
+        assert_eq!(
+            request_deadline(&Request::SyncFileIoTracking {
+                action: WireFileIoTrackingAction::ReleaseLease,
+            }),
+            Duration::from_millis(250)
+        );
+        assert_eq!(
+            request_deadline(&Request::SyncFileIoTracking {
+                action: WireFileIoTrackingAction::RenewLease,
+            }),
+            Duration::from_millis(CLIENT_DEADLINE_MS)
         );
     }
 }

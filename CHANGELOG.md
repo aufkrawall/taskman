@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### New
+
+- **Configurable per-file I/O tracking mode (Windows & Linux).** Settings now exposes **Per-file I/O tracking** (`file_io_tracking` in `config.ini`) with three modes:
+  - **While TaskMan runs** *(default)*: keeps privileged per-file I/O tracing active for the whole time TaskMan is running (including minimized to the tray) via a 25 s GUI session lease, and stops it immediately on clean exit (or after 60 s if the GUI terminates abnormally). On Windows, background starts strictly use the private `SystemFile` ETW session and never claim the exclusive `NT Kernel Logger`.
+  - **On demand**: preserves v0.1.41's lowest-footprint behavior — starts per-file tracing only while Process Properties → I/O is open and stops it 60 s after closing, leaving zero active kernel tracing while idle or gaming.
+  - **Always (core service)**: persists boot-time tracking in the protected core-service policy (`%ProgramData%\TaskMan\service-policy.json` on Windows, protocol v15; `/var/lib/taskman/service-policy.json` via `StateDirectory=taskman` on Linux, protocol v8) so even cold launches (e.g. `Ctrl+Shift+Esc`) immediately show earlier per-file activity.
+
 ## 0.1.42 - 2026-12-11
 
 ### Security

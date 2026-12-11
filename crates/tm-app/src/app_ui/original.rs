@@ -1625,6 +1625,45 @@ pub fn settings_dialog(app: &mut TaskManApp, ctx: &egui::Context, _pal: &theme::
                 );
             }
 
+            if capabilities.process_file_io {
+                use tm_core::settings::FileIoTrackingMode;
+                ui.add_space(10.0);
+                ui.label(i18n::tr(K::FileIoTrackingLabel));
+                ui.horizontal_wrapped(|ui| {
+                    for (mode, label_key) in [
+                        (FileIoTrackingMode::OnDemand, K::FileIoTrackingOnDemand),
+                        (
+                            FileIoTrackingMode::WhileRunning,
+                            K::FileIoTrackingWhileRunning,
+                        ),
+                        (FileIoTrackingMode::Always, K::FileIoTrackingAlways),
+                    ] {
+                        if ui
+                            .selectable_label(
+                                app.shared.settings.file_io_tracking == mode,
+                                i18n::tr(label_key),
+                            )
+                            .clicked()
+                            && app.shared.settings.file_io_tracking != mode
+                        {
+                            app.shared.settings.file_io_tracking = mode;
+                            app.save_settings();
+                            app.sync_file_io_tracking_setting();
+                        }
+                    }
+                });
+                let hint_key = match app.shared.settings.file_io_tracking {
+                    FileIoTrackingMode::OnDemand => K::FileIoTrackingHintOnDemand,
+                    FileIoTrackingMode::WhileRunning => K::FileIoTrackingHintWhileRunning,
+                    FileIoTrackingMode::Always => K::FileIoTrackingHintAlways,
+                };
+                ui.label(
+                    egui::RichText::new(i18n::tr(hint_key))
+                        .size(11.0)
+                        .color(_pal.text_dim),
+                );
+            }
+
             if capabilities.start_with_system {
                 let mut start_with_system = app.shared.settings.start_with_windows;
                 if crate::widgets::controls::checkbox(
@@ -2104,6 +2143,7 @@ pub fn settings_dialog(app: &mut TaskManApp, ctx: &egui::Context, _pal: &theme::
                     app.shared.settings = defaults;
                     app.shared.settings.save_config = keep_autosave;
                     app.save_settings_forced();
+                    app.sync_file_io_tracking_setting();
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button(i18n::tr(K::Close)).clicked() {

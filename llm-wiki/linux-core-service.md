@@ -69,7 +69,7 @@ authorization decisions are unit-tested there.
   file descriptor on `CreateProcessDump`). Requests are capped at 64 KiB,
   responses at 2 MiB. `RequestEnvelope { protocol, request }` and
   `ResponseEnvelope { protocol, response }` make a version mismatch an explicit
-  error instead of a misread field (`PROTOCOL_VERSION = 7`).
+  error instead of a misread field (`PROTOCOL_VERSION = 8`).
 - One request per connection: the server drops the stream after writing the
   response, and `client.rs` opens a fresh local socket per exchange rather than
   reusing a closed descriptor.
@@ -77,10 +77,13 @@ authorization decisions are unit-tested there.
   RAM facts in v7), `ProcessModules`, `ProcessThreads` (includes `name` and
   `wait_channel` in v7), `ProcessConnections`, `ProcessFileIo` (combines
   `/proc/<pid>/fd` open handles with the root eBPF VFS tracer in
-  `linux/file_trace.rs` using `CAP_BPF` + `CAP_PERFMON` + `bpf` syscall,
-  started lazily on demand and detached after 60 s idle so no kernel `fexit`
-  trampolines stay attached while idle or gaming; v6 adds
-  `WireFileIoEntry::idle_ms`), `ProcessCodeSamples`, `ProcessEvidence`,
+  `linux/file_trace.rs` using `CAP_BPF` + `CAP_PERFMON` + `bpf` syscall; v6 adds
+  `WireFileIoEntry::idle_ms`), `SyncFileIoTracking` (v8: controls the eBPF
+  tracer's lifecycle across `OnDemand` [60 s idle detach], `WhileRunning` [25 s
+  GUI session lease, immediate detach on `ReleaseLease`], and `Always`
+  [persisted in `/var/lib/taskman/service-policy.json` via systemd
+  `StateDirectory=taskman` and started by `tm-file-trace` at service boot]),
+  `ProcessCodeSamples`, `ProcessEvidence`,
   `ProcessTelemetry` (batched `/proc/<pid>/io`, `/proc/<pid>/smaps_rollup`, and
   `/proc/<pid>/fd` socket-inode ownership for other-user/root services and
   setuid/setgid/file-capability binaries; unprivileged same-UID

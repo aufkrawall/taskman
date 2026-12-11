@@ -813,10 +813,11 @@ impl PlatformActions for WinActions {
     fn is_elevated(&self) -> bool {
         process_ops::is_elevated()
     }
-    fn start_background_accounting(&self) {
-        // Per-file I/O ETW is started lazily on the first Process Properties ->
-        // I/O query and idle-reaped afterwards so no kernel file logger runs
-        // continuously in the background while gaming.
+    fn sync_file_io_tracking(&self, mode: tm_core::settings::FileIoTrackingMode) {
+        core_service::sync_app_file_io_tracking(mode);
+    }
+    fn release_file_io_tracking_lease(&self) {
+        core_service::release_app_file_io_tracking_lease();
     }
     fn elevation_status(&self) -> Option<bool> {
         process_ops::elevation_status()

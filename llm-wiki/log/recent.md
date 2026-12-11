@@ -1,3 +1,10 @@
+## 2026-12-11 - Configurable per-file I/O tracking modes (Windows protocol v15, Linux protocol v8)
+
+- Restored retrospective per-file I/O accounting without giving up v0.1.41's anti-cheat / idle-footprint gains by adding `Settings.file_io_tracking: FileIoTrackingMode` (`OnDemand`, `WhileRunning` [default], `Always`) in `tm-core/src/settings.rs` and the Settings UI (`app_ui/original.rs`):
+  - **GUI lease worker (`tm-app/src/app.rs`):** `FileIoTrackingWorker` runs off the UI thread, syncs on startup, setting change, and core-service online transition, renews the `WhileRunning` lease every 25 s regardless of window/tray visibility, parks with zero wakeups in `OnDemand`/`Always`, and sends `ReleaseLease` on clean shutdown (bounded timeout) so the kernel tracer tears down immediately.
+  - **Windows (`win/file_etw.rs`, `win/core_service.rs`, protocol v15):** added `FileEtw::try_start_private` (private `SystemFile` only — background `WhileRunning`/`Always` never fall back to exclusive `NT Kernel Logger`), `BrokerRequest::SyncFileIoTracking`, and protected `%ProgramData%\TaskMan\service-policy.json` (`SERVICE_DATA_SDDL`) for boot-time `Always` startup. Elevated GUIs without the service fall back to a local private `FileTraceHost::App` lease.
+  - **Linux (`linux_core_service.rs`, `linux/core_service/server.rs`, `taskman-core.service`, protocol v8):** added `Request::SyncFileIoTracking`, `StateDirectory=taskman`, and root-owned `/var/lib/taskman/service-policy.json` (`O_NOFOLLOW`, atomic rename) for boot-time `Always` attachment on `tm-file-trace` without delaying socket readiness.
+
 ## 2026-12-11 - v0.1.42 released (serde_json advisories fixed, `--audit` passes again)
 
 - `python build.py --audit` had failed on the three `serde_json 1.0.151` advisories since v0.1.39

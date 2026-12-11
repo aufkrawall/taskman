@@ -77,7 +77,9 @@ pub const SERVICE_LOG_FILE_PREFIX: &str = "taskman-service.log";
 // trace's coverage to `FileIoAccounting`: whether it saw the process's whole
 // life, and the process counters over the same window. v14 adds each file
 // row's idle time since its last measured transfer (`ProcessFileIo::idle_ms`).
-pub const PROTOCOL_VERSION: u16 = 14;
+// v15 adds `SyncFileIoTracking` so the GUI can hold a `WhileRunning` session
+// lease or persist boot-time `Always` per-file I/O tracking on the broker.
+pub const PROTOCOL_VERSION: u16 = 15;
 
 const PIPE_NAME: &str = r"\\.\pipe\Taskman.Core.v1";
 const FRAME_MAGIC: [u8; 4] = *b"TMB1";
@@ -238,6 +240,28 @@ enum BrokerRequest {
     ProcessNetworkCounters,
     /// Read-only per-process disk activity (see [`ProcessDiskSample`]).
     ProcessDiskCounters,
+    /// Synchronize the broker's per-file I/O tracer lifecycle with the user's
+    /// tracking mode (`on_demand`, `while_running` lease, `always` persisted
+    /// boot policy, or `release_lease` on clean GUI exit).
+    SyncFileIoTracking {
+        action: FileIoTrackingAction,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum FileIoTrackingAction {
+    OnDemand,
+    RenewLease,
+    EnableAlways,
+    ReleaseLease,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServicePolicy {
+    #[serde(default)]
+    background_file_io: bool,
 }
 
 /// Cumulative per-process network bytes as answered by the broker.
@@ -742,7 +766,15 @@ struct BrokerClient;
 
 impl BrokerClient {
     fn call(&self, request: BrokerRequest) -> std::result::Result<BrokerValue, BrokerCallError> {
-        let mut pipe = open_client_pipe()?;
+        self.call_with_busy_retry(request, PIPE_BUSY_RETRY)
+    }
+
+    fn call_with_busy_retry(
+        &self,
+        request: BrokerRequest,
+        busy_retry: std::time::Duration,
+    ) -> std::result::Result<BrokerValue, BrokerCallError> {
+        let mut pipe = open_client_pipe_with_retry(busy_retry)?;
         let server_pid = server_pid(&pipe)?;
         let expected = expected_installed_service_path().map_err(|error| {
             BrokerCallError::Unavailable(format!("cannot resolve service path: {error}"))
@@ -1479,8 +1511,39 @@ impl PlatformActions for BrokeredActions {
         self.local.list_process_connections(pid)
     }
 
-    fn start_background_accounting(&self) {
-        self.local.start_background_accounting();
+    fn sync_file_io_tracking(&self, mode: tm_core::settings::FileIoTrackingMode) {
+        let action = file_io_tracking_action_for(mode);
+        match self
+            .client
+            .call(BrokerRequest::SyncFileIoTracking { action })
+        {
+            Ok(BrokerValue::Unit) => {
+                // Service owns the trace; drop any elevated GUI-local lease so
+                // we never run two overlapping FileIo ETW sessions.
+                release_app_file_io_tracking_lease();
+            }
+            Ok(_) => {
+                tracing::warn!("unexpected response type for sync_file_io_tracking");
+            }
+            Err(BrokerCallError::Unavailable(_) | BrokerCallError::NoAnswer(_)) => {
+                // No broker running (or protocol mismatch): fall back to the
+                // elevated GUI's own private ETW session when available.
+                self.local.sync_file_io_tracking(mode);
+            }
+            Err(BrokerCallError::Rejected(detail)) => {
+                tracing::debug!(%detail, "broker rejected sync_file_io_tracking");
+            }
+        }
+    }
+
+    fn release_file_io_tracking_lease(&self) {
+        let _ = self.client.call_with_busy_retry(
+            BrokerRequest::SyncFileIoTracking {
+                action: FileIoTrackingAction::ReleaseLease,
+            },
+            std::time::Duration::from_millis(150),
+        );
+        self.local.release_file_io_tracking_lease();
     }
 
     fn list_process_file_io(
@@ -1712,6 +1775,12 @@ impl PlatformActions for BrokeredActions {
 }
 
 fn open_client_pipe() -> std::result::Result<File, BrokerCallError> {
+    open_client_pipe_with_retry(PIPE_BUSY_RETRY)
+}
+
+fn open_client_pipe_with_retry(
+    busy_retry: std::time::Duration,
+) -> std::result::Result<File, BrokerCallError> {
     let name = wide(PIPE_NAME);
     let open = || unsafe {
         // Exact rights match the user ACE (data read/write, attributes, and
@@ -1734,7 +1803,7 @@ fn open_client_pipe() -> std::result::Result<File, BrokerCallError> {
     // client can still take it first - so a single retry loses that race often
     // enough to report a healthy service as missing. Retry until a deadline
     // instead; this is an eventful wait on instance availability, not a sleep.
-    let deadline = std::time::Instant::now() + PIPE_BUSY_RETRY;
+    let deadline = std::time::Instant::now() + busy_retry;
     loop {
         let error = match open() {
             // SAFETY: `handle` comes from a successful `CreateFileW` on this
@@ -2463,21 +2532,27 @@ fn spawn_net_trace_watchdog() -> bool {
     )
 }
 
-/// Per-file I/O ETW trace hosted on demand for Process Properties -> I/O.
+/// Per-file I/O ETW trace hosted for Process Properties -> I/O and optional
+/// background tracking (`WhileRunning` GUI session lease or `Always` persisted
+/// boot-time policy).
 ///
-/// Started lazily on the first `ProcessFileIo` request and stopped by its
-/// watchdog after [`FILE_TRACE_IDLE`] without a request, so neither the
-/// LocalSystem service nor an elevated GUI keeps a machine-wide kernel file
-/// I/O ETW session (or the singleton NT Kernel Logger fallback) running while
-/// idle or gaming. The GUI only hosts one when its own token is elevated and
-/// the broker is not there, keeping separate session names per host.
+/// The session stays alive while any of three conditions holds:
+/// * `SERVICE_FILE_TRACE_ALWAYS` is set (service host only, persisted in
+///   `%ProgramData%\TaskMan\service-policy.json`),
+/// * a Process Properties -> I/O dialog polled within [`FILE_TRACE_IDLE`], or
+/// * a running GUI renewed its `WhileRunning` lease within [`FILE_TRACE_IDLE`].
+///
+/// Background starts (lease and boot-time) use ONLY the private `SystemFile`
+/// session and never claim the exclusive singleton `NT Kernel Logger`.
 struct FileTrace {
     usage: super::file_etw::FileEtw,
-    last_used: std::time::Instant,
+    last_sample: Option<std::time::Instant>,
+    last_lease: Option<std::time::Instant>,
 }
 
 /// How long an active per-file trace stays alive after the last `ProcessFileIo`
-/// request before its watchdog stops the kernel ETW session.
+/// request or `WhileRunning` lease renewal before its watchdog stops the kernel
+/// ETW session.
 const FILE_TRACE_IDLE: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Watchdog wakeup cadence while a per-file trace is active.
@@ -2486,6 +2561,35 @@ const FILE_TRACE_POLL: std::time::Duration = std::time::Duration::from_secs(15);
 fn file_trace_is_idle(last_used: std::time::Instant, now: std::time::Instant) -> bool {
     now.saturating_duration_since(last_used) >= FILE_TRACE_IDLE
 }
+
+fn file_trace_should_stop(
+    always_on: bool,
+    last_sample: Option<std::time::Instant>,
+    last_lease: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    if always_on {
+        return false;
+    }
+    let sample_active = last_sample.is_some_and(|at| !file_trace_is_idle(at, now));
+    let lease_active = last_lease.is_some_and(|at| !file_trace_is_idle(at, now));
+    !sample_active && !lease_active
+}
+
+fn file_io_tracking_action_for(
+    mode: tm_core::settings::FileIoTrackingMode,
+) -> FileIoTrackingAction {
+    match mode {
+        tm_core::settings::FileIoTrackingMode::OnDemand => FileIoTrackingAction::OnDemand,
+        tm_core::settings::FileIoTrackingMode::WhileRunning => FileIoTrackingAction::RenewLease,
+        tm_core::settings::FileIoTrackingMode::Always => FileIoTrackingAction::EnableAlways,
+    }
+}
+
+/// Whether the service is configured to keep per-file I/O ETW active from boot
+/// regardless of whether a GUI is connected.
+static SERVICE_FILE_TRACE_ALWAYS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Which process the trace runs in, and therefore which session it owns.
 #[derive(Clone, Copy)]
@@ -2570,8 +2674,14 @@ fn spawn_file_trace_maintenance(host: FileTraceHost) -> bool {
                 let Some(trace) = slot.as_mut() else {
                     return;
                 };
-                if file_trace_is_idle(trace.last_used, std::time::Instant::now())
-                    || !trace.usage.is_running()
+                let always_on = matches!(host, FileTraceHost::Service)
+                    && SERVICE_FILE_TRACE_ALWAYS.load(std::sync::atomic::Ordering::Acquire);
+                if file_trace_should_stop(
+                    always_on,
+                    trace.last_sample,
+                    trace.last_lease,
+                    std::time::Instant::now(),
+                ) || !trace.usage.is_running()
                 {
                     *slot = None;
                     return;
@@ -2582,17 +2692,17 @@ fn spawn_file_trace_maintenance(host: FileTraceHost) -> bool {
         .is_ok()
 }
 
-/// Start `host`'s per-file trace if it is not running yet.
+/// Start `host`'s per-file trace if it is not running yet, or refresh its
+/// `WhileRunning` lease timestamp if `as_lease` is true.
 ///
-/// Used by tests and on-demand callers; returns whether a session is held.
-#[cfg(test)]
-fn ensure_file_trace(host: FileTraceHost, start: &FileTraceStarter<'_>) -> bool {
+/// Background callers pass [`start_private_file_trace`] so background tracing
+/// never claims the exclusive singleton `NT Kernel Logger`.
+fn ensure_file_trace(host: FileTraceHost, as_lease: bool, start: &FileTraceStarter<'_>) -> bool {
     if broker_is_stopping(host) {
         return false;
     }
-    if matches!(host, FileTraceHost::App)
-        && !app_trace_start_due(app_trace_last_failure(), std::time::Instant::now())
-    {
+    let now = std::time::Instant::now();
+    if matches!(host, FileTraceHost::App) && !app_trace_start_due(app_trace_last_failure(), now) {
         return false;
     }
     let mut slot = match host.slot().lock() {
@@ -2602,8 +2712,14 @@ fn ensure_file_trace(host: FileTraceHost, start: &FileTraceStarter<'_>) -> bool 
     if broker_is_stopping(host) {
         return false;
     }
-    if slot.is_some() {
-        return true;
+    if let Some(trace) = slot.as_mut() {
+        if trace.usage.is_running() {
+            if as_lease {
+                trace.last_lease = Some(now);
+            }
+            return true;
+        }
+        *slot = None;
     }
     match start(host.role()) {
         Ok(usage) => {
@@ -2615,7 +2731,8 @@ fn ensure_file_trace(host: FileTraceHost, start: &FileTraceStarter<'_>) -> bool 
                 &mut slot,
                 FileTrace {
                     usage,
-                    last_used: std::time::Instant::now(),
+                    last_sample: None,
+                    last_lease: as_lease.then_some(now),
                 },
                 || spawn_file_trace_maintenance(host),
             );
@@ -2637,6 +2754,94 @@ fn ensure_file_trace(host: FileTraceHost, start: &FileTraceStarter<'_>) -> bool 
                 "per-file I/O trace could not be started"
             );
             false
+        }
+    }
+}
+
+fn release_file_trace_lease(host: FileTraceHost) {
+    let mut slot = match host.slot().lock() {
+        Ok(slot) => slot,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let Some(trace) = slot.as_mut() else {
+        return;
+    };
+    trace.last_lease = None;
+    let always_on = matches!(host, FileTraceHost::Service)
+        && SERVICE_FILE_TRACE_ALWAYS.load(std::sync::atomic::Ordering::Acquire);
+    if file_trace_should_stop(
+        always_on,
+        trace.last_sample,
+        None,
+        std::time::Instant::now(),
+    ) {
+        *slot = None;
+    }
+}
+
+/// Start a private-only per-file ETW session (`SystemFile` only, never
+/// `KernelFile`), used by background modes (`WhileRunning` and `Always`).
+fn start_private_file_trace(
+    role: super::etw::TraceRole,
+) -> std::result::Result<super::file_etw::FileEtw, super::file_etw::FileTraceRefusal> {
+    super::file_etw::FileEtw::try_start_private(role)
+}
+
+/// Synchronize the elevated GUI's local `FileTraceHost::App` session when no
+/// core service is active.
+pub(super) fn sync_app_file_io_tracking(mode: tm_core::settings::FileIoTrackingMode) {
+    match mode {
+        tm_core::settings::FileIoTrackingMode::OnDemand => {
+            release_file_trace_lease(FileTraceHost::App);
+        }
+        tm_core::settings::FileIoTrackingMode::WhileRunning
+        | tm_core::settings::FileIoTrackingMode::Always => {
+            if super::process_ops::is_elevated() {
+                let _ = ensure_file_trace(FileTraceHost::App, true, &start_private_file_trace);
+            }
+        }
+    }
+}
+
+pub(super) fn release_app_file_io_tracking_lease() {
+    release_file_trace_lease(FileTraceHost::App);
+}
+
+fn apply_service_file_io_tracking(action: FileIoTrackingAction) -> Result<()> {
+    match action {
+        FileIoTrackingAction::OnDemand => {
+            if SERVICE_FILE_TRACE_ALWAYS.load(std::sync::atomic::Ordering::Acquire) {
+                save_service_policy(&ServicePolicy {
+                    background_file_io: false,
+                })?;
+                SERVICE_FILE_TRACE_ALWAYS.store(false, std::sync::atomic::Ordering::Release);
+            }
+            release_file_trace_lease(FileTraceHost::Service);
+            Ok(())
+        }
+        FileIoTrackingAction::RenewLease => {
+            if SERVICE_FILE_TRACE_ALWAYS.load(std::sync::atomic::Ordering::Acquire) {
+                save_service_policy(&ServicePolicy {
+                    background_file_io: false,
+                })?;
+                SERVICE_FILE_TRACE_ALWAYS.store(false, std::sync::atomic::Ordering::Release);
+            }
+            let _ = ensure_file_trace(FileTraceHost::Service, true, &start_private_file_trace);
+            Ok(())
+        }
+        FileIoTrackingAction::EnableAlways => {
+            if !SERVICE_FILE_TRACE_ALWAYS.load(std::sync::atomic::Ordering::Acquire) {
+                save_service_policy(&ServicePolicy {
+                    background_file_io: true,
+                })?;
+                SERVICE_FILE_TRACE_ALWAYS.store(true, std::sync::atomic::Ordering::Release);
+            }
+            let _ = ensure_file_trace(FileTraceHost::Service, false, &start_private_file_trace);
+            Ok(())
+        }
+        FileIoTrackingAction::ReleaseLease => {
+            release_file_trace_lease(FileTraceHost::Service);
+            Ok(())
         }
     }
 }
@@ -2759,7 +2964,7 @@ fn file_trace_sample(
             Ok(usage) => {
                 if let Some(trace) = slot.as_mut() {
                     trace.usage = usage;
-                    trace.last_used = std::time::Instant::now();
+                    trace.last_sample = Some(std::time::Instant::now());
                 }
             }
             Err(reason) => {
@@ -2775,7 +2980,8 @@ fn file_trace_sample(
                     &mut slot,
                     FileTrace {
                         usage,
-                        last_used: std::time::Instant::now(),
+                        last_sample: Some(std::time::Instant::now()),
+                        last_lease: None,
                     },
                     || spawn_file_trace_maintenance(host),
                 );
@@ -2817,7 +3023,7 @@ fn file_trace_sample(
             refusal,
         };
     };
-    trace.last_used = std::time::Instant::now();
+    trace.last_sample = Some(std::time::Instant::now());
     let live = live_pids();
     FileTraceAnswer {
         sample: Some(trace.usage.sample(pid, start_epoch_s, &live)),
@@ -3386,6 +3592,10 @@ fn dispatch(
             super::set_task_manager_replacement_direct_for(enabled, &gui)?;
             Ok(BrokerValue::Unit)
         }
+        BrokerRequest::SyncFileIoTracking { action } => {
+            apply_service_file_io_tracking(action)?;
+            Ok(BrokerValue::Unit)
+        }
     }
 }
 
@@ -3398,6 +3608,7 @@ pub fn run_broker(
     impl Drop for TraceCleanup {
         fn drop(&mut self) {
             BROKER_STOPPING.store(true, std::sync::atomic::Ordering::Release);
+            SERVICE_FILE_TRACE_ALWAYS.store(false, std::sync::atomic::Ordering::Release);
             *tm_core::sync::lock(FileTraceHost::Service.slot()) = None;
             *tm_core::sync::lock(net_trace()) = None;
             *tm_core::sync::lock(disk_trace()) = None;
@@ -3408,6 +3619,11 @@ pub fn run_broker(
     BROKER_STOPPING.store(false, std::sync::atomic::Ordering::Release);
     let _trace_cleanup = TraceCleanup;
     let manifest = Arc::new(load_manifest()?);
+    let policy = load_service_policy();
+    SERVICE_FILE_TRACE_ALWAYS.store(
+        policy.background_file_io,
+        std::sync::atomic::Ordering::Release,
+    );
     let manifest_gui_normalized = normalized_path(&manifest.gui_path)?;
     let sddl = pipe_sddl(&manifest.authorized_user_sid)?;
     let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -3459,11 +3675,22 @@ pub fn run_broker(
     }
 
     // Report SERVICE_RUNNING only after the manifest, ACL, workers, and first
-    // listening pipe have all been established. Per-file I/O ETW starts lazily
-    // on the first `ProcessFileIo` request and stops after `FILE_TRACE_IDLE`
-    // so the service holds no idle kernel file-I/O logger while gaming.
+    // listening pipe have all been established. When the persisted policy asks
+    // for boot-time per-file I/O tracking (`Always`), start the private
+    // `SystemFile` trace off the accept loop; otherwise it stays idle until a
+    // GUI holds a `WhileRunning` lease or opens Process Properties -> I/O.
     let mut listener = Some(create_pipe_instance(PIPE_NAME, &sddl, true)?);
     on_ready()?;
+    if policy.background_file_io
+        && let Err(error) = std::thread::Builder::new()
+            .name("tm-file-start".into())
+            .spawn(|| {
+                super::set_background_telemetry_thread_priority();
+                let _ = ensure_file_trace(FileTraceHost::Service, false, &start_private_file_trace);
+            })
+    {
+        tracing::warn!(%error, "could not start the boot-time per-file I/O trace thread");
+    }
     let mut consecutive_failures = 0u32;
     while !stopped.load(std::sync::atomic::Ordering::Acquire) {
         let pipe = match listener.take() {
@@ -3984,6 +4211,113 @@ fn expected_installed_service_path() -> Result<PathBuf> {
 
 fn manifest_path() -> Result<PathBuf> {
     Ok(service_data_dir()?.join("broker.json"))
+}
+
+fn service_policy_path() -> Result<PathBuf> {
+    Ok(service_data_dir()?.join("service-policy.json"))
+}
+
+fn load_service_policy_from(path: &Path) -> ServicePolicy {
+    if !path.exists() {
+        return ServicePolicy::default();
+    }
+    let mut file = match pinned_source(path) {
+        Ok(file) => file,
+        Err(error) => {
+            tracing::warn!(%error, "ignoring unreadable service policy; defaulting to on-demand");
+            return ServicePolicy::default();
+        }
+    };
+    let length = match file.metadata() {
+        Ok(meta) => meta.len(),
+        Err(error) => {
+            tracing::warn!(%error, "cannot stat service policy; defaulting to on-demand");
+            return ServicePolicy::default();
+        }
+    };
+    if length > 4 * 1024 {
+        tracing::warn!(length, "service policy is unexpectedly large; ignoring");
+        return ServicePolicy::default();
+    }
+    let mut bytes = Vec::with_capacity(length as usize);
+    if let Err(error) = file.read_to_end(&mut bytes) {
+        tracing::warn!(%error, "cannot read service policy; defaulting to on-demand");
+        return ServicePolicy::default();
+    }
+    match serde_json::from_slice(&bytes) {
+        Ok(policy) => policy,
+        Err(error) => {
+            tracing::warn!(%error, "service policy is malformed; defaulting to on-demand");
+            ServicePolicy::default()
+        }
+    }
+}
+
+fn load_service_policy() -> ServicePolicy {
+    match service_policy_path() {
+        Ok(path) => load_service_policy_from(&path),
+        Err(error) => {
+            tracing::warn!(%error, "cannot resolve service policy path; defaulting to on-demand");
+            ServicePolicy::default()
+        }
+    }
+}
+
+fn save_service_policy_to(
+    destination: &Path,
+    policy: &ServicePolicy,
+    apply_acl: bool,
+) -> Result<()> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if destination.exists() && has_reparse_attribute(destination)? {
+        return Err(TmError::platform(
+            "service policy",
+            format!("{} is a reparse point", destination.display()),
+        ));
+    }
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temporary = destination.with_extension(format!("new-{}-{seq}", std::process::id()));
+    let bytes = serde_json::to_vec_pretty(policy)?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)?;
+    let write_res = (|| -> std::io::Result<()> {
+        file.write_all(&bytes)?;
+        file.sync_all()
+    })();
+    drop(file);
+    if let Err(error) = write_res {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(TmError::Io(error));
+    }
+    if apply_acl && let Err(error) = set_path_security(&temporary, SERVICE_DATA_SDDL) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error);
+    }
+    let from = path_wide(&temporary);
+    let to = path_wide(destination);
+    if let Err(error) = unsafe {
+        MoveFileExW(
+            PCWSTR(from.as_ptr()),
+            PCWSTR(to.as_ptr()),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    } {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(TmError::platform("write service policy", error.to_string()));
+    }
+    if apply_acl {
+        set_path_security(destination, SERVICE_DATA_SDDL)?;
+    }
+    Ok(())
+}
+
+fn save_service_policy(policy: &ServicePolicy) -> Result<()> {
+    let dir = service_data_dir()?;
+    ensure_secure_directory(&dir, SERVICE_DATA_SDDL)?;
+    let destination = dir.join("service-policy.json");
+    save_service_policy_to(&destination, policy, true)
 }
 
 fn install_dir() -> Result<PathBuf> {
@@ -6227,13 +6561,13 @@ mod tests {
             attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Err(super::super::file_etw::FileTraceRefusal::Unavailable)
         };
-        assert!(!ensure_file_trace(FileTraceHost::App, &refuse));
+        assert!(!ensure_file_trace(FileTraceHost::App, true, &refuse));
         assert!(FileTraceHost::App.slot().lock().unwrap().is_none());
         assert!(
             app_trace_last_failure().is_some(),
             "the refusal opens the retry window"
         );
-        assert!(!ensure_file_trace(FileTraceHost::App, &refuse));
+        assert!(!ensure_file_trace(FileTraceHost::App, true, &refuse));
         assert_eq!(
             attempts.load(std::sync::atomic::Ordering::SeqCst),
             1,
@@ -6355,7 +6689,7 @@ mod tests {
             Err(super::super::file_etw::FileTraceRefusal::Unavailable)
         };
         BROKER_STOPPING.store(true, std::sync::atomic::Ordering::Release);
-        let started = ensure_file_trace(FileTraceHost::Service, &starter);
+        let started = ensure_file_trace(FileTraceHost::Service, false, &starter);
         BROKER_STOPPING.store(false, std::sync::atomic::Ordering::Release);
         assert!(!started);
         assert_eq!(
@@ -6374,6 +6708,78 @@ mod tests {
             start + FILE_TRACE_IDLE - std::time::Duration::from_secs(1)
         ));
         assert!(file_trace_is_idle(start, start + FILE_TRACE_IDLE));
+    }
+
+    #[test]
+    fn file_trace_should_stop_respects_always_sample_and_lease() {
+        let start = std::time::Instant::now();
+        let fresh = start + std::time::Duration::from_secs(10);
+        let expired = start + FILE_TRACE_IDLE;
+
+        // Always-on keeps the trace alive even with no sample or lease.
+        assert!(!file_trace_should_stop(true, None, None, expired));
+        // Neither always-on, sample, nor lease -> stop immediately.
+        assert!(file_trace_should_stop(false, None, None, start));
+        // Fresh GUI lease keeps it alive; releasing lease stops immediately
+        // when no dialog sample is fresh.
+        assert!(!file_trace_should_stop(false, None, Some(start), fresh));
+        assert!(file_trace_should_stop(false, None, Some(start), expired));
+        // Fresh dialog sample keeps it alive even after GUI lease is released.
+        assert!(!file_trace_should_stop(false, Some(start), None, fresh));
+        assert!(file_trace_should_stop(false, Some(start), None, expired));
+    }
+
+    #[test]
+    fn service_policy_round_trips_and_defaults_safely() {
+        let dir = std::env::temp_dir().join(format!("tm-service-policy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("service-policy.json");
+        assert!(!load_service_policy_from(&path).background_file_io);
+
+        save_service_policy_to(
+            &path,
+            &ServicePolicy {
+                background_file_io: true,
+            },
+            false,
+        )
+        .unwrap();
+        assert!(load_service_policy_from(&path).background_file_io);
+
+        save_service_policy_to(
+            &path,
+            &ServicePolicy {
+                background_file_io: false,
+            },
+            false,
+        )
+        .unwrap();
+        assert!(!load_service_policy_from(&path).background_file_io);
+
+        // Corrupt / unknown fields fail safe to default false.
+        std::fs::write(&path, r#"{"unknown_field":true}"#).unwrap();
+        assert!(!load_service_policy_from(&path).background_file_io);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_file_io_tracking_request_round_trips_json() {
+        for action in [
+            FileIoTrackingAction::OnDemand,
+            FileIoTrackingAction::RenewLease,
+            FileIoTrackingAction::EnableAlways,
+            FileIoTrackingAction::ReleaseLease,
+        ] {
+            let req = BrokerRequest::SyncFileIoTracking { action };
+            let bytes = serde_json::to_vec(&req).unwrap();
+            let decoded: BrokerRequest = serde_json::from_slice(&bytes).unwrap();
+            assert!(matches!(
+                decoded,
+                BrokerRequest::SyncFileIoTracking { action: got } if got == action
+            ));
+        }
     }
 
     #[test]

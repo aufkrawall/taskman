@@ -1146,6 +1146,22 @@ keys! {
         "Windows wertet SSID und Signalstärke als Standortdaten. Beim ersten Anzeigen der Netzwerkkarte kann eine einmalige Standortfreigabe angefragt werden; abgefragt wird nur, solange diese Karte sichtbar ist.",
         "Windows treats SSID and signal strength as location data. The first time the network card is shown a one-time location permission prompt may appear; TaskMan queries only while that card is visible."
     ],
+    FileIoTrackingLabel => ["Datei-I/O-Erfassung:", "Per-file I/O tracking:"],
+    FileIoTrackingOnDemand => ["Bei Bedarf", "On demand"],
+    FileIoTrackingWhileRunning => ["Solange TaskMan läuft", "While TaskMan runs"],
+    FileIoTrackingAlways => ["Immer (Kerndienst)", "Always (core service)"],
+    FileIoTrackingHintOnDemand => [
+        "Erfasst Datei-I/O erst beim Öffnen von Prozesseigenschaften → I/O und beendet die Verfolgung 60 s nach dem Schließen. Keine Hintergrund-Kernelverfolgung im Leerlauf oder beim Spielen.",
+        "Traces per-file I/O only while Process Properties → I/O is open and stops 60 s after closing. Zero background kernel tracing while idle or gaming."
+    ],
+    FileIoTrackingHintWhileRunning => [
+        "Hält die Datei-I/O-Verfolgung aktiv, solange TaskMan läuft (auch im Infobereich), und beendet sie sofort beim Beenden von TaskMan. Verwendet unter Windows ausschließlich private ETW-Sitzungen.",
+        "Keeps per-file I/O tracing active while TaskMan is running (including in the tray) and stops it immediately when TaskMan exits. Uses private ETW sessions only on Windows."
+    ],
+    FileIoTrackingHintAlways => [
+        "Hält die Datei-I/O-Verfolgung des Kerndienstes ab Systemstart aktiv, sodass auch bei einem Kaltstart von TaskMan frühere Dateizugriffe sichtbar sind. Benötigt den installierten Kerndienst.",
+        "Keeps the core service's per-file I/O trace active from boot so earlier file activity is already recorded on a cold launch. Requires the installed core service."
+    ],
     WifiDeniedHint => [
         "WLAN-Details gesperrt: Windows verlangt eine Standortfreigabe.",
         "Wi-Fi details blocked: Windows requires location permission."

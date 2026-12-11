@@ -169,6 +169,24 @@ pub enum TaskbarColorMode {
     Custom,
 }
 
+/// When privileged per-file I/O tracing (Windows private `FileIo` ETW / Linux
+/// eBPF `vfs_*` trampolines) is kept active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileIoTrackingMode {
+    /// Start only while Process Properties -> I/O is open, and stop after 60 s
+    /// idle. Lowest background footprint and zero active kernel tracing while
+    /// idle or gaming.
+    OnDemand,
+    /// Keep per-file tracing active for the whole time TaskMan is running
+    /// (including when minimized to the tray), and stop it when TaskMan exits.
+    #[default]
+    WhileRunning,
+    /// Keep the core service's per-file trace active from boot, even before
+    /// TaskMan is opened.
+    Always,
+}
+
 /// Persisted sort for one table, keyed by stable table/column identifiers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SortPreference {
@@ -321,6 +339,9 @@ pub struct Settings {
     pub taskbar_color_mode: TaskbarColorMode,
     /// Custom sRGB text color when `taskbar_color_mode == Custom`.
     pub taskbar_custom_color: [u8; 3],
+    /// Lifecycle of privileged per-file I/O tracing (`on_demand`,
+    /// `while_running`, or `always`).
+    pub file_io_tracking: FileIoTrackingMode,
 }
 
 impl Default for Settings {
@@ -373,6 +394,7 @@ impl Default for Settings {
             taskbar_net_unit_mode: TaskbarNetUnit::Auto,
             taskbar_color_mode: TaskbarColorMode::Auto,
             taskbar_custom_color: [255, 255, 255],
+            file_io_tracking: FileIoTrackingMode::default(),
         }
     }
 }
@@ -760,6 +782,26 @@ impl TaskbarColorMode {
     }
 }
 
+impl FileIoTrackingMode {
+    pub fn as_cfg(self) -> &'static str {
+        match self {
+            Self::OnDemand => "on_demand",
+            Self::WhileRunning => "while_running",
+            Self::Always => "always",
+        }
+    }
+    pub fn from_cfg(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "on_demand" | "ondemand" | "on-demand" | "demand" => Some(Self::OnDemand),
+            "while_running" | "whilerunning" | "while-running" | "running" | "session" => {
+                Some(Self::WhileRunning)
+            }
+            "always" | "service" | "boot" => Some(Self::Always),
+            _ => None,
+        }
+    }
+}
+
 fn parse_hex_rgb(s: &str) -> Option<[u8; 3]> {
     let hex = s.trim().strip_prefix('#').unwrap_or(s.trim());
     if hex.len() != 6 || !hex.is_ascii() {
@@ -1009,6 +1051,11 @@ impl Settings {
         if let Some(rgb) = get("general", "taskbar_custom_color").and_then(|v| parse_hex_rgb(v)) {
             s.taskbar_custom_color = rgb;
         }
+        if let Some(v) =
+            get("general", "file_io_tracking").and_then(|v| FileIoTrackingMode::from_cfg(v))
+        {
+            s.file_io_tracking = v;
+        }
 
         // Column preferences, ID-keyed schema: `[columns.<table>]
         // <col>=<width>`, `[columns.<table>.visible] <col>=0|1` and
@@ -1175,6 +1222,10 @@ impl Settings {
             ("gpu_graph_engines", self.gpu_graph_engines.join(",")),
             ("show_kernel_times", self.show_kernel_times.to_string()),
             ("wifi_details", self.wifi_details.to_string()),
+            (
+                "file_io_tracking",
+                self.file_io_tracking.as_cfg().to_string(),
+            ),
             ("perf_selected_key", self.perf_selected_key.clone()),
             (
                 "details_tree_hierarchical",
@@ -1616,6 +1667,7 @@ text_smoothing=banana
         s.cpu_graph_mode = "logical".into();
         s.show_kernel_times = true;
         s.wifi_details = true;
+        s.file_io_tracking = FileIoTrackingMode::Always;
         s.perf_selected_key = "gpu:0".into();
         s.details_tree_hierarchical = true;
         s.close_to_tray = true;
@@ -1675,6 +1727,34 @@ text_smoothing=banana
         let path = dir.path().join("config.ini");
         std::fs::write(&path, "[general]\nshow_kernel_times=true\n").unwrap();
         assert!(!Settings::load_from(&path).wifi_details);
+    }
+
+    #[test]
+    fn file_io_tracking_mode_defaults_and_round_trips() {
+        assert_eq!(
+            Settings::default().file_io_tracking,
+            FileIoTrackingMode::WhileRunning
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.ini");
+        for mode in [
+            FileIoTrackingMode::OnDemand,
+            FileIoTrackingMode::WhileRunning,
+            FileIoTrackingMode::Always,
+        ] {
+            let s = Settings {
+                file_io_tracking: mode,
+                ..Settings::default()
+            };
+            s.save_to(&path).unwrap();
+            assert_eq!(Settings::load_from(&path).file_io_tracking, mode);
+        }
+        // Unknown values fall back to default rather than corrupting load.
+        std::fs::write(&path, "[general]\nfile_io_tracking=bogus\n").unwrap();
+        assert_eq!(
+            Settings::load_from(&path).file_io_tracking,
+            FileIoTrackingMode::WhileRunning
+        );
     }
 
     #[test]

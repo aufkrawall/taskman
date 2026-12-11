@@ -2967,6 +2967,23 @@ impl PlatformActions for LinuxActions {
         crate::xdg_icons::default_app_icon_rgba()
     }
 
+    fn sync_file_io_tracking(&self, mode: tm_core::settings::FileIoTrackingMode) {
+        let action = crate::linux_core_bridge::file_io_tracking_action_for(mode);
+        let req = Request::SyncFileIoTracking { action };
+        if let Err(error) = client::request(&req)
+            && !error.may_fall_back()
+        {
+            tracing::debug!(%error, "linux core service rejected sync_file_io_tracking");
+        }
+    }
+
+    fn release_file_io_tracking_lease(&self) {
+        let req = Request::SyncFileIoTracking {
+            action: crate::linux_core_service::WireFileIoTrackingAction::ReleaseLease,
+        };
+        let _ = client::request(&req);
+    }
+
     fn list_process_file_io(
         &self,
         pid: u32,

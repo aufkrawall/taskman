@@ -125,17 +125,23 @@
 //!
 //! ## Lifetime
 //!
-//! The session is meant to run for as long as its host does — the service from
-//! its start, an elevated GUI from its start — not just while a page asks:
-//! per-file counts that start when a dialog opens and stop when it closes
-//! answer "what did this process do while I watched", which is not the
-//! question. Its measured cost is small (see the ignored
-//! `the_file_trace_costs_little`, which counts CPU cycles of the threads
-//! involved so other load on the machine cannot enter the numbers): ~900
-//! consumer cycles per record, ~0.2% of one core at an idle desktop's ~8.6k
-//! records/s; ~27k consumer cycles (~7 µs) per file in a create/write/read/
-//! delete storm; and no difference in the storm's own thread outside the ±4%
-//! its untraced runs vary by.
+//! Per-file I/O tracking follows the user's `FileIoTrackingMode` setting:
+//!
+//! * `OnDemand`: starts only when Process Properties -> I/O asks and stops
+//!   after 60 s idle (may fall back to `KERNEL_LOGGER` when needed).
+//! * `WhileRunning` (default): kept alive by a GUI session lease for the whole
+//!   time TaskMan runs (including in the tray) and stopped on clean exit (or
+//!   after 60 s if the GUI dies). Background starts use ONLY the private
+//!   `SystemFile` logger and never claim the exclusive `NT Kernel Logger`.
+//! * `Always`: started by `taskman-service` from boot (private `SystemFile`
+//!   only) so cold `Ctrl+Shift+Esc` launches already have per-file history.
+//!
+//! Its measured cost is small (see the ignored `the_file_trace_costs_little`,
+//! which counts CPU cycles of the threads involved so other load on the machine
+//! cannot enter the numbers): ~900 consumer cycles per record, ~0.2% of one
+//! core at an idle desktop's ~8.6k records/s; ~27k consumer cycles (~7 µs) per
+//! file in a create/write/read/delete storm; and no difference in the storm's
+//! own thread outside the ±4% its untraced runs vary by.
 //!
 //! Running for long changes three things:
 //!
@@ -294,15 +300,22 @@ pub(super) struct FileSource {
 /// a provider. The order is re-tried best-first on every (re)start.
 pub(super) fn sources(role: TraceRole) -> [FileSource; 2] {
     [
-        FileSource {
-            name: session_name(role),
-            kind: LoggerKind::SystemFile,
-        },
+        private_source(role),
         FileSource {
             name: KERNEL_LOGGER,
             kind: LoggerKind::KernelFile,
         },
     ]
+}
+
+/// The private system-logger source used for background modes (`WhileRunning`
+/// lease and `Always` boot-time tracking), which must never claim the
+/// exclusive singleton `NT Kernel Logger`.
+pub(super) fn private_source(role: TraceRole) -> FileSource {
+    FileSource {
+        name: session_name(role),
+        kind: LoggerKind::SystemFile,
+    }
 }
 
 /// Opcodes of the classic `FileIo` class this module reads; see the module
@@ -2082,22 +2095,41 @@ impl FileEtw {
         self.session.is_running()
     }
 
-    /// Start a session, trying [`sources`] in order.
+    /// Start a session, trying [`sources`] in order (private `SystemFile`
+    /// first, then `KernelFile` fallback).
     ///
-    /// The first shape that starts wins and is logged. A refusal is only the
-    /// answer once EVERY shape was refused, and
-    /// [`FileTraceRefusal::KernelLoggerInUse`] is preferred over
-    /// [`FileTraceRefusal::Unavailable`] in that case: "another application
-    /// owns the kernel logger" is the fact that explains the whole failure and
-    /// the only one a user can act on.
+    /// Used by explicit on-demand `ProcessFileIo` queries. The first shape
+    /// that starts wins and is logged. A refusal is only the answer once EVERY
+    /// shape was refused, and [`FileTraceRefusal::KernelLoggerInUse`] is
+    /// preferred over [`FileTraceRefusal::Unavailable`] in that case: "another
+    /// application owns the kernel logger" is the fact that explains the whole
+    /// failure and the only one a user can act on.
     pub fn try_start(role: TraceRole) -> Result<Self, FileTraceRefusal> {
+        Self::try_start_from(role, &sources(role))
+    }
+
+    /// Start a background per-file trace using ONLY the private `SystemFile`
+    /// logger, never claiming the exclusive singleton `NT Kernel Logger`.
+    ///
+    /// Background modes (`WhileRunning` lease and `Always` boot-time tracking)
+    /// must coexist quietly with profilers, Sysinternals, and anti-cheat
+    /// tracers without taking over the global kernel logger.
+    pub fn try_start_private(role: TraceRole) -> Result<Self, FileTraceRefusal> {
+        let private = [private_source(role)];
+        Self::try_start_from(role, &private)
+    }
+
+    fn try_start_from(
+        _role: TraceRole,
+        candidates: &[FileSource],
+    ) -> Result<Self, FileTraceRefusal> {
         let shared = Arc::new(Shared::new());
         let mut refusal = FileTraceRefusal::Unavailable;
         // Taken BEFORE the session starts, so a process's counter delta over
         // the traced window can only include more than the trace saw, never
         // less.
         let baselines = super::process_file_io::snapshot_io_counters();
-        for source in sources(role) {
+        for &source in candidates {
             match Session::try_start(
                 source.name,
                 source.kind,
@@ -4201,6 +4233,16 @@ mod tests {
         // ...and it must not collide with the other traces' names.
         assert_ne!(session_name(TraceRole::App), "TaskMan-Disk-App");
         assert_ne!(session_name(TraceRole::App), "TaskMan-Net-App");
+    }
+
+    #[test]
+    fn private_source_never_targets_global_kernel_logger() {
+        for role in [TraceRole::Service, TraceRole::App] {
+            let source = private_source(role);
+            assert_eq!(source.kind, LoggerKind::SystemFile);
+            assert_ne!(source.name, KERNEL_LOGGER);
+            assert_eq!(source.name, session_name(role));
+        }
     }
 
     /// A late callback after teardown must not resurrect the accumulators.

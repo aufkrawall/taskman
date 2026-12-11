@@ -35,6 +35,11 @@ RuntimeDirectoryMode=0755
 # the logger writes instead of silently degrading to nothing.
 LogsDirectory=taskman
 LogsDirectoryMode=0755
+# Root-owned state directory for small persisted broker policy flags (such as
+# whether the eBPF per-file I/O tracer starts at boot). ProtectSystem=strict
+# still keeps the rest of the filesystem read-only.
+StateDirectory=taskman
+StateDirectoryMode=0755
 
 # --- Hardening --------------------------------------------------------------
 # The broker's entire job is acting on other users' processes and reading what

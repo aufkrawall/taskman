@@ -1,6 +1,6 @@
 # llm-wiki Index
 
-Last cross-checked: 2026-12-11 (Windows + Linux anti-cheat false-positive hardening)
+Last cross-checked: 2026-12-11 (configurable per-file I/O tracking modes, Windows protocol v15, Linux protocol v8)
 
 Primary sources:
 

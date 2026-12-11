@@ -38,7 +38,7 @@ contract.
 
 ## IPC and authorization
 
-- Protocol v14 uses `\\.\pipe\Taskman.Core.v1` with fixed 12-byte framed JSON.
+- Protocol v15 uses `\\.\pipe\Taskman.Core.v1` with fixed 12-byte framed JSON.
   Requests are capped at 64 KiB and responses at 512 KiB; unknown request
   fields are rejected. v12 makes the creation-time identity token explicit
   100-ns ticks; a GUI and service from different versions fail at the
@@ -212,13 +212,20 @@ version so a new GUI against an older running service fails at the handshake
 with "unsupported broker protocol version" instead of reporting every
 protected target as exited. Protocol v13 adds the per-file trace's coverage
 to `FileIoAccounting` (`traced_since_process_start`,
-`counter_window_read_bytes`/`counter_window_write_bytes`). Protocol v14 adds
-`ProcessFileIo::idle_ms`, the time from a row's last measured transfer to the
-answer. The per-file trace starts lazily on the first `ProcessFileIo` request
-and stops after `FILE_TRACE_IDLE` (60 s) without a request (watchdog thread
-`tm-file-maint` / `tm-file-app-maint`, 15 s poll), so neither the service nor
-an elevated GUI holds a kernel file-I/O ETW session (or `NT Kernel Logger`
-fallback) while idle or gaming. The service and elevated GUI also keep
+`counter_window_read_bytes`/`counter_window_write_bytes`). Protocol v14 adds `ProcessFileIo::idle_ms`, the time from a row's last measured
+transfer to the answer. Protocol v15 adds `SyncFileIoTracking` (`on_demand`,
+`renew_lease`, `enable_always`, `release_lease`) and a protected
+`%ProgramData%\TaskMan\service-policy.json` file (`SERVICE_DATA_SDDL`) so the
+per-file trace supports three user-selectable lifecycles: `OnDemand` (starts
+only on `ProcessFileIo`, stops after `FILE_TRACE_IDLE` = 60 s), `WhileRunning`
+(default: kept alive by a 25 s off-UI-thread GUI lease while TaskMan runs,
+including in the tray, and torn down immediately on `ReleaseLease` at clean
+exit), and `Always` (persisted in `service-policy.json` and started by the
+service at boot off the accept loop). Background starts (`WhileRunning` lease
+and `Always` boot start) use `FileEtw::try_start_private` (private `SystemFile`
+only) and never claim the exclusive singleton `NT Kernel Logger`. Watchdog
+thread `tm-file-maint` / `tm-file-app-maint` polls every 15 s while active. The
+service and elevated GUI also keep
 `SeDebugPrivilege` and `SeSystemProfilePrivilege` disabled while idle,
 enabling them only inside ref-counted RAII guards (`acquire_debug_privilege` /
 `acquire_system_profile_privilege`) for operations that require them, and fail

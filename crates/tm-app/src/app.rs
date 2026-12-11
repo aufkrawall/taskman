@@ -528,6 +528,120 @@ pub struct TaskManApp {
     /// see [`IconPrefetch`].
     pub icons_prefetch: IconPrefetch,
     accesskit_logged: bool,
+    file_io_worker: Option<FileIoTrackingWorker>,
+}
+
+/// How often the GUI renews its `WhileRunning` session lease on the core
+/// service's per-file I/O tracer (well inside the broker's 60 s idle window).
+const FILE_IO_LEASE_RENEW_INTERVAL: std::time::Duration = std::time::Duration::from_secs(25);
+
+struct FileIoTrackingState {
+    mode: tm_core::settings::FileIoTrackingMode,
+    generation: u64,
+    shutdown: bool,
+}
+
+/// Off-UI-thread coordinator for background per-file I/O tracking.
+///
+/// * Sends an immediate sync after startup and whenever the setting changes.
+/// * In `WhileRunning`, renews the session lease every 25 s regardless of
+///   whether the main window is visible or minimized to the tray.
+/// * In `OnDemand` and `Always`, parks on its condvar with zero wakeups once
+///   synced.
+/// * On clean shutdown, releases the `WhileRunning` lease immediately so the
+///   service tears down the kernel tracer without waiting 60 s.
+struct FileIoTrackingWorker {
+    state: Arc<(Mutex<FileIoTrackingState>, std::sync::Condvar)>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl FileIoTrackingWorker {
+    fn spawn(
+        actions: Arc<dyn PlatformActions>,
+        initial_mode: tm_core::settings::FileIoTrackingMode,
+    ) -> std::io::Result<Self> {
+        let state = Arc::new((
+            Mutex::new(FileIoTrackingState {
+                mode: initial_mode,
+                generation: 1,
+                shutdown: false,
+            }),
+            std::sync::Condvar::new(),
+        ));
+        let shared = Arc::clone(&state);
+        let handle = std::thread::Builder::new()
+            .name("tm-file-io-lease".into())
+            .spawn(move || {
+                use tm_core::settings::FileIoTrackingMode;
+                let mut synced_generation = 0u64;
+                loop {
+                    let mode = {
+                        let mut guard = tm_core::sync::lock(&shared.0);
+                        loop {
+                            if guard.shutdown {
+                                let release = guard.mode == FileIoTrackingMode::WhileRunning;
+                                drop(guard);
+                                if release {
+                                    actions.release_file_io_tracking_lease();
+                                }
+                                return;
+                            }
+                            if guard.generation != synced_generation {
+                                synced_generation = guard.generation;
+                                break guard.mode;
+                            }
+                            if guard.mode == FileIoTrackingMode::WhileRunning {
+                                let (next, wait) = shared
+                                    .1
+                                    .wait_timeout(guard, FILE_IO_LEASE_RENEW_INTERVAL)
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                guard = next;
+                                if wait.timed_out()
+                                    && !guard.shutdown
+                                    && guard.mode == FileIoTrackingMode::WhileRunning
+                                {
+                                    break guard.mode;
+                                }
+                            } else {
+                                guard = shared
+                                    .1
+                                    .wait(guard)
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            }
+                        }
+                    };
+                    actions.sync_file_io_tracking(mode);
+                }
+            })?;
+        Ok(Self {
+            state,
+            handle: Some(handle),
+        })
+    }
+
+    fn set_mode(&self, mode: tm_core::settings::FileIoTrackingMode) {
+        let mut guard = tm_core::sync::lock(&self.state.0);
+        guard.mode = mode;
+        guard.generation = guard.generation.wrapping_add(1);
+        self.state.1.notify_all();
+    }
+
+    fn shutdown(&mut self) {
+        {
+            let mut guard = tm_core::sync::lock(&self.state.0);
+            guard.shutdown = true;
+            self.state.1.notify_all();
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for FileIoTrackingWorker {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
 }
 
 struct InputStatsRecorder {
@@ -1225,6 +1339,7 @@ impl TaskManApp {
             input_stats,
             icons_prefetch: IconPrefetch::default(),
             accesskit_logged: false,
+            file_io_worker: None,
         };
         // Icon workers wake the UI when an answer lands. Registering the
         // context spawns nothing: the workers still start on the first request.
@@ -1238,10 +1353,23 @@ impl TaskManApp {
 
     pub fn poll_advanced_state(&mut self, ctx: &egui::Context) {
         if let Some(result) = tm_core::sync::lock(&self.advanced_state_result).take() {
+            let was_running = matches!(
+                self.core_service_state,
+                Some(tm_platform::actions::CoreServiceState::Running { .. })
+            );
+            let now_running = matches!(
+                result.core_service,
+                tm_platform::actions::CoreServiceState::Running { .. }
+            );
             self.core_service_state = Some(result.core_service);
             self.task_manager_replacement_state = Some(result.task_manager);
             self.advanced_state_inflight = false;
             self.advanced_state_last_refresh = Some(std::time::Instant::now());
+            if !was_running && now_running {
+                // Core service just came online (e.g. after Install/Repair):
+                // push the user's per-file I/O tracking mode right away.
+                self.sync_file_io_tracking_setting();
+            }
         }
 
         let due = self
@@ -1703,6 +1831,15 @@ impl TaskManApp {
         self.taskbar_monitor.set_config(cfg);
     }
 
+    /// Push the current `Settings.file_io_tracking` mode to the background
+    /// lease worker (and through it to the core service or elevated local
+    /// tracer) without blocking the UI thread.
+    pub fn sync_file_io_tracking_setting(&self) {
+        if let Some(worker) = &self.file_io_worker {
+            worker.set_mode(self.shared.settings.file_io_tracking);
+        }
+    }
+
     /// Start sampling and attach the log file, once.
     ///
     /// Runs from [`StartupTask::StartSampling`], i.e. after the first painted
@@ -1722,16 +1859,18 @@ impl TaskManApp {
             });
             self.engine.start();
             tracing::info!("engine started");
-            // Per-file I/O accounting that must cover the GUI's whole run (an
-            // elevated GUI without the service hosts the trace itself). Off
-            // this thread: it probes the service pipe and may start an ETW
-            // session.
-            let actions = self.actions.clone();
-            if let Err(error) = std::thread::Builder::new()
-                .name("tm-accounting-start".into())
-                .spawn(move || actions.start_background_accounting())
-            {
-                tracing::warn!(%error, "cannot start background accounting");
+            // Synchronize background per-file I/O tracking off the UI thread:
+            // probes the service pipe/socket, renews the `WhileRunning` lease
+            // while TaskMan stays alive (including in the tray), and releases
+            // it immediately on clean exit.
+            match FileIoTrackingWorker::spawn(
+                self.actions.clone(),
+                self.shared.settings.file_io_tracking,
+            ) {
+                Ok(worker) => self.file_io_worker = Some(worker),
+                Err(error) => {
+                    tracing::warn!(%error, "cannot start per-file I/O tracking worker");
+                }
             }
         }
     }
@@ -1883,6 +2022,9 @@ impl TaskManApp {
     /// Shared shutdown path for both eframe trait signatures (the optional
     /// Glow context changes the signature at compile time).
     pub(crate) fn shutdown(&mut self) {
+        if let Some(mut worker) = self.file_io_worker.take() {
+            worker.shutdown();
+        }
         self.taskbar_monitor.shutdown();
         // Persist final settings (honors the autosave gate; the gate choice
         // itself was already force-persisted when toggled).
@@ -4307,6 +4449,97 @@ mod tests {
         assert_eq!(
             super::resolved_window_size(false, false, false, None, Some(screen)),
             None
+        );
+    }
+
+    #[test]
+    fn file_io_tracking_worker_syncs_mode_changes_and_releases_lease_only_when_while_running() {
+        use tm_core::settings::FileIoTrackingMode;
+
+        struct RecordingActions {
+            synced: Mutex<Vec<FileIoTrackingMode>>,
+            releases: std::sync::atomic::AtomicUsize,
+            notify: std::sync::Condvar,
+        }
+
+        impl PlatformActions for RecordingActions {
+            fn sync_file_io_tracking(&self, mode: FileIoTrackingMode) {
+                tm_core::sync::lock(&self.synced).push(mode);
+                self.notify.notify_all();
+            }
+            fn release_file_io_tracking_lease(&self) {
+                self.releases
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            }
+            fn backend_name(&self) -> &'static str {
+                "recording"
+            }
+        }
+
+        let wait_synced_len = |rec: &RecordingActions, expected: usize| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            let mut guard = tm_core::sync::lock(&rec.synced);
+            while guard.len() < expected {
+                let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                    panic!(
+                        "timed out waiting for {expected} sync calls, got {:?}",
+                        *guard
+                    );
+                };
+                let (next, _) = rec
+                    .notify
+                    .wait_timeout(guard, rem)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard = next;
+            }
+        };
+
+        // Shutdown in WhileRunning must release the lease immediately.
+        let rec = Arc::new(RecordingActions {
+            synced: Mutex::new(Vec::new()),
+            releases: std::sync::atomic::AtomicUsize::new(0),
+            notify: std::sync::Condvar::new(),
+        });
+        let mut worker =
+            super::FileIoTrackingWorker::spawn(rec.clone(), FileIoTrackingMode::WhileRunning)
+                .expect("spawn worker");
+        wait_synced_len(&rec, 1);
+        worker.set_mode(FileIoTrackingMode::Always);
+        wait_synced_len(&rec, 2);
+        worker.set_mode(FileIoTrackingMode::WhileRunning);
+        wait_synced_len(&rec, 3);
+        worker.shutdown();
+        assert_eq!(
+            *tm_core::sync::lock(&rec.synced),
+            vec![
+                FileIoTrackingMode::WhileRunning,
+                FileIoTrackingMode::Always,
+                FileIoTrackingMode::WhileRunning,
+            ]
+        );
+        assert_eq!(
+            rec.releases.load(std::sync::atomic::Ordering::Acquire),
+            1,
+            "clean exit in WhileRunning must release the session lease"
+        );
+
+        // Shutdown in Always must NOT release the lease.
+        let rec_always = Arc::new(RecordingActions {
+            synced: Mutex::new(Vec::new()),
+            releases: std::sync::atomic::AtomicUsize::new(0),
+            notify: std::sync::Condvar::new(),
+        });
+        let mut worker_always =
+            super::FileIoTrackingWorker::spawn(rec_always.clone(), FileIoTrackingMode::Always)
+                .expect("spawn worker");
+        wait_synced_len(&rec_always, 1);
+        worker_always.shutdown();
+        assert_eq!(
+            rec_always
+                .releases
+                .load(std::sync::atomic::Ordering::Acquire),
+            0,
+            "clean exit in Always must not release or stop boot-time tracking"
         );
     }
 }

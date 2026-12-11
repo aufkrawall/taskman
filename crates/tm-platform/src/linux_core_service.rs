@@ -47,7 +47,9 @@ use tm_core::model::PriorityClass;
 /// (`WireFileIoEntry::idle_ms`).
 /// v7 adds `ActionRequest::SetEfficiencyMode`, `WireThread::{name, wait_channel}`,
 /// `SensorSnapshot::memory_hardware`, and `Request::CreateProcessDump` (`SCM_RIGHTS`).
-pub const PROTOCOL_VERSION: u32 = 7;
+/// v8 adds `Request::SyncFileIoTracking` so the GUI can hold a `WhileRunning`
+/// session lease or persist boot-time `Always` eBPF per-file I/O tracking.
+pub const PROTOCOL_VERSION: u32 = 8;
 
 /// Root-owned runtime directory that systemd creates for the service.
 pub const SOCKET_DIR: &str = "/run/taskman";
@@ -55,6 +57,11 @@ pub const SOCKET_DIR: &str = "/run/taskman";
 pub const SOCKET_PATH: &str = "/run/taskman/core.sock";
 /// Root-owned manifest written by the installer / package scriptlet.
 pub const MANIFEST_PATH: &str = "/etc/taskman/core-service.json";
+/// Root-owned state directory created by systemd (`StateDirectory=taskman`)
+/// for small persisted broker policy flags.
+pub const STATE_DIR: &str = "/var/lib/taskman";
+/// Persisted broker policy file inside [`STATE_DIR`].
+pub const POLICY_PATH: &str = "/var/lib/taskman/service-policy.json";
 /// Protected install root. The service must never run from a directory a
 /// normal user can write (same invariant as the Windows service).
 pub const INSTALL_ROOT: &str = "/usr/lib/taskman";
@@ -85,6 +92,15 @@ pub enum WireDumpType {
     Limited,
     Normal,
     Full,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WireFileIoTrackingAction {
+    OnDemand,
+    RenewLease,
+    EnableAlways,
+    ReleaseLease,
 }
 /// Maximum unowned socket inodes in a single `ProcessTelemetry` request.
 pub const MAX_WANTED_SOCKET_INODES: usize = 4_096;
@@ -494,6 +510,10 @@ pub enum Request {
         start_ticks: i64,
         dump_type: WireDumpType,
     },
+    /// Synchronize the broker's eBPF per-file I/O tracer lifecycle with the
+    /// user's tracking mode (`on-demand`, `renew-lease`, `enable-always`, or
+    /// `release-lease` on clean GUI shutdown).
+    SyncFileIoTracking { action: WireFileIoTrackingAction },
 }
 
 impl Request {
@@ -511,13 +531,14 @@ impl Request {
             Self::ProcessTelemetry { .. } => "process-telemetry",
             Self::Action { action } => action.label(),
             Self::CreateProcessDump { .. } => "create-process-dump",
+            Self::SyncFileIoTracking { .. } => "sync-file-io-tracking",
         }
     }
 
     /// Structural bounds, checked before any filesystem work.
     pub fn validate(&self) -> Result<(), String> {
         match self {
-            Self::Status | Self::Sensors => Ok(()),
+            Self::Status | Self::Sensors | Self::SyncFileIoTracking { .. } => Ok(()),
             Self::ProcessModules { pid, .. }
             | Self::ProcessThreads { pid, .. }
             | Self::ProcessConnections { pid, .. }
@@ -1750,5 +1771,26 @@ mod tests {
             decode_linux_capabilities((1u64 << 38) | (1u64 << 50)),
             "CAP_PERFMON, 0x4000000000000"
         );
+    }
+
+    #[test]
+    fn sync_file_io_tracking_request_validates_and_round_trips() {
+        for action in [
+            WireFileIoTrackingAction::OnDemand,
+            WireFileIoTrackingAction::RenewLease,
+            WireFileIoTrackingAction::EnableAlways,
+            WireFileIoTrackingAction::ReleaseLease,
+        ] {
+            let req = Request::SyncFileIoTracking { action };
+            assert!(req.validate().is_ok());
+            assert_eq!(req.label(), "sync-file-io-tracking");
+            let env = RequestEnvelope {
+                protocol: PROTOCOL_VERSION,
+                request: req.clone(),
+            };
+            let frame = encode_frame(&env, MAX_REQUEST_BYTES).expect("encode");
+            let decoded: RequestEnvelope = decode_frame(&frame[4..]).expect("decode");
+            assert_eq!(decoded.request, req);
+        }
     }
 }

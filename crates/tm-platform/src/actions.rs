@@ -832,11 +832,19 @@ pub trait PlatformActions: Send + Sync {
     fn core_service_state(&self) -> CoreServiceState {
         CoreServiceState::Unsupported
     }
-    /// Start whatever accounting must run for the GUI's whole lifetime rather
-    /// than only while a page asks — today the per-file I/O trace, on a
-    /// Windows GUI that is elevated and has no service to host it. Called
-    /// once, off the UI thread, after start-up. A no-op where nothing applies.
-    fn start_background_accounting(&self) {}
+    /// Synchronize the privileged per-file I/O tracer's background lifecycle
+    /// with the user's [`tm_core::settings::FileIoTrackingMode`].
+    ///
+    /// Called off the UI thread after startup, whenever the user changes the
+    /// setting, and periodically while `WhileRunning` is active to renew the
+    /// GUI's lease on the core service's tracer. A no-op on backends without
+    /// per-file tracing.
+    fn sync_file_io_tracking(&self, _mode: tm_core::settings::FileIoTrackingMode) {}
+    /// Release this GUI instance's active `WhileRunning` lease during clean
+    /// shutdown so the core service stops its per-file tracer immediately
+    /// instead of waiting for the 60 s idle timeout. Does not alter a
+    /// persisted `Always` policy.
+    fn release_file_io_tracking_lease(&self) {}
     fn set_core_service_installed(&self, _installed: bool) -> Result<()> {
         Err(tm_core::TmError::Unsupported("core service"))
     }
