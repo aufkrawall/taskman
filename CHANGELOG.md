@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Security
+
+- **`serde_json` is updated past three 2026 advisories.** Every crate in the workspace takes `serde_json` from the workspace dependency, and the pinned 1.0.151 was affected by RUSTSEC-2026-0649 (a `RawValue` taken from a `Map<String, Value>` could hold content that is not one valid JSON value, so a nested document could smuggle in a field such as `role`), RUSTSEC-2026-0650 (that same `RawValue` path bypassed the deserializer's 128-level nesting limit, so parsing untrusted input could overflow the stack) and RUSTSEC-2026-0659 (deserializing a JSON object into a map with `bool` keys produced a non-UTF-8 error message, which is undefined behavior, when a key began with a non-ASCII character). The workspace now resolves 1.0.157, which carries the fixes; `python build.py --audit` no longer fails on them, and the remaining findings are the previously recorded warnings (yanked transitive crates, and the `rustix` advisory), which do not fail the run.
+
 ## 0.1.41 - 2026-12-11
 
 ### Improved
