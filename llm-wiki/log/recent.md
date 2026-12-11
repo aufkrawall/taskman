@@ -1,3 +1,22 @@
+## 2026-12-11 - v0.1.41 released (anti-cheat false-positive hardening)
+
+- Release: `e6c699a6` (version bump), tag `v0.1.41`, 22 assets (Windows x86_64/arm64 zip+setup,
+  Linux x86_64/arm64 tarballs, Arch package + 2 deb + 2 rpm, each with a `.sha256` sidecar),
+  published with `gh release create -R aufkrawall/taskman` (the `egui-upstream` remote leaves
+  the repository without a default, so `-R` is required or gh stops with
+  "No default remote repository has been set").
+- The two anti-cheat fixes were still unpushed when the previous `dist/` was built, so the bump
+  commit is the first state ever gated with them: `python build.py --check` green on `e6c699a6`
+  (fmt, clippy `-D warnings`, workspace tests incl. the Windows integration suite, the fork gate,
+  then the complete release set and the completeness check).
+- Published binaries re-downloaded from the release: all 11 `sha256sum -c` green, Windows
+  `taskman.exe --selfcheck --mock` ok, `taskman-service.exe --selfcheck` ok (`protocol_version`
+  14), the glibc tarball's `--selfcheck` ok with the real backend under WSL, the deb reports
+  `0.1.41-1`/`amd64`.
+- Still open, unchanged by this release: `python build.py --audit` fails on the three
+  `serde_json 1.0.151` advisories (RUSTSEC-2026-0649/0650/0659) plus the 10 allowed warnings;
+  the secrets scan in the same run is clean, and `gitleaks` found nothing in the outgoing range.
+
 ## 2026-12-11 - Anti-cheat false-positive hardening (Windows + Linux)
 
 - Eliminated the highest-signal background anti-cheat triggers across both platforms with minimal UX trade-offs:
