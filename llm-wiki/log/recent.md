@@ -1,3 +1,22 @@
+## 2026-12-14 - v0.1.43 released (per-file I/O tracking became a setting)
+
+- Release: `e80e8c1f` (bump), tag `v0.1.43`, 22 assets. One `python build.py --check --audit` run on
+  the bump commit covered the audit (`cargo audit` exits 0 with the 10 recorded warnings,
+  `gitleaks detect` scanned 1136 commits with no leaks), the format check, workspace clippy
+  `-D warnings`, 78 green test suites and the complete artifact set; the reshaped loops and matches
+  also got the required stable pass
+  (`cargo +stable clippy --workspace --all-targets --all-features --target-dir target/clippy-stable
+  -- -D warnings`), which was clean.
+- Published copies re-downloaded: 11/11 `sha256sum -c` green. Windows `taskman.exe --selfcheck --mock`
+  ok and `taskman-service.exe --selfcheck` ok (`protocol_version` 15); the glibc tarball's
+  `--selfcheck` ran the real `platform` backend under WSL, `"ok":true` (57 processes); Arch
+  `taskman 0.1.43-1`, deb `0.1.43-1` (amd64), rpm `0.1.43` (x86_64).
+- An unpacked Linux tarball's `taskman-service --selfcheck` reports `"ok":false` on purpose: the
+  install-root check wants the image under `/usr/lib/taskman`, and the manifest wants
+  `/etc/taskman/core-service.json` with `/run/taskman` present. Verify the packaged service through
+  `install-linux.sh` or a distro package instead; the tarball's `bin/taskman --selfcheck` is the
+  check that works from an unpacked tree.
+
 ## 2026-12-11 - Configurable per-file I/O tracking modes (Windows protocol v15, Linux protocol v8)
 
 - Restored retrospective per-file I/O accounting without giving up v0.1.41's anti-cheat / idle-footprint gains by adding `Settings.file_io_tracking: FileIoTrackingMode` (`OnDemand`, `WhileRunning` [default], `Always`) in `tm-core/src/settings.rs` and the Settings UI (`app_ui/original.rs`):
