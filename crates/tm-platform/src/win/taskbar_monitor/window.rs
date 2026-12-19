@@ -9,14 +9,16 @@ use super::occlusion::{
     PrecheckedOcclusion, occlusion_check_with_rects, occlusion_leaves_unclipped,
 };
 use super::placement::{AnchorSlot, clamp_into_taskbar, solve_taskbar_placement};
-use super::render::{LayoutBounds, RenderedDisplay, Renderer, build_display};
+use super::render::{LayoutBounds, RenderedDisplay, Renderer, build_display, disk_tooltip};
+use super::tooltip::Tooltip;
 use super::uia::UiaScanner;
 use super::visibility::{HideReason, WidgetState};
 #[cfg(test)]
 use super::zorder::ensure_just_above_taskbar;
 use super::{
     FULLSCREEN_EXIT_MAX_RETRIES, FULLSCREEN_EXIT_RECHECK_MS, FULLSCREEN_EXIT_TIMER_ID,
-    MonitorVisibility, PixelRect, SharedState, UIA_SETTLE_DELAY_MS, UIA_SETTLE_TIMER_ID,
+    MonitorVisibility, PixelRect, SharedState, TOOLTIP_DELAY_MS, TOOLTIP_TIMER_ID,
+    UIA_SETTLE_DELAY_MS, UIA_SETTLE_TIMER_ID,
 };
 use crate::taskbar_monitor::{Action, Config, Metrics};
 use std::sync::{Arc, Mutex};
@@ -44,6 +46,8 @@ pub(super) struct WindowCtx {
     pub(super) light_taskbar: bool,
     pub(super) hovered: bool,
     pub(super) tracking_mouse: bool,
+    pub(super) tooltip: Option<Tooltip>,
+    pub(super) last_tooltip_error: Option<Instant>,
     pub(super) last_display: Option<RenderedDisplay>,
     pub(super) last_size: (i32, i32),
     pub(super) last_pos: Option<(i32, i32)>,
@@ -85,6 +89,80 @@ impl Drop for WindowCtx {
 }
 
 impl WindowCtx {
+    pub(super) fn tooltip_visible(&self) -> bool {
+        self.tooltip.as_ref().is_some_and(Tooltip::is_visible)
+    }
+
+    pub(super) fn hide_tooltip(&mut self) {
+        if !self.hwnd.0.is_null() {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TOOLTIP_TIMER_ID);
+            }
+        }
+        if let Some(tooltip) = self.tooltip.as_mut() {
+            tooltip.hide();
+        }
+    }
+
+    pub(super) fn arm_tooltip(&mut self) {
+        self.hide_tooltip();
+        if !self.accepts_input() {
+            return;
+        }
+        let has_text = {
+            let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            !disk_tooltip(&guard.config, &guard.metrics).is_empty()
+        };
+        if has_text && !self.hwnd.0.is_null() {
+            unsafe {
+                let _ = SetTimer(Some(self.hwnd), TOOLTIP_TIMER_ID, TOOLTIP_DELAY_MS, None);
+            }
+        }
+    }
+
+    pub(super) fn show_tooltip(&mut self) {
+        let (config, metrics) = {
+            let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            (guard.config.clone(), guard.metrics.clone())
+        };
+        let text = disk_tooltip(&config, &metrics);
+        if text.is_empty() || !self.accepts_input() {
+            self.hide_tooltip();
+            return;
+        }
+        if self.tooltip.is_none() {
+            if self
+                .last_tooltip_error
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(30))
+            {
+                return;
+            }
+            match Tooltip::new(self.hwnd) {
+                Ok(tooltip) => {
+                    self.tooltip = Some(tooltip);
+                    self.last_tooltip_error = None;
+                }
+                Err(error) => {
+                    self.last_tooltip_error = Some(Instant::now());
+                    tracing::warn!(%error, "cannot create taskbar tooltip");
+                    self.hide_tooltip();
+                    return;
+                }
+            }
+        }
+        if let Some(tooltip) = self.tooltip.as_mut() {
+            tooltip.show(&text);
+        } else {
+            self.hide_tooltip();
+        }
+    }
+
+    pub(super) fn refresh_tooltip(&mut self) {
+        if self.tooltip_visible() {
+            self.show_tooltip();
+        }
+    }
+
     pub(super) fn request_layout_scan(&mut self, update: LayoutUpdate, arm_settle: bool) {
         if update == LayoutUpdate::Recheck && arm_settle {
             // Event-driven recheck: the next refresh marks the layout
@@ -138,10 +216,12 @@ impl WindowCtx {
         let wake_recheck = FULLSCREEN_WAKE_PENDING.swap(false, std::sync::atomic::Ordering::AcqRel);
         let (config, metrics) = {
             let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-            (guard.config.clone(), guard.metrics)
+            (guard.config.clone(), guard.metrics.clone())
         };
 
-        if !config.enabled || (!config.show_cpu && !config.show_ram && !config.show_network) {
+        if !config.enabled
+            || (!config.show_cpu && !config.show_ram && !config.show_network && !config.show_disk)
+        {
             self.sync_fullscreen_hook(HWND::default());
             self.disarm_fullscreen_exit_recheck();
             self.sync_topmost_hooks_with_tids(&[]);
@@ -237,6 +317,7 @@ impl WindowCtx {
             force_render,
             prechecked_occlusion,
         );
+        self.refresh_tooltip();
     }
 
     pub(super) fn last_rect(&self) -> Option<PixelRect> {
@@ -568,6 +649,12 @@ impl WindowCtx {
                 && d.cpu_val.is_some() == normal_display.cpu_val.is_some()
                 && d.ram_val.is_some() == normal_display.ram_val.is_some()
                 && d.net_sample == normal_display.net_sample
+                && d.show_disk == normal_display.show_disk
+                && d.disks.len() == normal_display.disks.len()
+                && d.disks
+                    .iter()
+                    .zip(&normal_display.disks)
+                    .all(|(left, right)| left.label == right.label)
                 && d.font_family == normal_display.font_family
                 && (d.font_size_pt - normal_display.font_size_pt).abs() < 0.01
                 && d.dpi == normal_display.dpi

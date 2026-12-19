@@ -567,6 +567,43 @@ mod tests {
         assert_eq!(format_taskbar_pct(Some(38.6)), "39%");
         assert_eq!(format_taskbar_pct(Some(105.0)), "100%");
     }
+
+    #[test]
+    fn taskbar_disk_space_is_compact_and_honest_about_missing_capacity() {
+        let loc = crate::locale::EN_US;
+        let gib = 1024u64.pow(3);
+        assert_eq!(
+            format_taskbar_disk_space_in(Some(118 * gib), Some(256 * gib), false, loc),
+            "118 GB"
+        );
+        assert_eq!(
+            format_taskbar_disk_space_in(Some(118 * gib), Some(256 * gib), true, loc),
+            "118G"
+        );
+        assert_eq!(
+            format_taskbar_disk_space_in(Some(42 * gib), Some(256 * gib), false, loc),
+            "42 GB"
+        );
+        assert_eq!(
+            format_taskbar_disk_space_in(Some(8 * gib), Some(256 * gib), true, loc),
+            "8G"
+        );
+        assert_eq!(
+            format_taskbar_disk_space_in(Some(8 * gib + gib / 2), Some(256 * gib), true, loc),
+            "8.5G"
+        );
+        assert_eq!(
+            format_taskbar_disk_space_in(None, Some(gib), false, loc),
+            "—"
+        );
+        assert_eq!(
+            format_taskbar_disk_space_in(Some(0), Some(0), false, loc),
+            "—"
+        );
+        assert!(taskbar_disk_space_low(Some(gib), Some(10 * gib)));
+        assert!(!taskbar_disk_space_low(Some(gib + 1), Some(10 * gib)));
+        assert!(!taskbar_disk_space_low(None, None));
+    }
 }
 
 /// Format a percentage for the compact taskbar widget (`3%`, `38%`, or `—` when unavailable).
@@ -574,6 +611,70 @@ pub fn format_taskbar_pct(pct: Option<f32>) -> String {
     match pct {
         Some(v) if v.is_finite() => format!("{}%", v.clamp(0.0, 100.0).round() as u32),
         _ => "—".into(),
+    }
+}
+
+/// Format free space for the taskbar's disk metrics. Normal mode spells out
+/// the unit; compact mode uses `K`/`M`/`G`/`T`.
+pub fn format_taskbar_disk_space(
+    free_bytes: Option<u64>,
+    total_bytes: Option<u64>,
+    compact: bool,
+) -> String {
+    format_taskbar_disk_space_in(free_bytes, total_bytes, compact, locale::get())
+}
+
+/// Locale-parameterized core of [`format_taskbar_disk_space`].
+pub fn format_taskbar_disk_space_in(
+    free_bytes: Option<u64>,
+    total_bytes: Option<u64>,
+    compact: bool,
+    loc: LocaleFmt,
+) -> String {
+    let (Some(free), Some(total)) = (free_bytes, total_bytes) else {
+        return "—".into();
+    };
+    if total == 0 {
+        return "—".into();
+    }
+    if free < 1024 {
+        return if compact {
+            format!("{free}B")
+        } else {
+            format!("{free} B")
+        };
+    }
+
+    const K: f64 = 1024.0;
+    let bytes = free as f64;
+    let (value, unit, short_unit) = if bytes < K * K {
+        (bytes / K, "KB", "K")
+    } else if bytes < K * K * K {
+        (bytes / (K * K), "MB", "M")
+    } else if bytes < K * K * K * K {
+        (bytes / (K * K * K), "GB", "G")
+    } else {
+        (bytes / (K * K * K * K), "TB", "T")
+    };
+    let decimals = if value >= 10.0 { 0 } else { 1 };
+    let mut number = fixed_with(value, decimals, loc);
+    let trailing_zero = format!("{}0", loc.decimal);
+    if decimals > 0 && number.ends_with(&trailing_zero) {
+        number.truncate(number.len() - trailing_zero.len());
+    }
+    if compact {
+        format!("{number}{short_unit}")
+    } else {
+        format!("{number} {unit}")
+    }
+}
+
+/// Whether the selected volume has reached the taskbar's low-space warning
+/// threshold (10% or less free). Missing capacity is not a warning.
+pub fn taskbar_disk_space_low(free_bytes: Option<u64>, total_bytes: Option<u64>) -> bool {
+    match (free_bytes, total_bytes) {
+        (Some(free), Some(total)) if total > 0 => free as f64 / total as f64 <= 0.10,
+        _ => false,
     }
 }
 

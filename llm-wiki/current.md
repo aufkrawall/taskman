@@ -1,6 +1,6 @@
 # Current State
 
-Last cross-checked: 2026-12-10 (Linux CPU cost round); 2026-11-29 (Linux per-file inline path walk, Linux parity suite + ELF64 core dumps, core-service protocol 7)
+Last cross-checked: 2026-12-19 (taskbar volume free-space metric); 2026-12-10 (Linux CPU cost round); 2026-11-29 (Linux per-file inline path walk, Linux parity suite + ELF64 core dumps, core-service protocol 7)
 
 ## Summary
 
@@ -1746,9 +1746,32 @@ rebase runbook.
   `*_event_proc`, `WindowCtx` hook sync), `visibility.rs` (state machine below),
   `window.rs` (`WindowCtx`, refresh pipeline; its tests in `window/tests.rs`),
   `thread.rs` (`WndProcState`, `wnd_proc`, context menu,
-  `taskbar_thread_main`), and `test_support.rs` (shared fixtures incl.
+  `taskbar_thread_main`), `tooltip.rs` (owned tracking hover details), and
+  `test_support.rs` (shared fixtures incl.
   `test_window_ctx`, which every test `WindowCtx` starts from). Items are
   `pub(super)`; tests live next to the code they cover.
+- **Optional multi-volume free space (2026-12-19):** `Snapshot::volumes` keeps
+  per-mount `total_bytes`/`free_bytes` separate from the physical-disk
+  aggregation in `Snapshot::disks`, so selecting `C:` never reports a C:+D:
+  total. Settings adds opt-in `taskbar_show_disk` (default off) and an ordered
+  `taskbar_disk_volumes` mount list (empty = automatic system volume via
+  `SystemDrive`/`SystemRoot`); the former singular key is read as a migration
+  fallback. `Metrics` carries a `Vec<DiskMetric>` in selection order, with
+  equivalent mounts deduplicated and missing drives retained as unavailable.
+  Config+snapshot application and subsequent metric publication are atomic
+  under the shared-state lock; the disabled path allocates no disk list.
+  The renderer packs every selected drive column-major into at most two rows,
+  using actual text widths without a trailing sample reserve and using
+  `C: 118 GB` / compact `C:118G` without the word `free`. Warning color is
+  independent per drive at 10% or less free. Narrow vertical taskbars drop
+  the disk grid before the established Network/CPU/RAM stacking. `tooltip.rs`
+  owns a tracking Win32 tooltip, armed after 400 ms and dismissed on
+  mouse-leave, clicks, close, and every non-interactive visibility state; it
+  lists each drive's free/total/used details and is positioned outside the
+  owner rectangle. Registration uses `TTTOOLINFOW_V2_SIZE` (64 bytes) because
+  the app has no comctl32 v6 manifest, and showing falls back to the owner
+  rectangle when `GetCursorPos` fails. Native module and `WindowCtx`
+  integration tests cover actual tooltip creation, visibility, and hiding.
 - **Explicit visibility state (`visibility.rs`):** `WindowCtx::state:
   WidgetState` holds `Visibility::{Hidden(HideReason), Revalidating, Shown}`
   (Revalidating = on screen but `WS_EX_TRANSPARENT` until a current UIA scan),

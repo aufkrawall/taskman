@@ -2,8 +2,11 @@
 //! DIB section, plus the taskbar light/dark contrast probe.
 
 use super::PixelRect;
-use crate::taskbar_monitor::{Config, Metrics};
-use tm_core::format::{format_taskbar_pct, format_taskbar_rate};
+use crate::taskbar_monitor::{Config, Metrics, volume_label};
+use tm_core::format::{
+    format_taskbar_disk_space, format_taskbar_pct, format_taskbar_rate, taskbar_disk_space_low,
+};
+use tm_core::i18n::{self, K};
 use tm_core::settings::{TaskbarColorMode, TaskbarNetUnit};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -90,6 +93,24 @@ pub(super) fn layout_fits_cross_axis(layout: &MeasuredLayout, bounds: LayoutBoun
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub(super) struct RenderedDisk {
+    pub(super) label: String,
+    pub(super) value: String,
+    pub(super) warning: bool,
+}
+
+pub(super) struct DiskLayout {
+    pub(super) label_layout: Option<IDWriteTextLayout>,
+    pub(super) val_layout: Option<IDWriteTextLayout>,
+    pub(super) label_w: f32,
+    pub(super) val_w: f32,
+    pub(super) x: f32,
+    pub(super) value_x: f32,
+    pub(super) row: usize,
+    pub(super) warning: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub(super) struct RenderedDisplay {
     pub(super) show_net: bool,
     pub(super) net_sent: Option<String>,
@@ -100,9 +121,12 @@ pub(super) struct RenderedDisplay {
     pub(super) ram_label: Option<String>,
     pub(super) ram_val: Option<String>,
     pub(super) sys_val_sample: String,
+    pub(super) show_disk: bool,
+    pub(super) disks: Vec<RenderedDisk>,
     pub(super) font_family: String,
     pub(super) font_size_pt: f32,
     pub(super) text_rgb: [u8; 3],
+    pub(super) disk_warning_rgb: [u8; 3],
     pub(super) light_taskbar: bool,
     pub(super) hovered: bool,
     pub(super) dpi: u32,
@@ -226,6 +250,7 @@ pub(super) struct Renderer {
     pub(super) format_cache: Vec<CachedFormatLayout>,
     pub(super) rendering_params: Option<(isize, IDWriteRenderingParams)>,
     pub(super) text_brush: Option<([u8; 3], ID2D1SolidColorBrush)>,
+    pub(super) disk_brush: Option<([u8; 3], ID2D1SolidColorBrush)>,
     pub(super) hover_brush: Option<(bool, ID2D1SolidColorBrush)>,
 }
 
@@ -265,6 +290,7 @@ impl Renderer {
                 format_cache: Vec::new(),
                 rendering_params: None,
                 text_brush: None,
+                disk_brush: None,
                 hover_brush: None,
             })
         }
@@ -502,7 +528,8 @@ impl Renderer {
         let has_cpu = display.cpu_label.is_some() && display.cpu_val.is_some();
         let has_ram = display.ram_label.is_some() && display.ram_val.is_some();
         let has_sys = has_cpu || has_ram;
-        if !has_net && !has_sys {
+        let mut has_disk = display.show_disk && !display.disks.is_empty();
+        if !has_net && !has_sys && !has_disk {
             return None;
         }
 
@@ -606,6 +633,37 @@ impl Renderer {
             0.0
         };
 
+        let disk_label_gap = if display.compact { 1.5 } else { 2.5 };
+        let disk_cell_gap = if display.compact { 4.0 } else { 7.0 };
+        let mut disk_layouts = Vec::with_capacity(display.disks.len());
+        let mut disk_line_h = 0.0f32;
+        if has_disk {
+            for (index, disk) in display.disks.iter().enumerate() {
+                let (label_w, label_h, label_layout) = self.measure_text(&fmt, &disk.label);
+                let (value_w, value_h, val_layout) = self.measure_numeric_text(&fmt, &disk.value);
+                disk_line_h = disk_line_h.max(label_h).max(value_h);
+                disk_layouts.push(DiskLayout {
+                    label_layout,
+                    val_layout,
+                    label_w,
+                    val_w: value_w,
+                    x: 0.0,
+                    value_x: 0.0,
+                    row: index % 2,
+                    warning: disk.warning,
+                });
+            }
+        }
+        let disk_cols = disk_layouts.len().div_ceil(2);
+        let mut disk_col_widths = vec![0.0f32; disk_cols];
+        for (index, disk) in disk_layouts.iter().enumerate() {
+            let col = index / 2;
+            disk_col_widths[col] =
+                disk_col_widths[col].max(disk.label_w + disk_label_gap + disk.val_w);
+        }
+        let disk_col_w = disk_col_widths.iter().sum::<f32>()
+            + disk_cell_gap * disk_cols.saturating_sub(1) as f32;
+
         let dpi_scale = (display.dpi.max(96) as f32) / 96.0;
         // The box fills the taskbar's cross extent, so the rows may only use
         // that extent minus the content inset. A vertical bar's cross axis is
@@ -619,6 +677,7 @@ impl Renderer {
             .max(arrow_h2)
             .max(cpu_lh)
             .max(ram_lh)
+            .max(disk_line_h)
             .max(10.0);
         let avail_h = if bounds.horizontal {
             (cross_dip - CONTENT_INSET_DIP * 2.0).max(0.0)
@@ -626,20 +685,71 @@ impl Renderer {
             (bounds.max_dip_h - CONTENT_INSET_DIP * 2.0).max(0.0)
         };
         let pad_x = if display.compact { 3.0 } else { 6.0 };
+        let section_gap_x = if display.compact { 4.0 } else { 7.0 };
         let col_gap = if has_net && has_sys {
-            if display.compact { 4.0 } else { 7.0 }
+            section_gap_x
         } else {
             0.0
         };
-        let side_by_side_w = pad_x * 2.0 + net_col_w + col_gap + sys_col_w;
+        let disk_gap = if has_disk && (has_net || has_sys) {
+            section_gap_x
+        } else {
+            0.0
+        };
+        let side_by_side_w = pad_x * 2.0 + net_col_w + col_gap + sys_col_w + disk_gap + disk_col_w;
+        // A vertical bar has a fixed cross-axis width. Drop the optional disk
+        // section before disturbing the established Network/CPU/RAM stacking.
+        if !bounds.horizontal && has_disk && side_by_side_w > (bounds.max_dip_w - 2.0).max(1.0) {
+            has_disk = false;
+            disk_layouts.clear();
+            disk_col_widths.clear();
+        }
+        if !has_net && !has_sys && !has_disk {
+            return None;
+        }
+        let disk_gap = if has_disk && (has_net || has_sys) {
+            section_gap_x
+        } else {
+            0.0
+        };
+        let disk_col_w = if has_disk { disk_col_w } else { 0.0 };
+        let side_by_side_w = pad_x * 2.0 + net_col_w + col_gap + sys_col_w + disk_gap + disk_col_w;
         // On a vertical taskbar, stack Network above CPU/RAM when side-by-side
         // columns exceed the bar's cross-axis width.
         let stacked = !bounds.horizontal
             && has_net
             && has_sys
             && side_by_side_w > (bounds.max_dip_w - 2.0).max(1.0);
+        let sys_label_x = if stacked {
+            pad_x
+        } else {
+            pad_x + net_col_w + if has_net { col_gap } else { 0.0 }
+        };
+        let disk_section_x = if !has_disk {
+            0.0
+        } else if has_sys {
+            sys_label_x + sys_col_w + disk_gap
+        } else if has_net {
+            pad_x + net_col_w + disk_gap
+        } else {
+            pad_x
+        };
+        if has_disk {
+            let mut next_x = disk_section_x;
+            let mut col_x = Vec::with_capacity(disk_col_widths.len());
+            for width in &disk_col_widths {
+                col_x.push(next_x);
+                next_x += width + disk_cell_gap;
+            }
+            for (index, disk) in disk_layouts.iter_mut().enumerate() {
+                let col = index / 2;
+                disk.x = col_x[col];
+                disk.value_x = disk.x + disk.label_w + disk_label_gap;
+            }
+        }
+        let disk_rows = disk_layouts.len().min(2);
 
-        let two_rows = has_net || (has_cpu && has_ram);
+        let two_rows = has_net || (has_cpu && has_ram) || disk_rows == 2;
         let mut row_gap = if two_rows { 1.0 } else { 0.0 };
         if !stacked && two_rows && row_h * 2.0 + row_gap + CONTENT_INSET_DIP * 2.0 > avail_h {
             row_gap = 0.0;
@@ -667,7 +777,7 @@ impl Renderer {
         let content_w = if stacked {
             net_col_w.max(sys_col_w)
         } else {
-            net_col_w + col_gap + sys_col_w
+            net_col_w + col_gap + sys_col_w + disk_gap + disk_col_w
         };
         let len_w_dip = (pad_x * 2.0 + content_w).ceil();
         // A vertical bar's length follows the content, capped to the bar so the
@@ -704,16 +814,18 @@ impl Renderer {
             section_gap,
             content_h,
             content_w,
-            col_gap,
+            sys_label_x,
+            disk_layouts,
+            disk_rows,
             stacked,
             has_net,
             has_sys,
             has_cpu,
             has_ram,
+            has_disk,
             arrow_w,
             net_arrow_gap,
             net_val_w,
-            net_col_w,
             sys_label_w,
             sys_label_gap,
             sys_val_w,
@@ -833,6 +945,7 @@ impl Renderer {
                         Err(_) => {
                             let _ = self.dc_rt.EndDraw(None, None);
                             self.text_brush = None;
+                            self.disk_brush = None;
                             self.hover_brush = None;
                             return None;
                         }
@@ -840,7 +953,41 @@ impl Renderer {
                 }
             };
 
-            let draw_text = |tl: Option<IDWriteTextLayout>, x: f32, y: f32, max_w: f32| {
+            let disk_brush: ID2D1SolidColorBrush =
+                if !display.show_disk || display.disk_warning_rgb == display.text_rgb {
+                    brush.clone()
+                } else {
+                    match &self.disk_brush {
+                        Some((rgb, b)) if *rgb == display.disk_warning_rgb => b.clone(),
+                        _ => {
+                            let disk_color = D2D1_COLOR_F {
+                                r: f32::from(display.disk_warning_rgb[0]) / 255.0,
+                                g: f32::from(display.disk_warning_rgb[1]) / 255.0,
+                                b: f32::from(display.disk_warning_rgb[2]) / 255.0,
+                                a: 1.0,
+                            };
+                            match self.dc_rt.CreateSolidColorBrush(&disk_color, None) {
+                                Ok(b) => {
+                                    self.disk_brush = Some((display.disk_warning_rgb, b.clone()));
+                                    b
+                                }
+                                Err(_) => {
+                                    let _ = self.dc_rt.EndDraw(None, None);
+                                    self.text_brush = None;
+                                    self.disk_brush = None;
+                                    self.hover_brush = None;
+                                    return None;
+                                }
+                            }
+                        }
+                    }
+                };
+
+            let draw_text = |tl: Option<IDWriteTextLayout>,
+                             x: f32,
+                             y: f32,
+                             max_w: f32,
+                             brush: &ID2D1SolidColorBrush| {
                 if let Some(tl) = tl {
                     let _ = tl.SetMaxWidth(max_w);
                     let _ = tl.SetMaxHeight(layout.row_h);
@@ -848,7 +995,7 @@ impl Renderer {
                     self.dc_rt.DrawTextLayout(
                         windows_numerics::Vector2 { X: x, Y: y },
                         &tl,
-                        &brush,
+                        brush,
                         D2D1_DRAW_TEXT_OPTIONS_NONE,
                     );
                 }
@@ -861,25 +1008,19 @@ impl Renderer {
             if layout.has_net {
                 let arrow_x = snap_dip(layout.pad_x);
                 let val_x = snap_dip(layout.pad_x + layout.arrow_w + layout.net_arrow_gap);
-                draw_text(layout.up_layout, arrow_x, top_y, layout.arrow_w);
-                draw_text(layout.sent_layout, val_x, top_y, layout.net_val_w);
-                draw_text(layout.down_layout, arrow_x, row2_y, layout.arrow_w);
-                draw_text(layout.recv_layout, val_x, row2_y, layout.net_val_w);
+                draw_text(layout.up_layout, arrow_x, top_y, layout.arrow_w, &brush);
+                draw_text(layout.sent_layout, val_x, top_y, layout.net_val_w, &brush);
+                draw_text(layout.down_layout, arrow_x, row2_y, layout.arrow_w, &brush);
+                draw_text(layout.recv_layout, val_x, row2_y, layout.net_val_w, &brush);
             }
 
             if layout.has_sys {
-                let label_x = snap_dip(if layout.stacked {
-                    layout.pad_x
-                } else {
-                    layout.pad_x
-                        + layout.net_col_w
-                        + if layout.has_net { layout.col_gap } else { 0.0 }
-                });
+                let label_x = snap_dip(layout.sys_label_x);
                 let val_x = snap_dip(label_x + layout.sys_label_w + layout.sys_label_gap);
                 let draw_sys_row =
                     |lbl: Option<IDWriteTextLayout>, val: Option<IDWriteTextLayout>, y: f32| {
-                        draw_text(lbl, label_x, y, layout.sys_label_w);
-                        draw_text(val, val_x, y, layout.sys_val_w);
+                        draw_text(lbl, label_x, y, layout.sys_label_w, &brush);
+                        draw_text(val, val_x, y, layout.sys_val_w, &brush);
                     };
 
                 let (sys_y1, sys_y2, sys_single_y) = if layout.stacked {
@@ -904,8 +1045,28 @@ impl Renderer {
                 }
             }
 
+            if layout.has_disk {
+                for disk in layout.disk_layouts {
+                    let y = if layout.disk_rows == 2 {
+                        if disk.row == 0 { top_y } else { row2_y }
+                    } else {
+                        single_y
+                    };
+                    let brush = if disk.warning { &disk_brush } else { &brush };
+                    draw_text(disk.label_layout, snap_dip(disk.x), y, disk.label_w, brush);
+                    draw_text(
+                        disk.val_layout,
+                        snap_dip(disk.value_x),
+                        y,
+                        disk.val_w,
+                        brush,
+                    );
+                }
+            }
+
             if self.dc_rt.EndDraw(None, None).is_err() {
                 self.text_brush = None;
+                self.disk_brush = None;
                 self.hover_brush = None;
                 self.rendering_params = None;
                 return None;
@@ -953,16 +1114,18 @@ pub(super) struct MeasuredLayout {
     pub(super) section_gap: f32,
     pub(super) content_h: f32,
     pub(super) content_w: f32,
-    pub(super) col_gap: f32,
+    pub(super) sys_label_x: f32,
+    pub(super) disk_layouts: Vec<DiskLayout>,
+    pub(super) disk_rows: usize,
     pub(super) stacked: bool,
     pub(super) has_net: bool,
     pub(super) has_sys: bool,
     pub(super) has_cpu: bool,
     pub(super) has_ram: bool,
+    pub(super) has_disk: bool,
     pub(super) arrow_w: f32,
     pub(super) net_arrow_gap: f32,
     pub(super) net_val_w: f32,
-    pub(super) net_col_w: f32,
     pub(super) sys_label_w: f32,
     pub(super) sys_label_gap: f32,
     pub(super) sys_val_w: f32,
@@ -1032,7 +1195,6 @@ pub(super) fn build_display(
         .show_ram
         .then(|| if compact { "R" } else { "RAM" }.to_string());
     let ram_val = config.show_ram.then(|| format_taskbar_pct(metrics.ram_pct));
-
     let text_rgb = match config.color_mode {
         TaskbarColorMode::Auto => {
             if light_taskbar {
@@ -1042,6 +1204,31 @@ pub(super) fn build_display(
             }
         }
         TaskbarColorMode::Custom => config.custom_color,
+    };
+    let disks = if config.show_disk {
+        metrics
+            .disks
+            .iter()
+            .map(|disk| {
+                let label = volume_label(&disk.mount);
+                RenderedDisk {
+                    label: if label.is_empty() {
+                        "Disk".into()
+                    } else {
+                        label
+                    },
+                    value: format_taskbar_disk_space(disk.free_bytes, disk.total_bytes, compact),
+                    warning: taskbar_disk_space_low(disk.free_bytes, disk.total_bytes),
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let disk_warning_rgb = if light_taskbar {
+        [180, 32, 32]
+    } else {
+        [255, 96, 96]
     };
 
     RenderedDisplay {
@@ -1054,14 +1241,47 @@ pub(super) fn build_display(
         ram_label,
         ram_val,
         sys_val_sample: "100%".to_string(),
+        show_disk: config.show_disk,
+        disks,
         font_family: config.font_family.clone(),
         font_size_pt: config.font_size,
         text_rgb,
+        disk_warning_rgb,
         light_taskbar,
         hovered,
         dpi,
         compact,
     }
+}
+
+pub(super) fn disk_tooltip(config: &Config, metrics: &Metrics) -> String {
+    if !config.show_disk {
+        return String::new();
+    }
+    metrics
+        .disks
+        .iter()
+        .map(|disk| {
+            let label = volume_label(&disk.mount);
+            let label = if label.is_empty() { "Disk" } else { &label };
+            match (disk.free_bytes, disk.total_bytes) {
+                (Some(free), Some(total)) if total > 0 => {
+                    let free_text = format_taskbar_disk_space(Some(free), Some(total), false);
+                    let total_text = format_taskbar_disk_space(Some(total), Some(total), false);
+                    let used_pct = ((total.saturating_sub(free) as f64 / total as f64) * 100.0)
+                        .round()
+                        .clamp(0.0, 100.0) as u32;
+                    let used_text = used_pct.to_string();
+                    let capacity =
+                        i18n::trf(K::TaskbarDiskTooltipFreeOf, &[&free_text, &total_text]);
+                    let used = i18n::trf(K::TaskbarDiskTooltipUsed, &[&used_text]);
+                    format!("{label}: {capacity} ({used})")
+                }
+                _ => format!("{label}: {}", i18n::tr(K::TaskbarDiskTooltipUnavailable)),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 pub(super) fn read_hkcu_dword(subkey: PCWSTR, value: PCWSTR) -> Option<u32> {
@@ -1117,6 +1337,7 @@ pub(super) fn read_taskbar_is_light() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::taskbar_monitor::DiskMetric;
     use crate::win::taskbar_monitor::placement::solve_taskbar_placement;
     use crate::win::taskbar_monitor::test_support::rect;
     use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
@@ -1178,6 +1399,7 @@ mod tests {
             ram_pct: Some(48.0),
             net_sent_bps: Some(12_300.0),
             net_recv_bps: Some(456_700.0),
+            disks: Vec::new(),
         };
         let display = build_display(&cfg, &metrics, false, false, 96, false);
         let (w, h, _hdc) = renderer
@@ -1255,12 +1477,14 @@ mod tests {
             ram_pct: None,
             net_sent_bps: Some(0.0),
             net_recv_bps: Some(0.0),
+            disks: Vec::new(),
         };
         let high_metrics = Metrics {
             cpu_pct: Some(100.0),
             ram_pct: None,
             net_sent_bps: Some(0.0),
             net_recv_bps: Some(0.0),
+            disks: Vec::new(),
         };
 
         let (w1, h1, _) = renderer
@@ -1321,6 +1545,7 @@ mod tests {
             ram_pct: Some(48.0),
             net_sent_bps: Some(12_300.0),
             net_recv_bps: Some(456_700.0),
+            disks: Vec::new(),
         };
         let normal = build_display(&cfg, &metrics, false, false, 96, false);
         let compact = build_display(&cfg, &metrics, false, false, 96, true);
@@ -1355,6 +1580,219 @@ mod tests {
     }
 
     #[test]
+    fn disk_grid_packs_multiple_drives_into_existing_rows() {
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let mut renderer = Renderer::new().expect("Direct2D/DirectWrite renderer");
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let cfg = Config {
+            enabled: true,
+            show_disk: true,
+            disk_volumes: vec!["C:\\".into(), "D:\\".into(), "E:\\".into(), "F:\\".into()],
+            ..Config::default()
+        };
+        let metrics = Metrics {
+            cpu_pct: Some(23.0),
+            ram_pct: Some(48.0),
+            net_sent_bps: Some(12_300.0),
+            net_recv_bps: Some(456_700.0),
+            disks: vec![
+                DiskMetric {
+                    mount: "C:\\".into(),
+                    free_bytes: Some(118 * GIB),
+                    total_bytes: Some(256 * GIB),
+                },
+                DiskMetric {
+                    mount: "D:\\".into(),
+                    free_bytes: Some(42 * GIB),
+                    total_bytes: Some(128 * GIB),
+                },
+                DiskMetric {
+                    mount: "E:\\".into(),
+                    free_bytes: Some(8 * GIB),
+                    total_bytes: Some(256 * GIB),
+                },
+                DiskMetric {
+                    mount: "F:\\".into(),
+                    free_bytes: Some(200 * GIB),
+                    total_bytes: Some(500 * GIB),
+                },
+            ],
+        };
+        let normal = build_display(&cfg, &metrics, false, false, 96, false);
+        let compact = build_display(&cfg, &metrics, false, false, 96, true);
+        let values: Vec<&str> = normal
+            .disks
+            .iter()
+            .map(|disk| disk.value.as_str())
+            .collect();
+        assert_eq!(values, ["118 GB", "42 GB", "8 GB", "200 GB"]);
+        assert!(normal.disks.iter().all(|disk| !disk.value.contains("free")));
+        let compact_values: Vec<&str> = compact
+            .disks
+            .iter()
+            .map(|disk| disk.value.as_str())
+            .collect();
+        assert_eq!(compact_values, ["118G", "42G", "8G", "200G"]);
+        let warnings: Vec<bool> = normal.disks.iter().map(|disk| disk.warning).collect();
+        assert_eq!(warnings, [false, false, true, false]);
+
+        let without_disk = build_display(
+            &Config {
+                show_disk: false,
+                ..cfg.clone()
+            },
+            &metrics,
+            false,
+            false,
+            96,
+            false,
+        );
+        let bounds = LayoutBounds::horizontal_px(48);
+        let base_layout = renderer
+            .measure_layout(&without_disk, bounds)
+            .expect("base layout");
+        let normal_layout = renderer
+            .measure_layout(&normal, bounds)
+            .expect("disk layout");
+        let compact_layout = renderer
+            .measure_layout(&compact, bounds)
+            .expect("compact disk layout");
+        assert!(normal_layout.has_disk);
+        assert_eq!(normal_layout.content_h, base_layout.content_h);
+        assert!(normal_layout.px_w > base_layout.px_w);
+        assert!(compact_layout.px_w < normal_layout.px_w);
+        assert_eq!(normal_layout.disk_rows, 2);
+        let cells = &normal_layout.disk_layouts;
+        assert_eq!(cells.len(), 4);
+        assert_eq!(
+            (cells[0].row, cells[1].row, cells[2].row, cells[3].row),
+            (0, 1, 0, 1)
+        );
+        assert_eq!(cells[0].x, cells[1].x);
+        assert_eq!(cells[2].x, cells[3].x);
+        assert_ne!(cells[0].x, cells[2].x);
+
+        let vertical = renderer
+            .measure_layout(
+                &normal,
+                LayoutBounds {
+                    horizontal: false,
+                    max_dip_w: 80.0,
+                    max_dip_h: 1080.0,
+                    cross_px: 80,
+                },
+            )
+            .expect("vertical disk fallback");
+        assert!(!vertical.has_disk);
+        assert!(vertical.stacked);
+        renderer
+            .render_layout(&normal, normal_layout, None)
+            .expect("disk render");
+        unsafe { CoUninitialize() };
+    }
+
+    #[test]
+    fn disk_cell_uses_actual_text_width_without_trailing_reserve() {
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let mut renderer = Renderer::new().expect("Direct2D/DirectWrite renderer");
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let cfg = Config {
+            enabled: true,
+            show_cpu: false,
+            show_ram: false,
+            show_network: false,
+            show_disk: true,
+            ..Config::default()
+        };
+        let metrics = Metrics {
+            disks: vec![DiskMetric {
+                mount: "C:\\".into(),
+                free_bytes: Some(49 * GIB),
+                total_bytes: Some(100 * GIB),
+            }],
+            ..Metrics::default()
+        };
+        let display = build_display(&cfg, &metrics, false, false, 96, false);
+        let layout = renderer
+            .measure_layout(&display, LayoutBounds::horizontal_px(48))
+            .expect("single disk layout");
+        let cell = &layout.disk_layouts[0];
+        let cache_idx = renderer
+            .cached_format_index(&display.font_family, display.font_size_pt)
+            .expect("disk font format");
+        let fmt = renderer.format_cache[cache_idx].fmt.clone();
+        let (label_w, _, _) = renderer.measure_text(&fmt, &display.disks[0].label);
+        let (value_w, _, _) = renderer.measure_numeric_text(&fmt, &display.disks[0].value);
+        assert!((cell.label_w - label_w).abs() < 0.01);
+        assert!((cell.val_w - value_w).abs() < 0.01);
+        assert!((cell.value_x - (cell.x + label_w + 2.5)).abs() < 0.01);
+        assert!((layout.content_w - (label_w + 2.5 + value_w)).abs() < 0.01);
+        assert_eq!(
+            layout.px_w,
+            (layout.pad_x * 2.0 + layout.content_w).ceil() as i32
+        );
+        renderer
+            .render_layout(&display, layout, None)
+            .expect("single disk render");
+        unsafe { CoUninitialize() };
+    }
+
+    #[test]
+    fn disk_tooltip_lists_each_drive_and_marks_missing_capacity() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let cfg = Config {
+            show_disk: true,
+            ..Config::default()
+        };
+        let metrics = Metrics {
+            disks: vec![
+                DiskMetric {
+                    mount: "C:\\".into(),
+                    free_bytes: Some(118 * GIB),
+                    total_bytes: Some(256 * GIB),
+                },
+                DiskMetric {
+                    mount: "D:\\".into(),
+                    free_bytes: Some(8 * GIB),
+                    total_bytes: Some(256 * GIB),
+                },
+            ],
+            ..Metrics::default()
+        };
+        let text = disk_tooltip(&cfg, &metrics);
+        assert_eq!(text.lines().count(), 2);
+        assert!(text.contains("C:"));
+        assert!(text.contains("118 GB"));
+        assert!(text.contains("256 GB"));
+        assert!(text.contains("54%"));
+        assert!(text.contains("D:"));
+        assert!(text.contains("97%"));
+
+        let missing = Metrics {
+            disks: vec![DiskMetric {
+                mount: "E:\\".into(),
+                free_bytes: None,
+                total_bytes: None,
+            }],
+            ..Metrics::default()
+        };
+        let display = build_display(&cfg, &missing, false, false, 96, false);
+        assert_eq!(display.disks[0].value, "—");
+        assert!(!display.disks[0].warning);
+        assert!(disk_tooltip(&cfg, &missing).contains("E:"));
+        assert!(
+            disk_tooltip(
+                &Config {
+                    show_disk: false,
+                    ..cfg
+                },
+                &metrics,
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
     fn vertical_taskbar_stacks_sections_to_fit_cross_axis_and_rejects_too_narrow() {
         let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
         let mut renderer = Renderer::new().expect("Direct2D/DirectWrite renderer");
@@ -1370,6 +1808,7 @@ mod tests {
             ram_pct: Some(48.0),
             net_sent_bps: Some(12_300.0),
             net_recv_bps: Some(456_700.0),
+            disks: Vec::new(),
         };
         let display = build_display(&cfg, &metrics, false, false, 96, false);
 
@@ -1440,6 +1879,7 @@ mod tests {
             ram_pct: Some(50.0),
             net_sent_bps: Some(1_024.0),
             net_recv_bps: Some(2_048.0),
+            disks: Vec::new(),
         };
         let display = build_display(&cfg, &metrics, false, false, 96, false);
 
@@ -1490,6 +1930,7 @@ mod tests {
             ram_pct: Some(48.0),
             net_sent_bps: Some(12_300.0),
             net_recv_bps: Some(456_700.0),
+            disks: Vec::new(),
         };
 
         // Odd bar heights are included because a px -> DIP -> px round trip
@@ -1567,6 +2008,7 @@ mod tests {
             ram_pct: Some(48.0),
             net_sent_bps: Some(12_300.0),
             net_recv_bps: Some(456_700.0),
+            disks: Vec::new(),
         };
 
         for dpi in [96, 120, 144, 168, 192, 216, 240] {
@@ -1657,6 +2099,7 @@ mod tests {
             ram_pct: Some(48.0),
             net_sent_bps: Some(12_300.0),
             net_recv_bps: Some(456_700.0),
+            disks: Vec::new(),
         };
 
         for dpi in [96, 120, 144, 168, 192, 216, 240] {
@@ -1774,6 +2217,7 @@ mod tests {
             ram_pct: Some(48.0),
             net_sent_bps: Some(12_300.0),
             net_recv_bps: Some(456_700.0),
+            disks: Vec::new(),
         };
         let display = build_display(&cfg, &metrics, false, false, 96, false);
 

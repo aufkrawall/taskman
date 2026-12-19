@@ -327,6 +327,11 @@ pub struct Settings {
     pub taskbar_show_ram: bool,
     /// Include network upload/download rate in the taskbar monitor.
     pub taskbar_show_network: bool,
+    /// Include free space for selected volumes in the taskbar monitor.
+    pub taskbar_show_disk: bool,
+    /// Mount points shown by the taskbar monitor, in display order. Empty
+    /// means the system volume, selected automatically.
+    pub taskbar_disk_volumes: Vec<String>,
     /// Font family name used by the taskbar monitor.
     pub taskbar_font_family: String,
     /// Font size in points used by the taskbar monitor.
@@ -388,6 +393,8 @@ impl Default for Settings {
             taskbar_show_cpu: true,
             taskbar_show_ram: true,
             taskbar_show_network: true,
+            taskbar_show_disk: false,
+            taskbar_disk_volumes: Vec::new(),
             taskbar_font_family: "Segoe UI".into(),
             taskbar_font_size: 9.0,
             taskbar_net_unit_bits: false,
@@ -1028,6 +1035,26 @@ impl Settings {
         s.taskbar_show_cpu = b("general", "taskbar_show_cpu", s.taskbar_show_cpu);
         s.taskbar_show_ram = b("general", "taskbar_show_ram", s.taskbar_show_ram);
         s.taskbar_show_network = b("general", "taskbar_show_network", s.taskbar_show_network);
+        s.taskbar_show_disk = b("general", "taskbar_show_disk", s.taskbar_show_disk);
+        if let Some(v) = get("general", "taskbar_disk_volumes") {
+            let mut volumes: Vec<String> = Vec::new();
+            for volume in v.split(',').map(str::trim).filter(|volume| {
+                !volume.is_empty() && volume.len() <= 256 && !volume.chars().any(char::is_control)
+            }) {
+                if volumes.len() >= 64 {
+                    break;
+                }
+                if !volumes.iter().any(|known| known == volume) {
+                    volumes.push(volume.to_string());
+                }
+            }
+            s.taskbar_disk_volumes = volumes;
+        } else if let Some(v) = get("general", "taskbar_disk_volume") {
+            let volume = v.trim();
+            if !volume.is_empty() && volume.len() <= 256 && !volume.chars().any(char::is_control) {
+                s.taskbar_disk_volumes = vec![volume.to_string()];
+            }
+        }
         if let Some(v) = get("general", "taskbar_font_family") {
             let family = v.trim();
             if !family.is_empty() && family.len() <= 64 && !family.chars().any(char::is_control) {
@@ -1254,6 +1281,8 @@ impl Settings {
                 "taskbar_show_network",
                 self.taskbar_show_network.to_string(),
             ),
+            ("taskbar_show_disk", self.taskbar_show_disk.to_string()),
+            ("taskbar_disk_volumes", self.taskbar_disk_volumes.join(",")),
             ("taskbar_font_family", self.taskbar_font_family.clone()),
             ("taskbar_font_size", self.taskbar_font_size.to_string()),
             (
@@ -2364,6 +2393,8 @@ update_speed=2s
             taskbar_show_cpu: true,
             taskbar_show_ram: false,
             taskbar_show_network: true,
+            taskbar_show_disk: true,
+            taskbar_disk_volumes: vec!["C:\\".into(), "D:\\".into()],
             taskbar_font_family: "Consolas".into(),
             taskbar_font_size: 11.0,
             taskbar_net_unit_bits: true,
@@ -2378,6 +2409,8 @@ update_speed=2s
         assert!(loaded.taskbar_show_cpu);
         assert!(!loaded.taskbar_show_ram);
         assert!(loaded.taskbar_show_network);
+        assert!(loaded.taskbar_show_disk);
+        assert_eq!(loaded.taskbar_disk_volumes, ["C:\\", "D:\\"]);
         assert_eq!(loaded.taskbar_font_family, "Consolas");
         assert_eq!(loaded.taskbar_font_size, 11.0);
         assert!(loaded.taskbar_net_unit_bits);
@@ -2393,5 +2426,8 @@ update_speed=2s
         assert_eq!(invalid.taskbar_net_unit_mode, TaskbarNetUnit::Auto);
         assert_eq!(invalid.taskbar_color_mode, TaskbarColorMode::Auto);
         assert_eq!(invalid.taskbar_custom_color, [255, 255, 255]);
+
+        let legacy = Settings::from_ini_text("[general]\ntaskbar_disk_volume=D:\\\n");
+        assert_eq!(legacy.taskbar_disk_volumes, ["D:\\"]);
     }
 }

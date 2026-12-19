@@ -897,7 +897,7 @@ impl SystemCollector for LinuxCollector {
         // tick; keep them active even while hidden to tray (like CPU and
         // network) so Performance disk graphs have no gaps on restore.
         let diskstats = diskstats::read();
-        let disks = collect_disks(
+        let (disks, volumes) = collect_disks(
             &self.disks,
             &mut self.disk_topology,
             &diskstats,
@@ -1042,6 +1042,7 @@ impl SystemCollector for LinuxCollector {
                 }
             },
             disks,
+            volumes,
             networks: nets,
             gpus,
             processes,
@@ -1455,7 +1456,7 @@ fn collect_disks(
     diskstats: &[diskstats::DiskStat],
     interval_s: f64,
     now: Instant,
-) -> Vec<DiskInfo> {
+) -> (Vec<DiskInfo>, Vec<VolumeInfo>) {
     let sys = Path::new("/sys");
     let stale = topology_slot
         .as_ref()
@@ -1468,7 +1469,7 @@ fn collect_disks(
         });
     }
     let Some(topology) = topology_slot.as_mut() else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
     let volumes: Vec<crate::linux_disks::Volume> = mounted
         .list()
@@ -1478,6 +1479,14 @@ fn collect_disks(
             mount: d.mount_point().to_string_lossy().into_owned(),
             total_bytes: d.total_space(),
             free_bytes: d.available_space(),
+        })
+        .collect();
+    let volume_infos: Vec<VolumeInfo> = volumes
+        .iter()
+        .map(|volume| VolumeInfo {
+            mount: volume.mount.clone(),
+            total_bytes: volume.total_bytes,
+            free_bytes: volume.free_bytes,
         })
         .collect();
     for volume in &volumes {
@@ -1523,7 +1532,7 @@ fn collect_disks(
             volumes: on_disk.mounts,
         });
     }
-    out
+    (out, volume_infos)
 }
 
 fn username_for_uid(users: &sysinfo::Users, uid: &sysinfo::Uid) -> Option<String> {

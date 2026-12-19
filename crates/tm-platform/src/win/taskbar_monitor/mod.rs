@@ -41,6 +41,7 @@ mod render;
 #[cfg(test)]
 mod test_support;
 mod thread;
+mod tooltip;
 mod uia;
 mod visibility;
 mod window;
@@ -70,12 +71,22 @@ const FULLSCREEN_EXIT_RECHECK_MS: u32 = 10;
 const FULLSCREEN_EXIT_MAX_RETRIES: u8 = 70;
 const TOPMOST_RECHECK_TIMER_ID: usize = 3;
 const TOPMOST_RECHECK_MS: u32 = 500;
+pub(super) const TOOLTIP_TIMER_ID: usize = 4;
+pub(super) const TOOLTIP_DELAY_MS: u32 = 400;
 
 #[derive(Debug)]
 struct SharedState {
     config: Config,
     metrics: Metrics,
     generation: u64,
+}
+
+fn metrics_for_config(config: &Config, snap: &tm_core::model::Snapshot) -> Metrics {
+    if config.show_disk {
+        Metrics::from_snapshot_for_volumes(snap, &config.disk_volumes)
+    } else {
+        Metrics::from_snapshot_without_disks(snap)
+    }
 }
 
 struct MonitorVisibility {
@@ -126,15 +137,28 @@ impl TaskbarMonitorHandle {
         }
     }
 
-    pub fn set_config(&self, config: Config) {
+    fn set_config_inner(&self, config: Config, snap: Option<&tm_core::model::Snapshot>) {
         let should_run = config.enabled;
-        {
+        let changed = {
             let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.config == config {
-                return;
+            let mut changed = false;
+            if guard.config != config {
+                guard.config = config;
+                guard.generation = guard.generation.wrapping_add(1);
+                changed = true;
             }
-            guard.config = config;
-            guard.generation = guard.generation.wrapping_add(1);
+            if let Some(snap) = snap {
+                let metrics = metrics_for_config(&guard.config, snap);
+                if guard.metrics != metrics {
+                    guard.metrics = metrics;
+                    guard.generation = guard.generation.wrapping_add(1);
+                    changed = true;
+                }
+            }
+            changed
+        };
+        if !changed {
+            return;
         }
 
         if should_run {
@@ -145,9 +169,18 @@ impl TaskbarMonitorHandle {
         }
     }
 
-    pub fn update_metrics(&self, metrics: Metrics) {
+    pub fn set_config(&self, config: Config) {
+        self.set_config_inner(config, None);
+    }
+
+    pub fn set_config_with_snapshot(&self, config: Config, snap: &tm_core::model::Snapshot) {
+        self.set_config_inner(config, Some(snap));
+    }
+
+    fn update_metrics_with(&self, make: impl FnOnce(&Config) -> Metrics) {
         let enabled = {
             let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            let metrics = make(&guard.config);
             if guard.metrics == metrics {
                 return;
             }
@@ -158,6 +191,17 @@ impl TaskbarMonitorHandle {
         if enabled {
             self.post_refresh();
         }
+    }
+
+    pub fn update_metrics(&self, metrics: Metrics) {
+        self.update_metrics_with(|_| metrics);
+    }
+
+    /// Rebuild metrics using the currently applied volume selection. Selection
+    /// and publication share one lock so a concurrent drive change cannot
+    /// leave metrics for the previous volume behind.
+    pub fn update_metrics_from_snapshot(&self, snap: &tm_core::model::Snapshot) {
+        self.update_metrics_with(|config| metrics_for_config(config, snap));
     }
 
     pub fn shutdown(&self) {
@@ -335,5 +379,68 @@ mod tests {
         handle.shutdown();
         assert!(!handle.is_visible());
         assert_eq!(notifications.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn snapshot_metrics_follow_multiple_selected_volumes_and_clear_when_disabled() {
+        use tm_core::model::{Snapshot, VolumeInfo};
+
+        let handle = TaskbarMonitorHandle::new(Arc::new(|_| {}));
+        let selections = vec!["C:\\".to_string(), "D:\\".to_string()];
+        handle.set_config(Config {
+            show_disk: true,
+            disk_volumes: selections.clone(),
+            ..Config::default()
+        });
+        let snap = Snapshot {
+            volumes: vec![
+                VolumeInfo {
+                    mount: "C:\\".into(),
+                    total_bytes: 1_000,
+                    free_bytes: 900,
+                },
+                VolumeInfo {
+                    mount: "D:\\".into(),
+                    total_bytes: 2_000,
+                    free_bytes: 100,
+                },
+            ],
+            ..Default::default()
+        };
+        handle.update_metrics_from_snapshot(&snap);
+        {
+            let shared = handle.shared.lock().unwrap();
+            assert_eq!(shared.metrics.disks.len(), 2);
+            assert_eq!(shared.metrics.disks[0].total_bytes, Some(1_000));
+            assert_eq!(shared.metrics.disks[1].total_bytes, Some(2_000));
+            assert_eq!(shared.metrics.disks[1].free_bytes, Some(100));
+        }
+
+        handle.set_config(Config {
+            show_disk: false,
+            disk_volumes: selections,
+            ..Config::default()
+        });
+        handle.update_metrics_from_snapshot(&snap);
+        let shared = handle.shared.lock().unwrap();
+        assert!(shared.metrics.disks.is_empty());
+        drop(shared);
+
+        handle.set_config_with_snapshot(
+            Config {
+                show_disk: true,
+                disk_volumes: vec!["C:\\".into(), "E:\\".into()],
+                ..Config::default()
+            },
+            &snap,
+        );
+        let shared = handle.shared.lock().unwrap();
+        assert_eq!(shared.config.disk_volumes, ["C:\\", "E:\\"]);
+        assert_eq!(shared.metrics.disks.len(), 2);
+        assert_eq!(shared.metrics.disks[0].total_bytes, Some(1_000));
+        assert_eq!(shared.metrics.disks[0].free_bytes, Some(900));
+        assert_eq!(shared.metrics.disks[1].mount, "E:\\");
+        assert_eq!(shared.metrics.disks[1].total_bytes, None);
+        drop(shared);
     }
 }

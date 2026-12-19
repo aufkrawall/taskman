@@ -945,9 +945,7 @@ impl TaskManApp {
                 if let Some(eng) = tb_engine.get()
                     && let Some(snap) = eng.latest()
                 {
-                    tb_handle.update_metrics(tm_platform::taskbar_monitor::Metrics::from_snapshot(
-                        &snap,
-                    ));
+                    tb_handle.update_metrics_from_snapshot(&snap);
                 }
                 ctx.request_repaint();
             })
@@ -1818,17 +1816,12 @@ impl TaskManApp {
             exit_label.to_string(),
             menu_dark,
         );
-        let became_enabled = cfg.enabled
-            && !self
-                .taskbar_config_applied
-                .as_ref()
-                .is_some_and(|c| c.enabled);
         self.taskbar_config_applied = Some(cfg.clone());
-        if became_enabled && let Some(snap) = self.latest_snapshot() {
-            self.taskbar_monitor
-                .update_metrics(tm_platform::taskbar_monitor::Metrics::from_snapshot(&snap));
+        if let Some(snap) = self.latest_snapshot() {
+            self.taskbar_monitor.set_config_with_snapshot(cfg, &snap);
+        } else {
+            self.taskbar_monitor.set_config(cfg);
         }
-        self.taskbar_monitor.set_config(cfg);
     }
 
     /// Push the current `Settings.file_io_tracking` mode to the background

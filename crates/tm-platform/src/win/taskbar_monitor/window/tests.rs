@@ -94,7 +94,7 @@ fn taskbar_focus_refresh_keeps_confirmed_layout_and_window_visible() {
     let mut ctx = test_window_ctx(hwnd, false);
     ctx.shared = Arc::new(Mutex::new(SharedState {
         config: config.clone(),
-        metrics,
+        metrics: metrics.clone(),
         generation: 0,
     }));
     ctx.visibility = Arc::new(MonitorVisibility {
@@ -194,7 +194,7 @@ fn taskbar_focus_refresh_keeps_confirmed_layout_and_window_visible() {
     // Values keep updating in place while occupancy is unconfirmed.
     let live = Metrics {
         cpu_pct: Some(42.0),
-        ..metrics
+        ..metrics.clone()
     };
     ctx.refresh_taskbar_env(&config, &live, env, false);
     assert!(ctx.is_visible());
@@ -368,7 +368,7 @@ fn elevated_band_hides_on_overlapping_topmost_popup_and_restores() {
     let mut ctx = test_window_ctx(hwnd, true);
     ctx.shared = Arc::new(Mutex::new(SharedState {
         config: config.clone(),
-        metrics,
+        metrics: metrics.clone(),
         generation: 0,
     }));
     ctx.renderer = Renderer::new();
@@ -587,7 +587,7 @@ fn fullscreen_suppression_restores_immediately_on_cached_layout_without_stealing
     let mut ctx = test_window_ctx(hwnd, false);
     ctx.shared = Arc::new(Mutex::new(SharedState {
         config: config.clone(),
-        metrics,
+        metrics: metrics.clone(),
         generation: 0,
     }));
     ctx.visibility = Arc::new(MonitorVisibility {
@@ -1023,7 +1023,7 @@ fn uia_unavailable_scans_do_not_spin_and_back_off_progressively() {
     let mut ctx = test_window_ctx(hwnd, false);
     ctx.shared = Arc::new(Mutex::new(SharedState {
         config: config.clone(),
-        metrics,
+        metrics: metrics.clone(),
         generation: 0,
     }));
     ctx.uia_scanner = scanner.clone();
@@ -1119,7 +1119,7 @@ fn tray_notify_resize_repositions_on_cached_layout_without_hiding_or_discarding_
     let mut ctx = test_window_ctx(hwnd, false);
     ctx.shared = Arc::new(Mutex::new(SharedState {
         config: config.clone(),
-        metrics,
+        metrics: metrics.clone(),
         generation: 0,
     }));
     ctx.visibility = Arc::new(MonitorVisibility {
@@ -1311,7 +1311,7 @@ fn core_geometry_change_remeasures_layout_and_refills_the_bar_after_pending_uia_
     let mut ctx = test_window_ctx(hwnd, false);
     ctx.shared = Arc::new(Mutex::new(SharedState {
         config: config.clone(),
-        metrics,
+        metrics: metrics.clone(),
         generation: 0,
     }));
     ctx.renderer = Renderer::new();

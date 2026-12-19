@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### New
+
+- **Taskbar free-space metrics:** the Windows taskbar monitor can now show multiple selected volumes, with **Free disk space** and independent drive checkboxes in Settings. The system drive is automatic by default. Drives appear as compact cells in the existing two-row layout (`C: 118 GB`, or `C:118G` in compact mode) without the word `free` or a reserved trailing gap; hovering shows each drive's free space, total capacity, and used percentage. Each drive turns red independently at 10% or less free. Per-volume capacities stay separate from physical-disk aggregation, missing volumes render as `—`, and narrow vertical taskbars omit the optional disk grid before disturbing the existing metrics.
+
 ## 0.1.43 - 2026-12-14
 
 ### New

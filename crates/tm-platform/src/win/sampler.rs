@@ -1349,7 +1349,10 @@ impl Sampler {
     /// active time column is per physical disk. A volume no counter instance
     /// claims (the counters are asleep or still warming) keeps a card of its
     /// own with unknown activity.
-    fn collect_disks(&self, disk_perf: &[perfcounters::DiskPerf]) -> Vec<DiskInfo> {
+    fn collect_disks(
+        &self,
+        disk_perf: &[perfcounters::DiskPerf],
+    ) -> (Vec<DiskInfo>, Vec<VolumeInfo>) {
         let volumes: Vec<(String, MediaKind, u64, u64)> = self
             .disks
             .list()
@@ -1369,6 +1372,14 @@ impl Sampler {
                     d.total_space(),
                     d.available_space(),
                 )
+            })
+            .collect();
+        let volume_infos: Vec<VolumeInfo> = volumes
+            .iter()
+            .map(|(mount, _, total_bytes, free_bytes)| VolumeInfo {
+                mount: mount.clone(),
+                total_bytes: *total_bytes,
+                free_bytes: *free_bytes,
             })
             .collect();
         let mut physical: Vec<(u32, &perfcounters::DiskPerf)> = disk_perf
@@ -1446,7 +1457,7 @@ impl Sampler {
                 volumes: Vec::new(),
             });
         }
-        disks
+        (disks, volume_infos)
     }
 
     /// Adapter rates for this tick, and the running totals the next tick
@@ -2038,7 +2049,7 @@ impl Sampler {
         apply_process_gpu(&mut processes, &gpus, gpu_engine_records, gpu_mem_records);
 
         // ---- disks -----------------------------------------------------------------
-        let disks = self.collect_disks(disk_perf);
+        let (disks, volumes) = self.collect_disks(disk_perf);
 
         // ---- networks -----------------------------------------------------------------
         let nets = self.collect_networks(interval_s);
@@ -2112,6 +2123,7 @@ impl Sampler {
                     .map_or_else(String::new, |r| r.part_number.clone()),
             },
             disks,
+            volumes,
             networks: nets,
             gpus,
             processes,

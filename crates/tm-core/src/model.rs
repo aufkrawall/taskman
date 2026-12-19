@@ -34,6 +34,10 @@ pub struct Snapshot {
     pub cpu: CpuInfo,
     pub memory: MemoryInfo,
     pub disks: Vec<DiskInfo>,
+    /// Mounted volumes and their formatted capacity, kept separate from
+    /// physical disks because one disk can contain several volumes.
+    #[serde(default)]
+    pub volumes: Vec<VolumeInfo>,
     pub networks: Vec<NetworkInfo>,
     pub gpus: Vec<GpuInfo>,
     pub processes: Vec<ProcessEntry>,
@@ -192,6 +196,16 @@ impl MediaKind {
             MediaKind::Optical => "Optical",
         }
     }
+}
+
+/// One mounted volume's formatted capacity. Unlike `DiskInfo`, this is
+/// per-volume rather than aggregated across a physical disk.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct VolumeInfo {
+    /// Mount point or volume letter path, used as the stable selection key.
+    pub mount: String,
+    pub total_bytes: u64,
+    pub free_bytes: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

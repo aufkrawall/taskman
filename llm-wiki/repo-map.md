@@ -1,6 +1,6 @@
 # Repo Map (code map)
 
-Last cross-checked: 2026-11-29 (Linux GPU engine pipeline and adapter gating, loopback-free per-process network, commit/disk byte families)
+Last cross-checked: 2026-12-19 (multi-volume taskbar free-space metrics); 2026-11-29 (Linux GPU engine pipeline and adapter gating, loopback-free per-process network, commit/disk byte families)
 
 Primary sources:
 - workspace tree (verified against working tree)
@@ -15,8 +15,9 @@ platform boundary (`tm-core` ← `tm-platform` ← `tm-app` / `tm-service`), and
 
 - `crates/tm-core`
   - Platform-agnostic heart. `model.rs` (Snapshot data model — CPU, memory,
-    disks, networks incl. optional IP metadata (SSID/signal only behind the
-    opt-in `wifi_details` setting), GPU incl.
+    physical `disks` plus per-mount capacity in `volumes`, networks incl.
+    optional IP metadata (SSID/signal only behind the opt-in `wifi_details`
+    setting), GPU incl.
     `AdapterLuid`, processes incl.
     elevation/UAC/power-throttle fields and `cpu_pct: Option<f32>` — `None`
     means the backend could not attribute CPU time to that process in the
@@ -175,8 +176,9 @@ platform boundary (`tm-core` ← `tm-platform` ← `tm-app` / `tm-service`), and
     `identity`, `fullscreen`, `uia`, `zorder`, `hooks`, `visibility`
     (explicit `Hidden(reason)`/`Revalidating`/`Shown` state machine),
     `window` (`WindowCtx` refresh pipeline), `thread` (`wnd_proc`, message
-    loop), `test_support`; see `current.md` § Windows taskbar monitor —
-    optional taskbar CPU/RAM/network monitor on a
+    loop), `tooltip` (owned tracking hover details), `test_support`; see
+    `current.md` § Windows taskbar monitor —
+    optional taskbar CPU/RAM/network/multi-volume-free-space monitor on a
     dedicated `"tm-taskbar"` thread: `WS_EX_LAYERED | WS_EX_TOOLWINDOW |
     WS_EX_NOACTIVATE` unowned popup in window band 16 via `CreateWindowInBand`
     with band-1 fallback, software Direct2D + DirectWrite into

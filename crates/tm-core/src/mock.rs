@@ -109,6 +109,11 @@ pub fn snapshot(seed: u32) -> Snapshot {
             model: String::new(),
             volumes: Vec::new(),
         }],
+        volumes: vec![VolumeInfo {
+            mount: "C:\\".into(),
+            total_bytes: 1000 * 1024 * 1024 * 1024,
+            free_bytes: 300 * 1024 * 1024 * 1024,
+        }],
         networks: vec![NetworkInfo {
             name: "Ethernet".into(),
             desc: "Mock Adapter".into(),

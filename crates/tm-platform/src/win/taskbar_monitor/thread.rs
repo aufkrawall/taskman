@@ -12,8 +12,8 @@ use super::visibility::WidgetState;
 use super::window::{WindowCtx, cursor_inside_window};
 use super::zorder::{TASKBAR_MONITOR_BAND, band_exports, window_band};
 use super::{
-    FULLSCREEN_EXIT_TIMER_ID, MonitorVisibility, PixelRect, SharedState, TOPMOST_RECHECK_TIMER_ID,
-    UIA_SETTLE_TIMER_ID, WM_APP_REFRESH,
+    FULLSCREEN_EXIT_TIMER_ID, MonitorVisibility, PixelRect, SharedState, TOOLTIP_DELAY_MS,
+    TOOLTIP_TIMER_ID, TOPMOST_RECHECK_TIMER_ID, UIA_SETTLE_TIMER_ID, WM_APP_REFRESH,
 };
 use crate::taskbar_monitor::Action;
 use std::cell::{Cell, RefCell};
@@ -38,7 +38,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HSHELL_WINDOWCREATED, HSHELL_WINDOWDESTROYED, HSHELL_WINDOWREPLACED, IDC_ARROW, InsertMenuW,
     KillTimer, LoadCursorW, MA_NOACTIVATE, MF_BYPOSITION, MF_SEPARATOR, MF_STRING, MSG,
     MSGFLT_ALLOW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterShellHookWindow,
-    RegisterWindowMessageW, SetForegroundWindow, SetMenuDefaultItem, SetWindowLongPtrW,
+    RegisterWindowMessageW, SetForegroundWindow, SetMenuDefaultItem, SetTimer, SetWindowLongPtrW,
     TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateMessage, WINEVENT_OUTOFCONTEXT,
     WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
     WM_DWMCOLORIZATIONCOLORCHANGED, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NULL,
@@ -531,6 +531,19 @@ pub(super) unsafe extern "system" fn wnd_proc(
                         ctx.recheck_topmost_occlusion();
                     },
                 );
+            } else if wparam.0 == TOOLTIP_TIMER_ID {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), TOOLTIP_TIMER_ID);
+                }
+                state.with_ctx_mut_or(
+                    hwnd,
+                    || unsafe {
+                        let _ = SetTimer(Some(hwnd), TOOLTIP_TIMER_ID, TOOLTIP_DELAY_MS, None);
+                    },
+                    |ctx| {
+                        ctx.show_tooltip();
+                    },
+                );
             }
             LRESULT(0)
         }
@@ -612,6 +625,11 @@ pub(super) unsafe extern "system" fn wnd_proc(
                         ctx.hovered = true;
                         ctx.refresh(true);
                     }
+                    if ctx.tooltip_visible() {
+                        ctx.show_tooltip();
+                    } else {
+                        ctx.arm_tooltip();
+                    }
                 },
             );
             LRESULT(0)
@@ -624,6 +642,7 @@ pub(super) unsafe extern "system" fn wnd_proc(
                 },
                 |ctx| {
                     ctx.tracking_mouse = false;
+                    ctx.hide_tooltip();
                     if ctx.hovered {
                         ctx.hovered = false;
                         ctx.refresh(true);
@@ -633,6 +652,7 @@ pub(super) unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONUP => {
+            state.with_ctx_mut(hwnd, |ctx| ctx.hide_tooltip());
             let callback = state
                 .ctx
                 .try_borrow()
@@ -645,6 +665,7 @@ pub(super) unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_RBUTTONUP => {
+            state.with_ctx_mut(hwnd, |ctx| ctx.hide_tooltip());
             show_context_menu(state, hwnd);
             LRESULT(0)
         }
@@ -657,6 +678,8 @@ pub(super) unsafe extern "system" fn wnd_proc(
             ctx.fullscreen_recheck_armed = false;
             ctx.fullscreen_recheck_remaining = 0;
             ctx.topmost_recheck_armed = false;
+            ctx.hide_tooltip();
+            drop(ctx.tooltip.take());
             drop(ctx);
             unsafe {
                 let _ = KillTimer(Some(hwnd), UIA_SETTLE_TIMER_ID);
@@ -718,6 +741,8 @@ pub(super) fn taskbar_thread_main(
                 light_taskbar: read_taskbar_is_light(),
                 hovered: false,
                 tracking_mouse: false,
+                tooltip: None,
+                last_tooltip_error: None,
                 last_display: None,
                 last_size: (0, 0),
                 last_pos: None,

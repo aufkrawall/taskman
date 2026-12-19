@@ -634,6 +634,10 @@ pub mod taskbar_monitor {
         pub show_cpu: bool,
         pub show_ram: bool,
         pub show_network: bool,
+        pub show_disk: bool,
+        /// Mount points selected for the disk metric, in display order.
+        /// Empty follows the system volume.
+        pub disk_volumes: Vec<String>,
         pub font_family: String,
         pub font_size: f32,
         pub net_unit_bits: bool,
@@ -653,6 +657,8 @@ pub mod taskbar_monitor {
                 show_cpu: true,
                 show_ram: true,
                 show_network: true,
+                show_disk: false,
+                disk_volumes: Vec::new(),
                 font_family: "Segoe UI".into(),
                 font_size: 9.0,
                 net_unit_bits: false,
@@ -680,6 +686,8 @@ pub mod taskbar_monitor {
                 show_cpu: s.taskbar_show_cpu,
                 show_ram: s.taskbar_show_ram,
                 show_network: s.taskbar_show_network,
+                show_disk: s.taskbar_show_disk,
+                disk_volumes: s.taskbar_disk_volumes.clone(),
                 font_family: s.taskbar_font_family.clone(),
                 font_size: s.taskbar_font_size,
                 net_unit_bits: s.taskbar_net_unit_bits,
@@ -706,6 +714,8 @@ pub mod taskbar_monitor {
                 && self.show_cpu == s.taskbar_show_cpu
                 && self.show_ram == s.taskbar_show_ram
                 && self.show_network == s.taskbar_show_network
+                && self.show_disk == s.taskbar_show_disk
+                && self.disk_volumes == s.taskbar_disk_volumes
                 && self.font_family == s.taskbar_font_family
                 && self.font_size == s.taskbar_font_size
                 && self.net_unit_bits == s.taskbar_net_unit_bits
@@ -719,16 +729,43 @@ pub mod taskbar_monitor {
         }
     }
 
-    #[derive(Debug, Clone, Copy, PartialEq, Default)]
+    #[derive(Debug, Clone, PartialEq, Default)]
+    pub struct DiskMetric {
+        pub mount: String,
+        pub free_bytes: Option<u64>,
+        pub total_bytes: Option<u64>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Default)]
     pub struct Metrics {
         pub cpu_pct: Option<f32>,
         pub ram_pct: Option<f32>,
         pub net_sent_bps: Option<f64>,
         pub net_recv_bps: Option<f64>,
+        pub disks: Vec<DiskMetric>,
     }
 
     impl Metrics {
         pub fn from_snapshot(snap: &tm_core::model::Snapshot) -> Self {
+            Self::from_snapshot_impl(snap, Some(&[]))
+        }
+
+        pub fn from_snapshot_for_volumes(
+            snap: &tm_core::model::Snapshot,
+            selections: &[String],
+        ) -> Self {
+            Self::from_snapshot_impl(snap, Some(selections))
+        }
+
+        #[cfg(target_os = "windows")]
+        pub(crate) fn from_snapshot_without_disks(snap: &tm_core::model::Snapshot) -> Self {
+            Self::from_snapshot_impl(snap, None)
+        }
+
+        fn from_snapshot_impl(
+            snap: &tm_core::model::Snapshot,
+            selections: Option<&[String]>,
+        ) -> Self {
             let ram_pct = if snap.memory.total_bytes > 0 {
                 let pct =
                     (snap.memory.used_bytes as f64 / snap.memory.total_bytes as f64 * 100.0) as f32;
@@ -747,6 +784,38 @@ pub mod taskbar_monitor {
                 sent += n.sent_bps;
                 recv += n.recv_bps;
             }
+            let selected = match selections {
+                Some([]) => vec![system_volume_mount()],
+                Some(selections) => selections.to_vec(),
+                None => Vec::new(),
+            };
+            let mut disks = Vec::with_capacity(selected.len());
+            let mut seen = Vec::new();
+            for mount in selected {
+                let key = volume_key(&mount);
+                if seen.contains(&key) {
+                    continue;
+                }
+                seen.push(key.clone());
+                let volume = if key.is_empty() {
+                    None
+                } else {
+                    snap.volumes
+                        .iter()
+                        .find(|volume| volume_key(&volume.mount) == key)
+                };
+                let (free_bytes, total_bytes) = match volume {
+                    Some(volume) if volume.total_bytes > 0 => {
+                        (Some(volume.free_bytes), Some(volume.total_bytes))
+                    }
+                    _ => (None, None),
+                };
+                disks.push(DiskMetric {
+                    mount: volume.map_or(mount, |volume| volume.mount.clone()),
+                    free_bytes,
+                    total_bytes,
+                });
+            }
             Self {
                 cpu_pct: (snap.cpu.utilization_pct_available
                     && snap.cpu.utilization_pct.is_finite())
@@ -754,7 +823,70 @@ pub mod taskbar_monitor {
                 ram_pct,
                 net_sent_bps: (has_net && sent.is_finite()).then_some(sent),
                 net_recv_bps: (has_net && recv.is_finite()).then_some(recv),
+                disks,
             }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn system_volume_mount() -> String {
+        if let Ok(drive) = std::env::var("SystemDrive") {
+            let drive = drive.trim().trim_end_matches(['\\', '/']);
+            if drive.len() == 2
+                && drive.as_bytes()[0].is_ascii_alphabetic()
+                && drive.as_bytes()[1] == b':'
+            {
+                return format!("{}\\", drive);
+            }
+        }
+        if let Ok(root) = std::env::var("SystemRoot") {
+            let bytes = root.as_bytes();
+            if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+                return format!("{}\\", &root[..2]);
+            }
+        }
+        String::new()
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn system_volume_mount() -> String {
+        "/".into()
+    }
+
+    fn volume_key(value: &str) -> String {
+        let value = value.trim();
+        if value.is_empty() {
+            return String::new();
+        }
+        let trimmed = value.trim_end_matches(['\\', '/']);
+        let normalized = if trimmed.is_empty() { value } else { trimmed };
+        #[cfg(target_os = "windows")]
+        {
+            normalized.to_ascii_lowercase()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            normalized.to_string()
+        }
+    }
+
+    /// Short display label for a mount point (`C:\\` becomes `C:`).
+    pub fn volume_label(mount: &str) -> String {
+        let mount = mount.trim();
+        if mount.len() >= 2
+            && mount.as_bytes()[0].is_ascii_alphabetic()
+            && mount.as_bytes()[1] == b':'
+        {
+            return mount[..2].to_string();
+        }
+        if mount.is_empty() {
+            return String::new();
+        }
+        let trimmed = mount.trim_end_matches(['\\', '/']);
+        if trimmed.is_empty() {
+            mount.to_string()
+        } else {
+            trimmed.to_string()
         }
     }
 
@@ -786,7 +918,9 @@ pub mod taskbar_monitor {
             false
         }
         pub fn set_config(&self, _config: Config) {}
+        pub fn set_config_with_snapshot(&self, _config: Config, _snap: &tm_core::model::Snapshot) {}
         pub fn update_metrics(&self, _metrics: Metrics) {}
+        pub fn update_metrics_from_snapshot(&self, _snap: &tm_core::model::Snapshot) {}
         pub fn request_refresh(&self) {}
         pub fn shutdown(&self) {}
     }
@@ -794,7 +928,7 @@ pub mod taskbar_monitor {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use tm_core::model::{NetworkInfo, Snapshot};
+        use tm_core::model::{DiskInfo, NetworkInfo, Snapshot, VolumeInfo};
 
         #[test]
         fn metrics_from_snapshot_excludes_loopback_and_handles_missing_ram() {
@@ -844,6 +978,73 @@ pub mod taskbar_monitor {
             assert_eq!(m3.cpu_pct, None);
             assert_eq!(m3.net_recv_bps, None);
             assert_eq!(m3.net_sent_bps, Some(500.0));
+        }
+
+        #[test]
+        fn disk_metrics_select_multiple_volumes_not_aggregated_physical_disks() {
+            let mut snap = Snapshot::default();
+            snap.disks.push(DiskInfo {
+                mount: "C:\\".into(),
+                total_bytes: 3_000,
+                free_bytes: 1_000,
+                ..Default::default()
+            });
+            snap.volumes = vec![
+                VolumeInfo {
+                    mount: "C:\\".into(),
+                    total_bytes: 1_000,
+                    free_bytes: 900,
+                },
+                VolumeInfo {
+                    mount: "D:\\".into(),
+                    total_bytes: 2_000,
+                    free_bytes: 100,
+                },
+            ];
+
+            let selections = vec![
+                "c:".to_string(),
+                "D:\\".to_string(),
+                "E:\\".to_string(),
+                "d:".to_string(),
+            ];
+            let metrics = Metrics::from_snapshot_for_volumes(&snap, &selections);
+            assert_eq!(metrics.disks.len(), 3, "equivalent mounts are deduplicated");
+            assert_eq!(metrics.disks[0].mount, "C:\\");
+            assert_eq!(metrics.disks[0].total_bytes, Some(1_000));
+            assert_eq!(metrics.disks[0].free_bytes, Some(900));
+            assert_eq!(metrics.disks[1].mount, "D:\\");
+            assert_eq!(metrics.disks[1].total_bytes, Some(2_000));
+            assert_eq!(metrics.disks[1].free_bytes, Some(100));
+            assert_eq!(metrics.disks[2].mount, "E:\\");
+            assert_eq!(metrics.disks[2].total_bytes, None);
+            assert_eq!(metrics.disks[2].free_bytes, None);
+
+            snap.volumes[1].total_bytes = 0;
+            let unknown = Metrics::from_snapshot_for_volumes(&snap, &selections[1..2]);
+            assert_eq!(unknown.disks[0].total_bytes, None);
+            assert_eq!(unknown.disks[0].free_bytes, None);
+            assert_eq!(volume_label("C:\\"), "C:");
+            assert_eq!(volume_label("/mnt/data/"), "/mnt/data");
+        }
+
+        #[cfg(target_os = "windows")]
+        #[test]
+        fn automatic_disk_metrics_use_the_system_volume() {
+            let mount = system_volume_mount();
+            assert!(!mount.is_empty(), "Windows must expose a system drive");
+            let snap = Snapshot {
+                volumes: vec![VolumeInfo {
+                    mount,
+                    total_bytes: 1_000,
+                    free_bytes: 250,
+                }],
+                ..Default::default()
+            };
+            let metrics = Metrics::from_snapshot(&snap);
+            assert_eq!(metrics.disks.len(), 1);
+            assert_eq!(metrics.disks[0].total_bytes, Some(1_000));
+            assert_eq!(metrics.disks[0].free_bytes, Some(250));
         }
 
         #[test]

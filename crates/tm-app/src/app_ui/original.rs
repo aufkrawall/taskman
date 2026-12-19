@@ -1790,6 +1790,76 @@ pub fn settings_dialog(app: &mut TaskManApp, ctx: &egui::Context, _pal: &theme::
                                 app.save_settings();
                             }
                         });
+                        let mut show_disk = app.shared.settings.taskbar_show_disk;
+                        if crate::widgets::controls::checkbox(
+                            ui,
+                            &mut show_disk,
+                            i18n::tr(K::TaskbarMetricDisk),
+                            _pal,
+                        )
+                        .changed()
+                        {
+                            app.shared.settings.taskbar_show_disk = show_disk;
+                            app.save_settings();
+                        }
+                        if app.shared.settings.taskbar_show_disk {
+                            let volumes = app
+                                .latest_snapshot()
+                                .map(|snapshot| snapshot.volumes.clone())
+                                .unwrap_or_default();
+                            let selected = app.shared.settings.taskbar_disk_volumes.clone();
+                            let auto_label = i18n::tr(K::TaskbarDiskVolumeAuto);
+                            let selected_count = selected.len().to_string();
+                            let button_label = match selected.len() {
+                                0 => auto_label.to_string(),
+                                1 => tm_platform::taskbar_monitor::volume_label(&selected[0]),
+                                _ => i18n::trf(K::TaskbarDiskVolumesSelected, &[&selected_count]),
+                            };
+                            let mut new_selection = None;
+                            ui.horizontal(|ui| {
+                                ui.label(i18n::tr(K::TaskbarDiskVolumeLabel));
+                                crate::widgets::menu::menu_button(
+                                    ui,
+                                    egui::Button::new(button_label),
+                                    |ui| {
+                                        if crate::widgets::menu::check(
+                                            ui,
+                                            auto_label,
+                                            selected.is_empty(),
+                                        )
+                                        .clicked()
+                                        {
+                                            new_selection = Some(Vec::new());
+                                        }
+                                        for volume in &volumes {
+                                            let label = tm_platform::taskbar_monitor::volume_label(
+                                                &volume.mount,
+                                            );
+                                            let checked =
+                                                selected.iter().any(|known| known == &volume.mount);
+                                            if crate::widgets::menu::check(ui, &label, checked)
+                                                .clicked()
+                                            {
+                                                let mut updated = selected.clone();
+                                                if let Some(index) = updated
+                                                    .iter()
+                                                    .position(|known| known == &volume.mount)
+                                                {
+                                                    updated.remove(index);
+                                                } else {
+                                                    updated.push(volume.mount.clone());
+                                                }
+                                                new_selection = Some(updated);
+                                            }
+                                        }
+                                    },
+                                );
+                            });
+                            if let Some(selection) = new_selection {
+                                app.shared.settings.taskbar_disk_volumes = selection;
+                                app.save_settings();
+                            }
+                        }
 
                         ui.add_space(6.0);
                         ui.label(i18n::tr(K::TaskbarNetUnitLabel));

@@ -108,6 +108,8 @@ pub(super) fn test_window_ctx(hwnd: HWND, in_elevated_band: bool) -> WindowCtx {
         light_taskbar: false,
         hovered: false,
         tracking_mouse: false,
+        tooltip: None,
+        last_tooltip_error: None,
         last_display: None,
         last_size: (0, 0),
         last_pos: None,

@@ -180,6 +180,7 @@ impl SystemCollector for MacCollector {
             .map(|n| (n.name.clone(), (n.total_recv_bytes, n.total_sent_bytes)))
             .collect();
 
+        let mut volumes = Vec::new();
         let snap = Snapshot {
             timestamp_ms: now_ms(),
             sample_duration_ms: started.elapsed().as_millis() as u64,
@@ -231,6 +232,11 @@ impl SystemCollector for MacCollector {
                 .list()
                 .iter()
                 .map(|d| {
+                    volumes.push(VolumeInfo {
+                        mount: d.mount_point().to_string_lossy().to_string(),
+                        total_bytes: d.total_space(),
+                        free_bytes: d.available_space(),
+                    });
                     // IOBlockStorageDriver byte counters of the backing disk.
                     // A first sample has no measured interval, and the model
                     // has no "unknown" rate, so it reads 0 B/s.
@@ -267,6 +273,7 @@ impl SystemCollector for MacCollector {
                     }
                 })
                 .collect(),
+            volumes,
             networks: nets,
             gpus: Vec::new(), // no public per-frame GPU metrics without IOReport
             processes,

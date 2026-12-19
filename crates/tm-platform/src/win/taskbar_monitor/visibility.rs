@@ -553,6 +553,9 @@ impl WindowCtx {
             self.tracking_mouse = false;
         }
         self.state.visibility = target;
+        if !self.accepts_input() {
+            self.hide_tooltip();
+        }
         // A clipped window still tracks the occluder it is clipped around and
         // an occluded one the occluder that hid it.
         self.publish_occluder();
