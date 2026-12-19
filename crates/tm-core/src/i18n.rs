@@ -1397,6 +1397,24 @@ keys! {
     TaskbarColorLabel => ["Textfarbe:", "Text color:"],
     TaskbarColorAuto => ["Automatisch (Taskleiste)", "Auto (taskbar theme)"],
     TaskbarColorCustom => ["Benutzerdefiniert", "Custom"],
+
+    // ------------------------------------------------ kernel drivers
+    TabDrivers => ["Treiber", "Drivers"],
+    FilterAll => ["Alle", "All"],
+    FilterMicrosoft => ["Microsoft", "Microsoft"],
+    FilterSigned => ["Signiert", "Signed"],
+    FilterUnsigned => ["Unsigniert", "Unsigned"],
+    ColStartupType => ["Starttyp", "Startup"],
+    ColSignature => ["Signatur", "Signature"],
+    ColDriverPath => ["Pfad", "Path"],
+    DriversSummary => [
+        "Treiber: {} | Microsoft: {} | Drittanbieter: {} | Unsigniert: {}",
+        "Drivers: {} | Microsoft: {} | 3rd-party: {} | Unsigned: {}",
+    ],
+    SigMicrosoft => ["Microsoft", "Microsoft"],
+    SigSigned => ["Signiert", "Signed"],
+    SigUnsigned => ["Unsigniert", "Unsigned"],
+    SigUnknown => ["Unbekannt", "Unknown"],
 }
 
 /// Unit words that follow the UI language (used by the formatters).

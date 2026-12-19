@@ -1687,6 +1687,14 @@ impl PlatformActions for BrokeredActions {
         self.local.default_app_icon_rgba()
     }
 
+    fn supports_kernel_drivers(&self) -> bool {
+        self.local.supports_kernel_drivers()
+    }
+
+    fn list_kernel_drivers(&self) -> Result<Vec<crate::actions::KernelDriver>> {
+        self.local.list_kernel_drivers()
+    }
+
     fn backend_name(&self) -> &'static str {
         "win32+core-service"
     }

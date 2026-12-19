@@ -1091,7 +1091,7 @@ pub fn header_cmd_button_why(
     } else {
         Sense::hover()
     };
-    let id = ui.id().with(("cmd-button", icon as u32));
+    let id = ui.id().with(("cmd-button", icon as u32, label));
     let (rect, _) = ui.allocate_exact_size(egui::vec2(w, HEADER_ROW_H), Sense::hover());
     let resp = ui.interact(rect, id, sense);
     // An icon-only button shows nothing but its glyph, so the name it dropped

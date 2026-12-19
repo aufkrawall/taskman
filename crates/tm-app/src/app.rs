@@ -83,10 +83,11 @@ pub enum Tab {
     Users,
     Details,
     Services,
+    Drivers,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 7] = [
+    pub const ALL: [Tab; 8] = [
         Tab::Processes,
         Tab::Performance,
         Tab::AppHistory,
@@ -94,6 +95,7 @@ impl Tab {
         Tab::Users,
         Tab::Details,
         Tab::Services,
+        Tab::Drivers,
     ];
 
     /// Canonical key used by `--tab=`, the default-start-page setting and
@@ -107,6 +109,7 @@ impl Tab {
             Tab::Users => "users",
             Tab::Details => "details",
             Tab::Services => "services",
+            Tab::Drivers => "drivers",
         }
     }
 
@@ -124,6 +127,7 @@ impl Tab {
             Tab::Users => i18n::tr(K::TabUsers),
             Tab::Details => i18n::tr(K::TabDetails),
             Tab::Services => i18n::tr(K::TabServices),
+            Tab::Drivers => i18n::tr(K::TabDrivers),
         }
     }
 
@@ -137,6 +141,7 @@ impl Tab {
             Tab::Users => Users,
             Tab::Details => Details,
             Tab::Services => Services,
+            Tab::Drivers => Drivers,
         }
     }
 }
@@ -446,6 +451,8 @@ pub struct TaskManApp {
     pub pending_dump_pick: Option<crate::tabs::details::PendingDumpPick>,
     // Services tab.
     pub services_selected_name: Option<String>,
+    // Kernel drivers tab (TCP View, Handle Finder & Window Picker temporarily deactivated — see plan.md).
+    pub drivers: crate::tabs::drivers::State,
 
     /// Pending cross-tab navigation ("Go to details" with exact identity).
     pub pending_details_focus: Option<PendingDetailsFocus>,
@@ -1181,6 +1188,7 @@ impl TaskManApp {
             active_dump,
             pending_dump_pick: None,
             services_selected_name: None,
+            drivers: crate::tabs::drivers::State::default(),
             pending_details_focus: None,
             scroll_to_pid: None,
             engine_started: false,
@@ -2278,6 +2286,7 @@ fn tab_from_cli(name: &str) -> Option<Tab> {
         "users" | "benutzer" => Some(Tab::Users),
         "details" => Some(Tab::Details),
         "services" | "dienste" => Some(Tab::Services),
+        "drivers" | "treiber" => Some(Tab::Drivers),
         _ => None,
     }
 }
@@ -2479,6 +2488,7 @@ impl eframe::App for TaskManApp {
                     Tab::Users => crate::tabs::users::show(self, ui),
                     Tab::Details => crate::tabs::details::show(self, ui),
                     Tab::Services => crate::tabs::services::show(self, ui),
+                    Tab::Drivers => crate::tabs::drivers::show(self, ui),
                 }
                 // Keep the content target alive while the first sample loads
                 // or a page has no rows yet.
@@ -2843,6 +2853,7 @@ impl TaskManApp {
                     crate::widgets::tablekit::stable_key(&self.perf_selected_key),
                 );
             }
+            Tab::Drivers => {}
         }
     }
 
@@ -2985,6 +2996,7 @@ impl TaskManApp {
                     crate::widgets::tablekit::stable_key(&name),
                 );
             }
+            Tab::Drivers => {}
         }
     }
 

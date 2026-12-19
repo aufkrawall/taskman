@@ -1,0 +1,728 @@
+//! Kernel driver / system module enumeration (`NtQuerySystemInformation(SystemModuleInformation)`)
+//! with path normalization, version metadata, and offline Authenticode verification.
+
+use crate::actions::{DriverSignatureStatus, KernelDriver};
+use crate::win::version;
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::mem::{size_of, zeroed};
+use std::sync::{Mutex, OnceLock};
+use tm_core::error::{Result, TmError};
+use windows::Wdk::System::SystemInformation::{NtQuerySystemInformation, SYSTEM_INFORMATION_CLASS};
+use windows::Win32::Foundation::{ERROR_SUCCESS, HANDLE, HWND, STATUS_INFO_LENGTH_MISMATCH};
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::Services as scm;
+use windows::Win32::System::SystemInformation::GetWindowsDirectoryW;
+use windows::core::{GUID, PCWSTR, s, w};
+
+const SYSTEM_MODULE_INFORMATION: SYSTEM_INFORMATION_CLASS = SYSTEM_INFORMATION_CLASS(11);
+const MAX_BUFFER_BYTES: usize = 16 * 1024 * 1024;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RtlProcessModuleInformation {
+    section: usize,
+    mapped_base: usize,
+    image_base: usize,
+    image_size: u32,
+    flags: u32,
+    load_order_index: u16,
+    init_order_index: u16,
+    load_count: u16,
+    offset_to_file_name: u16,
+    full_path_name: [u8; 256],
+}
+
+#[repr(C)]
+struct RtlProcessModules {
+    number_of_modules: u32,
+    modules: [RtlProcessModuleInformation; 1],
+}
+
+#[repr(C)]
+struct WintrustFileInfo {
+    cb_struct: u32,
+    pcwsz_file_path: *const u16,
+    h_file: HANDLE,
+    pg_known_subject: *const GUID,
+}
+
+#[repr(C)]
+struct WintrustData {
+    cb_struct: u32,
+    p_policy_callback_data: *mut c_void,
+    p_sip_client_data: *mut c_void,
+    dw_ui_choice: u32,
+    fdw_revocation_checks: u32,
+    dw_union_choice: u32,
+    p_file: *mut WintrustFileInfo,
+    dw_state_action: u32,
+    h_wvt_state_data: HANDLE,
+    pwsz_url_reference: *const u16,
+    dw_prov_flags: u32,
+    dw_ui_context: u32,
+    p_signature_settings: *mut c_void,
+}
+
+type WinVerifyTrustFn = unsafe extern "system" fn(HWND, *const GUID, *mut c_void) -> i32;
+
+const WINTRUST_ACTION_GENERIC_VERIFY_V2: GUID =
+    GUID::from_u128(0x00aac56b_cd44_11d0_8cc2_00c04fc295ee);
+const WTD_UI_NONE: u32 = 2;
+const WTD_REVOKE_NONE: u32 = 0;
+const WTD_CHOICE_FILE: u32 = 1;
+const WTD_STATEACTION_VERIFY: u32 = 1;
+const WTD_STATEACTION_CLOSE: u32 = 2;
+const WTD_CACHE_ONLY_URL_RETRIEVAL: u32 = 0x0000_0004;
+
+fn win_verify_trust_fn() -> Option<WinVerifyTrustFn> {
+    static FN: OnceLock<Option<WinVerifyTrustFn>> = OnceLock::new();
+    *FN.get_or_init(|| unsafe {
+        let lib = LoadLibraryW(w!("wintrust.dll")).ok()?;
+        let proc = GetProcAddress(lib, s!("WinVerifyTrust"))?;
+        Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, WinVerifyTrustFn>(proc))
+    })
+}
+
+fn windows_dir() -> String {
+    let mut buf = [0u16; 260];
+    let len = unsafe { GetWindowsDirectoryW(Some(&mut buf)) } as usize;
+    if len > 0 && len <= buf.len() {
+        String::from_utf16_lossy(&buf[..len])
+    } else {
+        r"C:\Windows".to_string()
+    }
+}
+
+fn normalize_driver_path(raw: &str, win_dir: &str) -> String {
+    let trimmed = raw.trim().trim_matches('"');
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(rest) = trimmed.strip_prefix(r"\??\") {
+        rest.to_string()
+    } else if lower.starts_with(r"\systemroot\") {
+        format!(r"{win_dir}\{}", &trimmed[12..])
+    } else if lower.starts_with(r"systemroot\") {
+        format!(r"{win_dir}\{}", &trimmed[11..])
+    } else if lower.starts_with(r"%systemroot%\") {
+        format!(r"{win_dir}\{}", &trimmed[13..])
+    } else if lower.starts_with(r"system32\")
+        || lower.starts_with(r"syswow64\")
+        || lower.starts_with(r"\system32\")
+    {
+        let stripped = trimmed.trim_start_matches('\\');
+        format!(r"{win_dir}\{stripped}")
+    } else if !trimmed.contains(':') && !trimmed.starts_with(r"\\") {
+        format!(r"{win_dir}\System32\drivers\{trimmed}")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+#[repr(C)]
+struct CatalogInfo {
+    cb_struct: u32,
+    wsz_catalog_file: [u16; 260],
+}
+
+#[repr(C)]
+struct WintrustCatalogInfo {
+    cb_struct: u32,
+    dw_catalog_version: u32,
+    pcwsz_catalog_file_path: *const u16,
+    pcwsz_member_tag: *const u16,
+    pcwsz_member_file_path: *const u16,
+    h_member_file: HANDLE,
+    pb_calculated_file_hash: *mut u8,
+    cb_calculated_file_hash: u32,
+    pc_catalog_context: *mut c_void,
+    h_cat_admin: isize,
+}
+
+type CryptCATAdminAcquireContextFn = unsafe extern "system" fn(*mut isize, *const GUID, u32) -> i32;
+type CryptCATAdminReleaseContextFn = unsafe extern "system" fn(isize, u32) -> i32;
+type CryptCATAdminCalcHashFromFileHandleFn =
+    unsafe extern "system" fn(HANDLE, *mut u32, *mut u8, u32) -> i32;
+type CryptCATAdminEnumCatalogFromHashFn =
+    unsafe extern "system" fn(isize, *mut u8, u32, u32, *mut isize) -> isize;
+type CryptCATAdminReleaseCatalogContextFn = unsafe extern "system" fn(isize, isize, u32) -> i32;
+type CryptCATCatalogInfoFromContextFn =
+    unsafe extern "system" fn(isize, *mut CatalogInfo, u32) -> i32;
+
+const WTD_CHOICE_CATALOG: u32 = 2;
+
+struct CatApis {
+    acquire: CryptCATAdminAcquireContextFn,
+    release: CryptCATAdminReleaseContextFn,
+    calc_hash: CryptCATAdminCalcHashFromFileHandleFn,
+    enum_cat: CryptCATAdminEnumCatalogFromHashFn,
+    release_cat: CryptCATAdminReleaseCatalogContextFn,
+    cat_info: CryptCATCatalogInfoFromContextFn,
+}
+
+unsafe impl Send for CatApis {}
+unsafe impl Sync for CatApis {}
+
+fn cat_apis() -> Option<&'static CatApis> {
+    static APIS: OnceLock<Option<CatApis>> = OnceLock::new();
+    APIS.get_or_init(|| unsafe {
+        let lib = LoadLibraryW(w!("wintrust.dll")).ok()?;
+        let acquire = std::mem::transmute::<
+            unsafe extern "system" fn() -> isize,
+            CryptCATAdminAcquireContextFn,
+        >(GetProcAddress(lib, s!("CryptCATAdminAcquireContext"))?);
+        let release = std::mem::transmute::<
+            unsafe extern "system" fn() -> isize,
+            CryptCATAdminReleaseContextFn,
+        >(GetProcAddress(lib, s!("CryptCATAdminReleaseContext"))?);
+        let calc_hash = std::mem::transmute::<
+            unsafe extern "system" fn() -> isize,
+            CryptCATAdminCalcHashFromFileHandleFn,
+        >(GetProcAddress(lib, s!("CryptCATAdminCalcHashFromFileHandle"))?);
+        let enum_cat = std::mem::transmute::<
+            unsafe extern "system" fn() -> isize,
+            CryptCATAdminEnumCatalogFromHashFn,
+        >(GetProcAddress(lib, s!("CryptCATAdminEnumCatalogFromHash"))?);
+        let release_cat = std::mem::transmute::<
+            unsafe extern "system" fn() -> isize,
+            CryptCATAdminReleaseCatalogContextFn,
+        >(GetProcAddress(lib, s!("CryptCATAdminReleaseCatalogContext"))?);
+        let cat_info = std::mem::transmute::<
+            unsafe extern "system" fn() -> isize,
+            CryptCATCatalogInfoFromContextFn,
+        >(GetProcAddress(lib, s!("CryptCATCatalogInfoFromContext"))?);
+        Some(CatApis {
+            acquire,
+            release,
+            calc_hash,
+            enum_cat,
+            release_cat,
+            cat_info,
+        })
+    })
+    .as_ref()
+}
+
+fn verify_catalog_signature_offline(path: &str, wide_path: &[u16]) -> Option<bool> {
+    use std::os::windows::io::AsRawHandle;
+    let apis = cat_apis()?;
+    let verify = win_verify_trust_fn()?;
+    let file = std::fs::File::open(path).ok()?;
+    let h_file = HANDLE(file.as_raw_handle());
+
+    let mut cat_admin: isize = 0;
+    if unsafe { (apis.acquire)(&mut cat_admin, std::ptr::null(), 0) } == 0 {
+        return None;
+    }
+
+    let mut hash_len: u32 = 0;
+    let _ = unsafe { (apis.calc_hash)(h_file, &mut hash_len, std::ptr::null_mut(), 0) };
+    if hash_len == 0 || hash_len > 256 {
+        unsafe {
+            (apis.release)(cat_admin, 0);
+        }
+        return Some(false);
+    }
+
+    let mut hash = vec![0u8; hash_len as usize];
+    if unsafe { (apis.calc_hash)(h_file, &mut hash_len, hash.as_mut_ptr(), 0) } == 0 {
+        unsafe {
+            (apis.release)(cat_admin, 0);
+        }
+        return Some(false);
+    }
+
+    let mut prev_cat: isize = 0;
+    let cat_ctx = unsafe { (apis.enum_cat)(cat_admin, hash.as_mut_ptr(), hash_len, 0, &mut prev_cat) };
+    if cat_ctx == 0 {
+        unsafe {
+            (apis.release)(cat_admin, 0);
+        }
+        return Some(false);
+    }
+
+    let mut ci: CatalogInfo = unsafe { zeroed() };
+    ci.cb_struct = size_of::<CatalogInfo>() as u32;
+    let ci_ok = unsafe { (apis.cat_info)(cat_ctx, &mut ci, 0) } != 0;
+    let mut verified = false;
+    if ci_ok {
+        let mut cat_info = WintrustCatalogInfo {
+            cb_struct: size_of::<WintrustCatalogInfo>() as u32,
+            dw_catalog_version: 0,
+            pcwsz_catalog_file_path: ci.wsz_catalog_file.as_ptr(),
+            pcwsz_member_tag: wide_path.as_ptr(),
+            pcwsz_member_file_path: wide_path.as_ptr(),
+            h_member_file: h_file,
+            pb_calculated_file_hash: hash.as_mut_ptr(),
+            cb_calculated_file_hash: hash_len,
+            pc_catalog_context: std::ptr::null_mut(),
+            h_cat_admin: cat_admin,
+        };
+        let mut data: WintrustData = unsafe { zeroed() };
+        data.cb_struct = size_of::<WintrustData>() as u32;
+        data.dw_ui_choice = WTD_UI_NONE;
+        data.fdw_revocation_checks = WTD_REVOKE_NONE;
+        data.dw_union_choice = WTD_CHOICE_CATALOG;
+        data.p_file = (&raw mut cat_info).cast();
+        data.dw_state_action = WTD_STATEACTION_VERIFY;
+        data.dw_prov_flags = WTD_CACHE_ONLY_URL_RETRIEVAL;
+
+        let action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+        let status = unsafe { verify(HWND::default(), &action, (&raw mut data).cast()) };
+        data.dw_state_action = WTD_STATEACTION_CLOSE;
+        unsafe {
+            let _ = verify(HWND::default(), &action, (&raw mut data).cast());
+        }
+        verified = status == ERROR_SUCCESS.0 as i32;
+    }
+
+    unsafe {
+        (apis.release_cat)(cat_admin, cat_ctx, 0);
+        (apis.release)(cat_admin, 0);
+    }
+    Some(verified)
+}
+
+fn verify_authenticode_offline(path: &str) -> Option<bool> {
+    if !std::path::Path::new(path).exists() {
+        return None;
+    }
+    let verify = win_verify_trust_fn()?;
+    let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut file_info = WintrustFileInfo {
+        cb_struct: size_of::<WintrustFileInfo>() as u32,
+        pcwsz_file_path: wide.as_ptr(),
+        h_file: HANDLE::default(),
+        pg_known_subject: std::ptr::null(),
+    };
+    let mut data: WintrustData = unsafe { zeroed() };
+    data.cb_struct = size_of::<WintrustData>() as u32;
+    data.dw_ui_choice = WTD_UI_NONE;
+    data.fdw_revocation_checks = WTD_REVOKE_NONE;
+    data.dw_union_choice = WTD_CHOICE_FILE;
+    data.p_file = &mut file_info;
+    data.dw_state_action = WTD_STATEACTION_VERIFY;
+    data.dw_prov_flags = WTD_CACHE_ONLY_URL_RETRIEVAL;
+
+    let action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    let status = unsafe { verify(HWND::default(), &action, (&raw mut data).cast()) };
+    data.dw_state_action = WTD_STATEACTION_CLOSE;
+    unsafe {
+        let _ = verify(HWND::default(), &action, (&raw mut data).cast());
+    }
+    if status == ERROR_SUCCESS.0 as i32 {
+        return Some(true);
+    }
+    // Many Windows PnP / third-party drivers (e.g. oem*.cat) are catalog-signed
+    // rather than embedded-signed; fall back to Security Catalog verification.
+    verify_catalog_signature_offline(path, &wide).or(Some(false))
+}
+
+fn is_core_module(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "ntoskrnl.exe"
+            | "ntkrnlpa.exe"
+            | "hal.dll"
+            | "kd.dll"
+            | "kdcom.dll"
+            | "kdstub.dll"
+            | "win32k.sys"
+            | "win32kbase.sys"
+            | "win32kfull.sys"
+            | "clfs.sys"
+            | "cng.sys"
+            | "ci.dll"
+    ) || lower.starts_with("mcupdate_")
+}
+
+#[derive(Clone)]
+struct CachedDriverMeta {
+    description: String,
+    publisher: String,
+    signature: DriverSignatureStatus,
+}
+
+static META_CACHE: Mutex<Option<HashMap<String, CachedDriverMeta>>> = Mutex::new(None);
+
+fn lookup_or_probe_meta(path: &str, win_dir: &str) -> CachedDriverMeta {
+    {
+        let guard = tm_core::sync::lock(&META_CACHE);
+        if let Some(map) = guard.as_ref()
+            && let Some(cached) = map.get(path)
+        {
+            return cached.clone();
+        }
+    }
+
+    let [description, publisher] = version::query(path);
+    let signature = match verify_authenticode_offline(path) {
+        Some(true) => {
+            if publisher.to_ascii_lowercase().contains("microsoft") {
+                DriverSignatureStatus::Microsoft
+            } else {
+                DriverSignatureStatus::Signed
+            }
+        }
+        Some(false) => {
+            // Catalog-signed Windows drivers may not carry an embedded Authenticode signature
+            // when checked only by file path without catalog lookup; check publisher fallback.
+            if publisher.to_ascii_lowercase().contains("microsoft")
+                && path
+                    .to_ascii_lowercase()
+                    .starts_with(&win_dir.to_ascii_lowercase())
+            {
+                DriverSignatureStatus::Microsoft
+            } else {
+                DriverSignatureStatus::Unsigned
+            }
+        }
+        None => DriverSignatureStatus::Unknown,
+    };
+
+    let meta = CachedDriverMeta {
+        description,
+        publisher,
+        signature,
+    };
+    let mut guard = tm_core::sync::lock(&META_CACHE);
+    guard
+        .get_or_insert_with(HashMap::new)
+        .insert(path.to_string(), meta.clone());
+    meta
+}
+
+fn startup_type_label(start_type: scm::SERVICE_START_TYPE) -> &'static str {
+    match start_type {
+        scm::SERVICE_BOOT_START => "Boot",
+        scm::SERVICE_SYSTEM_START => "System",
+        scm::SERVICE_AUTO_START => "Automatic",
+        scm::SERVICE_DEMAND_START => "Manual",
+        scm::SERVICE_DISABLED => "Disabled",
+        _ => "—",
+    }
+}
+
+fn service_state_label(state: scm::SERVICE_STATUS_CURRENT_STATE) -> &'static str {
+    match state {
+        scm::SERVICE_RUNNING => "Running",
+        scm::SERVICE_STOPPED => "Stopped",
+        scm::SERVICE_PAUSED => "Paused",
+        scm::SERVICE_START_PENDING => "Starting",
+        scm::SERVICE_STOP_PENDING => "Stopping",
+        scm::SERVICE_CONTINUE_PENDING => "Resuming",
+        scm::SERVICE_PAUSE_PENDING => "Pausing",
+        _ => "Unknown",
+    }
+}
+
+fn clean_service_binary_path(raw: &str, win_dir: &str) -> String {
+    let trimmed = raw.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    normalize_driver_path(trimmed, win_dir)
+}
+
+fn loaded_module_bases(win_dir: &str) -> HashMap<String, (String, u64, String)> {
+    let mut map: HashMap<String, (String, u64, String)> = HashMap::new();
+    let mut size: u32 = 64 * 1024;
+    let mut buf: Vec<u64> = Vec::new();
+    loop {
+        buf.resize((size as usize).div_ceil(8), 0);
+        let mut needed = 0u32;
+        let status = unsafe {
+            NtQuerySystemInformation(
+                SYSTEM_MODULE_INFORMATION,
+                buf.as_mut_ptr().cast(),
+                (buf.len() * 8) as u32,
+                &mut needed,
+            )
+        };
+        if status.is_ok() {
+            break;
+        }
+        if status == STATUS_INFO_LENGTH_MISMATCH && (needed as usize) <= MAX_BUFFER_BYTES {
+            size = needed.saturating_add(4096);
+            continue;
+        }
+        return map;
+    }
+
+    let base = buf.as_ptr().cast::<u8>();
+    let header = unsafe { &*base.cast::<RtlProcessModules>() };
+    let count = header.number_of_modules as usize;
+    let modules_ptr = std::ptr::addr_of!(header.modules).cast::<RtlProcessModuleInformation>();
+    let max_fit = (buf.len() * 8).saturating_sub(size_of::<u32>())
+        / size_of::<RtlProcessModuleInformation>();
+    let count = count.min(max_fit);
+
+    for i in 0..count {
+        let m = unsafe { *modules_ptr.add(i) };
+        let nul = m
+            .full_path_name
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(m.full_path_name.len());
+        let raw_path = String::from_utf8_lossy(&m.full_path_name[..nul]).to_string();
+        let name_offset = (m.offset_to_file_name as usize).min(nul);
+        let name = String::from_utf8_lossy(&m.full_path_name[name_offset..nul]).to_string();
+        let path = normalize_driver_path(&raw_path, win_dir);
+        let key = name.to_ascii_lowercase();
+        if !key.is_empty() {
+            map.insert(key, (name, m.image_base as u64, path));
+        }
+    }
+    map
+}
+
+fn query_service_config(mgr: scm::SC_HANDLE, svc_name: PCWSTR) -> (String, String) {
+    let Ok(svc) = (unsafe { scm::OpenServiceW(mgr, svc_name, scm::SERVICE_QUERY_CONFIG) }) else {
+        return ("—".to_string(), String::new());
+    };
+    let mut needed = 0u32;
+    let _ = unsafe { scm::QueryServiceConfigW(svc, None, 0, &mut needed) };
+    if needed == 0 {
+        unsafe {
+            let _ = scm::CloseServiceHandle(svc);
+        }
+        return ("—".to_string(), String::new());
+    }
+    let mut buf = vec![0u64; (needed as usize).div_ceil(8)];
+    let ok = unsafe {
+        scm::QueryServiceConfigW(
+            svc,
+            Some(buf.as_mut_ptr().cast()),
+            (buf.len() * 8) as u32,
+            &mut needed,
+        )
+    };
+    let result = if ok.is_ok() {
+        let cfg = unsafe { &*buf.as_ptr().cast::<scm::QUERY_SERVICE_CONFIGW>() };
+        let startup = startup_type_label(cfg.dwStartType).to_string();
+        let bin_path = if cfg.lpBinaryPathName.is_null() {
+            String::new()
+        } else {
+            unsafe { cfg.lpBinaryPathName.to_string().unwrap_or_default() }
+        };
+        (startup, bin_path)
+    } else {
+        ("—".to_string(), String::new())
+    };
+    unsafe {
+        let _ = scm::CloseServiceHandle(svc);
+    }
+    result
+}
+
+pub fn list_kernel_drivers() -> Result<Vec<KernelDriver>> {
+    use windows::Win32::Foundation::ERROR_MORE_DATA;
+
+    let win_dir = windows_dir();
+    let mut loaded_mods = loaded_module_bases(&win_dir);
+
+    let mgr = unsafe {
+        scm::OpenSCManagerW(
+            PCWSTR::null(),
+            PCWSTR::null(),
+            scm::SC_MANAGER_ENUMERATE_SERVICE,
+        )
+    }
+    .map_err(|e| TmError::platform("OpenSCManagerW", e.to_string()))?;
+
+    let mut needed = 0u32;
+    let mut returned = 0u32;
+    let _ = unsafe {
+        scm::EnumServicesStatusExW(
+            mgr,
+            scm::SC_ENUM_PROCESS_INFO,
+            scm::SERVICE_DRIVER,
+            scm::SERVICE_STATE_ALL,
+            None,
+            &mut needed,
+            &mut returned,
+            None,
+            PCWSTR::null(),
+        )
+    };
+
+    let mut buf = super::aligned::AlignedBuf::zeroed(0);
+    let mut ok = false;
+    for _ in 0..4 {
+        if needed == 0 {
+            ok = true;
+            break;
+        }
+        buf = super::aligned::AlignedBuf::zeroed(needed as usize + 8192);
+        returned = 0;
+        let res = unsafe {
+            scm::EnumServicesStatusExW(
+                mgr,
+                scm::SC_ENUM_PROCESS_INFO,
+                scm::SERVICE_DRIVER,
+                scm::SERVICE_STATE_ALL,
+                Some(buf.as_mut_slice()),
+                &mut needed,
+                &mut returned,
+                None,
+                PCWSTR::null(),
+            )
+        };
+        match res {
+            Ok(()) => {
+                ok = true;
+                break;
+            }
+            Err(e) if e.code() == ERROR_MORE_DATA.to_hresult() => continue,
+            Err(e) => {
+                unsafe {
+                    let _ = scm::CloseServiceHandle(mgr);
+                }
+                return Err(TmError::platform("EnumServicesStatusExW", e.to_string()));
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(returned as usize + loaded_mods.len());
+    if ok && returned > 0 {
+        let entries = unsafe {
+            std::slice::from_raw_parts(
+                buf.as_ptr().cast::<scm::ENUM_SERVICE_STATUS_PROCESSW>(),
+                returned as usize,
+            )
+        };
+        for entry in entries {
+            let service_name = unsafe { entry.lpServiceName.to_string().unwrap_or_default() };
+            let display_name = unsafe { entry.lpDisplayName.to_string().unwrap_or_default() };
+            let status = service_state_label(entry.ServiceStatusProcess.dwCurrentState).to_string();
+            let can_stop =
+                (entry.ServiceStatusProcess.dwControlsAccepted & scm::SERVICE_ACCEPT_STOP) != 0;
+            let (startup_type, raw_bin_path) =
+                query_service_config(mgr, PCWSTR(entry.lpServiceName.0));
+            let mut path = clean_service_binary_path(&raw_bin_path, &win_dir);
+
+            let file_key = path
+                .rsplit('\\')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let mut base_address = 0u64;
+            if let Some((_, loaded_base, loaded_path)) = loaded_mods.remove(&file_key) {
+                base_address = loaded_base;
+                if path.is_empty() {
+                    path = loaded_path;
+                }
+            } else {
+                let svc_sys_key = format!("{}.sys", service_name.to_ascii_lowercase());
+                if let Some((_, loaded_base, loaded_path)) = loaded_mods.remove(&svc_sys_key) {
+                    base_address = loaded_base;
+                    if path.is_empty() {
+                        path = loaded_path;
+                    }
+                }
+            }
+
+            let meta = if !path.is_empty() {
+                lookup_or_probe_meta(&path, &win_dir)
+            } else {
+                CachedDriverMeta {
+                    description: String::new(),
+                    publisher: String::new(),
+                    signature: DriverSignatureStatus::Unknown,
+                }
+            };
+
+            let name = if !display_name.is_empty() {
+                display_name
+            } else {
+                service_name.clone()
+            };
+            let is_core = is_core_module(
+                path.rsplit('\\').next().unwrap_or(&service_name),
+            );
+
+            out.push(KernelDriver {
+                name,
+                service_name,
+                status,
+                startup_type,
+                can_stop,
+                base_address,
+                path,
+                description: meta.description,
+                publisher: meta.publisher,
+                signature: meta.signature,
+                is_core,
+            });
+        }
+    }
+
+    unsafe {
+        let _ = scm::CloseServiceHandle(mgr);
+    }
+
+    // Append loaded kernel modules not registered as SCM drivers (e.g. ntoskrnl.exe, hal.dll).
+    for (_, (name, base_address, path)) in loaded_mods {
+        let meta = lookup_or_probe_meta(&path, &win_dir);
+        let is_core = is_core_module(&name);
+        out.push(KernelDriver {
+            name: name.clone(),
+            service_name: String::new(),
+            status: "Running".to_string(),
+            startup_type: if is_core {
+                "Core".to_string()
+            } else {
+                "—".to_string()
+            },
+            can_stop: false,
+            base_address,
+            path,
+            description: meta.description,
+            publisher: meta.publisher,
+            signature: meta.signature,
+            is_core,
+        });
+    }
+
+    out.sort_by_key(|a| a.name.to_ascii_lowercase());
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_kernel_driver_paths() {
+        let win = r"C:\Windows";
+        assert_eq!(
+            normalize_driver_path(r"\SystemRoot\system32\drivers\ACPI.sys", win),
+            r"C:\Windows\system32\drivers\ACPI.sys"
+        );
+        assert_eq!(
+            normalize_driver_path(r"\??\C:\Program Files\Vendor\drv.sys", win),
+            r"C:\Program Files\Vendor\drv.sys"
+        );
+        assert_eq!(
+            normalize_driver_path("foo.sys", win),
+            r"C:\Windows\System32\drivers\foo.sys"
+        );
+        assert_eq!(
+            normalize_driver_path(r"system32\drivers\ucx01000.sys", win),
+            r"C:\Windows\system32\drivers\ucx01000.sys"
+        );
+        assert_eq!(
+            normalize_driver_path(r"System32\DRIVERS\ACPI.sys", win),
+            r"C:\Windows\System32\DRIVERS\ACPI.sys"
+        );
+    }
+
+    #[test]
+    fn identifies_core_kernel_modules() {
+        assert!(is_core_module("ntoskrnl.exe"));
+        assert!(is_core_module("HAL.DLL"));
+        assert!(is_core_module("win32kfull.sys"));
+        assert!(is_core_module("mcupdate_AuthenticAMD.dll"));
+        assert!(!is_core_module("nvlddmkm.sys"));
+    }
+}
