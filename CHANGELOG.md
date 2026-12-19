@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- **Taskbar drive tooltip:** removed the duplicated drive-letter colon, replaced the default yellow tooltip with the app's light/dark theme colors, and kept it anchored to the widget instead of reactivating it on every cursor movement.
+
 ### New
 
 - **Taskbar free-space metrics:** the Windows taskbar monitor can now show multiple selected volumes, with **Free disk space** and independent drive checkboxes in Settings. The system drive is automatic by default. Drives appear as compact cells in the existing two-row layout (`C: 118 GB`, or `C:118G` in compact mode) without the word `free` or a reserved trailing gap; hovering shows each drive's free space, total capacity, and used percentage. Each drive turns red independently at 10% or less free. Per-volume capacities stay separate from physical-disk aggregation, missing volumes render as `—`, and narrow vertical taskbars omit the optional disk grid before disturbing the existing metrics.

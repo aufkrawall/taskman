@@ -176,7 +176,7 @@ platform boundary (`tm-core` ← `tm-platform` ← `tm-app` / `tm-service`), and
     `identity`, `fullscreen`, `uia`, `zorder`, `hooks`, `visibility`
     (explicit `Hidden(reason)`/`Revalidating`/`Shown` state machine),
     `window` (`WindowCtx` refresh pipeline), `thread` (`wnd_proc`, message
-    loop), `tooltip` (owned tracking hover details), `test_support`; see
+    loop), `tooltip` (themed, owner-anchored tracking hover details), `test_support`; see
     `current.md` § Windows taskbar monitor —
     optional taskbar CPU/RAM/network/multi-volume-free-space monitor on a
     dedicated `"tm-taskbar"` thread: `WS_EX_LAYERED | WS_EX_TOOLWINDOW |

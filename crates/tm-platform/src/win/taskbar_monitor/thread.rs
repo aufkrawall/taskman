@@ -625,9 +625,10 @@ pub(super) unsafe extern "system" fn wnd_proc(
                         ctx.hovered = true;
                         ctx.refresh(true);
                     }
-                    if ctx.tooltip_visible() {
-                        ctx.show_tooltip();
-                    } else {
+                    // A visible tooltip is anchored to the widget. Reactivating
+                    // it for every pointer event makes Win32 hide/show it and
+                    // causes flicker while the cursor moves inside the widget.
+                    if !ctx.tooltip_visible() {
                         ctx.arm_tooltip();
                     }
                 },

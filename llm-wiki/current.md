@@ -1768,10 +1768,13 @@ rebase runbook.
   owns a tracking Win32 tooltip, armed after 400 ms and dismissed on
   mouse-leave, clicks, close, and every non-interactive visibility state; it
   lists each drive's free/total/used details and is positioned outside the
-  owner rectangle. Registration uses `TTTOOLINFOW_V2_SIZE` (64 bytes) because
-  the app has no comctl32 v6 manifest, and showing falls back to the owner
-  rectangle when `GetCursorPos` fails. Native module and `WindowCtx`
-  integration tests cover actual tooltip creation, visibility, and hiding.
+  owner rectangle. The tooltip uses the app's dark/light palette through
+  `TTM_SETTIPBKCOLOR`/`TTM_SETTIPTEXTCOLOR`, is anchored to the owner rather
+  than the cursor, and is not reactivated on ordinary mouse movement, avoiding
+  the previous yellow palette and hover flicker. Registration uses
+  `TTTOOLINFOW_V2_SIZE` (64 bytes) because the app has no comctl32 v6 manifest.
+  Native module and `WindowCtx` integration tests cover actual tooltip
+  creation, visibility, theme color readback, and hiding.
 - **Explicit visibility state (`visibility.rs`):** `WindowCtx::state:
   WidgetState` holds `Visibility::{Hidden(HideReason), Revalidating, Shown}`
   (Revalidating = on screen but `WS_EX_TRANSPARENT` until a current UIA scan),

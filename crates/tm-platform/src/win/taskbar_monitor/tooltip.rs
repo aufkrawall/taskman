@@ -5,17 +5,20 @@
 //! next update or destruction, and its position is kept outside the owner's
 //! rectangle so the monitor's occlusion policy does not hide the owner.
 
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
-    ICC_WIN95_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, TOOLTIPS_CLASSW, TTF_ABSOLUTE,
-    TTF_IDISHWND, TTF_TRACK, TTM_ADDTOOLW, TTM_GETTOOLCOUNT, TTM_SETMAXTIPWIDTH, TTM_TRACKACTIVATE,
-    TTM_TRACKPOSITION, TTM_UPDATETIPTEXTW, TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW,
+    ICC_WIN95_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, SetWindowTheme, TOOLTIPS_CLASSW,
+    TTF_ABSOLUTE, TTF_IDISHWND, TTF_TRACK, TTM_ADDTOOLW, TTM_GETTOOLCOUNT, TTM_SETMAXTIPWIDTH,
+    TTM_SETTIPBKCOLOR, TTM_SETTIPTEXTCOLOR, TTM_TRACKACTIVATE, TTM_TRACKPOSITION,
+    TTM_UPDATETIPTEXTW, TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, GetClientRect, GetCursorPos, GetWindowRect, IsWindow,
-    SendMessageW, WINDOW_STYLE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DestroyWindow, GetClientRect, GetWindowRect, IsWindow, SendMessageW,
+    WINDOW_STYLE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{Error, PWSTR};
 
@@ -25,16 +28,61 @@ const MAX_TIP_WIDTH: i32 = 480;
 /// structure during `TTM_ADDTOOLW` registration.
 const TOOL_INFO_CB_SIZE: u32 = 64;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TooltipColors {
+    background: [u8; 3],
+    text: [u8; 3],
+}
+
+impl TooltipColors {
+    fn for_theme(dark: bool) -> Self {
+        if dark {
+            Self {
+                background: [0x2b, 0x2b, 0x2b],
+                text: [0xff, 0xff, 0xff],
+            }
+        } else {
+            Self {
+                background: [0xff, 0xff, 0xff],
+                text: [0x1a, 0x1a, 0x1a],
+            }
+        }
+    }
+
+    fn apply(self, hwnd: HWND) {
+        unsafe {
+            let _ = SendMessageW(
+                hwnd,
+                TTM_SETTIPBKCOLOR,
+                Some(WPARAM(colorref(self.background).0 as usize)),
+                None,
+            );
+            let _ = SendMessageW(
+                hwnd,
+                TTM_SETTIPTEXTCOLOR,
+                Some(WPARAM(colorref(self.text).0 as usize)),
+                None,
+            );
+        }
+    }
+}
+
+fn colorref([r, g, b]: [u8; 3]) -> COLORREF {
+    COLORREF(u32::from(r) | (u32::from(g) << 8) | (u32::from(b) << 16))
+}
+
 pub(super) struct Tooltip {
     hwnd: HWND,
     owner: HWND,
     instance: HINSTANCE,
     text: Vec<u16>,
+    colors: TooltipColors,
     visible: bool,
+    last_position: Option<(i32, i32)>,
 }
 
 impl Tooltip {
-    pub(super) fn new(owner: HWND) -> Result<Self, String> {
+    pub(super) fn new(owner: HWND, dark: bool) -> Result<Self, String> {
         unsafe {
             let controls = INITCOMMONCONTROLSEX {
                 dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
@@ -63,18 +111,25 @@ impl Tooltip {
                 None,
             )
             .map_err(|error| format!("CreateWindowExW for taskbar tooltip failed: {error}"))?;
+            // Visual styles override the tooltip color messages. Disable them
+            // for this control so the explicit Windows light/dark palette is
+            // what actually reaches the screen instead of the default yellow.
+            let _ = SetWindowTheme(hwnd, windows::core::w!(""), windows::core::w!(""));
             let _ = SendMessageW(
                 hwnd,
                 TTM_SETMAXTIPWIDTH,
                 Some(WPARAM(0)),
                 Some(LPARAM(MAX_TIP_WIDTH as isize)),
             );
+            let colors = TooltipColors::for_theme(dark);
             let mut tooltip = Self {
                 hwnd,
                 owner,
                 instance: HINSTANCE(module.0),
                 text: " ".encode_utf16().chain(std::iter::once(0)).collect(),
+                colors,
                 visible: false,
+                last_position: None,
             };
             let mut info = tooltip.tool_info();
             let added = SendMessageW(
@@ -95,6 +150,7 @@ impl Tooltip {
                 let _ = DestroyWindow(hwnd);
                 return Err(error);
             }
+            colors.apply(hwnd);
             Ok(tooltip)
         }
     }
@@ -103,43 +159,50 @@ impl Tooltip {
         self.visible
     }
 
-    pub(super) fn show(&mut self, text: &str) {
-        self.text = text.encode_utf16().chain(std::iter::once(0)).collect();
-        unsafe {
-            let mut info = self.tool_info();
-            let _ = SendMessageW(
-                self.hwnd,
-                TTM_UPDATETIPTEXTW,
-                None,
-                Some(LPARAM(&mut info as *mut TTTOOLINFOW as isize)),
-            );
-            let mut cursor = POINT::default();
-            if GetCursorPos(&mut cursor).is_err() {
-                let mut owner_rect = RECT::default();
-                if GetWindowRect(self.owner, &mut owner_rect).is_ok() {
-                    cursor = POINT {
-                        x: (owner_rect.left + owner_rect.right) / 2,
-                        y: (owner_rect.top + owner_rect.bottom) / 2,
-                    };
-                }
+    pub(super) fn show(&mut self, text: &str, dark: bool) {
+        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let text_changed = self.text != wide;
+        self.set_theme(dark);
+        if text_changed {
+            self.text = wide;
+            unsafe {
+                let mut info = self.tool_info();
+                // SAFETY: `info` and the text buffer remain alive for this
+                // synchronous message; the buffer is owned by `self` afterwards.
+                let _ = SendMessageW(
+                    self.hwnd,
+                    TTM_UPDATETIPTEXTW,
+                    None,
+                    Some(LPARAM(&mut info as *mut TTTOOLINFOW as isize)),
+                );
             }
-            self.track(cursor.x, cursor.y);
-            let mut info = self.tool_info();
-            // SAFETY: `info` and the text buffer remain alive for this
-            // synchronous message; the buffer is owned by `self` afterwards.
-            let _ = SendMessageW(
-                self.hwnd,
-                TTM_TRACKACTIVATE,
-                Some(WPARAM(1)),
-                Some(LPARAM(&mut info as *mut TTTOOLINFOW as isize)),
-            );
-            self.visible = true;
-            self.position(cursor);
         }
+
+        if !self.visible {
+            // Give the control a sane owner-anchored position before it becomes
+            // visible, then measure the actual tooltip and correct it below.
+            self.position();
+            unsafe {
+                let mut info = self.tool_info();
+                let _ = SendMessageW(
+                    self.hwnd,
+                    TTM_TRACKACTIVATE,
+                    Some(WPARAM(1)),
+                    Some(LPARAM(&mut info as *mut TTTOOLINFOW as isize)),
+                );
+            }
+            self.visible = true;
+            self.last_position = None;
+        }
+        // This is deliberately not tied to WM_MOUSEMOVE. Reactivating a
+        // tracking tooltip on every pointer event makes Win32 hide/show it and
+        // produces the flicker this method used to cause.
+        self.position();
     }
 
     pub(super) fn hide(&mut self) {
         if !self.visible {
+            self.last_position = None;
             return;
         }
         unsafe {
@@ -152,6 +215,21 @@ impl Tooltip {
             );
         }
         self.visible = false;
+        self.last_position = None;
+    }
+
+    fn set_theme(&mut self, dark: bool) {
+        let colors = TooltipColors::for_theme(dark);
+        if self.colors == colors {
+            return;
+        }
+        self.colors = colors;
+        colors.apply(self.hwnd);
+        if self.visible {
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), None, true);
+            }
+        }
     }
 
     fn tool_info(&mut self) -> TTTOOLINFOW {
@@ -176,7 +254,10 @@ impl Tooltip {
         }
     }
 
-    fn track(&self, x: i32, y: i32) {
+    fn track(&mut self, x: i32, y: i32) {
+        if self.last_position == Some((x, y)) {
+            return;
+        }
         let packed = (x as u32 & 0xffff) | ((y as u32 & 0xffff) << 16);
         unsafe {
             let _ = SendMessageW(
@@ -186,9 +267,10 @@ impl Tooltip {
                 Some(LPARAM(packed as isize)),
             );
         }
+        self.last_position = Some((x, y));
     }
 
-    fn position(&self, cursor: POINT) {
+    fn position(&mut self) {
         unsafe {
             let mut owner_rect = RECT::default();
             let mut tip_rect = RECT::default();
@@ -209,7 +291,11 @@ impl Tooltip {
             let width = (tip_rect.right - tip_rect.left).max(1);
             let height = (tip_rect.bottom - tip_rect.top).max(1);
             let max_x = (work.right - width).max(work.left);
-            let x = (cursor.x + 12).clamp(work.left, max_x);
+            // Anchor to the widget, not the pointer. A tooltip that follows
+            // every cursor update can move under the pointer and generate a
+            // leave/enter cycle of its own.
+            let x = (owner_rect.left + (owner_rect.right - owner_rect.left - width) / 2)
+                .clamp(work.left, max_x);
             let above = owner_rect.top - height - 8;
             let below = owner_rect.bottom + 8;
             let max_y = (work.bottom - height).max(work.top);
@@ -263,6 +349,7 @@ mod tests {
         use windows::Win32::System::Com::{
             COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize,
         };
+        use windows::Win32::UI::Controls::{TTM_GETTIPBKCOLOR, TTM_GETTIPTEXTCOLOR};
         use windows::Win32::UI::WindowsAndMessaging::{
             IsWindowVisible, SW_SHOWNOACTIVATE, ShowWindow,
         };
@@ -292,12 +379,29 @@ mod tests {
             let _ = ShowWindow(owner, SW_SHOWNOACTIVATE);
         }
 
-        let mut tooltip = Tooltip::new(owner).expect("tracking tooltip creation");
-        tooltip.show("C: 49 GB free of 100 GB");
+        let mut tooltip = Tooltip::new(owner, true).expect("tracking tooltip creation");
+        tooltip.show("C: 49 GB free of 100 GB", true);
         assert!(tooltip.is_visible());
         assert!(
             unsafe { IsWindowVisible(tooltip.hwnd) }.as_bool(),
             "the native tooltip window must be visible after show"
+        );
+        assert_eq!(
+            unsafe { SendMessageW(tooltip.hwnd, TTM_GETTIPBKCOLOR, None, None) }.0 as u32,
+            colorref([0x2b, 0x2b, 0x2b]).0
+        );
+        assert_eq!(
+            unsafe { SendMessageW(tooltip.hwnd, TTM_GETTIPTEXTCOLOR, None, None) }.0 as u32,
+            colorref([0xff, 0xff, 0xff]).0
+        );
+        tooltip.show("C: 49 GB free of 100 GB", false);
+        assert_eq!(
+            unsafe { SendMessageW(tooltip.hwnd, TTM_GETTIPBKCOLOR, None, None) }.0 as u32,
+            colorref([0xff, 0xff, 0xff]).0
+        );
+        assert_eq!(
+            unsafe { SendMessageW(tooltip.hwnd, TTM_GETTIPTEXTCOLOR, None, None) }.0 as u32,
+            colorref([0x1a, 0x1a, 0x1a]).0
         );
         tooltip.hide();
         assert!(!unsafe { IsWindowVisible(tooltip.hwnd) }.as_bool());

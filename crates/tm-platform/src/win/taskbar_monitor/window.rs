@@ -137,7 +137,7 @@ impl WindowCtx {
             {
                 return;
             }
-            match Tooltip::new(self.hwnd) {
+            match Tooltip::new(self.hwnd, config.menu_dark) {
                 Ok(tooltip) => {
                     self.tooltip = Some(tooltip);
                     self.last_tooltip_error = None;
@@ -151,7 +151,7 @@ impl WindowCtx {
             }
         }
         if let Some(tooltip) = self.tooltip.as_mut() {
-            tooltip.show(&text);
+            tooltip.show(&text, config.menu_dark);
         } else {
             self.hide_tooltip();
         }

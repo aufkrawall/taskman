@@ -1264,6 +1264,7 @@ pub(super) fn disk_tooltip(config: &Config, metrics: &Metrics) -> String {
         .map(|disk| {
             let label = volume_label(&disk.mount);
             let label = if label.is_empty() { "Disk" } else { &label };
+            let separator = if label.ends_with(':') { " " } else { ": " };
             match (disk.free_bytes, disk.total_bytes) {
                 (Some(free), Some(total)) if total > 0 => {
                     let free_text = format_taskbar_disk_space(Some(free), Some(total), false);
@@ -1275,9 +1276,12 @@ pub(super) fn disk_tooltip(config: &Config, metrics: &Metrics) -> String {
                     let capacity =
                         i18n::trf(K::TaskbarDiskTooltipFreeOf, &[&free_text, &total_text]);
                     let used = i18n::trf(K::TaskbarDiskTooltipUsed, &[&used_text]);
-                    format!("{label}: {capacity} ({used})")
+                    format!("{label}{separator}{capacity} ({used})")
                 }
-                _ => format!("{label}: {}", i18n::tr(K::TaskbarDiskTooltipUnavailable)),
+                _ => format!(
+                    "{label}{separator}{}",
+                    i18n::tr(K::TaskbarDiskTooltipUnavailable)
+                ),
             }
         })
         .collect::<Vec<_>>()
@@ -1761,7 +1765,12 @@ mod tests {
         };
         let text = disk_tooltip(&cfg, &metrics);
         assert_eq!(text.lines().count(), 2);
-        assert!(text.contains("C:"));
+        assert!(
+            text.lines()
+                .next()
+                .is_some_and(|line| line.starts_with("C: 118 GB"))
+        );
+        assert!(!text.contains("C::"));
         assert!(text.contains("118 GB"));
         assert!(text.contains("256 GB"));
         assert!(text.contains("54%"));
@@ -1779,7 +1788,9 @@ mod tests {
         let display = build_display(&cfg, &missing, false, false, 96, false);
         assert_eq!(display.disks[0].value, "—");
         assert!(!display.disks[0].warning);
-        assert!(disk_tooltip(&cfg, &missing).contains("E:"));
+        let missing_text = disk_tooltip(&cfg, &missing);
+        assert!(missing_text.starts_with("E: "));
+        assert!(!missing_text.contains("E::"));
         assert!(
             disk_tooltip(
                 &Config {
