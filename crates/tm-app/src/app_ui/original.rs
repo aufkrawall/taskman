@@ -1175,12 +1175,14 @@ pub fn header_cmd_button(
     header_cmd_button_why(ui, pal, icon, label, enabled, None)
 }
 
-/// Header command button whose disabled state names its reason.
-///
+/// Widget ID for a header command button. The label is part of the widget
+/// identity so buttons sharing an icon never collide.
 fn cmd_button_id(ui: &egui::Ui, icon: Icon, label: &str) -> egui::Id {
     ui.id().with(("cmd-button", icon as u32, label))
 }
 
+/// Header command button whose disabled state names its reason.
+///
 /// The button paints and senses itself rather than going through
 /// `add_enabled_ui`, so egui sees an enabled hover widget and
 /// `on_disabled_hover_text` stays silent here. The reason therefore rides on
