@@ -973,6 +973,10 @@ keys! {
         "Windows Task-Manager ersetzen",
         "Replace Windows Task Manager"
     ],
+    ReplaceTaskManagerHint => [
+        "Übernimmt die Taskleisten-Schaltfläche „Task-Manager“, Win+X und Strg+Umschalt+Esc (via IFEO-Registrierung; benötigt Administratorrechte).",
+        "Overrides the taskbar Task Manager button, Win+X, and Ctrl+Shift+Esc (via IFEO registry key; requires administrator approval)."
+    ],
     TmIntegrationRequested => [
         "Task-Manager-Integration angefordert",
         "Task Manager integration requested"
