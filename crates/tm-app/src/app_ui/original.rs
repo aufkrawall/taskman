@@ -5135,7 +5135,7 @@ mod tests {
         }
         items.push(Item::Settings);
 
-        assert_eq!(items.len(), 9);
+        assert_eq!(items.len(), 10);
 
         // ArrowDown steps strictly forward by 1 until Settings boundary
         for i in 0..items.len() {

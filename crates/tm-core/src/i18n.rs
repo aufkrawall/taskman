@@ -1404,7 +1404,11 @@ keys! {
     FilterMicrosoft => ["Microsoft", "Microsoft"],
     FilterSigned => ["Signiert", "Signed"],
     FilterUnsigned => ["Unsigniert", "Unsigned"],
-    ColStartupType => ["Starttyp", "Startup"],
+    ColStartupType => ["Starttyp", "Startup type"],
+    DriversAntiCheatHint => [
+        "Hinweis: Die Abfrage von Kernel-Treibern kann bei manchen Spielen Anti-Cheat-Schutz (z. B. EAC, BattlEye) auslösen.",
+        "Note: Enumerating kernel drivers may trigger anti-cheat protection in some games (e.g. EAC, BattlEye)."
+    ],
     ColSignature => ["Signatur", "Signature"],
     ColDriverPath => ["Pfad", "Path"],
     DriversSummary => [

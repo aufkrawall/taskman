@@ -80,7 +80,10 @@ fn win_verify_trust_fn() -> Option<WinVerifyTrustFn> {
     *FN.get_or_init(|| unsafe {
         let lib = LoadLibraryW(w!("wintrust.dll")).ok()?;
         let proc = GetProcAddress(lib, s!("WinVerifyTrust"))?;
-        Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, WinVerifyTrustFn>(proc))
+        Some(std::mem::transmute::<
+            unsafe extern "system" fn() -> isize,
+            WinVerifyTrustFn,
+        >(proc))
     })
 }
 
@@ -177,7 +180,10 @@ fn cat_apis() -> Option<&'static CatApis> {
         let calc_hash = std::mem::transmute::<
             unsafe extern "system" fn() -> isize,
             CryptCATAdminCalcHashFromFileHandleFn,
-        >(GetProcAddress(lib, s!("CryptCATAdminCalcHashFromFileHandle"))?);
+        >(GetProcAddress(
+            lib,
+            s!("CryptCATAdminCalcHashFromFileHandle"),
+        )?);
         let enum_cat = std::mem::transmute::<
             unsafe extern "system" fn() -> isize,
             CryptCATAdminEnumCatalogFromHashFn,
@@ -185,7 +191,10 @@ fn cat_apis() -> Option<&'static CatApis> {
         let release_cat = std::mem::transmute::<
             unsafe extern "system" fn() -> isize,
             CryptCATAdminReleaseCatalogContextFn,
-        >(GetProcAddress(lib, s!("CryptCATAdminReleaseCatalogContext"))?);
+        >(GetProcAddress(
+            lib,
+            s!("CryptCATAdminReleaseCatalogContext"),
+        )?);
         let cat_info = std::mem::transmute::<
             unsafe extern "system" fn() -> isize,
             CryptCATCatalogInfoFromContextFn,
@@ -202,7 +211,124 @@ fn cat_apis() -> Option<&'static CatApis> {
     .as_ref()
 }
 
-fn verify_catalog_signature_offline(path: &str, wide_path: &[u16]) -> Option<bool> {
+type WTHelperProvDataFromStateDataFn = unsafe extern "system" fn(HANDLE) -> *mut c_void;
+type WTHelperGetProvSignerFromChainFn =
+    unsafe extern "system" fn(*mut c_void, u32, i32, u32) -> *mut c_void;
+type WTHelperGetProvCertFromChainFn =
+    unsafe extern "system" fn(*mut c_void, u32) -> *const CryptProviderCert;
+type CertGetNameStringWFn =
+    unsafe extern "system" fn(*const c_void, u32, u32, *const c_void, *mut u16, u32) -> u32;
+
+const CERT_NAME_SIMPLE_DISPLAY_TYPE: u32 = 4;
+
+#[repr(C)]
+struct CryptProviderCert {
+    cb_struct: u32,
+    p_cert: *const c_void,
+}
+
+struct CertApis {
+    prov_data: WTHelperProvDataFromStateDataFn,
+    prov_signer: WTHelperGetProvSignerFromChainFn,
+    prov_cert: WTHelperGetProvCertFromChainFn,
+    cert_name: CertGetNameStringWFn,
+}
+
+unsafe impl Send for CertApis {}
+unsafe impl Sync for CertApis {}
+
+fn cert_apis() -> Option<&'static CertApis> {
+    static APIS: OnceLock<Option<CertApis>> = OnceLock::new();
+    APIS.get_or_init(|| unsafe {
+        let wintrust = LoadLibraryW(w!("wintrust.dll")).ok()?;
+        let crypt32 = LoadLibraryW(w!("crypt32.dll")).ok()?;
+        let prov_data = std::mem::transmute::<
+            unsafe extern "system" fn() -> isize,
+            WTHelperProvDataFromStateDataFn,
+        >(GetProcAddress(
+            wintrust,
+            s!("WTHelperProvDataFromStateData"),
+        )?);
+        let prov_signer = std::mem::transmute::<
+            unsafe extern "system" fn() -> isize,
+            WTHelperGetProvSignerFromChainFn,
+        >(GetProcAddress(
+            wintrust,
+            s!("WTHelperGetProvSignerFromChain"),
+        )?);
+        let prov_cert = std::mem::transmute::<
+            unsafe extern "system" fn() -> isize,
+            WTHelperGetProvCertFromChainFn,
+        >(GetProcAddress(
+            wintrust,
+            s!("WTHelperGetProvCertFromChain"),
+        )?);
+        let cert_name = std::mem::transmute::<
+            unsafe extern "system" fn() -> isize,
+            CertGetNameStringWFn,
+        >(GetProcAddress(crypt32, s!("CertGetNameStringW"))?);
+        Some(CertApis {
+            prov_data,
+            prov_signer,
+            prov_cert,
+            cert_name,
+        })
+    })
+    .as_ref()
+}
+
+fn extract_verified_signer(state_data: HANDLE) -> Option<String> {
+    if state_data.is_invalid() || state_data.0.is_null() {
+        return None;
+    }
+    let apis = cert_apis()?;
+    unsafe {
+        let prov_data = (apis.prov_data)(state_data);
+        if prov_data.is_null() {
+            return None;
+        }
+        let signer = (apis.prov_signer)(prov_data, 0, 0, 0);
+        if signer.is_null() {
+            return None;
+        }
+        let prov_cert = (apis.prov_cert)(signer, 0);
+        if prov_cert.is_null() || (*prov_cert).p_cert.is_null() {
+            return None;
+        }
+        let p_cert = (*prov_cert).p_cert;
+        let len = (apis.cert_name)(
+            p_cert,
+            CERT_NAME_SIMPLE_DISPLAY_TYPE,
+            0,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            0,
+        );
+        if len <= 1 || len > 1024 {
+            return None;
+        }
+        let mut buf = vec![0u16; len as usize];
+        let written = (apis.cert_name)(
+            p_cert,
+            CERT_NAME_SIMPLE_DISPLAY_TYPE,
+            0,
+            std::ptr::null(),
+            buf.as_mut_ptr(),
+            len,
+        );
+        if written <= 1 {
+            return None;
+        }
+        Some(String::from_utf16_lossy(&buf[..(written as usize - 1)]))
+    }
+}
+
+enum VerifyOutcome {
+    Verified { signer: Option<String> },
+    Unsigned,
+}
+
+fn verify_catalog_signature_offline(path: &str, wide_path: &[u16]) -> Option<VerifyOutcome> {
     use std::os::windows::io::AsRawHandle;
     let apis = cat_apis()?;
     let verify = win_verify_trust_fn()?;
@@ -220,7 +346,7 @@ fn verify_catalog_signature_offline(path: &str, wide_path: &[u16]) -> Option<boo
         unsafe {
             (apis.release)(cat_admin, 0);
         }
-        return Some(false);
+        return None;
     }
 
     let mut hash = vec![0u8; hash_len as usize];
@@ -228,22 +354,23 @@ fn verify_catalog_signature_offline(path: &str, wide_path: &[u16]) -> Option<boo
         unsafe {
             (apis.release)(cat_admin, 0);
         }
-        return Some(false);
+        return None;
     }
 
     let mut prev_cat: isize = 0;
-    let cat_ctx = unsafe { (apis.enum_cat)(cat_admin, hash.as_mut_ptr(), hash_len, 0, &mut prev_cat) };
+    let cat_ctx =
+        unsafe { (apis.enum_cat)(cat_admin, hash.as_mut_ptr(), hash_len, 0, &mut prev_cat) };
     if cat_ctx == 0 {
         unsafe {
             (apis.release)(cat_admin, 0);
         }
-        return Some(false);
+        return Some(VerifyOutcome::Unsigned);
     }
 
     let mut ci: CatalogInfo = unsafe { zeroed() };
     ci.cb_struct = size_of::<CatalogInfo>() as u32;
     let ci_ok = unsafe { (apis.cat_info)(cat_ctx, &mut ci, 0) } != 0;
-    let mut verified = false;
+    let mut outcome = None;
     if ci_ok {
         let mut cat_info = WintrustCatalogInfo {
             cb_struct: size_of::<WintrustCatalogInfo>() as u32,
@@ -268,22 +395,34 @@ fn verify_catalog_signature_offline(path: &str, wide_path: &[u16]) -> Option<boo
 
         let action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
         let status = unsafe { verify(HWND::default(), &action, (&raw mut data).cast()) };
+        if status == ERROR_SUCCESS.0 as i32 {
+            let signer = extract_verified_signer(data.h_wvt_state_data);
+            outcome = Some(VerifyOutcome::Verified { signer });
+        } else {
+            outcome = Some(VerifyOutcome::Unsigned);
+        }
         data.dw_state_action = WTD_STATEACTION_CLOSE;
         unsafe {
             let _ = verify(HWND::default(), &action, (&raw mut data).cast());
         }
-        verified = status == ERROR_SUCCESS.0 as i32;
     }
 
     unsafe {
         (apis.release_cat)(cat_admin, cat_ctx, 0);
         (apis.release)(cat_admin, 0);
     }
-    Some(verified)
+    outcome
 }
 
-fn verify_authenticode_offline(path: &str) -> Option<bool> {
-    if !std::path::Path::new(path).exists() {
+fn is_local_driver_path(path: &str) -> bool {
+    if path.starts_with(r"\\") || path.contains(r"\..\") || path.contains("/../") {
+        return false;
+    }
+    true
+}
+
+fn verify_authenticode_offline(path: &str) -> Option<VerifyOutcome> {
+    if !is_local_driver_path(path) || !std::path::Path::new(path).exists() {
         return None;
     }
     let verify = win_verify_trust_fn()?;
@@ -305,16 +444,23 @@ fn verify_authenticode_offline(path: &str) -> Option<bool> {
 
     let action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
     let status = unsafe { verify(HWND::default(), &action, (&raw mut data).cast()) };
+    if status == ERROR_SUCCESS.0 as i32 {
+        let signer = extract_verified_signer(data.h_wvt_state_data);
+        data.dw_state_action = WTD_STATEACTION_CLOSE;
+        unsafe {
+            let _ = verify(HWND::default(), &action, (&raw mut data).cast());
+        }
+        return Some(VerifyOutcome::Verified { signer });
+    }
     data.dw_state_action = WTD_STATEACTION_CLOSE;
     unsafe {
         let _ = verify(HWND::default(), &action, (&raw mut data).cast());
     }
-    if status == ERROR_SUCCESS.0 as i32 {
-        return Some(true);
-    }
     // Many Windows PnP / third-party drivers (e.g. oem*.cat) are catalog-signed
     // rather than embedded-signed; fall back to Security Catalog verification.
-    verify_catalog_signature_offline(path, &wide).or(Some(false))
+    // Propagate `None` if catalog verification could not be performed so
+    // `DriverSignatureStatus::Unknown` remains distinct from `Unsigned`.
+    verify_catalog_signature_offline(path, &wide)
 }
 
 fn is_core_module(name: &str) -> bool {
@@ -345,7 +491,7 @@ struct CachedDriverMeta {
 
 static META_CACHE: Mutex<Option<HashMap<String, CachedDriverMeta>>> = Mutex::new(None);
 
-fn lookup_or_probe_meta(path: &str, win_dir: &str) -> CachedDriverMeta {
+fn lookup_or_probe_meta(path: &str, _win_dir: &str) -> CachedDriverMeta {
     {
         let guard = tm_core::sync::lock(&META_CACHE);
         if let Some(map) = guard.as_ref()
@@ -357,26 +503,17 @@ fn lookup_or_probe_meta(path: &str, win_dir: &str) -> CachedDriverMeta {
 
     let [description, publisher] = version::query(path);
     let signature = match verify_authenticode_offline(path) {
-        Some(true) => {
-            if publisher.to_ascii_lowercase().contains("microsoft") {
+        Some(VerifyOutcome::Verified { signer }) => {
+            if signer
+                .as_deref()
+                .is_some_and(|s| s.to_ascii_lowercase().contains("microsoft"))
+            {
                 DriverSignatureStatus::Microsoft
             } else {
                 DriverSignatureStatus::Signed
             }
         }
-        Some(false) => {
-            // Catalog-signed Windows drivers may not carry an embedded Authenticode signature
-            // when checked only by file path without catalog lookup; check publisher fallback.
-            if publisher.to_ascii_lowercase().contains("microsoft")
-                && path
-                    .to_ascii_lowercase()
-                    .starts_with(&win_dir.to_ascii_lowercase())
-            {
-                DriverSignatureStatus::Microsoft
-            } else {
-                DriverSignatureStatus::Unsigned
-            }
-        }
+        Some(VerifyOutcome::Unsigned) => DriverSignatureStatus::Unsigned,
         None => DriverSignatureStatus::Unknown,
     };
 
@@ -453,8 +590,8 @@ fn loaded_module_bases(win_dir: &str) -> HashMap<String, (String, u64, String)> 
     let header = unsafe { &*base.cast::<RtlProcessModules>() };
     let count = header.number_of_modules as usize;
     let modules_ptr = std::ptr::addr_of!(header.modules).cast::<RtlProcessModuleInformation>();
-    let max_fit = (buf.len() * 8).saturating_sub(size_of::<u32>())
-        / size_of::<RtlProcessModuleInformation>();
+    let max_fit =
+        (buf.len() * 8).saturating_sub(size_of::<u32>()) / size_of::<RtlProcessModuleInformation>();
     let count = count.min(max_fit);
 
     for i in 0..count {
@@ -601,11 +738,7 @@ pub fn list_kernel_drivers() -> Result<Vec<KernelDriver>> {
                 query_service_config(mgr, PCWSTR(entry.lpServiceName.0));
             let mut path = clean_service_binary_path(&raw_bin_path, &win_dir);
 
-            let file_key = path
-                .rsplit('\\')
-                .next()
-                .unwrap_or("")
-                .to_ascii_lowercase();
+            let file_key = path.rsplit('\\').next().unwrap_or("").to_ascii_lowercase();
             let mut base_address = 0u64;
             if let Some((_, loaded_base, loaded_path)) = loaded_mods.remove(&file_key) {
                 base_address = loaded_base;
@@ -637,9 +770,7 @@ pub fn list_kernel_drivers() -> Result<Vec<KernelDriver>> {
             } else {
                 service_name.clone()
             };
-            let is_core = is_core_module(
-                path.rsplit('\\').next().unwrap_or(&service_name),
-            );
+            let is_core = is_core_module(path.rsplit('\\').next().unwrap_or(&service_name));
 
             out.push(KernelDriver {
                 name,

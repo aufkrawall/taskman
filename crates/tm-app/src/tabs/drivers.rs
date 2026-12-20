@@ -168,16 +168,11 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
                         Icon::StopSquare,
                         i18n::tr(K::StopService),
                         is_running && drv.can_stop,
-                        (!drv.can_stop).then_some(
-                            "This driver does not accept SERVICE_CONTROL_STOP requests",
-                        ),
+                        (!drv.can_stop)
+                            .then_some("This driver does not accept SERVICE_CONTROL_STOP requests"),
                     ) {
-                        let actions = app.actions.clone();
-                        let svc = drv.service_name.clone();
-                        app.run_shell_action(ui.ctx(), move || {
-                            actions.control_service(&svc, ServiceAction::Stop)
-                        });
-                        app.drivers.request_refresh();
+                        app.pending_service_control =
+                            Some((drv.service_name.clone(), ServiceAction::Stop));
                     }
                     crate::app_ui::vsep(ui, &pal);
                 }
@@ -296,6 +291,14 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
             );
         });
     });
+    ui.horizontal(|ui| {
+        ui.add_space(10.0);
+        ui.label(
+            egui::RichText::new(i18n::tr(K::DriversAntiCheatHint))
+                .size(11.0)
+                .color(pal.text_dim),
+        );
+    });
     ui.add_space(4.0);
 
     let q = crate::search::Query::new(&app.search);
@@ -332,7 +335,10 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
     let sort = app.drivers.sort;
     rows.sort_by(|a, b| {
         let ord = match sort.column {
-            0 => a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()),
+            0 => a
+                .name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase()),
             1 => a.status.cmp(&b.status),
             2 => a.startup_type.cmp(&b.startup_type),
             3 => a
@@ -345,11 +351,18 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
                 .cmp(&b.publisher.to_ascii_lowercase()),
             5 => a.signature.cmp(&b.signature),
             6 => a.base_address.cmp(&b.base_address),
-            7 => a.path.to_ascii_lowercase().cmp(&b.path.to_ascii_lowercase()),
+            7 => a
+                .path
+                .to_ascii_lowercase()
+                .cmp(&b.path.to_ascii_lowercase()),
             _ => Ordering::Equal,
         };
         let ord = if sort.ascending { ord } else { ord.reverse() };
-        ord.then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+        ord.then_with(|| {
+            a.name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+        })
     });
 
     // Use `app.make_table` + `app.persist_table` so column resizing, reordering,
@@ -470,9 +483,8 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
                 let path_trunc = table.text_cell(ui, rect, 7, &d.path, &pal, true);
 
                 let pointer = ui.ctx().pointer_latest_pos();
-                let over = |col: usize| {
-                    pointer.is_some_and(|p| table.col_rect(col, rect).contains(p))
-                };
+                let over =
+                    |col: usize| pointer.is_some_and(|p| table.col_rect(col, rect).contains(p));
                 let tip = if name_trunc && over(0) {
                     Some(d.name.as_str())
                 } else if desc_trunc && over(3) {
@@ -480,7 +492,9 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
                 } else if pub_trunc && over(4) {
                     Some(d.publisher.as_str())
                 } else if d.base_address == 0 && over(6) {
-                    Some("Hidden by Windows KASLR without administrator privileges (or driver not currently loaded)")
+                    Some(
+                        "Hidden by Windows KASLR without administrator privileges (or driver not currently loaded)",
+                    )
                 } else if path_trunc && over(7) {
                     Some(d.path.as_str())
                 } else {
@@ -568,9 +582,13 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
     app.persist_table(&table);
 
     if let Some((svc, action)) = svc_action {
-        let actions = app.actions.clone();
-        app.run_shell_action(&ctx, move || actions.control_service(&svc, action));
-        app.drivers.request_refresh();
+        if matches!(action, ServiceAction::Stop | ServiceAction::Restart) {
+            app.pending_service_control = Some((svc, action));
+        } else {
+            let actions = app.actions.clone();
+            app.run_shell_action(&ctx, move || actions.control_service(&svc, action));
+            app.drivers.request_refresh();
+        }
     }
     if let Some(p) = open_loc {
         let actions = app.actions.clone();
