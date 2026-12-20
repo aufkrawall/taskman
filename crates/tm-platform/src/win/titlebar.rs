@@ -24,6 +24,12 @@
 //!   the last shell message. A cached value outlives a hide or a minimize and
 //!   is then painted into the first frame of the next show — the close button
 //!   flashing red over a window nobody has moved the cursor into yet.
+//! * Whether the frame is *active* is the same kind of non-client fact:
+//!   `WM_NCACTIVATE` is what a native caption dims its title on, and egui's own
+//!   focus flag is a poor stand-in (it is the thing `sync_foreground_focus`
+//!   exists to repair, and it ignores a popup the window owns). The subclass
+//!   records it and wakes the app on a change, so the title greys out as soon
+//!   as another window takes over.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -36,13 +42,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, GetCursorPos, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT,
-    HTCLOSE, HTLEFT, HTMAXBUTTON, HTMINBUTTON, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsIconic,
-    IsWindowVisible, IsZoomed, NCCALCSIZE_PARAMS, PostMessageW, SM_CXFRAME, SM_CXPADDEDBORDER,
-    SM_CYFRAME, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, ShowWindow, WM_ACTIVATE, WM_CLOSE, WM_NCCALCSIZE,
-    WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE,
-    WM_SHOWWINDOW, WM_SIZE,
+    GetClientRect, GetCursorPos, GetForegroundWindow, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
+    HTCAPTION, HTCLIENT, HTCLOSE, HTLEFT, HTMAXBUTTON, HTMINBUTTON, HTRIGHT, HTTOP, HTTOPLEFT,
+    HTTOPRIGHT, IsIconic, IsWindowVisible, IsZoomed, NCCALCSIZE_PARAMS, PostMessageW, SM_CXFRAME,
+    SM_CXPADDEDBORDER, SM_CYFRAME, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, ShowWindow, WM_ACTIVATE,
+    WM_CLOSE, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN,
+    WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_SHOWWINDOW, WM_SIZE,
 };
 use windows::core::{s, w};
 
@@ -96,6 +102,9 @@ struct State {
     /// A `WM_NCMOUSELEAVE` registration is outstanding. The system delivers it
     /// once and forgets the request, so it has to be renewed after each leave.
     leave_tracked: bool,
+    /// The frame is the active one (`WM_NCACTIVATE`). `true` while nothing is
+    /// installed, so a window without this title bar never looks inactive.
+    active: bool,
 }
 
 impl State {
@@ -107,7 +116,14 @@ impl State {
             hovered: 0,
             pressed: 0,
             leave_tracked: false,
+            active: true,
         }
+    }
+
+    /// Record the frame's activation; whether it differs from what was last
+    /// recorded, which is what the app has to be woken for.
+    fn set_active(&mut self, active: bool) -> bool {
+        std::mem::replace(&mut self.active, active) != active
     }
 
     /// Whether a non-client mouse-leave registration has to be made now, and
@@ -155,6 +171,12 @@ pub fn is_active() -> bool {
     INSTALLED.load(Ordering::Relaxed)
 }
 
+/// Whether the window's frame is the active one, as a native caption would
+/// draw it: `false` while another window (or none) has the foreground.
+pub fn window_active() -> bool {
+    tm_core::sync::lock(&STATE).active
+}
+
 pub fn update_layout(layout: TitlebarLayout) {
     tm_core::sync::lock(&STATE).layout = Some(layout);
 }
@@ -198,6 +220,9 @@ pub fn install(hwnd_raw: isize, wake: Wake) {
         state.hovered = 0;
         state.pressed = 0;
         state.leave_tracked = false;
+        // `WM_NCACTIVATE` only reports changes, and the window may already be
+        // foreground (or not) by the time the subclass goes in.
+        state.active = unsafe { GetForegroundWindow() } == hwnd;
     }
 
     // Extend the DWM frame 1 px into the top edge so Windows 11 keeps rounded
@@ -346,6 +371,23 @@ fn refresh_hover(hwnd: HWND) {
         state.wake.clone()
     };
     tracing::debug!(button = code_of(current), "caption button hover changed");
+    if let Some(wake) = wake {
+        wake();
+    }
+}
+
+/// Record the frame's activation and wake the app when it changed, so the
+/// title is repainted dimmed (or restored) instead of waiting for whatever
+/// repaints next.
+fn set_active(hwnd: HWND, active: bool) {
+    let wake = {
+        let mut state = tm_core::sync::lock(&STATE);
+        if state.hwnd != hwnd.0 as isize || !state.set_active(active) {
+            return;
+        }
+        state.wake.clone()
+    };
+    tracing::debug!(active, "window activation changed");
     if let Some(wake) = wake {
         wake();
     }
@@ -514,6 +556,10 @@ unsafe extern "system" fn titlebar_subclass_proc(
                 refresh_hover(hwnd);
             }
         }
+        WM_NCACTIVATE => {
+            // Observed only: the default handling still runs below.
+            set_active(hwnd, wparam.0 != 0);
+        }
         WM_ACTIVATE | WM_SIZE => {
             // Activation and geometry changes can put another (or no) button
             // under a cursor that has not moved.
@@ -616,6 +662,86 @@ mod tests {
             state.take_leave_registration(),
             "the next visit registers again"
         );
+    }
+
+    #[test]
+    fn activation_reports_only_real_changes() {
+        let mut state = State::new();
+        assert!(
+            state.active,
+            "a window without this title bar is never dimmed"
+        );
+        assert!(!state.set_active(true));
+        assert!(state.set_active(false));
+        assert!(!state.set_active(false));
+        assert!(state.set_active(true));
+    }
+
+    /// The title greys out because the subclass hears `WM_NCACTIVATE`: the
+    /// recorded state follows it, and the app is woken exactly when it changes.
+    #[test]
+    fn deactivating_the_frame_is_recorded_and_wakes_the_app_once() {
+        use std::sync::atomic::AtomicUsize;
+        use windows::Win32::Foundation::HINSTANCE;
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, SendMessageW, WS_EX_TOOLWINDOW, WS_POPUP,
+        };
+
+        struct Destroy(HWND);
+        impl Drop for Destroy {
+            fn drop(&mut self) {
+                let _ = unsafe { DestroyWindow(self.0) };
+            }
+        }
+
+        let module = unsafe { GetModuleHandleW(None) }.expect("module handle");
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!("Titlebar activation"),
+                WS_POPUP,
+                0,
+                0,
+                200,
+                100,
+                None,
+                None,
+                Some(HINSTANCE(module.0)),
+                None,
+            )
+        }
+        .expect("test window");
+        let _destroy = Destroy(hwnd);
+
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&wakes);
+        install(
+            hwnd.0 as isize,
+            Arc::new(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+        assert!(is_active(), "the subclass is installed");
+        // A hidden test window is not the foreground window.
+        assert!(!window_active());
+
+        let send = |active: usize| unsafe {
+            SendMessageW(hwnd, WM_NCACTIVATE, Some(WPARAM(active)), Some(LPARAM(0)));
+        };
+        send(1);
+        assert!(window_active());
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        send(1);
+        assert_eq!(wakes.load(Ordering::SeqCst), 1, "no change, no wake");
+        send(0);
+        assert!(!window_active());
+        assert_eq!(wakes.load(Ordering::SeqCst), 2);
+
+        drop(_destroy);
+        assert!(!is_active());
+        assert!(window_active(), "nothing installed is never dimmed");
     }
 
     #[test]

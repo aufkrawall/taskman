@@ -1,3 +1,19 @@
+## 2026-12-21 - Integrated title bar: dimmed title while the window is inactive
+
+- The title text (`app_ui/original.rs`, `top_search_panel`) uses `Palette::text_dim` instead of
+  `text` while the frame is inactive (dark `#9d9d9d` / light `#5f5f5f`, close to the native inactive
+  caption on both themes). Caption glyphs and the icon are unchanged.
+- **Signal:** `WM_NCACTIVATE` in the `win/titlebar.rs` subclass (`State::active`, default `true`,
+  seeded from `GetForegroundWindow` at install), exposed as `tm_platform::titlebar_window_active()`,
+  with a `wake` on every real change. Not egui's `i.focused`: it is the flag
+  `sync_foreground_focus` has to repair (and the app force-sets it in several places), and
+  `WM_NCACTIVATE` is what a native caption keys on (it also keeps the frame active while an owned
+  popup has the activation).
+- Coverage: `titlebar::tests::activation_reports_only_real_changes` and
+  `deactivating_the_frame_is_recorded_and_wakes_the_app_once` (real subclassed window, sends
+  `WM_NCACTIVATE`). The painted colour is GUI-only — verify from the installed build by clicking
+  another window and back.
+
 ## 2026-12-20 - Taskbar tooltip: first placement used a stale size; rounded corners
 
 - **Symptom:** the drive tooltip sometimes showed over the stats widget, then jumped above the

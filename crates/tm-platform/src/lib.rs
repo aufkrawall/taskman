@@ -191,6 +191,18 @@ pub fn titlebar_hovered_button() -> Option<TitlebarButton> {
     None
 }
 
+/// Whether the window's frame is the active one, as a native caption would
+/// draw it. Always `true` where there is no integrated title bar to dim.
+#[cfg(target_os = "windows")]
+pub fn titlebar_window_active() -> bool {
+    win::titlebar::window_active()
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn titlebar_window_active() -> bool {
+    true
+}
+
 /// Make the Windows always-on-top setting win against shell-owned topmost
 /// surfaces too. Non-Windows hosts keep using the toolkit's window level.
 #[cfg(target_os = "windows")]

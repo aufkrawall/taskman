@@ -89,12 +89,20 @@ pub fn top_search_panel(app: &mut TaskManApp, ui_root: &mut egui::Ui, pal: &Pale
                     egui::vec2(16.0, 16.0),
                 );
                 crate::icons::draw_at(ui, icon_rect, Icon::Performance, pal.accent);
+                // A native caption greys its title while another window has the
+                // foreground; the shared dim text colour reads as that on both
+                // themes without a colour of its own.
+                let title_color = if tm_platform::titlebar_window_active() {
+                    pal.text
+                } else {
+                    pal.text_dim
+                };
                 ui.painter().text(
                     Pos2::new(rect.left() + 38.0, rect.center().y),
                     egui::Align2::LEFT_CENTER,
                     i18n::tr(K::WindowTitle),
                     FontId::proportional(12.5),
-                    pal.text,
+                    title_color,
                 );
 
                 // Right: native-style Windows 11 Minimize / Maximize / Close buttons.
