@@ -1426,6 +1426,27 @@ keys! {
     TaskbarColorLabel => ["Textfarbe:", "Text color:"],
     TaskbarColorAuto => ["Automatisch (Taskleiste)", "Auto (taskbar theme)"],
     TaskbarColorCustom => ["Benutzerdefiniert", "Custom"],
+
+    // ------------------------------------------------ kernel drivers
+    TabDrivers => ["Treiber", "Drivers"],
+    FilterAll => ["Alle", "All"],
+    FilterMicrosoft => ["Microsoft", "Microsoft"],
+    FilterSigned => ["Signiert", "Signed"],
+    FilterUnsigned => ["Unsigniert", "Unsigned"],
+    DriversAntiCheatHint => [
+        "Hinweis: Die Abfrage von Kernel-Treibern kann bei manchen Spielen Anti-Cheat-Schutz (z. B. EAC, BattlEye) auslösen.",
+        "Note: Enumerating kernel drivers may trigger anti-cheat protection in some games (e.g. EAC, BattlEye)."
+    ],
+    ColSignature => ["Signatur", "Signature"],
+    ColDriverPath => ["Pfad", "Path"],
+    DriversSummary => [
+        "Treiber: {} | Microsoft: {} | Drittanbieter: {} | Unsigniert: {}",
+        "Drivers: {} | Microsoft: {} | 3rd-party: {} | Unsigned: {}",
+    ],
+    SigMicrosoft => ["Microsoft", "Microsoft"],
+    SigSigned => ["Signiert", "Signed"],
+    SigUnsigned => ["Unsigniert", "Unsigned"],
+    SigUnknown => ["Unbekannt", "Unknown"],
 }
 
 /// Unit words that follow the UI language (used by the formatters).

@@ -367,6 +367,31 @@ pub struct ProcessConnection {
     pub state: Option<TcpState>,
 }
 
+/// Digital signature classification for a loaded kernel driver.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DriverSignatureStatus {
+    Microsoft,
+    Signed,
+    Unsigned,
+    Unknown,
+}
+
+/// One loaded or registered kernel driver / system module (SCM `SERVICE_DRIVER` + `SystemModuleInformation`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KernelDriver {
+    pub name: String,
+    pub service_name: String,
+    pub status: String,
+    pub startup_type: String,
+    pub can_stop: bool,
+    pub base_address: u64,
+    pub path: String,
+    pub description: String,
+    pub publisher: String,
+    pub signature: DriverSignatureStatus,
+    pub is_core: bool,
+}
+
 /// One file a process has an open handle to and/or has read or written since
 /// per-file accounting began.
 ///
@@ -904,6 +929,14 @@ pub trait PlatformActions: Send + Sync {
     /// drawn placeholder. Backends without a shell icon answer `None`.
     fn default_app_icon_rgba(&self) -> Option<(u32, u32, Vec<u8>)> {
         None
+    }
+
+    // ------------------------------------------------ kernel drivers
+    fn supports_kernel_drivers(&self) -> bool {
+        false
+    }
+    fn list_kernel_drivers(&self) -> Result<Vec<KernelDriver>> {
+        Err(tm_core::TmError::Unsupported("kernel drivers"))
     }
 
     fn backend_name(&self) -> &'static str {

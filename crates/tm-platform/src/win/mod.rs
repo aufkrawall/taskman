@@ -6,6 +6,7 @@ pub mod core_service;
 mod cpu_info;
 pub(crate) mod cpu_load;
 mod disk_etw;
+mod drivers;
 mod etw;
 mod explorer_restart;
 mod file_etw;
@@ -931,6 +932,14 @@ impl PlatformActions for WinActions {
     fn default_app_icon_rgba(&self) -> Option<(u32, u32, Vec<u8>)> {
         icons::default_app_icon_rgba().map(|ic| (ic.width, ic.height, ic.rgba))
     }
+
+    fn supports_kernel_drivers(&self) -> bool {
+        true
+    }
+    fn list_kernel_drivers(&self) -> Result<Vec<crate::actions::KernelDriver>> {
+        drivers::list_kernel_drivers()
+    }
+
     fn backend_name(&self) -> &'static str {
         "win32"
     }
