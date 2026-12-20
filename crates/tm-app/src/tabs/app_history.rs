@@ -25,6 +25,9 @@ fn columns() -> Vec<TmColumn> {
 
 #[derive(Debug, Clone)]
 struct Row {
+    /// Unique `AppHistoryDb` entry key (distinguishes different executables
+    /// that share the same display name).
+    key: String,
     name: String,
     icon_path: Option<String>,
     cpu_seconds: f64,
@@ -47,6 +50,7 @@ fn compare_rows(a: &Row, b: &Row, sort: tablekit::SortState) -> Ordering {
     };
     tablekit::directed(primary, sort.ascending)
         .then_with(|| tablekit::cmp_ignore_case(&a.name, &b.name))
+        .then_with(|| a.key.cmp(&b.key))
 }
 
 /// Where a history row's icon comes from.
@@ -118,7 +122,7 @@ fn first_search_match_in_rows(
         .filter(|row| q.matches_any([row.name.as_str()]))
         .collect();
     matches.sort_by(|a, b| compare_rows(a, b, sort));
-    matches.first().map(|r| r.name.clone())
+    matches.first().map(|r| r.key.clone())
 }
 
 pub(crate) fn first_search_match_name(
@@ -133,6 +137,7 @@ pub(crate) fn first_search_match_name(
         .map(|(k, v)| {
             let shown = db_names.get(k).cloned().unwrap_or_else(|| k.clone());
             Row {
+                key: k.clone(),
                 name: shown,
                 icon_path: None,
                 cpu_seconds: v.cpu_seconds,
@@ -163,7 +168,7 @@ fn keyboard_selection(
             .floor()
             .max(1.0) as usize
     });
-    let current = selected.and_then(|name| rows.iter().position(|r| r.name == name));
+    let current = selected.and_then(|key| rows.iter().position(|r| r.key == key));
     if let Some(nav) = search::list_nav(ctx, dialog_open)
         .filter(|_| !tablekit::header_has_focus(ctx, "apphistory"))
         && let Some(next) = search::moved_index(rows.len(), current, nav, page_rows)
@@ -171,8 +176,8 @@ fn keyboard_selection(
     {
         // One-shot scroll parked under the row-owner identity, resolved to a
         // flat row index per frame by the table call below.
-        tablekit::request_row_scroll(ctx, "apphistory", tablekit::stable_key(row.name.as_str()));
-        return Some(row.name.clone());
+        tablekit::request_row_scroll(ctx, "apphistory", tablekit::stable_key(row.key.as_str()));
+        return Some(row.key.clone());
     }
     None
 }
@@ -241,6 +246,7 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
             let shown = db_names.get(k).cloned().unwrap_or_else(|| k.clone());
             let icon_path = resolve_row_icon_path(&db_icons, k, &shown, latest_snap.as_deref());
             Row {
+                key: k.clone(),
                 name: shown,
                 icon_path,
                 cpu_seconds: v.cpu_seconds,
@@ -305,41 +311,41 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
     let avail = crate::widgets::tablekit::table_avail(ui);
     if search::content_has_focus(ui.ctx()) && selected_name(ui.ctx()).is_none() && !rows.is_empty()
     {
-        set_selected_name(ui.ctx(), Some(rows[0].name.clone()));
+        set_selected_name(ui.ctx(), Some(rows[0].key.clone()));
         tablekit::request_row_scroll(
             ui.ctx(),
             "apphistory",
-            tablekit::stable_key(rows[0].name.as_str()),
+            tablekit::stable_key(rows[0].key.as_str()),
         );
     }
     if let Some(typed) = search::list_type_ahead(ui.ctx(), "apphistory", app.modal_open()) {
         let selected = selected_name(ui.ctx());
         let candidates = rows
             .iter()
-            .map(|r| (r.name.clone(), r.name.as_str()))
+            .map(|r| (r.key.clone(), r.name.as_str()))
             .collect::<Vec<_>>();
-        if let Some(name) = search::type_ahead_match(candidates, selected, &typed) {
+        if let Some(key) = search::type_ahead_match(candidates, selected, &typed) {
             tablekit::request_row_scroll(
                 ui.ctx(),
                 "apphistory",
-                tablekit::stable_key(name.as_str()),
+                tablekit::stable_key(key.as_str()),
             );
-            set_selected_name(ui.ctx(), Some(name));
+            set_selected_name(ui.ctx(), Some(key));
         }
     }
     // Arrow/Home/End/Page movement of the visible selection, stored per
     // frame in the page's temp-data key.
-    if let Some(name) = keyboard_selection(
+    if let Some(key) = keyboard_selection(
         ui.ctx(),
         &rows,
         selected_name(ui.ctx()).as_deref(),
         app.modal_open(),
     ) {
-        set_selected_name(ui.ctx(), Some(name));
+        set_selected_name(ui.ctx(), Some(key));
     }
     let focus_row = tablekit::take_row_scroll(ui.ctx(), "apphistory").and_then(|key| {
         rows.iter()
-            .position(|r| tablekit::stable_key(r.name.as_str()) == key)
+            .position(|r| tablekit::stable_key(r.key.as_str()) == key)
     });
     let clicked = crate::widgets::tablekit::scrolled_rows(
         "apphistory",
@@ -362,11 +368,11 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
                 // the table ran: the row closure itself stores a click, so
                 // only a live read keeps every already-painted row of this
                 // frame consistent with it.
-                let is_selected = selected_name(ui.ctx()).as_deref() == Some(row.name.as_str());
-                let (rect, resp) = table.row(ui, &pal, is_selected, row.name.as_str());
+                let is_selected = selected_name(ui.ctx()).as_deref() == Some(row.key.as_str());
+                let (rect, resp) = table.row(ui, &pal, is_selected, row.key.as_str());
                 table.describe_row(ui, &resp, &row.name, ri);
                 if resp.clicked() {
-                    set_selected_name(ui.ctx(), Some(row.name.clone()));
+                    set_selected_name(ui.ctx(), Some(row.key.clone()));
                     // The row painted its fill BEFORE this frame's click was
                     // known, so the clicked row would light up one frame late.
                     // Repaint it now and re-arm the overlay so the heat band
@@ -576,6 +582,7 @@ mod tests {
     #[test]
     fn unavailable_network_sorts_last_in_both_directions() {
         let available = Row {
+            key: "available".into(),
             name: "available".into(),
             icon_path: None,
             cpu_seconds: 0.0,
@@ -583,6 +590,7 @@ mod tests {
             network_available: true,
         };
         let missing = Row {
+            key: "missing".into(),
             name: "missing".into(),
             icon_path: None,
             cpu_seconds: 0.0,
@@ -601,6 +609,7 @@ mod tests {
         ["a", "b", "c"]
             .into_iter()
             .map(|name| Row {
+                key: name.to_owned(),
                 name: name.to_owned(),
                 icon_path: None,
                 cpu_seconds: 1.0,
@@ -701,6 +710,7 @@ mod tests {
     fn search_commit_follows_the_live_sort() {
         let rows = vec![
             Row {
+                key: "Calculator.exe".into(),
                 name: "Calculator.exe".into(),
                 icon_path: None,
                 cpu_seconds: 10.0,
@@ -708,6 +718,7 @@ mod tests {
                 network_available: true,
             },
             Row {
+                key: "Browser.exe".into(),
                 name: "Browser.exe".into(),
                 icon_path: None,
                 cpu_seconds: 20.0,
@@ -735,6 +746,7 @@ mod tests {
     #[test]
     fn row_carries_icon_path() {
         let row = Row {
+            key: r"C:\Tools\test.exe".into(),
             name: "Test App".into(),
             icon_path: Some(r"C:\Tools\test.exe".into()),
             cpu_seconds: 1.0,
@@ -742,5 +754,37 @@ mod tests {
             network_available: true,
         };
         assert_eq!(row.icon_path.as_deref(), Some(r"C:\Tools\test.exe"));
+    }
+
+    #[test]
+    fn duplicate_display_names_keep_distinct_keys() {
+        let rows = vec![
+            Row {
+                key: r"c:\a\taskman.exe".into(),
+                name: "taskman.exe".into(),
+                icon_path: None,
+                cpu_seconds: 2.0,
+                network_bytes: 0,
+                network_available: false,
+            },
+            Row {
+                key: r"d:\b\taskman.exe".into(),
+                name: "taskman.exe".into(),
+                icon_path: None,
+                cpu_seconds: 1.0,
+                network_bytes: 0,
+                network_available: false,
+            },
+        ];
+        assert_ne!(rows[0].key, rows[1].key);
+        let q = crate::search::Query::new("taskman");
+        assert_eq!(
+            first_search_match_in_rows(&rows, &q, tablekit::SortState::new(1, false)).as_deref(),
+            Some(r"c:\a\taskman.exe")
+        );
+        assert_eq!(
+            first_search_match_in_rows(&rows, &q, tablekit::SortState::new(1, true)).as_deref(),
+            Some(r"d:\b\taskman.exe")
+        );
     }
 }
