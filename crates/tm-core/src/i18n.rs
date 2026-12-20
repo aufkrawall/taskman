@@ -729,6 +729,8 @@ keys! {
     ColSize => ["Größe", "Size"],
     ColPath => ["Pfad", "Path"],
     ColGroup => ["Gruppe", "Group"],
+    ColStartupType => ["Starttyp", "Startup type"],
+    ColAccount => ["Konto", "Account"],
     GroupApps => ["Apps", "Apps"],
     GroupBackground => ["Hintergrundprozesse", "Background processes"],
     GroupWindows => ["Windows-Prozesse", "Windows processes"],

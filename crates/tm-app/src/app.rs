@@ -1080,7 +1080,7 @@ impl TaskManApp {
         let services_sort = restored_sort(
             &settings,
             "services",
-            &["name", "pid", "desc", "status", "group"],
+            &crate::tabs::services::COLUMN_IDS,
         )
         .unwrap_or_else(|| crate::widgets::tablekit::SortState::new(0, true));
         // The id list is the page's own, in LOGICAL order — a hardcoded copy
