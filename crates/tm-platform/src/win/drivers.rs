@@ -118,6 +118,10 @@ fn normalize_driver_path(raw: &str, win_dir: &str) -> String {
         // Volume-GUID verbatim path: keep the verbatim form so the guard
         // rejects it rather than misreading it as a relative path.
         trimmed.to_string()
+    } else if lower.starts_with(r"\??\volume{") {
+        // NT-native volume-GUID: rewrite to the verbatim form so the guard
+        // rejects it identically (cached terminal Unknown, not re-probed).
+        format!(r"\\?\{}", &trimmed[4..])
     } else if lower.starts_with(r"\\?\") {
         // Verbatim drive path: canonicalize to the plain drive form so the
         // local-path guard classifies it correctly.
@@ -1026,11 +1030,16 @@ mod tests {
             normalize_driver_path(r"\\?\C:\Vendor\drv.sys", win),
             r"C:\Vendor\drv.sys"
         );
-        // Verbatim UNC keeps its UNC form so the local-path guard rejects it.
+        // Both UNC spellings are rewritten to the Win32 UNC form so the
+        // local-path guard rejects them identically.
         assert_eq!(
             normalize_driver_path(r"\\?\UNC\server\share\drv.sys", win),
-            r"\\?\UNC\server\share\drv.sys"
+            r"\\server\share\drv.sys"
         );
+        assert!(!is_local_driver_path(&normalize_driver_path(
+            r"\\?\UNC\server\share\drv.sys",
+            win
+        )));
         // NT-native UNC is rewritten to the same Win32 UNC form (guard rejects both).
         assert_eq!(
             normalize_driver_path(r"\??\UNC\server\share\drv.sys", win),
@@ -1048,6 +1057,18 @@ mod tests {
             ),
             r"\\?\Volume{12345678-1234-1234-1234-123456789abc}\drv.sys"
         );
+        // NT-native volume-GUID is rewritten to the verbatim form (guard rejects both).
+        assert_eq!(
+            normalize_driver_path(
+                r"\??\Volume{12345678-1234-1234-1234-123456789abc}\drv.sys",
+                win
+            ),
+            r"\\?\Volume{12345678-1234-1234-1234-123456789abc}\drv.sys"
+        );
+        assert!(!is_local_driver_path(&normalize_driver_path(
+            r"\??\Volume{12345678-1234-1234-1234-123456789abc}\drv.sys",
+            win
+        )));
     }
 
     #[test]
