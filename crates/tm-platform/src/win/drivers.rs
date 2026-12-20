@@ -110,8 +110,13 @@ fn windows_dir() -> String {
 fn normalize_driver_path(raw: &str, win_dir: &str) -> String {
     let trimmed = raw.trim().trim_matches('"');
     let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with(r"\\?\unc\") {
-        // Verbatim UNC: keep the UNC form so the local-path guard rejects it.
+    if lower.starts_with(r"\\?\unc\") || lower.starts_with(r"\??\unc\") {
+        // Verbatim/NT-native UNC: rewrite both to the Win32 UNC form so the
+        // local-path guard rejects them identically (8-byte prefix either way).
+        format!(r"\\{}", &trimmed[8..])
+    } else if lower.starts_with(r"\\?\volume{") {
+        // Volume-GUID verbatim path: keep the verbatim form so the guard
+        // rejects it rather than misreading it as a relative path.
         trimmed.to_string()
     } else if lower.starts_with(r"\\?\") {
         // Verbatim drive path: canonicalize to the plain drive form so the
@@ -341,8 +346,15 @@ fn extract_verified_signer(state_data: HANDLE) -> Option<String> {
 }
 
 enum VerifyOutcome {
-    Verified { signer: Option<String> },
+    Verified {
+        signer: Option<String>,
+    },
     Unsigned,
+    /// Present but not validating (expired, untrusted root, distrust, …) or a
+    /// catalog that itself failed verification. Terminal: safe to cache.
+    /// Maps to DriverSignatureStatus::Unknown; distinct from outer `None`
+    /// (transient API/IO failure, re-probed next cycle).
+    Invalid,
 }
 
 /// Explicit distrust, a tampered digest or revocation must never be laundered
@@ -396,7 +408,10 @@ fn is_microsoft_subject(subject: &str) -> bool {
     false
 }
 
-/// Pure outcome → status mapping (no I/O), unit-tested in `mod tests`.
+/// Deterministic outcome → status mapping (no file I/O; may emit one debug
+/// line via `is_microsoft_subject`), unit-tested in `mod tests`.
+/// `Invalid` (terminal trust failure) and outer `None` (transient API/IO
+/// failure) both render as `Unknown`; they differ only in cacheability.
 fn classify_signature(outcome: Option<VerifyOutcome>) -> DriverSignatureStatus {
     match outcome {
         Some(VerifyOutcome::Verified { signer }) => match signer.as_deref() {
@@ -404,7 +419,7 @@ fn classify_signature(outcome: Option<VerifyOutcome>) -> DriverSignatureStatus {
             _ => DriverSignatureStatus::Signed,
         },
         Some(VerifyOutcome::Unsigned) => DriverSignatureStatus::Unsigned,
-        None => DriverSignatureStatus::Unknown,
+        Some(VerifyOutcome::Invalid) | None => DriverSignatureStatus::Unknown,
     }
 }
 
@@ -460,7 +475,7 @@ fn verify_catalog_signature_offline(
                 embedded_status = format_args!("{embedded_status:#010x}"),
                 "driver signature present but not validating (no catalog entry)"
             );
-            None
+            Some(VerifyOutcome::Invalid)
         };
     }
 
@@ -506,7 +521,7 @@ fn verify_catalog_signature_offline(
                 embedded_status = format_args!("{embedded_status:#010x}"),
                 "driver catalog signature did not verify"
             );
-            outcome = None;
+            outcome = Some(VerifyOutcome::Invalid);
         }
         data.dw_state_action = WTD_STATEACTION_CLOSE;
         unsafe {
@@ -576,7 +591,7 @@ fn verify_authenticode_offline(path: &str) -> Option<VerifyOutcome> {
             status = format_args!("{status:#010x}"),
             "driver signature hard trust failure"
         );
-        return None;
+        return Some(VerifyOutcome::Invalid);
     }
     // Many Windows PnP / third-party drivers (e.g. oem*.cat) are catalog-signed
     // rather than embedded-signed; fall back to Security Catalog verification.
@@ -625,13 +640,14 @@ fn lookup_or_probe_meta(path: &str) -> CachedDriverMeta {
         }
     }
 
-    let meta = probe_meta(path);
+    let (meta, cacheable) = probe_meta(path);
 
-    // Do not cache `Unknown`: it also covers transient failures (e.g.
-    // CryptCATAdminAcquireContext), which should be re-probed on the next
-    // cycle instead of being cached for the process lifetime. Non-local
-    // paths land here too; re-checking them costs only the path predicate.
-    if meta.signature != DriverSignatureStatus::Unknown {
+    // Cache terminal outcomes (Verified/Unsigned/Invalid and non-local paths):
+    // they are stable, so caching avoids re-hashing and re-verifying on every
+    // refresh and logs each trust failure only once per process. Transient
+    // API/IO failures (outer None) are deliberately not cached — they are
+    // re-probed on the next cycle.
+    if cacheable {
         let mut guard = tm_core::sync::lock(&META_CACHE);
         guard
             .get_or_insert_with(HashMap::new)
@@ -644,13 +660,19 @@ fn lookup_or_probe_meta(path: &str) -> CachedDriverMeta {
 /// this feature (version query AND signature verification) happens here,
 /// behind the local-path guard, so a UNC ImagePath can never trigger an SMB
 /// probe. The path itself stays visible in the UI; only metadata is withheld.
-fn probe_meta(path: &str) -> CachedDriverMeta {
+/// Returns the metadata plus whether it is cacheable: terminal outcomes
+/// (Verified/Unsigned/Invalid and non-local paths) are stable and cached;
+/// outer-`None` transient API/IO failures are re-probed next cycle.
+fn probe_meta(path: &str) -> (CachedDriverMeta, bool) {
     if !is_local_driver_path(path) {
-        return CachedDriverMeta {
-            description: String::new(),
-            publisher: String::new(),
-            signature: DriverSignatureStatus::Unknown,
-        };
+        return (
+            CachedDriverMeta {
+                description: String::new(),
+                publisher: String::new(),
+                signature: DriverSignatureStatus::Unknown,
+            },
+            true,
+        );
     }
 
     let [description, publisher] = version::query(path);
@@ -661,13 +683,25 @@ fn probe_meta(path: &str) -> CachedDriverMeta {
             "verified driver signature without extractable signer subject"
         );
     }
+    if outcome.is_none() {
+        // Transient API/IO failure — re-probed next cycle; debug-level only so
+        // an inconclusive driver does not spam the daily log every refresh.
+        tracing::debug!(
+            path,
+            "driver signature status inconclusive (transient failure)"
+        );
+    }
+    let cacheable = outcome.is_some();
     let signature = classify_signature(outcome);
 
-    CachedDriverMeta {
-        description,
-        publisher,
-        signature,
-    }
+    (
+        CachedDriverMeta {
+            description,
+            publisher,
+            signature,
+        },
+        cacheable,
+    )
 }
 
 fn startup_type_label(start_type: scm::SERVICE_START_TYPE) -> &'static str {
@@ -997,6 +1031,23 @@ mod tests {
             normalize_driver_path(r"\\?\UNC\server\share\drv.sys", win),
             r"\\?\UNC\server\share\drv.sys"
         );
+        // NT-native UNC is rewritten to the same Win32 UNC form (guard rejects both).
+        assert_eq!(
+            normalize_driver_path(r"\??\UNC\server\share\drv.sys", win),
+            r"\\server\share\drv.sys"
+        );
+        assert!(!is_local_driver_path(&normalize_driver_path(
+            r"\??\UNC\server\share\drv.sys",
+            win
+        )));
+        // Volume-GUID verbatim paths stay verbatim so the guard rejects them.
+        assert_eq!(
+            normalize_driver_path(
+                r"\\?\Volume{12345678-1234-1234-1234-123456789abc}\drv.sys",
+                win
+            ),
+            r"\\?\Volume{12345678-1234-1234-1234-123456789abc}\drv.sys"
+        );
     }
 
     #[test]
@@ -1017,6 +1068,7 @@ mod tests {
     fn classifies_signature_outcomes() {
         use DriverSignatureStatus::*;
         assert_eq!(classify_signature(None), Unknown);
+        assert_eq!(classify_signature(Some(VerifyOutcome::Invalid)), Unknown);
         assert_eq!(classify_signature(Some(VerifyOutcome::Unsigned)), Unsigned);
         assert_eq!(
             classify_signature(Some(VerifyOutcome::Verified { signer: None })),

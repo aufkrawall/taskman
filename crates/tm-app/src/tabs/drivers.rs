@@ -332,6 +332,9 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
                 d.name.as_str(),
                 d.service_name.as_str(),
                 status_label(lang, d.status),
+                // Also match the English label so keyword search works in both
+                // languages regardless of the active UI language.
+                status_label(i18n::Lang::En, d.status),
                 d.startup_type.as_str(),
                 d.description.as_str(),
                 d.publisher.as_str(),
