@@ -1,3 +1,28 @@
+## 2026-12-20 - Integrated title bar caption hover: live from the cursor, woken on change
+
+- Reported: Minimize/Maximize/Close reacted only after a delay (the X turned red a moment after the
+  cursor arrived), and reopening the window from the taskbar widget briefly painted the close button
+  red with the cursor over the taskbar.
+- Two root causes, both in `win/titlebar.rs`:
+  - The hover was a *cache of the last `WM_NCMOUSEMOVE`*, and `HOVERED_BTN` survived a hide (the X
+    button hides to the tray with the cursor still on it) and a minimize. The first frame after the
+    next show then painted the stale button; nothing corrected it until a fresh move message.
+  - A caption button is a **non-client** area, so none of its mouse messages reach egui/winit, and
+    nothing requested a repaint on a hover change. The hover appeared on the first frame that some
+    other event (a sampler publication, a toast, a client-area move) happened to paint — up to a
+    second later.
+- Fix: `hovered_button()` resolves the hover from `GetCursorPos` + the same geometry
+  `WM_NCHITTEST` answers (`caption_button_at`, pure and unit-tested), and refuses to report anything
+  for a point outside the client area or for a window that is not shown (`IsWindowVisible`,
+  `IsIconic`); `refresh_hover` re-resolves on `WM_NCHITTEST`/`WM_NCMOUSEMOVE`/`WM_NCMOUSELEAVE`/
+  `WM_SHOWWINDOW`/`WM_ACTIVATE`/`WM_SIZE` and calls the `wake` installed with the title bar
+  (`egui::Context::request_repaint`) only when the answer changed. A hide drops the hover outright
+  (`forget_hover`) because `IsWindowVisible` is still true while `WM_SHOWWINDOW` runs.
+- Coverage: four pure tests in `win/titlebar.rs` pin the button mapping and the two stale cases
+  (cursor outside the client area, layout one frame behind a shrink). The wake path itself is
+  GUI-only (no headless harness for a window procedure); verify visually from
+  `target/release/taskman.exe`.
+
 ## 2026-12-14 - v0.1.43 released (per-file I/O tracking became a setting)
 
 - Release: `e80e8c1f` (bump), tag `v0.1.43`, 22 assets. One `python build.py --check --audit` run on

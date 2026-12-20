@@ -5,31 +5,55 @@
 //! Windows 11 Snap Layouts (via `HTMAXBUTTON`), while extending the client
 //! area to the very top edge so the app icon, title, search box, and caption
 //! buttons all share a single seamless row.
+//!
+//! The caption buttons are painted by egui but hit-tested by Windows, and that
+//! split is where the hover has to be careful:
+//!
+//! * A caption button is a *non-client* area, so none of its mouse messages
+//!   reaches egui. A hover the app has to paint therefore needs its own wake
+//!   (`Wake`), or the highlight waits for whatever repaints next.
+//! * The hover is resolved from the **cursor's current position**, never from
+//!   the last shell message. A cached value outlives a hide or a minimize and
+//!   is then painted into the first frame of the next show — the close button
+//!   flashing red over a window nobody has moved the cursor into yet.
 
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTCLOSE, HTLEFT,
-    HTMAXBUTTON, HTMINBUTTON, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsZoomed, NCCALCSIZE_PARAMS,
-    PostMessageW, SM_CXFRAME, SM_CXPADDEDBORDER, SM_CYFRAME, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
-    ShowWindow, WM_CLOSE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN,
-    WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE,
+    GetClientRect, GetCursorPos, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT,
+    HTCLOSE, HTLEFT, HTMAXBUTTON, HTMINBUTTON, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsIconic,
+    IsWindowVisible, IsZoomed, NCCALCSIZE_PARAMS, PostMessageW, SM_CXFRAME, SM_CXPADDEDBORDER,
+    SM_CYFRAME, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, ShowWindow, WM_ACTIVATE, WM_CLOSE, WM_NCCALCSIZE,
+    WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE,
+    WM_SHOWWINDOW, WM_SIZE,
 };
 use windows::core::{s, w};
 
 const SUBCLASS_ID: usize = 0x544D_5442; // "TMTB"
+
+/// Called whenever the caption hover changes.
+///
+/// Expected to be something like `egui::Context::request_repaint`: thread-safe,
+/// and safe to call while the app holds nothing.
+type Wake = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CaptionButton {
     Minimize = 1,
     Maximize = 2,
     Close = 3,
+}
+
+impl CaptionButton {
+    fn code(self) -> u8 {
+        self as u8
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -46,17 +70,34 @@ pub struct TitlebarLayout {
     pub close_btn: Option<[f32; 4]>,
 }
 
+/// Everything the subclass remembers about the window it is installed on.
+struct State {
+    hwnd: isize,
+    wake: Option<Wake>,
+    /// The geometry the app published on its last frame; `None` until then,
+    /// when no caption button can be hit yet.
+    layout: Option<TitlebarLayout>,
+    /// The caption button the last resolve found under the cursor — that is,
+    /// what the app painted, and therefore what a change is measured against.
+    hovered: u8,
+    /// The caption button a non-client button-down started on.
+    pressed: u8,
+}
+
+impl State {
+    const fn new() -> Self {
+        State {
+            hwnd: 0,
+            wake: None,
+            layout: None,
+            hovered: 0,
+            pressed: 0,
+        }
+    }
+}
+
 static INSTALLED: AtomicBool = AtomicBool::new(false);
-static HOVERED_BTN: AtomicU8 = AtomicU8::new(0);
-static PRESSED_BTN: AtomicU8 = AtomicU8::new(0);
-static LAYOUT: Mutex<TitlebarLayout> = Mutex::new(TitlebarLayout {
-    bar_height: 40.0,
-    ppp: 0.0,
-    search_rect: None,
-    min_btn: None,
-    max_btn: None,
-    close_btn: None,
-});
+static STATE: Mutex<State> = Mutex::new(State::new());
 
 #[repr(C)]
 struct Margins {
@@ -85,19 +126,29 @@ pub fn is_active() -> bool {
 }
 
 pub fn update_layout(layout: TitlebarLayout) {
-    *tm_core::sync::lock(&LAYOUT) = layout;
+    tm_core::sync::lock(&STATE).layout = Some(layout);
 }
 
+/// The caption button the cursor is over right now.
+///
+/// Resolved from the cursor instead of read back from the last
+/// `WM_NCMOUSEMOVE`: the answer has to be true for the frame that asks, and a
+/// value cached across a hide, a minimize or an activation change is how a
+/// window comes back showing a button the cursor is nowhere near.
 pub fn hovered_button() -> Option<CaptionButton> {
-    match HOVERED_BTN.load(Ordering::Relaxed) {
-        1 => Some(CaptionButton::Minimize),
-        2 => Some(CaptionButton::Maximize),
-        3 => Some(CaptionButton::Close),
-        _ => None,
+    let hwnd = tm_core::sync::lock(&STATE).hwnd;
+    if hwnd == 0 {
+        return None;
     }
+    let hovered = resolve_hover(HWND(hwnd as *mut _));
+    // What this frame paints is what the next change is measured against, so a
+    // later message neither re-wakes for a value already on screen nor misses
+    // one that is not.
+    tm_core::sync::lock(&STATE).hovered = code_of(hovered);
+    hovered
 }
 
-pub fn install(hwnd_raw: isize) {
+pub fn install(hwnd_raw: isize, wake: Wake) {
     if hwnd_raw == 0 || INSTALLED.load(Ordering::Relaxed) {
         return;
     }
@@ -107,6 +158,16 @@ pub fn install(hwnd_raw: isize) {
         return;
     }
     INSTALLED.store(true, Ordering::Relaxed);
+    {
+        let mut state = tm_core::sync::lock(&STATE);
+        state.hwnd = hwnd_raw;
+        state.wake = Some(wake);
+        // Nothing is hovered or pressed on a window that has just been
+        // installed: both are facts about the cursor, re-resolved on the next
+        // frame and on the next message.
+        state.hovered = 0;
+        state.pressed = 0;
+    }
 
     // Extend the DWM frame 1 px into the top edge so Windows 11 keeps rounded
     // corners, drop shadow, and the subtle border around the client area.
@@ -139,13 +200,134 @@ fn hit_rect(rect: Option<[f32; 4]>, x: f32, y: f32) -> bool {
     rect.is_some_and(|[l, t, r, b]| x >= l && x <= r && y >= t && y <= b)
 }
 
+fn code_of(button: Option<CaptionButton>) -> u8 {
+    button.map_or(0, CaptionButton::code)
+}
+
+fn hit_code_of(button: CaptionButton) -> u32 {
+    match button {
+        CaptionButton::Minimize => HTMINBUTTON,
+        CaptionButton::Maximize => HTMAXBUTTON,
+        CaptionButton::Close => HTCLOSE,
+    }
+}
+
 fn btn_from_hit(hit: isize) -> u8 {
     match hit as u32 {
-        HTMINBUTTON => CaptionButton::Minimize as u8,
-        HTMAXBUTTON => CaptionButton::Maximize as u8,
-        HTCLOSE => CaptionButton::Close as u8,
+        HTMINBUTTON => CaptionButton::Minimize.code(),
+        HTMAXBUTTON => CaptionButton::Maximize.code(),
+        HTCLOSE => CaptionButton::Close.code(),
         _ => 0,
     }
+}
+
+/// The caption button covering `point`, given the client area, both in egui
+/// points.
+///
+/// Pure on purpose: the hover must ask the question `WM_NCHITTEST` answers, or
+/// the app paints a highlight on a spot Windows hands to the caption. A point
+/// outside the client area hovers nothing — the cursor is over another window
+/// or over the shell — which is what keeps a layout that is one frame behind a
+/// resize, or a hover that survived a hide, from painting a button the cursor
+/// is nowhere near.
+fn caption_button_at(
+    layout: &TitlebarLayout,
+    client: [f32; 2],
+    point: [f32; 2],
+) -> Option<CaptionButton> {
+    let inside = point[0] >= 0.0 && point[1] >= 0.0 && point[0] < client[0] && point[1] < client[1];
+    if !inside {
+        return None;
+    }
+    if hit_rect(layout.close_btn, point[0], point[1]) {
+        return Some(CaptionButton::Close);
+    }
+    if hit_rect(layout.max_btn, point[0], point[1]) {
+        return Some(CaptionButton::Maximize);
+    }
+    if hit_rect(layout.min_btn, point[0], point[1]) {
+        return Some(CaptionButton::Minimize);
+    }
+    None
+}
+
+/// Pixels per egui point, falling back to the window DPI while the app has not
+/// published a scale yet.
+fn scale_for(hwnd: HWND, layout: &TitlebarLayout) -> f32 {
+    if layout.ppp.is_finite() && layout.ppp > 0.0 {
+        layout.ppp
+    } else {
+        unsafe { GetDpiForWindow(hwnd) }.max(96) as f32 / 96.0
+    }
+}
+
+/// A client rect in egui points.
+fn client_points(client: RECT, scale: f32) -> [f32; 2] {
+    [client.right as f32 / scale, client.bottom as f32 / scale]
+}
+
+/// The caption button under the cursor, resolved from where the cursor really
+/// is.
+fn resolve_hover(hwnd: HWND) -> Option<CaptionButton> {
+    let layout = tm_core::sync::lock(&STATE).layout?;
+    // A window the shell is not showing — hidden to the tray, minimized — has
+    // nothing under the cursor, whatever the last mouse message claimed.
+    if !unsafe { IsWindowVisible(hwnd) }.as_bool() || unsafe { IsIconic(hwnd) }.as_bool() {
+        return None;
+    }
+    let mut point = POINT::default();
+    if unsafe { GetCursorPos(&mut point) }.is_err() {
+        return None;
+    }
+    if !unsafe { ScreenToClient(hwnd, &mut point) }.as_bool() {
+        return None;
+    }
+    let mut client = RECT::default();
+    if unsafe { GetClientRect(hwnd, &mut client) }.is_err() {
+        return None;
+    }
+    let scale = scale_for(hwnd, &layout);
+    caption_button_at(
+        &layout,
+        client_points(client, scale),
+        [point.x as f32 / scale, point.y as f32 / scale],
+    )
+}
+
+/// Re-resolve the hover and wake the app when the answer changed.
+///
+/// The wake is what makes the buttons react: a caption button is a non-client
+/// area, so the only thing that would otherwise repaint a hover change is an
+/// unrelated frame, and the highlight then trails the cursor by up to whatever
+/// the app repaints next.
+fn refresh_hover(hwnd: HWND) {
+    if tm_core::sync::lock(&STATE).hwnd != hwnd.0 as isize {
+        return;
+    }
+    let current = resolve_hover(hwnd);
+    let wake = {
+        let mut state = tm_core::sync::lock(&STATE);
+        let code = code_of(current);
+        if state.hovered == code {
+            return;
+        }
+        state.hovered = code;
+        state.wake.clone()
+    };
+    tracing::debug!(button = code_of(current), "caption button hover changed");
+    if let Some(wake) = wake {
+        wake();
+    }
+}
+
+/// Drop the hover and the press because the window is going off screen: during
+/// `WM_SHOWWINDOW` for a hide the window still counts as visible, so resolving
+/// would keep the button the cursor happens to still be over and paint it into
+/// the first frame after the next show.
+fn forget_hover() {
+    let mut state = tm_core::sync::lock(&STATE);
+    state.hovered = 0;
+    state.pressed = 0;
 }
 
 fn execute_caption_button(hwnd: HWND, btn: u8) {
@@ -205,6 +387,12 @@ unsafe extern "system" fn titlebar_subclass_proc(
             return LRESULT(0);
         }
         WM_NCHITTEST => {
+            // Windows asks this question about the cursor, so it is also the
+            // moment the hover can have changed. Refreshing here (and waking on
+            // a change) is what keeps a caption button's highlight on the
+            // button the cursor is actually over.
+            refresh_hover(hwnd);
+
             let def = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
             // Preserve native edge resizing corners/sides first.
             match def.0 as u32 {
@@ -220,13 +408,9 @@ unsafe extern "system" fn titlebar_subclass_proc(
 
             let mut client = RECT::default();
             let _ = unsafe { GetClientRect(hwnd, &mut client) };
-            let layout = *tm_core::sync::lock(&LAYOUT);
+            let layout = tm_core::sync::lock(&STATE).layout.unwrap_or_default();
             let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
-            let scale = if layout.ppp.is_finite() && layout.ppp > 0.0 {
-                layout.ppp
-            } else {
-                dpi as f32 / 96.0
-            };
+            let scale = scale_for(hwnd, &layout);
             let lx = pt.x as f32 / scale;
             let ly = pt.y as f32 / scale;
 
@@ -246,14 +430,9 @@ unsafe extern "system" fn titlebar_subclass_proc(
                 return LRESULT(HTTOP as isize);
             }
 
-            if hit_rect(layout.close_btn, lx, ly) {
-                return LRESULT(HTCLOSE as isize);
-            }
-            if hit_rect(layout.max_btn, lx, ly) {
-                return LRESULT(HTMAXBUTTON as isize);
-            }
-            if hit_rect(layout.min_btn, lx, ly) {
-                return LRESULT(HTMINBUTTON as isize);
+            if let Some(button) = caption_button_at(&layout, client_points(client, scale), [lx, ly])
+            {
+                return LRESULT(hit_code_of(button) as isize);
             }
             if ly >= 0.0 && ly < layout.bar_height {
                 if hit_rect(layout.search_rect, lx, ly) {
@@ -264,31 +443,49 @@ unsafe extern "system" fn titlebar_subclass_proc(
             return LRESULT(HTCLIENT as isize);
         }
         WM_NCMOUSEMOVE => {
-            let btn = btn_from_hit(wparam.0 as isize);
-            let prev = HOVERED_BTN.swap(btn, Ordering::Relaxed);
-            if btn != prev {
-                // Keep Win32 from painting legacy button glyphs on top.
-                return LRESULT(0);
-            }
+            // The message carries the button, the cursor is the truth.
+            refresh_hover(hwnd);
+            // Keep Win32 from painting legacy button glyphs on top.
             return LRESULT(0);
         }
         WM_NCMOUSELEAVE => {
-            HOVERED_BTN.store(0, Ordering::Relaxed);
-            PRESSED_BTN.store(0, Ordering::Relaxed);
+            tm_core::sync::lock(&STATE).pressed = 0;
+            refresh_hover(hwnd);
             return LRESULT(0);
+        }
+        WM_SHOWWINDOW => {
+            // A show is where a hover left over from the previous one would be
+            // painted, so it is resolved again before anything is drawn.
+            if wparam.0 == 0 {
+                forget_hover();
+            } else {
+                refresh_hover(hwnd);
+            }
+        }
+        WM_ACTIVATE | WM_SIZE => {
+            // Activation and geometry changes can put another (or no) button
+            // under a cursor that has not moved.
+            refresh_hover(hwnd);
         }
         WM_NCLBUTTONDOWN => {
             let btn = btn_from_hit(wparam.0 as isize);
             if btn != 0 {
-                PRESSED_BTN.store(btn, Ordering::Relaxed);
+                tm_core::sync::lock(&STATE).pressed = btn;
                 return LRESULT(0);
             }
         }
         WM_NCLBUTTONUP => {
             let btn = btn_from_hit(wparam.0 as isize);
-            let pressed = PRESSED_BTN.swap(0, Ordering::Relaxed);
+            let pressed = {
+                let mut state = tm_core::sync::lock(&STATE);
+                std::mem::take(&mut state.pressed)
+            };
             if btn != 0 && btn == pressed {
                 execute_caption_button(hwnd, btn);
+                // The action changes what the cursor is over — a minimize ends
+                // the hover outright — so the highlight is resolved again
+                // instead of being left as the pre-click one.
+                refresh_hover(hwnd);
                 return LRESULT(0);
             }
         }
@@ -296,8 +493,89 @@ unsafe extern "system" fn titlebar_subclass_proc(
             let _ =
                 unsafe { RemoveWindowSubclass(hwnd, Some(titlebar_subclass_proc), SUBCLASS_ID) };
             INSTALLED.store(false, Ordering::Relaxed);
+            let mut state = tm_core::sync::lock(&STATE);
+            if state.hwnd == hwnd.0 as isize {
+                *state = State::new();
+            }
         }
         _ => {}
     }
     unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CLIENT: [f32; 2] = [1038.0, 800.0];
+
+    fn layout() -> TitlebarLayout {
+        TitlebarLayout {
+            bar_height: 42.0,
+            ppp: 1.0,
+            search_rect: Some([300.0, 5.0, 800.0, 37.0]),
+            min_btn: Some([900.0, 0.0, 946.0, 42.0]),
+            max_btn: Some([946.0, 0.0, 992.0, 42.0]),
+            close_btn: Some([992.0, 0.0, 1038.0, 42.0]),
+        }
+    }
+
+    #[test]
+    fn each_caption_button_hit_tests_to_itself() {
+        let layout = layout();
+        assert_eq!(
+            caption_button_at(&layout, CLIENT, [920.0, 21.0]),
+            Some(CaptionButton::Minimize)
+        );
+        assert_eq!(
+            caption_button_at(&layout, CLIENT, [970.0, 21.0]),
+            Some(CaptionButton::Maximize)
+        );
+        assert_eq!(
+            caption_button_at(&layout, CLIENT, [1010.0, 21.0]),
+            Some(CaptionButton::Close)
+        );
+    }
+
+    #[test]
+    fn the_caption_strip_and_the_search_box_are_not_buttons() {
+        let layout = layout();
+        // Drag region between the title and the buttons.
+        assert_eq!(caption_button_at(&layout, CLIENT, [200.0, 21.0]), None);
+        // Inside the search box, which is a client area.
+        assert_eq!(caption_button_at(&layout, CLIENT, [500.0, 21.0]), None);
+        // Below the bar.
+        assert_eq!(caption_button_at(&layout, CLIENT, [1000.0, 60.0]), None);
+    }
+
+    /// The regression this module's hover tracking exists for: a window that
+    /// comes back while the cursor is somewhere else must not paint the button
+    /// it was hovering when it was last on screen. The cursor is outside the
+    /// client area, so nothing is hovered, however plausible the stored
+    /// geometry looks.
+    #[test]
+    fn a_cursor_outside_the_client_area_hovers_nothing() {
+        let layout = layout();
+        // Over the taskbar, below the window.
+        assert_eq!(caption_button_at(&layout, CLIENT, [1010.0, 900.0]), None);
+        // Above the window.
+        assert_eq!(caption_button_at(&layout, CLIENT, [1010.0, -4.0]), None);
+        // Right of the window, where the old layout still has a close rect.
+        assert_eq!(caption_button_at(&layout, CLIENT, [1100.0, 21.0]), None);
+        // Exactly on the bottom edge, which is outside.
+        assert_eq!(
+            caption_button_at(&layout, CLIENT, [1010.0, CLIENT[1]]),
+            None
+        );
+    }
+
+    /// The published geometry is one frame behind a resize, so it can still
+    /// describe buttons a smaller window no longer has.
+    #[test]
+    fn geometry_from_a_larger_window_cannot_hover_outside_the_current_one() {
+        let layout = layout();
+        let shrunk = [900.0, 800.0];
+        assert_eq!(caption_button_at(&layout, shrunk, [1010.0, 21.0]), None);
+        assert_eq!(caption_button_at(&layout, shrunk, [870.0, 21.0]), None);
+    }
 }

@@ -137,13 +137,20 @@ pub struct TitlebarLayout {
     pub close_btn: Option<[f32; 4]>,
 }
 
+/// Install the integrated title bar on `hwnd`.
+///
+/// `wake` is called from inside the window procedure whenever the caption
+/// hover changes, and is expected to be something like
+/// `egui::Context::request_repaint`: the buttons are non-client areas, so their
+/// mouse messages never reach egui and nothing else would repaint the
+/// highlight.
 #[cfg(target_os = "windows")]
-pub fn install_integrated_titlebar(hwnd: isize) {
-    win::titlebar::install(hwnd);
+pub fn install_integrated_titlebar(hwnd: isize, wake: std::sync::Arc<dyn Fn() + Send + Sync>) {
+    win::titlebar::install(hwnd, wake);
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn install_integrated_titlebar(_hwnd: isize) {}
+pub fn install_integrated_titlebar(_hwnd: isize, _wake: std::sync::Arc<dyn Fn() + Send + Sync>) {}
 
 #[cfg(target_os = "windows")]
 pub fn is_integrated_titlebar_active() -> bool {
