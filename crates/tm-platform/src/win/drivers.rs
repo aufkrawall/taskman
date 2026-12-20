@@ -9,6 +9,7 @@ use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::sync::{Mutex, OnceLock};
 use tm_core::error::{Result, TmError};
+use tm_core::i18n::{self, K};
 use tm_core::model::ServiceStatus;
 use windows::Wdk::System::SystemInformation::{NtQuerySystemInformation, SYSTEM_INFORMATION_CLASS};
 use windows::Win32::Foundation::{ERROR_SUCCESS, HANDLE, HWND, STATUS_INFO_LENGTH_MISMATCH};
@@ -671,11 +672,11 @@ fn probe_meta(path: &str) -> CachedDriverMeta {
 
 fn startup_type_label(start_type: scm::SERVICE_START_TYPE) -> &'static str {
     match start_type {
-        scm::SERVICE_BOOT_START => "Boot",
-        scm::SERVICE_SYSTEM_START => "System",
-        scm::SERVICE_AUTO_START => "Automatic",
-        scm::SERVICE_DEMAND_START => "Manual",
-        scm::SERVICE_DISABLED => "Disabled",
+        scm::SERVICE_BOOT_START => i18n::tr(K::StartupBoot),
+        scm::SERVICE_SYSTEM_START => i18n::tr(K::StartupSystem),
+        scm::SERVICE_AUTO_START => i18n::tr(K::StartupAutomatic),
+        scm::SERVICE_DEMAND_START => i18n::tr(K::StartupManual),
+        scm::SERVICE_DISABLED => i18n::tr(K::StartupDisabled),
         _ => "—",
     }
 }
@@ -928,7 +929,7 @@ pub fn list_kernel_drivers() -> Result<Vec<KernelDriver>> {
             service_name: String::new(),
             status: ServiceStatus::Running,
             startup_type: if is_core {
-                "Core".to_string()
+                i18n::tr(K::StartupCore).to_string()
             } else {
                 "—".to_string()
             },
