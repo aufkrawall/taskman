@@ -1686,6 +1686,71 @@ pub fn settings_dialog(app: &mut TaskManApp, ctx: &egui::Context, _pal: &theme::
                 }
             }
 
+            #[cfg(target_os = "windows")]
+            {
+                use tm_platform::actions::TaskManagerReplacementState;
+                app.poll_advanced_state(ctx);
+                if let Some(state) = app.task_manager_replacement_state.clone() {
+                    let mut replace = matches!(
+                        state,
+                        TaskManagerReplacementState::Enabled
+                            | TaskManagerReplacementState::Stale(_)
+                    );
+                    if crate::widgets::controls::checkbox(
+                        ui,
+                        &mut replace,
+                        i18n::tr(K::ReplaceTaskManager),
+                        _pal,
+                    )
+                    .changed()
+                    {
+                        let actions = app.actions.clone();
+                        app.run_action(
+                            ctx,
+                            || i18n::tr(K::TmIntegrationRequested).to_string(),
+                            move || actions.set_task_manager_replacement(replace),
+                        );
+                    }
+                    ui.label(
+                        egui::RichText::new(i18n::tr(K::ReplaceTaskManagerHint))
+                            .size(11.0)
+                            .color(_pal.text_dim),
+                    );
+                    match state {
+                        TaskManagerReplacementState::Stale(value) => {
+                            let missing = tm_platform::win::replacement_target_missing(&value);
+                            ui.label(
+                                egui::RichText::new(if missing {
+                                    i18n::tr(K::TmRegistrationMissing)
+                                } else {
+                                    i18n::tr(K::TmRegistrationForeign)
+                                })
+                                .size(11.5)
+                                .color(_pal.text_dim),
+                            );
+                            if ui.button(i18n::tr(K::TmRepairButton)).clicked() {
+                                let actions = app.actions.clone();
+                                app.run_action(
+                                    ctx,
+                                    || i18n::tr(K::TmIntegrationRequested).to_string(),
+                                    move || actions.set_task_manager_replacement(true),
+                                );
+                            }
+                        }
+                        TaskManagerReplacementState::Conflict(value) => {
+                            ui.label(
+                                egui::RichText::new(i18n::trf(K::TmReplacedByOther, &[&value]))
+                                    .size(11.5)
+                                    .color(_pal.text_dim),
+                            );
+                        }
+                        _ => {}
+                    }
+                } else {
+                    ui.label(i18n::tr(K::CheckingAdvancedState));
+                }
+            }
+
             ui.add_space(10.0);
             ui.label(i18n::tr(K::GraphWindowLabel));
             ui.horizontal(|ui| {
@@ -1726,7 +1791,7 @@ pub fn settings_dialog(app: &mut TaskManApp, ctx: &egui::Context, _pal: &theme::
 
             #[cfg(target_os = "windows")]
             {
-                use tm_platform::actions::{CoreServiceState, TaskManagerReplacementState};
+                use tm_platform::actions::CoreServiceState;
                 ui.add_space(14.0);
                 ui.heading(i18n::tr(K::TaskbarMonitorHeading));
 
@@ -2041,66 +2106,6 @@ pub fn settings_dialog(app: &mut TaskManApp, ctx: &egui::Context, _pal: &theme::
                         }
                     }
                 });
-
-                ui.add_space(10.0);
-                if let Some(state) = app.task_manager_replacement_state.clone() {
-                    let mut replace = matches!(
-                        state,
-                        TaskManagerReplacementState::Enabled
-                            | TaskManagerReplacementState::Stale(_)
-                    );
-                    if crate::widgets::controls::checkbox(
-                        ui,
-                        &mut replace,
-                        i18n::tr(K::ReplaceTaskManager),
-                        _pal,
-                    )
-                    .changed()
-                    {
-                        let actions = app.actions.clone();
-                        app.run_action(
-                            ctx,
-                            || i18n::tr(K::TmIntegrationRequested).to_string(),
-                            move || actions.set_task_manager_replacement(replace),
-                        );
-                    }
-                    match state {
-                        TaskManagerReplacementState::Stale(value) => {
-                            // A registered path that no longer exists is not
-                            // a mismatch to live with: Windows cannot launch
-                            // it, so the hotkey opens nothing at all — the
-                            // built-in Task Manager included.
-                            let missing = tm_platform::win::replacement_target_missing(&value);
-                            ui.label(
-                                egui::RichText::new(if missing {
-                                    i18n::tr(K::TmRegistrationMissing)
-                                } else {
-                                    i18n::tr(K::TmRegistrationForeign)
-                                })
-                                .size(11.5)
-                                .color(_pal.text_dim),
-                            );
-                            if ui.button(i18n::tr(K::TmRepairButton)).clicked() {
-                                let actions = app.actions.clone();
-                                app.run_action(
-                                    ctx,
-                                    || i18n::tr(K::TmIntegrationRequested).to_string(),
-                                    move || actions.set_task_manager_replacement(true),
-                                );
-                            }
-                        }
-                        TaskManagerReplacementState::Conflict(value) => {
-                            ui.label(
-                                egui::RichText::new(i18n::trf(K::TmReplacedByOther, &[&value]))
-                                    .size(11.5)
-                                    .color(_pal.text_dim),
-                            );
-                        }
-                        _ => {}
-                    }
-                } else {
-                    ui.label(i18n::tr(K::CheckingAdvancedState));
-                }
             }
 
             if elevation.section {
