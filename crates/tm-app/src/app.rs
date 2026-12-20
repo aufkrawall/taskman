@@ -1929,6 +1929,10 @@ impl TaskManApp {
         *tm_core::sync::lock(&self.shared.startup_error) = None;
         *tm_core::sync::lock(&self.shared.sessions_cache) = None;
         *tm_core::sync::lock(&self.shared.sessions_error) = None;
+        // The Drivers tab runs its own SCM + SystemModuleInformation query
+        // instead of reading one of the caches above, so it has to be asked
+        // itself — otherwise F5 and "Refresh now (F5)" leave its list alone.
+        self.drivers.request_refresh();
         // Display caches rebuild on the next snapshot/tick generation.
         self.processes_state.invalidate();
         self.details_state.invalidate();

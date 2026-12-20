@@ -201,15 +201,6 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
                     app.run_shell_action(ui.ctx(), move || actions.open_properties(&path));
                 }
             }
-            if crate::app_ui::header_cmd_button(
-                ui,
-                &pal,
-                Icon::Restart,
-                i18n::tr(K::RefreshNow),
-                true,
-            ) {
-                app.drivers.request_refresh();
-            }
         },
         |app, ui| {
             if menu::item(ui, i18n::tr(K::RefreshNow)).clicked() {
