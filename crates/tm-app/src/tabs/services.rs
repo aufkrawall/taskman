@@ -5,7 +5,7 @@ use eframe::egui;
 use std::cmp::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tm_core::i18n::{self, K};
+use tm_core::i18n::{self, K, Lang};
 use tm_core::model::{ServiceInfo, ServiceStatus};
 
 use crate::app::TaskManApp;
@@ -296,7 +296,7 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
                 s.name.as_str(),
                 "",
                 s.display_name.as_str(),
-                status_label(app, s.status),
+                status_label(app.lang(), s.status),
                 s.startup_type.as_str(),
                 s.account.as_str(),
                 s.group.as_str(),
@@ -355,7 +355,7 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
                     pal.text,
                 );
                 let display_truncated = table.text_cell(ui, rect, 2, &s.display_name, &pal, false);
-                table.text_cell(ui, rect, 3, status_label(app, s.status), &pal, false);
+                table.text_cell(ui, rect, 3, status_label(app.lang(), s.status), &pal, false);
                 let startup_truncated = table.text_cell(
                     ui,
                     rect,
@@ -545,7 +545,7 @@ fn compare_services(a: &ServiceInfo, b: &ServiceInfo, sort: tablekit::SortState)
         .then_with(|| tablekit::cmp_ignore_case(&a.name, &b.name))
 }
 
-fn service_status_rank(status: ServiceStatus) -> u8 {
+pub(crate) fn service_status_rank(status: ServiceStatus) -> u8 {
     match status {
         ServiceStatus::Running => 0,
         ServiceStatus::StartPending => 1,
@@ -558,16 +558,16 @@ fn service_status_rank(status: ServiceStatus) -> u8 {
     }
 }
 
-pub(crate) fn status_label(app: &TaskManApp, st: ServiceStatus) -> &'static str {
+pub(crate) fn status_label(lang: Lang, st: ServiceStatus) -> &'static str {
     match st {
-        ServiceStatus::Running => i18n::tr_in(app.lang(), K::StRunning),
-        ServiceStatus::Stopped => i18n::tr_in(app.lang(), K::StStopped),
-        ServiceStatus::StartPending => i18n::tr_in(app.lang(), K::StStartPending),
-        ServiceStatus::StopPending => i18n::tr_in(app.lang(), K::StStopPending),
-        ServiceStatus::ContinuePending => i18n::tr_in(app.lang(), K::StContinuePending),
-        ServiceStatus::PausePending => i18n::tr_in(app.lang(), K::StPausePending),
-        ServiceStatus::Paused => i18n::tr_in(app.lang(), K::StSuspended),
-        ServiceStatus::Unknown => "",
+        ServiceStatus::Running => i18n::tr_in(lang, K::StRunning),
+        ServiceStatus::Stopped => i18n::tr_in(lang, K::StStopped),
+        ServiceStatus::StartPending => i18n::tr_in(lang, K::StStartPending),
+        ServiceStatus::StopPending => i18n::tr_in(lang, K::StStopPending),
+        ServiceStatus::ContinuePending => i18n::tr_in(lang, K::StContinuePending),
+        ServiceStatus::PausePending => i18n::tr_in(lang, K::StPausePending),
+        ServiceStatus::Paused => i18n::tr_in(lang, K::StSuspended),
+        ServiceStatus::Unknown => i18n::tr_in(lang, K::StUnknown),
     }
 }
 

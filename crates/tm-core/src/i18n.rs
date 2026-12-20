@@ -769,6 +769,7 @@ keys! {
     StContinuePending => ["Wird fortgesetzt", "Resuming"],
     StPausePending => ["Wird angehalten", "Pausing"],
     StStopped => ["Beendet", "Stopped"],
+    StUnknown => ["Unbekannt", "Unknown"],
     Yes => ["Ja", "Yes"],
     No => ["Nein", "No"],
     NotAllowed => ["Nicht zugelassen", "Not allowed"],

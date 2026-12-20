@@ -2,12 +2,14 @@
 //! with path normalization, version metadata, and offline Authenticode verification.
 
 use crate::actions::{DriverSignatureStatus, KernelDriver};
+use crate::win::services::map_status;
 use crate::win::version;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::sync::{Mutex, OnceLock};
 use tm_core::error::{Result, TmError};
+use tm_core::model::ServiceStatus;
 use windows::Wdk::System::SystemInformation::{NtQuerySystemInformation, SYSTEM_INFORMATION_CLASS};
 use windows::Win32::Foundation::{ERROR_SUCCESS, HANDLE, HWND, STATUS_INFO_LENGTH_MISMATCH};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
@@ -678,19 +680,6 @@ fn startup_type_label(start_type: scm::SERVICE_START_TYPE) -> &'static str {
     }
 }
 
-fn service_state_label(state: scm::SERVICE_STATUS_CURRENT_STATE) -> &'static str {
-    match state {
-        scm::SERVICE_RUNNING => "Running",
-        scm::SERVICE_STOPPED => "Stopped",
-        scm::SERVICE_PAUSED => "Paused",
-        scm::SERVICE_START_PENDING => "Starting",
-        scm::SERVICE_STOP_PENDING => "Stopping",
-        scm::SERVICE_CONTINUE_PENDING => "Resuming",
-        scm::SERVICE_PAUSE_PENDING => "Pausing",
-        _ => "Unknown",
-    }
-}
-
 fn clean_service_binary_path(raw: &str, win_dir: &str) -> String {
     let trimmed = raw.trim().trim_matches('"');
     if trimmed.is_empty() {
@@ -869,7 +858,7 @@ pub fn list_kernel_drivers() -> Result<Vec<KernelDriver>> {
         for entry in entries {
             let service_name = unsafe { entry.lpServiceName.to_string().unwrap_or_default() };
             let display_name = unsafe { entry.lpDisplayName.to_string().unwrap_or_default() };
-            let status = service_state_label(entry.ServiceStatusProcess.dwCurrentState).to_string();
+            let status = map_status(entry.ServiceStatusProcess.dwCurrentState.0);
             let can_stop =
                 (entry.ServiceStatusProcess.dwControlsAccepted & scm::SERVICE_ACCEPT_STOP) != 0;
             let (startup_type, raw_bin_path) =
@@ -937,7 +926,7 @@ pub fn list_kernel_drivers() -> Result<Vec<KernelDriver>> {
         out.push(KernelDriver {
             name: name.clone(),
             service_name: String::new(),
-            status: "Running".to_string(),
+            status: ServiceStatus::Running,
             startup_type: if is_core {
                 "Core".to_string()
             } else {

@@ -273,7 +273,7 @@ fn start_type_label(t: u32) -> &'static str {
     }
 }
 
-fn map_status(state: u32) -> ServiceStatus {
+pub(crate) fn map_status(state: u32) -> ServiceStatus {
     let stopped = scm::SERVICE_STOPPED.0;
     let start_p = scm::SERVICE_START_PENDING.0;
     let stop_p = scm::SERVICE_STOP_PENDING.0;
