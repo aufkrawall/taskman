@@ -1,6 +1,7 @@
 //! Windows services via the Service Control Manager.
 
 use tm_core::error::{Result, TmError};
+use tm_core::i18n::{self, K};
 use tm_core::model::*;
 use windows::Win32::System::Services as scm;
 use windows::core::PCWSTR;
@@ -184,7 +185,7 @@ fn enrich(services: &[ServiceInfo]) -> Result<Vec<ServiceInfo>> {
                                     let delayed = &*(buf2.as_slice().as_ptr()
                                         as *const scm::SERVICE_DELAYED_AUTO_START_INFO);
                                     if delayed.fDelayedAutostart.as_bool() {
-                                        startup.push_str(" (Delayed Start)");
+                                        startup.push_str(i18n::tr(K::StartupDelayedSuffix));
                                     }
                                 }
                             }
@@ -212,7 +213,7 @@ fn enrich(services: &[ServiceInfo]) -> Result<Vec<ServiceInfo>> {
                                     let trig = &*(buf3.as_slice().as_ptr()
                                         as *const scm::SERVICE_TRIGGER_INFO);
                                     if trig.cTriggers > 0 {
-                                        startup.push_str(" (Trigger Start)");
+                                        startup.push_str(i18n::tr(K::StartupTriggerSuffix));
                                     }
                                 }
                             }
@@ -259,21 +260,21 @@ fn start_type_label(t: u32) -> &'static str {
     let boot = scm::SERVICE_BOOT_START.0;
     let system = scm::SERVICE_SYSTEM_START.0;
     if t == auto {
-        "Automatic"
+        i18n::tr(K::StartupAutomatic)
     } else if t == demand {
-        "Manual"
+        i18n::tr(K::StartupManual)
     } else if t == disabled {
-        "Disabled"
+        i18n::tr(K::StartupDisabled)
     } else if t == boot {
-        "Boot"
+        i18n::tr(K::StartupBoot)
     } else if t == system {
-        "System"
+        i18n::tr(K::StartupSystem)
     } else {
         ""
     }
 }
 
-fn map_status(state: u32) -> ServiceStatus {
+pub(crate) fn map_status(state: u32) -> ServiceStatus {
     let stopped = scm::SERVICE_STOPPED.0;
     let start_p = scm::SERVICE_START_PENDING.0;
     let stop_p = scm::SERVICE_STOP_PENDING.0;

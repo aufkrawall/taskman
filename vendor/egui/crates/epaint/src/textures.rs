@@ -334,12 +334,20 @@ impl TexturesDelta {
 
 impl Drop for TexturesDelta {
     fn drop(&mut self) {
-        debug_assert!(
-            self.is_empty(),
-            "Dropped TexturesDelta with {} unapplied deltas. Deltas need to be handled. \
-            If you want to drop this intentionally call `clear` before dropping.",
-            self.free.len() + self.set.len()
-        );
+        // TASKMAN-FORK (#23): skip the assert while unwinding — an in-flight
+        // panic (e.g. a failed test assertion) is the real error, and this
+        // assert would double-panic into a SIGABRT that kills the whole test
+        // binary and hides the failure (parent repo issue #7). On normal paths
+        // the assert still fires for genuine programming errors. Std-only, no
+        // new platform knowledge, so this stays plausibly upstreamable.
+        if !std::thread::panicking() {
+            debug_assert!(
+                self.is_empty(),
+                "Dropped TexturesDelta with {} unapplied deltas. Deltas need to be handled. \
+                If you want to drop this intentionally call `clear` before dropping.",
+                self.free.len() + self.set.len()
+            );
+        }
     }
 }
 

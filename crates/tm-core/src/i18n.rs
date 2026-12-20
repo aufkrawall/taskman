@@ -769,6 +769,17 @@ keys! {
     StContinuePending => ["Wird fortgesetzt", "Resuming"],
     StPausePending => ["Wird angehalten", "Pausing"],
     StStopped => ["Beendet", "Stopped"],
+    StUnknown => ["Unbekannt", "Unknown"],
+
+    // ------------------------------------------------ startup types
+    StartupBoot => ["Bootstart", "Boot"],
+    StartupSystem => ["Systemstart", "System"],
+    StartupAutomatic => ["Automatisch", "Automatic"],
+    StartupManual => ["Manuell", "Manual"],
+    StartupDisabled => ["Deaktiviert", "Disabled"],
+    StartupCore => ["Core", "Core"],
+    StartupDelayedSuffix => [" (Verzögerter Start)", " (Delayed Start)"],
+    StartupTriggerSuffix => [" (Triggerstart)", " (Trigger Start)"],
     Yes => ["Ja", "Yes"],
     No => ["Nein", "No"],
     NotAllowed => ["Nicht zugelassen", "Not allowed"],

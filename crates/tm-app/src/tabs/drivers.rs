@@ -7,11 +7,13 @@ use eframe::egui;
 use std::cmp::Ordering;
 use std::time::{Duration, Instant};
 use tm_core::i18n::{self, K};
+use tm_core::model::ServiceStatus;
 use tm_platform::actions::{DriverSignatureStatus, KernelDriver, ServiceAction};
 
 use crate::app::TaskManApp;
 use crate::icons::Icon;
 use crate::tabs::inspector::{self, Poll};
+use crate::tabs::services::{service_status_rank, status_label};
 use crate::theme;
 use crate::widgets::menu;
 use crate::widgets::tablekit::{self, TmColumn};
@@ -97,10 +99,10 @@ fn sig_color(sig: DriverSignatureStatus, pal: &theme::Palette) -> egui::Color32 
     }
 }
 
-fn status_color(status: &str, pal: &theme::Palette) -> egui::Color32 {
+fn status_color(status: ServiceStatus, pal: &theme::Palette) -> egui::Color32 {
     match status {
-        "Running" => egui::Color32::from_rgb(90, 210, 120),
-        "Stopped" => pal.text_dim,
+        ServiceStatus::Running => egui::Color32::from_rgb(90, 210, 120),
+        ServiceStatus::Stopped => pal.text_dim,
         _ => egui::Color32::from_rgb(235, 185, 70),
     }
 }
@@ -145,8 +147,8 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
         |app, ui| {
             if let Some(drv) = &selected_driver {
                 let is_scm = !drv.service_name.is_empty();
-                let is_running = drv.status == "Running";
-                let is_stopped = drv.status == "Stopped";
+                let is_running = drv.status == ServiceStatus::Running;
+                let is_stopped = drv.status == ServiceStatus::Stopped;
                 if is_scm && can_control_svc {
                     if crate::app_ui::header_cmd_button(
                         ui,
@@ -230,8 +232,14 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
     };
 
     let total_count = list.len();
-    let running_count = list.iter().filter(|d| d.status == "Running").count();
-    let stopped_count = list.iter().filter(|d| d.status == "Stopped").count();
+    let running_count = list
+        .iter()
+        .filter(|d| d.status == ServiceStatus::Running)
+        .count();
+    let stopped_count = list
+        .iter()
+        .filter(|d| d.status == ServiceStatus::Stopped)
+        .count();
     let ms_count = list
         .iter()
         .filter(|d| d.signature == DriverSignatureStatus::Microsoft)
@@ -301,14 +309,15 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
     });
     ui.add_space(4.0);
 
+    let lang = i18n::lang();
     let q = crate::search::Query::new(&app.search);
     let mut rows: Vec<&KernelDriver> = list
         .iter()
         .filter(|d| {
             let filter_ok = match app.drivers.filter {
                 Filter::All => true,
-                Filter::Running => d.status == "Running",
-                Filter::Stopped => d.status == "Stopped",
+                Filter::Running => d.status == ServiceStatus::Running,
+                Filter::Stopped => d.status == ServiceStatus::Stopped,
                 Filter::Microsoft => d.signature == DriverSignatureStatus::Microsoft,
                 Filter::Signed => d.signature == DriverSignatureStatus::Signed,
                 Filter::Unsigned => d.signature == DriverSignatureStatus::Unsigned,
@@ -322,7 +331,10 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
             q.matches_any([
                 d.name.as_str(),
                 d.service_name.as_str(),
-                d.status.as_str(),
+                status_label(lang, d.status),
+                // Also match the English label so keyword search works in both
+                // languages regardless of the active UI language.
+                status_label(i18n::Lang::En, d.status),
                 d.startup_type.as_str(),
                 d.description.as_str(),
                 d.publisher.as_str(),
@@ -339,7 +351,7 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
                 .name
                 .to_ascii_lowercase()
                 .cmp(&b.name.to_ascii_lowercase()),
-            1 => a.status.cmp(&b.status),
+            1 => service_status_rank(a.status).cmp(&service_status_rank(b.status)),
             2 => a.startup_type.cmp(&b.startup_type),
             3 => a
                 .description
@@ -384,7 +396,7 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
             };
             let values = [
                 d.name.as_str(),
-                d.status.as_str(),
+                status_label(lang, d.status),
                 d.startup_type.as_str(),
                 d.description.as_str(),
                 d.publisher.as_str(),
@@ -437,9 +449,9 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
                 ui.painter_at(status_cell).text(
                     egui::pos2(status_cell.left() + 8.0, status_cell.center().y),
                     egui::Align2::LEFT_CENTER,
-                    &d.status,
+                    status_label(lang, d.status),
                     egui::FontId::proportional(tablekit::FONT_ROW),
-                    status_color(&d.status, &pal),
+                    status_color(d.status, &pal),
                 );
                 table.text_cell(ui, rect, 2, &d.startup_type, &pal, false);
                 let desc_trunc = table.text_cell(
@@ -511,13 +523,13 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
 
                 let path = d.path.clone();
                 let svc_name = d.service_name.clone();
-                let is_running = d.status == "Running";
-                let is_stopped = d.status == "Stopped";
+                let is_running = d.status == ServiceStatus::Running;
+                let is_stopped = d.status == ServiceStatus::Stopped;
                 let can_stop = d.can_stop;
                 let copy_line = format!(
                     "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                     d.name,
-                    d.status,
+                    status_label(lang, d.status),
                     d.startup_type,
                     d.description,
                     d.publisher,
@@ -597,5 +609,51 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
     if let Some(p) = open_props {
         let actions = app.actions.clone();
         app.run_shell_action(&ctx, move || actions.open_properties(&p));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn drv(status: ServiceStatus) -> KernelDriver {
+        KernelDriver {
+            name: String::new(),
+            service_name: String::new(),
+            status,
+            startup_type: String::new(),
+            can_stop: false,
+            base_address: 0,
+            path: String::new(),
+            description: String::new(),
+            publisher: String::new(),
+            signature: DriverSignatureStatus::Unknown,
+            is_core: false,
+        }
+    }
+
+    #[test]
+    fn status_sort_uses_lifecycle_rank() {
+        // Pinned order, shared with the Services tab via service_status_rank:
+        // Running < StartPending < ContinuePending < PausePending < Paused
+        // < StopPending < Stopped < Unknown. (This intentionally replaces the
+        // previous alphabetical-by-English-label order.)
+        let mut rows = [
+            drv(ServiceStatus::Unknown),
+            drv(ServiceStatus::Stopped),
+            drv(ServiceStatus::Running),
+            drv(ServiceStatus::Paused),
+        ];
+        rows.sort_by_key(|d| service_status_rank(d.status));
+        let order: Vec<ServiceStatus> = rows.iter().map(|d| d.status).collect();
+        assert_eq!(
+            order,
+            vec![
+                ServiceStatus::Running,
+                ServiceStatus::Paused,
+                ServiceStatus::Stopped,
+                ServiceStatus::Unknown,
+            ]
+        );
     }
 }

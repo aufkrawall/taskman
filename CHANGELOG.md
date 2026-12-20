@@ -5,10 +5,24 @@
 ### Fixed
 
 - **Taskbar drive tooltip:** removed the duplicated drive-letter colon, replaced the default yellow tooltip with the app's light/dark theme colors, and kept it anchored to the widget instead of reactivating it on every cursor movement.
+- **Driver signature classification:** the Drivers tab's "Microsoft" badge requires a verified signature whose certificate subject exactly matches known Microsoft publishers (normalized for trademark glyphs and casing); other verified signers show as **Signed**, and a near-miss debug log collects real-world subjects for allowlist extensions. Inconclusive verifications (expired, untrusted root, explicit distrust, revocation, or API failures) show as **Unknown** rather than **Unsigned**; trust-failure HRESULTs are logged, explicit distrust/bad digests/revocations never fall back to a second verification store, terminal inconclusive results are cached, and transient API failures are re-probed at debug level.
+- **Driver metadata probing:** driver metadata is only probed for local paths — UNC shares (`\\`, `//`, verbatim and NT-native forms) and `..` traversal yield no metadata and never trigger file access, so a remote ImagePath cannot cause an SMB connection. Verbatim `\\?\` drive paths are canonicalized, and volume-GUID verbatim paths are left for the guard to reject.
+- **Localized driver and service statuses:** driver statuses now use the shared status enum and are localized (DE/EN); keyword search matches both the active-language and English status labels, and status sorting follows the same lifecycle order as the Services tab. Services now renders an Unknown status as "Unknown" instead of a blank cell. Startup type labels and the Delayed Start / Trigger Start suffixes are localized in both Services and Drivers (startup-type sorting follows the active locale's label order).
+- **Driver list refresh:** driver Start/Stop/Restart actions refresh the Drivers tab immediately, including one-click Start.
+- **UI test failures:** a failing UI-test assertion no longer aborts the whole test binary — the vendored egui `TexturesDelta` drop guard skips its debug assert while unwinding, so failures are reported individually (fork divergence #23).
+
+### Improved
+
+- **Services tooltips:** truncated-cell tooltips now appear only when hovering the specific column.
 
 ### New
 
 - **Taskbar free-space metrics:** the Windows taskbar monitor can now show multiple selected volumes, with **Free disk space** and independent drive checkboxes in Settings. The system drive is automatic by default. Drives appear as compact cells in the existing two-row layout (`C: 118 GB`, or `C:118G` in compact mode) without the word `free` or a reserved trailing gap; hovering shows each drive's free space, total capacity, and used percentage. Each drive turns red independently at 10% or less free. Per-volume capacities stay separate from physical-disk aggregation, missing volumes render as `—`, and narrow vertical taskbars omit the optional disk grid before disturbing the existing metrics.
+
+- **Kernel Drivers tab:** new tab listing all registered kernel drivers plus loaded core kernel modules (SCM `SERVICE_DRIVER` + `SystemModuleInformation`), with status, startup type, publisher, offline Authenticode/catalog signature verification, base addresses (when elevated), and Start/Stop/Restart behind a confirmation dialog. A hint notes that enumerating kernel drivers may trigger anti-cheat protection in some games.
+- **Services Startup type & Account columns:** the Services tab gains **Startup type** (including Delayed Start / Trigger Start detail) and **Account** columns; widths, order, visibility and sort persist across all seven columns.
+- **Integrated title bar:** app icon, window title, global search and the Minimize/Maximize/Close buttons share a single Windows 11-style title bar row; native rounded corners, snap layouts and resize borders are preserved, and caption-button hit-testing follows the UI zoom factor.
+- **Settings reorganization:** "Replace Windows Task Manager" moved directly under "Start at system login", with a hint explaining the IFEO registry mechanism and the administrator requirement.
 
 ## 0.1.43 - 2026-12-14
 

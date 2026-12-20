@@ -2,12 +2,15 @@
 //! with path normalization, version metadata, and offline Authenticode verification.
 
 use crate::actions::{DriverSignatureStatus, KernelDriver};
+use crate::win::services::map_status;
 use crate::win::version;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::sync::{Mutex, OnceLock};
 use tm_core::error::{Result, TmError};
+use tm_core::i18n::{self, K};
+use tm_core::model::ServiceStatus;
 use windows::Wdk::System::SystemInformation::{NtQuerySystemInformation, SYSTEM_INFORMATION_CLASS};
 use windows::Win32::Foundation::{ERROR_SUCCESS, HANDLE, HWND, STATUS_INFO_LENGTH_MISMATCH};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
@@ -75,6 +78,13 @@ const WTD_STATEACTION_VERIFY: u32 = 1;
 const WTD_STATEACTION_CLOSE: u32 = 2;
 const WTD_CACHE_ONLY_URL_RETRIEVAL: u32 = 0x0000_0004;
 
+// Hand-rolled HRESULTs: the pinned `windows` crate features don't include
+// WinTrust/Cryptography, and these values don't fit a positive i32.
+const TRUST_E_NOSIGNATURE: i32 = 0x800B_0100u32 as i32;
+const TRUST_E_BAD_DIGEST: i32 = 0x8009_6010u32 as i32;
+const CERT_E_REVOKED: i32 = 0x800B_010Cu32 as i32;
+const TRUST_E_EXPLICIT_DISTRUST: i32 = 0x800B_0111u32 as i32;
+
 fn win_verify_trust_fn() -> Option<WinVerifyTrustFn> {
     static FN: OnceLock<Option<WinVerifyTrustFn>> = OnceLock::new();
     *FN.get_or_init(|| unsafe {
@@ -100,7 +110,23 @@ fn windows_dir() -> String {
 fn normalize_driver_path(raw: &str, win_dir: &str) -> String {
     let trimmed = raw.trim().trim_matches('"');
     let lower = trimmed.to_ascii_lowercase();
-    if let Some(rest) = trimmed.strip_prefix(r"\??\") {
+    if lower.starts_with(r"\\?\unc\") || lower.starts_with(r"\??\unc\") {
+        // Verbatim/NT-native UNC: rewrite both to the Win32 UNC form so the
+        // local-path guard rejects them identically (8-byte prefix either way).
+        format!(r"\\{}", &trimmed[8..])
+    } else if lower.starts_with(r"\\?\volume{") {
+        // Volume-GUID verbatim path: keep the verbatim form so the guard
+        // rejects it rather than misreading it as a relative path.
+        trimmed.to_string()
+    } else if lower.starts_with(r"\??\volume{") {
+        // NT-native volume-GUID: rewrite to the verbatim form so the guard
+        // rejects it identically (cached terminal Unknown, not re-probed).
+        format!(r"\\?\{}", &trimmed[4..])
+    } else if lower.starts_with(r"\\?\") {
+        // Verbatim drive path: canonicalize to the plain drive form so the
+        // local-path guard classifies it correctly.
+        trimmed[4..].to_string()
+    } else if let Some(rest) = trimmed.strip_prefix(r"\??\") {
         rest.to_string()
     } else if lower.starts_with(r"\systemroot\") {
         format!(r"{win_dir}\{}", &trimmed[12..])
@@ -324,11 +350,88 @@ fn extract_verified_signer(state_data: HANDLE) -> Option<String> {
 }
 
 enum VerifyOutcome {
-    Verified { signer: Option<String> },
+    Verified {
+        signer: Option<String>,
+    },
     Unsigned,
+    /// Present but not validating (expired, untrusted root, distrust, …) or a
+    /// catalog that itself failed verification. Terminal: safe to cache.
+    /// Maps to DriverSignatureStatus::Unknown; distinct from outer `None`
+    /// (transient API/IO failure, re-probed next cycle).
+    Invalid,
 }
 
-fn verify_catalog_signature_offline(path: &str, wide_path: &[u16]) -> Option<VerifyOutcome> {
+/// Explicit distrust, a tampered digest or revocation must never be laundered
+/// into "Verified" by consulting a second store.
+fn is_hard_trust_failure(status: i32) -> bool {
+    matches!(
+        status,
+        TRUST_E_EXPLICIT_DISTRUST | TRUST_E_BAD_DIGEST | CERT_E_REVOKED
+    )
+}
+
+/// Known Microsoft leaf-certificate subjects (SimpleDisplay names), matched
+/// case-insensitively after normalization. Unknown Microsoft subjects fall
+/// back to plain "Signed" — never a false "Microsoft" badge. Extend this list
+/// with evidence from the near-miss debug log in `is_microsoft_subject`.
+const MICROSOFT_SUBJECTS: &[&str] = &[
+    "microsoft windows",
+    "microsoft windows publisher",
+    "microsoft corporation",
+    "microsoft windows hardware compatibility publisher",
+    "microsoft windows hardware abstraction layer publisher",
+];
+
+/// `CertGetNameStringW` returns SimpleDisplay names verbatim, including
+/// trademark glyphs ("Microsoft® Windows® Publisher"); strip those and
+/// collapse whitespace so exact allowlist matching actually matches.
+fn normalize_subject(subject: &str) -> String {
+    subject
+        .chars()
+        .filter(|c| !matches!(c, '®' | '™' | '©'))
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+fn is_microsoft_subject(subject: &str) -> bool {
+    let normalized = normalize_subject(subject);
+    if MICROSOFT_SUBJECTS.contains(&normalized.as_str()) {
+        return true;
+    }
+    if normalized.contains("microsoft") {
+        // Near-miss: mentions Microsoft but is not a known Microsoft subject.
+        // Logged so real-world subjects can extend the allowlist with evidence.
+        tracing::debug!(
+            subject,
+            "verified signer mentions microsoft but is not on the allowlist"
+        );
+    }
+    false
+}
+
+/// Deterministic outcome → status mapping (no file I/O; may emit one debug
+/// line via `is_microsoft_subject`), unit-tested in `mod tests`.
+/// `Invalid` (terminal trust failure) and outer `None` (transient API/IO
+/// failure) both render as `Unknown`; they differ only in cacheability.
+fn classify_signature(outcome: Option<VerifyOutcome>) -> DriverSignatureStatus {
+    match outcome {
+        Some(VerifyOutcome::Verified { signer }) => match signer.as_deref() {
+            Some(subject) if is_microsoft_subject(subject) => DriverSignatureStatus::Microsoft,
+            _ => DriverSignatureStatus::Signed,
+        },
+        Some(VerifyOutcome::Unsigned) => DriverSignatureStatus::Unsigned,
+        Some(VerifyOutcome::Invalid) | None => DriverSignatureStatus::Unknown,
+    }
+}
+
+fn verify_catalog_signature_offline(
+    path: &str,
+    wide_path: &[u16],
+    embedded_status: i32,
+) -> Option<VerifyOutcome> {
     use std::os::windows::io::AsRawHandle;
     let apis = cat_apis()?;
     let verify = win_verify_trust_fn()?;
@@ -364,7 +467,20 @@ fn verify_catalog_signature_offline(path: &str, wide_path: &[u16]) -> Option<Ver
         unsafe {
             (apis.release)(cat_admin, 0);
         }
-        return Some(VerifyOutcome::Unsigned);
+        // No catalog contains this file hash. "Unsigned" is only honest when
+        // the embedded check also positively reported "no signature present";
+        // any other embedded failure means the file may be signed but not
+        // validating, which is Unknown, not Unsigned.
+        return if embedded_status == TRUST_E_NOSIGNATURE {
+            Some(VerifyOutcome::Unsigned)
+        } else {
+            tracing::warn!(
+                path,
+                embedded_status = format_args!("{embedded_status:#010x}"),
+                "driver signature present but not validating (no catalog entry)"
+            );
+            Some(VerifyOutcome::Invalid)
+        };
     }
 
     let mut ci: CatalogInfo = unsafe { zeroed() };
@@ -399,7 +515,17 @@ fn verify_catalog_signature_offline(path: &str, wide_path: &[u16]) -> Option<Ver
             let signer = extract_verified_signer(data.h_wvt_state_data);
             outcome = Some(VerifyOutcome::Verified { signer });
         } else {
-            outcome = Some(VerifyOutcome::Unsigned);
+            // The file IS in a catalog, but that catalog did not verify.
+            // (A NOSIGNATURE here means the catalog itself is unsigned or
+            // unreadable, not that the file is unsigned.) Honest bucket:
+            // Unknown, with the codes logged for diagnosability.
+            tracing::warn!(
+                path,
+                status = format_args!("{status:#010x}"),
+                embedded_status = format_args!("{embedded_status:#010x}"),
+                "driver catalog signature did not verify"
+            );
+            outcome = Some(VerifyOutcome::Invalid);
         }
         data.dw_state_action = WTD_STATEACTION_CLOSE;
         unsafe {
@@ -415,11 +541,19 @@ fn verify_catalog_signature_offline(path: &str, wide_path: &[u16]) -> Option<Ver
 }
 
 fn is_local_driver_path(path: &str) -> bool {
-    !(path.starts_with(r"\\") || path.contains(r"\..\") || path.contains("/../"))
+    !(path.starts_with(r"\\") // UNC \\server\share
+        || path.starts_with("//") // UNC //server/share (Win32 accepts '/')
+        || path.contains(r"\..\") // mid-path traversal
+        || path.contains("/../")
+        || path.ends_with(r"\..") // trailing .. component
+        || path.ends_with("/.."))
 }
 
 fn verify_authenticode_offline(path: &str) -> Option<VerifyOutcome> {
-    if !is_local_driver_path(path) || !std::path::Path::new(path).exists() {
+    // The local-path guard lives at the single FS choke point
+    // (probe_meta/lookup_or_probe_meta), which covers every file access for
+    // this feature; here only the existence check remains.
+    if !std::path::Path::new(path).exists() {
         return None;
     }
     let verify = win_verify_trust_fn()?;
@@ -453,11 +587,23 @@ fn verify_authenticode_offline(path: &str) -> Option<VerifyOutcome> {
     unsafe {
         let _ = verify(HWND::default(), &action, (&raw mut data).cast());
     }
+    if is_hard_trust_failure(status) {
+        // Explicit distrust, a tampered digest or revocation must never be
+        // laundered into "Verified" by consulting a second store.
+        tracing::warn!(
+            path,
+            status = format_args!("{status:#010x}"),
+            "driver signature hard trust failure"
+        );
+        return Some(VerifyOutcome::Invalid);
+    }
     // Many Windows PnP / third-party drivers (e.g. oem*.cat) are catalog-signed
     // rather than embedded-signed; fall back to Security Catalog verification.
+    // The embedded status travels along so the catalog path can distinguish
+    // "no signature anywhere" (Unsigned) from real trust failures (Unknown).
     // Propagate `None` if catalog verification could not be performed so
     // `DriverSignatureStatus::Unknown` remains distinct from `Unsigned`.
-    verify_catalog_signature_offline(path, &wide)
+    verify_catalog_signature_offline(path, &wide, status)
 }
 
 fn is_core_module(name: &str) -> bool {
@@ -488,7 +634,7 @@ struct CachedDriverMeta {
 
 static META_CACHE: Mutex<Option<HashMap<String, CachedDriverMeta>>> = Mutex::new(None);
 
-fn lookup_or_probe_meta(path: &str, _win_dir: &str) -> CachedDriverMeta {
+fn lookup_or_probe_meta(path: &str) -> CachedDriverMeta {
     {
         let guard = tm_core::sync::lock(&META_CACHE);
         if let Some(map) = guard.as_ref()
@@ -498,55 +644,78 @@ fn lookup_or_probe_meta(path: &str, _win_dir: &str) -> CachedDriverMeta {
         }
     }
 
-    let [description, publisher] = version::query(path);
-    let signature = match verify_authenticode_offline(path) {
-        Some(VerifyOutcome::Verified { signer }) => {
-            if signer
-                .as_deref()
-                .is_some_and(|s| s.to_ascii_lowercase().contains("microsoft"))
-            {
-                DriverSignatureStatus::Microsoft
-            } else {
-                DriverSignatureStatus::Signed
-            }
-        }
-        Some(VerifyOutcome::Unsigned) => DriverSignatureStatus::Unsigned,
-        None => DriverSignatureStatus::Unknown,
-    };
+    let (meta, cacheable) = probe_meta(path);
 
-    let meta = CachedDriverMeta {
-        description,
-        publisher,
-        signature,
-    };
-    let mut guard = tm_core::sync::lock(&META_CACHE);
-    guard
-        .get_or_insert_with(HashMap::new)
-        .insert(path.to_string(), meta.clone());
+    // Cache terminal outcomes (Verified/Unsigned/Invalid and non-local paths):
+    // they are stable, so caching avoids re-hashing and re-verifying on every
+    // refresh and logs each trust failure only once per process. Transient
+    // API/IO failures (outer None) are deliberately not cached — they are
+    // re-probed on the next cycle.
+    if cacheable {
+        let mut guard = tm_core::sync::lock(&META_CACHE);
+        guard
+            .get_or_insert_with(HashMap::new)
+            .insert(path.to_string(), meta.clone());
+    }
     meta
+}
+
+/// Single FS-touching choke point for driver metadata: every file access for
+/// this feature (version query AND signature verification) happens here,
+/// behind the local-path guard, so a UNC ImagePath can never trigger an SMB
+/// probe. The path itself stays visible in the UI; only metadata is withheld.
+/// Returns the metadata plus whether it is cacheable: terminal outcomes
+/// (Verified/Unsigned/Invalid and non-local paths) are stable and cached;
+/// outer-`None` transient API/IO failures are re-probed next cycle.
+fn probe_meta(path: &str) -> (CachedDriverMeta, bool) {
+    if !is_local_driver_path(path) {
+        return (
+            CachedDriverMeta {
+                description: String::new(),
+                publisher: String::new(),
+                signature: DriverSignatureStatus::Unknown,
+            },
+            true,
+        );
+    }
+
+    let [description, publisher] = version::query(path);
+    let outcome = verify_authenticode_offline(path);
+    if let Some(VerifyOutcome::Verified { signer: None }) = &outcome {
+        tracing::warn!(
+            path,
+            "verified driver signature without extractable signer subject"
+        );
+    }
+    if outcome.is_none() {
+        // Transient API/IO failure — re-probed next cycle; debug-level only so
+        // an inconclusive driver does not spam the daily log every refresh.
+        tracing::debug!(
+            path,
+            "driver signature status inconclusive (transient failure)"
+        );
+    }
+    let cacheable = outcome.is_some();
+    let signature = classify_signature(outcome);
+
+    (
+        CachedDriverMeta {
+            description,
+            publisher,
+            signature,
+        },
+        cacheable,
+    )
 }
 
 fn startup_type_label(start_type: scm::SERVICE_START_TYPE) -> &'static str {
     match start_type {
-        scm::SERVICE_BOOT_START => "Boot",
-        scm::SERVICE_SYSTEM_START => "System",
-        scm::SERVICE_AUTO_START => "Automatic",
-        scm::SERVICE_DEMAND_START => "Manual",
-        scm::SERVICE_DISABLED => "Disabled",
+        scm::SERVICE_BOOT_START => i18n::tr(K::StartupBoot),
+        scm::SERVICE_SYSTEM_START => i18n::tr(K::StartupSystem),
+        scm::SERVICE_AUTO_START => i18n::tr(K::StartupAutomatic),
+        scm::SERVICE_DEMAND_START => i18n::tr(K::StartupManual),
+        scm::SERVICE_DISABLED => i18n::tr(K::StartupDisabled),
         _ => "—",
-    }
-}
-
-fn service_state_label(state: scm::SERVICE_STATUS_CURRENT_STATE) -> &'static str {
-    match state {
-        scm::SERVICE_RUNNING => "Running",
-        scm::SERVICE_STOPPED => "Stopped",
-        scm::SERVICE_PAUSED => "Paused",
-        scm::SERVICE_START_PENDING => "Starting",
-        scm::SERVICE_STOP_PENDING => "Stopping",
-        scm::SERVICE_CONTINUE_PENDING => "Resuming",
-        scm::SERVICE_PAUSE_PENDING => "Pausing",
-        _ => "Unknown",
     }
 }
 
@@ -728,7 +897,7 @@ pub fn list_kernel_drivers() -> Result<Vec<KernelDriver>> {
         for entry in entries {
             let service_name = unsafe { entry.lpServiceName.to_string().unwrap_or_default() };
             let display_name = unsafe { entry.lpDisplayName.to_string().unwrap_or_default() };
-            let status = service_state_label(entry.ServiceStatusProcess.dwCurrentState).to_string();
+            let status = map_status(entry.ServiceStatusProcess.dwCurrentState.0);
             let can_stop =
                 (entry.ServiceStatusProcess.dwControlsAccepted & scm::SERVICE_ACCEPT_STOP) != 0;
             let (startup_type, raw_bin_path) =
@@ -753,7 +922,7 @@ pub fn list_kernel_drivers() -> Result<Vec<KernelDriver>> {
             }
 
             let meta = if !path.is_empty() {
-                lookup_or_probe_meta(&path, &win_dir)
+                lookup_or_probe_meta(&path)
             } else {
                 CachedDriverMeta {
                     description: String::new(),
@@ -791,14 +960,14 @@ pub fn list_kernel_drivers() -> Result<Vec<KernelDriver>> {
 
     // Append loaded kernel modules not registered as SCM drivers (e.g. ntoskrnl.exe, hal.dll).
     for (_, (name, base_address, path)) in loaded_mods {
-        let meta = lookup_or_probe_meta(&path, &win_dir);
+        let meta = lookup_or_probe_meta(&path);
         let is_core = is_core_module(&name);
         out.push(KernelDriver {
             name: name.clone(),
             service_name: String::new(),
-            status: "Running".to_string(),
+            status: ServiceStatus::Running,
             startup_type: if is_core {
-                "Core".to_string()
+                i18n::tr(K::StartupCore).to_string()
             } else {
                 "—".to_string()
             },
@@ -852,5 +1021,105 @@ mod tests {
         assert!(is_core_module("win32kfull.sys"));
         assert!(is_core_module("mcupdate_AuthenticAMD.dll"));
         assert!(!is_core_module("nvlddmkm.sys"));
+    }
+
+    #[test]
+    fn canonicalizes_verbatim_paths() {
+        let win = r"C:\Windows";
+        assert_eq!(
+            normalize_driver_path(r"\\?\C:\Vendor\drv.sys", win),
+            r"C:\Vendor\drv.sys"
+        );
+        // Both UNC spellings are rewritten to the Win32 UNC form so the
+        // local-path guard rejects them identically.
+        assert_eq!(
+            normalize_driver_path(r"\\?\UNC\server\share\drv.sys", win),
+            r"\\server\share\drv.sys"
+        );
+        assert!(!is_local_driver_path(&normalize_driver_path(
+            r"\\?\UNC\server\share\drv.sys",
+            win
+        )));
+        // NT-native UNC is rewritten to the same Win32 UNC form (guard rejects both).
+        assert_eq!(
+            normalize_driver_path(r"\??\UNC\server\share\drv.sys", win),
+            r"\\server\share\drv.sys"
+        );
+        assert!(!is_local_driver_path(&normalize_driver_path(
+            r"\??\UNC\server\share\drv.sys",
+            win
+        )));
+        // Volume-GUID verbatim paths stay verbatim so the guard rejects them.
+        assert_eq!(
+            normalize_driver_path(
+                r"\\?\Volume{12345678-1234-1234-1234-123456789abc}\drv.sys",
+                win
+            ),
+            r"\\?\Volume{12345678-1234-1234-1234-123456789abc}\drv.sys"
+        );
+        // NT-native volume-GUID is rewritten to the verbatim form (guard rejects both).
+        assert_eq!(
+            normalize_driver_path(
+                r"\??\Volume{12345678-1234-1234-1234-123456789abc}\drv.sys",
+                win
+            ),
+            r"\\?\Volume{12345678-1234-1234-1234-123456789abc}\drv.sys"
+        );
+        assert!(!is_local_driver_path(&normalize_driver_path(
+            r"\??\Volume{12345678-1234-1234-1234-123456789abc}\drv.sys",
+            win
+        )));
+    }
+
+    #[test]
+    fn rejects_non_local_driver_paths() {
+        assert!(!is_local_driver_path(r"\\server\share\drv.sys"));
+        assert!(!is_local_driver_path("//server/share/drv.sys"));
+        assert!(!is_local_driver_path(r"C:\drivers\..\secret.sys"));
+        assert!(!is_local_driver_path(r"C:\drivers\.."));
+        assert!(!is_local_driver_path("C:/drivers/../secret.sys"));
+        assert!(!is_local_driver_path("C:/drivers/.."));
+        assert!(is_local_driver_path(
+            r"C:\Windows\System32\drivers\ACPI.sys"
+        ));
+        assert!(is_local_driver_path(r"C:\Vendor\drv.sys"));
+    }
+
+    #[test]
+    fn classifies_signature_outcomes() {
+        use DriverSignatureStatus::*;
+        assert_eq!(classify_signature(None), Unknown);
+        assert_eq!(classify_signature(Some(VerifyOutcome::Invalid)), Unknown);
+        assert_eq!(classify_signature(Some(VerifyOutcome::Unsigned)), Unsigned);
+        assert_eq!(
+            classify_signature(Some(VerifyOutcome::Verified { signer: None })),
+            Signed
+        );
+        // Trademark glyphs and casing must not defeat the allowlist.
+        assert_eq!(
+            classify_signature(Some(VerifyOutcome::Verified {
+                signer: Some("Microsoft® Windows® Publisher".to_string())
+            })),
+            Microsoft
+        );
+        assert_eq!(
+            classify_signature(Some(VerifyOutcome::Verified {
+                signer: Some("Microsoft Windows Hardware Compatibility Publisher".to_string())
+            })),
+            Microsoft
+        );
+        assert_eq!(
+            classify_signature(Some(VerifyOutcome::Verified {
+                signer: Some("Some Vendor GmbH".to_string())
+            })),
+            Signed
+        );
+        // Near-miss subjects must not earn the Microsoft badge.
+        assert_eq!(
+            classify_signature(Some(VerifyOutcome::Verified {
+                signer: Some("microsoft-verify.example.com".to_string())
+            })),
+            Signed
+        );
     }
 }

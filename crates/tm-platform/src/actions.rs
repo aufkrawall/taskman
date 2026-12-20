@@ -5,7 +5,9 @@
 //! controls based on `capabilities()`.
 
 use tm_core::error::Result;
-use tm_core::model::{PriorityClass, ProcStatus, ServiceInfo, StartupItem, UserSession};
+use tm_core::model::{
+    PriorityClass, ProcStatus, ServiceInfo, ServiceStatus, StartupItem, UserSession,
+};
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Capabilities {
@@ -381,7 +383,7 @@ pub enum DriverSignatureStatus {
 pub struct KernelDriver {
     pub name: String,
     pub service_name: String,
-    pub status: String,
+    pub status: ServiceStatus,
     pub startup_type: String,
     pub can_stop: bool,
     pub base_address: u64,
