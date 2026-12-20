@@ -1,3 +1,28 @@
+## 2026-12-20 - Taskbar tooltip: first placement used a stale size; rounded corners
+
+- **Symptom:** the drive tooltip sometimes showed over the stats widget, then jumped above the
+  taskbar. **Root cause:** `Tooltip::show` called `position()` *before* `TTM_TRACKACTIVATE`, and
+  `position()` measures the tooltip with `GetWindowRect`. That window is 1x1 right after creation
+  (the tooltip is created lazily on first hover) and keeps the size of its last text while hidden,
+  so any hover whose text size differs from the previous one placed it from a wrong height
+  (`owner.top - 1 - 8` overlaps the widget); the post-activation `position()` then corrected it.
+- **Fix:** activate parked at `PARKED_POSITION` (-32000,-32000; `TTF_ABSOLUTE` does no monitor
+  clamping), let comctl32 size it for the current text, then place it once from the real rect.
+  Regression: `tooltip::tests::first_show_places_tooltip_once_outside_owner` (records every
+  `TTM_TRACKPOSITION` in a `#[cfg(test)]` list; failed before with first placement (259,91) vs final
+  (191,58)).
+- **Rejected:** `TTM_GETBUBBLESIZE` to measure before activation — it access-violates inside
+  comctl32 v5.82 `TTGetTipSize` (the app has no v6 manifest), with either the full or a minimal
+  `TTTOOLINFOW`.
+- **Rounded corners:** `DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND` on the tooltip window at
+  creation; readback asserted in `tracking_tooltip_shows_and_hides_a_native_window`. The attribute
+  is accepted on this Windows 11 build, but how it renders (border/shadow with the unthemed
+  tooltip) is GUI-only — verify visually from `target/release/taskman.exe`.
+- **Padding:** the control's default text margin is 0 (text touched the border). `TTM_SETMARGIN`
+  of 6x3 px at 96 DPI (`margin_for_dpi`, scaled by `GetDpiForWindow(owner)`) is re-applied on every
+  hidden->visible `show()` so a DPI change is followed; measured +12x+6 px on the bubble. The
+  placement logic needs no change since it measures the real window rect.
+
 ## 2026-12-20 - Code review of v0.1.43..HEAD: Drivers refresh race, title-bar mouse-leave
 
 - Review of the unreleased commits found two real defects (both fixed here); the rest was nits.

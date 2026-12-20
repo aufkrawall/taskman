@@ -6,16 +6,21 @@
 //! rectangle so the monitor's occlusion policy does not hide the owner.
 
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DWM_WINDOW_CORNER_PREFERENCE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DwmSetWindowAttribute,
+};
 use windows::Win32::Graphics::Gdi::{
     InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
     ICC_WIN95_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, SetWindowTheme, TOOLTIPS_CLASSW,
-    TTF_ABSOLUTE, TTF_IDISHWND, TTF_TRACK, TTM_ADDTOOLW, TTM_GETTOOLCOUNT, TTM_SETMAXTIPWIDTH,
-    TTM_SETTIPBKCOLOR, TTM_SETTIPTEXTCOLOR, TTM_TRACKACTIVATE, TTM_TRACKPOSITION,
-    TTM_UPDATETIPTEXTW, TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW,
+    TTF_ABSOLUTE, TTF_IDISHWND, TTF_TRACK, TTM_ADDTOOLW, TTM_GETTOOLCOUNT, TTM_SETMARGIN,
+    TTM_SETMAXTIPWIDTH, TTM_SETTIPBKCOLOR, TTM_SETTIPTEXTCOLOR, TTM_TRACKACTIVATE,
+    TTM_TRACKPOSITION, TTM_UPDATETIPTEXTW, TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW,
 };
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, GetClientRect, GetWindowRect, IsWindow, SendMessageW,
     WINDOW_STYLE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
@@ -23,15 +28,39 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{Error, PWSTR};
 
 const MAX_TIP_WIDTH: i32 = 480;
+/// Space between the text and the bubble edge, in pixels at 96 DPI. The
+/// control's own margin is zero, which leaves the text touching the border;
+/// these roughly match the Windows 11 tray tooltips.
+const MARGIN_X: i32 = 6;
+const MARGIN_Y: i32 = 3;
 /// `TTTOOLINFOW_V2_SIZE` from CommCtrl.h. The app has no comctl32 v6
 /// manifest, and controls loaded without it can reject the newer 72-byte V3
 /// structure during `TTM_ADDTOOLW` registration.
 const TOOL_INFO_CB_SIZE: u32 = 64;
+/// Where a tooltip is parked while it is activated and sized. With
+/// `TTF_ABSOLUTE` the control does not clamp tracked positions to a monitor,
+/// so nothing is visible until the real placement is sent.
+const PARKED_POSITION: (i32, i32) = (-32000, -32000);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct TooltipColors {
     background: [u8; 3],
     text: [u8; 3],
+}
+
+/// Applies the DPI-scaled text margin. Cheap, and repeated on every show so a
+/// monitor DPI change is picked up by the long-lived control.
+fn apply_margin(tooltip: HWND, owner: HWND) {
+    let mut margin = margin_for_dpi(unsafe { GetDpiForWindow(owner) });
+    // SAFETY: `margin` outlives this synchronous message.
+    unsafe {
+        let _ = SendMessageW(
+            tooltip,
+            TTM_SETMARGIN,
+            None,
+            Some(LPARAM(&mut margin as *mut RECT as isize)),
+        );
+    }
 }
 
 impl TooltipColors {
@@ -67,6 +96,18 @@ impl TooltipColors {
     }
 }
 
+/// Text margin for the given DPI (`0` = unknown, treated as 96).
+fn margin_for_dpi(dpi: u32) -> RECT {
+    let dpi = if dpi == 0 { 96 } else { dpi as i32 };
+    let scale = |px: i32| (px * dpi + 48) / 96;
+    RECT {
+        left: scale(MARGIN_X),
+        top: scale(MARGIN_Y),
+        right: scale(MARGIN_X),
+        bottom: scale(MARGIN_Y),
+    }
+}
+
 fn colorref([r, g, b]: [u8; 3]) -> COLORREF {
     COLORREF(u32::from(r) | (u32::from(g) << 8) | (u32::from(b) << 16))
 }
@@ -79,6 +120,10 @@ pub(super) struct Tooltip {
     colors: TooltipColors,
     visible: bool,
     last_position: Option<(i32, i32)>,
+    /// Every position actually sent to the control, so tests can prove the
+    /// tooltip is never first placed somewhere it then has to leave.
+    #[cfg(test)]
+    tracked: Vec<(i32, i32)>,
 }
 
 impl Tooltip {
@@ -115,6 +160,15 @@ impl Tooltip {
             // for this control so the explicit Windows light/dark palette is
             // what actually reaches the screen instead of the default yellow.
             let _ = SetWindowTheme(hwnd, windows::core::w!(""), windows::core::w!(""));
+            // Match the rounded Windows 11 flyouts. Best effort: builds that
+            // predate the attribute reject it and keep square corners.
+            let corner = DWMWCP_ROUND;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&corner as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
+                std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+            );
             let _ = SendMessageW(
                 hwnd,
                 TTM_SETMAXTIPWIDTH,
@@ -122,6 +176,7 @@ impl Tooltip {
                 Some(LPARAM(MAX_TIP_WIDTH as isize)),
             );
             let colors = TooltipColors::for_theme(dark);
+            apply_margin(hwnd, owner);
             let mut tooltip = Self {
                 hwnd,
                 owner,
@@ -130,6 +185,8 @@ impl Tooltip {
                 colors,
                 visible: false,
                 last_position: None,
+                #[cfg(test)]
+                tracked: Vec::new(),
             };
             let mut info = tooltip.tool_info();
             let added = SendMessageW(
@@ -161,6 +218,9 @@ impl Tooltip {
 
     pub(super) fn show(&mut self, text: &str, dark: bool) {
         let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        if !self.visible {
+            apply_margin(self.hwnd, self.owner);
+        }
         let text_changed = self.text != wide;
         self.set_theme(dark);
         if text_changed {
@@ -179,9 +239,13 @@ impl Tooltip {
         }
 
         if !self.visible {
-            // Give the control a sane owner-anchored position before it becomes
-            // visible, then measure the actual tooltip and correct it below.
-            self.position();
+            // The window is 1x1 when created and keeps the size of its last
+            // text while hidden, so it cannot be placed correctly before it
+            // has been sized for the current text. Activating it where it is
+            // placed from that stale size flashed it over the widget before
+            // the pass below moved it. Activate it parked off-screen instead,
+            // then place it from its real size.
+            self.track(PARKED_POSITION.0, PARKED_POSITION.1);
             unsafe {
                 let mut info = self.tool_info();
                 let _ = SendMessageW(
@@ -268,8 +332,12 @@ impl Tooltip {
             );
         }
         self.last_position = Some((x, y));
+        #[cfg(test)]
+        self.tracked.push((x, y));
     }
 
+    /// Place the tooltip from its current window size, so it must already be
+    /// sized for the current text (see `show`).
     fn position(&mut self) {
         unsafe {
             let mut owner_rect = RECT::default();
@@ -279,6 +347,8 @@ impl Tooltip {
             {
                 return;
             }
+            let width = (tip_rect.right - tip_rect.left).max(1);
+            let height = (tip_rect.bottom - tip_rect.top).max(1);
             let monitor = MonitorFromWindow(self.owner, MONITOR_DEFAULTTONEAREST);
             let mut info = MONITORINFO {
                 cbSize: std::mem::size_of::<MONITORINFO>() as u32,
@@ -288,8 +358,6 @@ impl Tooltip {
                 return;
             }
             let work = info.rcWork;
-            let width = (tip_rect.right - tip_rect.left).max(1);
-            let height = (tip_rect.bottom - tip_rect.top).max(1);
             let max_x = (work.right - width).max(work.left);
             // Anchor to the widget, not the pointer. A tooltip that follows
             // every cursor update can move under the pointer and generate a
@@ -344,12 +412,24 @@ mod tests {
     }
 
     #[test]
+    fn margin_scales_with_dpi_and_defaults_to_96() {
+        let base = margin_for_dpi(96);
+        assert_eq!(
+            (base.left, base.top, base.right, base.bottom),
+            (MARGIN_X, MARGIN_Y, MARGIN_X, MARGIN_Y)
+        );
+        assert_eq!(margin_for_dpi(0).left, MARGIN_X);
+        let double = margin_for_dpi(192);
+        assert_eq!((double.left, double.top), (MARGIN_X * 2, MARGIN_Y * 2));
+    }
+
+    #[test]
     fn tracking_tooltip_shows_and_hides_a_native_window() {
         use crate::win::taskbar_monitor::test_support::TestWindows;
         use windows::Win32::System::Com::{
             COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize,
         };
-        use windows::Win32::UI::Controls::{TTM_GETTIPBKCOLOR, TTM_GETTIPTEXTCOLOR};
+        use windows::Win32::UI::Controls::{TTM_GETMARGIN, TTM_GETTIPBKCOLOR, TTM_GETTIPTEXTCOLOR};
         use windows::Win32::UI::WindowsAndMessaging::{
             IsWindowVisible, SW_SHOWNOACTIVATE, ShowWindow,
         };
@@ -380,7 +460,36 @@ mod tests {
         }
 
         let mut tooltip = Tooltip::new(owner, true).expect("tracking tooltip creation");
+        // Windows 11 accepts the corner preference; older builds reject it, in
+        // which case the readback itself fails and there is nothing to check.
+        let mut corner = DWM_WINDOW_CORNER_PREFERENCE::default();
+        let readback = unsafe {
+            windows::Win32::Graphics::Dwm::DwmGetWindowAttribute(
+                tooltip.hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&mut corner as *mut DWM_WINDOW_CORNER_PREFERENCE).cast(),
+                std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+            )
+        };
+        if readback.is_ok() {
+            assert_eq!(corner, DWMWCP_ROUND, "tooltip must request rounded corners");
+        }
         tooltip.show("C: 49 GB free of 100 GB", true);
+        let mut margin = RECT::default();
+        unsafe {
+            SendMessageW(
+                tooltip.hwnd,
+                TTM_GETMARGIN,
+                None,
+                Some(LPARAM(&mut margin as *mut RECT as isize)),
+            );
+        }
+        let expected = margin_for_dpi(unsafe { GetDpiForWindow(owner) });
+        assert_eq!(
+            (margin.left, margin.top, margin.right, margin.bottom),
+            (expected.left, expected.top, expected.right, expected.bottom),
+            "text must keep its padding inside the bubble"
+        );
         assert!(tooltip.is_visible());
         assert!(
             unsafe { IsWindowVisible(tooltip.hwnd) }.as_bool(),
@@ -405,6 +514,89 @@ mod tests {
         );
         tooltip.hide();
         assert!(!unsafe { IsWindowVisible(tooltip.hwnd) }.as_bool());
+        unsafe { CoUninitialize() };
+    }
+
+    /// Regression: a freshly created tooltip window is 1x1, and a later show
+    /// can find it sized for older text. Placing it from that stale size put
+    /// it over the owner (the widget) for a moment before the post-activation
+    /// pass moved it above the taskbar. The first position sent to the control
+    /// must already be the one the tooltip ends up at.
+    #[test]
+    fn first_show_places_tooltip_once_outside_owner() {
+        use crate::win::taskbar_monitor::test_support::TestWindows;
+        use windows::Win32::System::Com::{
+            COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWNOACTIVATE, ShowWindow};
+        use windows::core::w;
+
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let module = unsafe { GetModuleHandleW(None) }.expect("module handle");
+        let owner = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!("Tooltip owner"),
+                WS_POPUP,
+                100,
+                100,
+                320,
+                48,
+                None,
+                None,
+                Some(HINSTANCE(module.0)),
+                None,
+            )
+        }
+        .expect("owner window");
+        let _windows = TestWindows(vec![owner]);
+        unsafe {
+            let _ = ShowWindow(owner, SW_SHOWNOACTIVATE);
+        }
+
+        let mut tooltip = Tooltip::new(owner, true).expect("tracking tooltip creation");
+        let text = "C: 49 GB free of 100 GB\nD: 700 GB free of 1000 GB";
+        // Pass 1: fresh 1x1 window. Pass 2: re-show after text of a different
+        // size, so the hidden window still has the previous size.
+        for text in [text, "C: 1 GB free of 2 GB", text] {
+            tooltip.hide();
+            tooltip.tracked.clear();
+            tooltip.show(text, true);
+
+            let mut owner_rect = RECT::default();
+            let mut tip_rect = RECT::default();
+            unsafe {
+                GetWindowRect(owner, &mut owner_rect).expect("owner rect");
+                GetWindowRect(tooltip.hwnd, &mut tip_rect).expect("tooltip rect");
+            }
+            assert_eq!(
+                tooltip.tracked.first(),
+                Some(&PARKED_POSITION),
+                "activation must happen parked off-screen"
+            );
+            let on_screen: Vec<_> = tooltip
+                .tracked
+                .iter()
+                .copied()
+                .filter(|&p| p != PARKED_POSITION)
+                .collect();
+            assert_eq!(
+                on_screen,
+                vec![(tip_rect.left, tip_rect.top)],
+                "tooltip must be placed on screen exactly once, at its final spot, for {text:?}"
+            );
+            assert!(
+                !intersects(
+                    tip_rect.left,
+                    tip_rect.top,
+                    tip_rect.right - tip_rect.left,
+                    tip_rect.bottom - tip_rect.top,
+                    owner_rect
+                ),
+                "tooltip {tip_rect:?} overlaps owner {owner_rect:?}"
+            );
+        }
         unsafe { CoUninitialize() };
     }
 
