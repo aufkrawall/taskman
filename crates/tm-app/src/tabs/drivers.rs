@@ -635,7 +635,7 @@ mod tests {
         // Running < StartPending < ContinuePending < PausePending < Paused
         // < StopPending < Stopped < Unknown. (This intentionally replaces the
         // previous alphabetical-by-English-label order.)
-        let mut rows = vec![
+        let mut rows = [
             drv(ServiceStatus::Unknown),
             drv(ServiceStatus::Stopped),
             drv(ServiceStatus::Running),
