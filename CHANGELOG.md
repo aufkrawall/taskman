@@ -5,11 +5,15 @@
 ### Fixed
 
 - **Taskbar drive tooltip:** removed the duplicated drive-letter colon, replaced the default yellow tooltip with the app's light/dark theme colors, and kept it anchored to the widget instead of reactivating it on every cursor movement.
-- **Driver signature classification:** the Drivers tab's "Microsoft" badge now requires a verified signature whose certificate subject matches known Microsoft publishers — previously the self-declared version-resource publisher could spoof it, even for files that failed verification. Inconclusive verifications (expired, untrusted root, explicit distrust, revocation, or API failures) now show as **Unknown** instead of **Unsigned**, with the HRESULTs logged; explicit distrust, bad digests and revocations never fall back to a second verification store.
-- **Driver metadata probing:** non-local driver paths (UNC shares, `..` traversal) no longer trigger any file access — previously the version-metadata query could open a remote path and attempt an SMB connection before the path guard ran. Verbatim `\\?\` drive paths are canonicalized, `//`-style UNC paths and trailing `..` components are rejected, and inconclusive results are no longer cached.
-- **Localized driver and service statuses:** driver statuses now use the shared status enum and are localized (DE/EN) instead of hardcoded English strings; keyword search matches the localized label, and status sorting follows the same lifecycle order as the Services tab. Startup type labels and the Delayed Start / Trigger Start suffixes are localized in both Services and Drivers.
-- **Driver list refresh:** a confirmed driver Start/Stop/Restart now refreshes the Drivers tab immediately instead of waiting for the next poll.
+- **Driver signature classification:** the Drivers tab's "Microsoft" badge requires a verified signature whose certificate subject exactly matches known Microsoft publishers (normalized for trademark glyphs and casing); other verified signers show as **Signed**, and a near-miss debug log collects real-world subjects for allowlist extensions. Inconclusive verifications (expired, untrusted root, explicit distrust, revocation, or API failures) show as **Unknown** rather than **Unsigned**; trust-failure HRESULTs are logged, explicit distrust/bad digests/revocations never fall back to a second verification store, terminal inconclusive results are cached, and transient API failures are re-probed at debug level.
+- **Driver metadata probing:** driver metadata is only probed for local paths — UNC shares (`\\`, `//`, verbatim and NT-native forms) and `..` traversal yield no metadata and never trigger file access, so a remote ImagePath cannot cause an SMB connection. Verbatim `\\?\` drive paths are canonicalized, and volume-GUID verbatim paths are left for the guard to reject.
+- **Localized driver and service statuses:** driver statuses now use the shared status enum and are localized (DE/EN); keyword search matches both the active-language and English status labels, and status sorting follows the same lifecycle order as the Services tab. Services now renders an Unknown status as "Unknown" instead of a blank cell. Startup type labels and the Delayed Start / Trigger Start suffixes are localized in both Services and Drivers (startup-type sorting follows the active locale's label order).
+- **Driver list refresh:** driver Start/Stop/Restart actions refresh the Drivers tab immediately, including one-click Start.
 - **UI test failures:** a failing UI-test assertion no longer aborts the whole test binary — the vendored egui `TexturesDelta` drop guard skips its debug assert while unwinding, so failures are reported individually (fork divergence #23).
+
+### Improved
+
+- **Services tooltips:** truncated-cell tooltips now appear only when hovering the specific column.
 
 ### New
 
@@ -19,7 +23,6 @@
 - **Services Startup type & Account columns:** the Services tab gains **Startup type** (including Delayed Start / Trigger Start detail) and **Account** columns; widths, order, visibility and sort persist across all seven columns.
 - **Integrated title bar:** app icon, window title, global search and the Minimize/Maximize/Close buttons share a single Windows 11-style title bar row; native rounded corners, snap layouts and resize borders are preserved, and caption-button hit-testing follows the UI zoom factor.
 - **Settings reorganization:** "Replace Windows Task Manager" moved directly under "Start at system login", with a hint explaining the IFEO registry mechanism and the administrator requirement.
-- **Services tooltips:** truncated-cell tooltips now appear only when hovering the specific column (behavior shipped with the Services columns update; documented retrospectively).
 
 ## 0.1.43 - 2026-12-14
 
