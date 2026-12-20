@@ -7,7 +7,7 @@
 
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DWM_WINDOW_CORNER_PREFERENCE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DWM_WINDOW_CORNER_PREFERENCE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUNDSMALL,
     DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
@@ -160,9 +160,9 @@ impl Tooltip {
             // for this control so the explicit Windows light/dark palette is
             // what actually reaches the screen instead of the default yellow.
             let _ = SetWindowTheme(hwnd, windows::core::w!(""), windows::core::w!(""));
-            // Match the rounded Windows 11 flyouts. Best effort: builds that
+            // Match the small-radius (4 px) corners of Windows 11 tooltips. Best effort: builds that
             // predate the attribute reject it and keep square corners.
-            let corner = DWMWCP_ROUND;
+            let corner = DWMWCP_ROUNDSMALL;
             let _ = DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -472,7 +472,10 @@ mod tests {
             )
         };
         if readback.is_ok() {
-            assert_eq!(corner, DWMWCP_ROUND, "tooltip must request rounded corners");
+            assert_eq!(
+                corner, DWMWCP_ROUNDSMALL,
+                "tooltip must request small rounded corners"
+            );
         }
         tooltip.show("C: 49 GB free of 100 GB", true);
         let mut margin = RECT::default();

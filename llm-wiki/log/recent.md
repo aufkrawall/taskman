@@ -14,7 +14,8 @@
 - **Rejected:** `TTM_GETBUBBLESIZE` to measure before activation — it access-violates inside
   comctl32 v5.82 `TTGetTipSize` (the app has no v6 manifest), with either the full or a minimal
   `TTTOOLINFOW`.
-- **Rounded corners:** `DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND` on the tooltip window at
+- **Rounded corners:** `DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUNDSMALL` (4 px, what Windows 11
+  tooltips use; `DWMWCP_ROUND` = 8 px looked too round) on the tooltip window at
   creation; readback asserted in `tracking_tooltip_shows_and_hides_a_native_window`. The attribute
   is accepted on this Windows 11 build, but how it renders (border/shadow with the unthemed
   tooltip) is GUI-only — verify visually from `target/release/taskman.exe`.

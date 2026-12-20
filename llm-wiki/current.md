@@ -1774,7 +1774,7 @@ rebase runbook.
   the previous yellow palette and hover flicker. It is activated parked at
   (-32000,-32000), sized by comctl32, then placed once from its real rect (the
   hidden window is 1x1 or holds the previous text's size, so placing it before
-  activation flashed it over the widget), requests `DWMWCP_ROUND` corners and
+  activation flashed it over the widget), requests `DWMWCP_ROUNDSMALL` (4 px) corners and
   keeps a DPI-scaled 6x3 px text margin (`TTM_SETMARGIN`).
   Registration uses
   `TTTOOLINFOW_V2_SIZE` (64 bytes) because the app has no comctl32 v6 manifest.

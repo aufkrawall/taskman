@@ -17,7 +17,7 @@
 
 - **Drivers toolbar:** the duplicated **Refresh now** button is gone — the drivers list refreshes from the shared **…** menu item, exactly as on every other page. F5 now refreshes it too: the Drivers tab runs its own driver query instead of reading a shared cache, so it had been left out of the global refresh.
 - **Services tooltips:** truncated-cell tooltips now appear only when hovering the specific column.
-- **Taskbar drive tooltip look:** the tooltip now has Windows 11 rounded corners (older Windows builds keep square corners) and a little padding between its text and border (6 × 3 px at 100% scaling, scaled with the monitor DPI), like the tray tooltips.
+- **Taskbar drive tooltip look:** the tooltip now has Windows 11 small-radius rounded corners (older Windows builds keep square corners) and a little padding between its text and border (6 × 3 px at 100% scaling, scaled with the monitor DPI), like the tray tooltips.
 
 ### New
 
