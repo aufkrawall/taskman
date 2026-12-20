@@ -1039,6 +1039,10 @@ pub fn header_cmd_button(
 
 /// Header command button whose disabled state names its reason.
 ///
+fn cmd_button_id(ui: &egui::Ui, icon: Icon, label: &str) -> egui::Id {
+    ui.id().with(("cmd-button", icon as u32, label))
+}
+
 /// The button paints and senses itself rather than going through
 /// `add_enabled_ui`, so egui sees an enabled hover widget and
 /// `on_disabled_hover_text` stays silent here. The reason therefore rides on
@@ -1091,7 +1095,7 @@ pub fn header_cmd_button_why(
     } else {
         Sense::hover()
     };
-    let id = ui.id().with(("cmd-button", icon as u32));
+    let id = cmd_button_id(ui, icon, label);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(w, HEADER_ROW_H), Sense::hover());
     let resp = ui.interact(rect, id, sense);
     // An icon-only button shows nothing but its glyph, so the name it dropped
@@ -4636,7 +4640,7 @@ mod tests {
                 ..Default::default()
             };
             let mut out1 = ctx.run_ui(raw1, |ui| {
-                let id = ui.id().with(("cmd-button", Icon::Close as u32));
+                let id = cmd_button_id(ui, Icon::Close, "End task");
                 ui.ctx().memory_mut(|m| m.request_focus(id));
                 let _ = header_cmd_button(ui, &pal, Icon::Close, "End task", true);
             });
@@ -4688,15 +4692,15 @@ mod tests {
 
     /// The rect a command button allocated in the frame that draws it, or
     /// `None` when the row got no button at all.
-    fn header_button_rect_opt(row: &egui::Ui, icon: Icon) -> Option<Rect> {
+    fn header_button_rect_opt(row: &egui::Ui, icon: Icon, label: &str) -> Option<Rect> {
         row.ctx()
-            .read_response(row.id().with(("cmd-button", icon as u32)))
+            .read_response(cmd_button_id(row, icon, label))
             .map(|response| response.rect)
     }
 
     /// The rect a command button allocated in the frame that draws it.
-    fn header_button_rect(row: &egui::Ui, icon: Icon) -> Rect {
-        header_button_rect_opt(row, icon).unwrap_or(Rect::NOTHING)
+    fn header_button_rect(row: &egui::Ui, icon: Icon, label: &str) -> Rect {
+        header_button_rect_opt(row, icon, label).unwrap_or(Rect::NOTHING)
     }
 
     /// Whether the frame painted `text` as a label anywhere.
@@ -4730,7 +4734,7 @@ mod tests {
                     .size()
                     .x;
                 let _ = header_cmd_button(&mut row, &pal, Icon::OpenExternal, label, true);
-                button = header_button_rect(&row, Icon::OpenExternal);
+                button = header_button_rect(&row, Icon::OpenExternal, label);
                 // The rect is rounded to the pixel grid, so the width is the
                 // labeled width within one point.
                 assert!(
@@ -4772,7 +4776,7 @@ mod tests {
                 // cluster-wide rule can be what drops it.
                 let mut row = header_row(ui, "test-header-row-narrow-cluster", 600.0);
                 let _ = header_cmd_button(&mut row, &pal, Icon::Close, label, true);
-                button = header_button_rect(&row, Icon::Close);
+                button = header_button_rect(&row, Icon::Close, label);
             },
         );
         assert_eq!(
@@ -4808,11 +4812,11 @@ mod tests {
             |ui| {
                 let mut row = header_row(ui, "test-header-row-narrow", 90.0);
                 let _ = header_cmd_button(&mut row, &pal, Icon::OpenExternal, label, true);
-                button = header_button_rect(&row, Icon::OpenExternal);
+                button = header_button_rect(&row, Icon::OpenExternal, label);
                 let reported = row
                     .ctx()
                     .accesskit_node_builder(
-                        row.id().with(("cmd-button", Icon::OpenExternal as u32)),
+                        cmd_button_id(&row, Icon::OpenExternal, label),
                         |node| node.label().map(|label| label.to_owned()),
                     )
                     .flatten();
@@ -4861,11 +4865,11 @@ mod tests {
             let mut below = header_row(ui, "test-header-row-20", HEADER_ICON_BTN_W - 10.0);
             below_clicked = header_cmd_button(&mut below, &pal, Icon::OpenExternal, label, true);
             below_used_w = below.min_rect().width();
-            below_absent = header_button_rect_opt(&below, Icon::OpenExternal).is_none();
+            below_absent = header_button_rect_opt(&below, Icon::OpenExternal, label).is_none();
 
             let mut exact = header_row(ui, "test-header-row-30", HEADER_ICON_BTN_W);
             at_clicked = header_cmd_button(&mut exact, &pal, Icon::RunTask, label, true);
-            at_rect = header_button_rect(&exact, Icon::RunTask);
+            at_rect = header_button_rect(&exact, Icon::RunTask, label);
         });
         out.textures_delta.clear();
         assert!(!below_clicked, "a row below one icon must report no click");
