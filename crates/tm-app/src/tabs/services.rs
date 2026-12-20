@@ -586,27 +586,35 @@ fn control(app: &mut TaskManApp, ctx: &egui::Context, action: tm_platform::actio
         }
         return;
     }
-    dispatch_control(app, ctx, action);
+    if let Some(name) = app.services_selected_name.clone() {
+        dispatch_control(app, ctx, name, action);
+    }
 }
 
+/// Run `action` on the service `name` on its own thread. The name is passed
+/// in, not read from the Services selection: a parked Stop/Restart can belong
+/// to a driver (Drivers tab), and confirming it must not retarget the
+/// Services tab's selection.
 fn dispatch_control(
     app: &mut TaskManApp,
     ctx: &egui::Context,
+    name: String,
     action: tm_platform::actions::ServiceAction,
 ) {
     if !app.shared.service_control.begin() {
         return;
     }
-    let Some(name) = app.services_selected_name.clone() else {
-        app.shared.service_control.end();
-        return;
-    };
     let actions = app.actions.clone();
     let toasts = app.shared.toasts.clone();
     *tm_core::sync::lock(&app.shared.services_cache) = None;
 
     let done_flag = app.shared.service_control.flag();
     let services_cache = app.shared.services_cache.clone();
+    // Driver Stop/Restart park here too (via `pending_service_control`). The
+    // Drivers tab is told when the action has FINISHED: `control_service`
+    // blocks until the target state, so a refresh requested right after the
+    // spawn would sample the state from before it.
+    let drivers_done = app.drivers.action_done_signal();
     let wake = {
         let c = ctx.clone();
         move || c.request_repaint()
@@ -623,6 +631,7 @@ fn dispatch_control(
                 Err(e) => crate::app::toast_from(&toasts, i18n::trf(K::ErrMsg, &[&e.to_string()])),
             }
             *tm_core::sync::lock(&services_cache) = None;
+            drivers_done.store(true, std::sync::atomic::Ordering::Release);
             done_flag.store(false, std::sync::atomic::Ordering::Relaxed);
             wake();
         });
@@ -630,11 +639,6 @@ fn dispatch_control(
         app.shared.toast(i18n::tr(K::ActionFailed));
         app.shared.service_control.end();
     }
-    // Driver Stop/Start/Restart park here too (via pending_service_control);
-    // refresh the Drivers tab as well. Poll::request is an idempotent flag, so
-    // one-click Start and Restart's stop+start are both covered, and the
-    // request survives until the tab is next shown.
-    app.drivers.request_refresh();
 }
 
 /// Confirmation dialog for a parked Stop/Restart (`control` parks instead of
@@ -649,8 +653,9 @@ pub fn control_confirm_dialog(app: &mut TaskManApp, ctx: &egui::Context, pal: &t
             .as_ref()
             .and_then(|c| c.items.iter().find(|s| s.name == name))
             .map(|s| s.display_name.clone())
-            .unwrap_or_else(|| name.clone())
-    };
+    }
+    .or_else(|| app.drivers.display_name_of(&name))
+    .unwrap_or_else(|| name.clone());
     let title = match action {
         tm_platform::actions::ServiceAction::Stop => i18n::tr(K::StopService),
         tm_platform::actions::ServiceAction::Restart => i18n::tr(K::RestartService),
@@ -724,8 +729,7 @@ pub fn control_confirm_dialog(app: &mut TaskManApp, ctx: &egui::Context, pal: &t
         app.pending_service_control = None;
     }
     if confirm {
-        app.services_selected_name = Some(name);
-        dispatch_control(app, ctx, action);
+        dispatch_control(app, ctx, name, action);
     }
 }
 

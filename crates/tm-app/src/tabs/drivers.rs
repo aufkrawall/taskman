@@ -5,6 +5,8 @@
 
 use eframe::egui;
 use std::cmp::Ordering;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::time::{Duration, Instant};
 use tm_core::i18n::{self, K};
 use tm_core::model::ServiceStatus;
@@ -39,6 +41,10 @@ pub struct State {
     filter: Filter,
     sort: tablekit::SortState,
     selected: Option<String>,
+    /// Raised by a worker thread when a driver Start/Stop/Restart has FINISHED
+    /// (`control_service` blocks until the target state is reached). A refresh
+    /// requested beside the job instead of behind it samples the old state.
+    action_done: Arc<AtomicBool>,
 }
 
 impl Default for State {
@@ -50,6 +56,7 @@ impl Default for State {
             filter: Filter::All,
             sort: tablekit::SortState::new(0, true),
             selected: None,
+            action_done: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -58,6 +65,45 @@ impl State {
     pub fn request_refresh(&mut self) {
         self.poll.request();
     }
+
+    /// The flag a worker raises once a driver control action has completed
+    /// (successfully or not — either way the list may have changed). It is
+    /// folded into a refresh request by [`State::absorb_completed_actions`].
+    pub fn action_done_signal(&self) -> Arc<AtomicBool> {
+        self.action_done.clone()
+    }
+
+    /// Turn a completed control action into one refresh request. The flag
+    /// survives until the tab is next shown, so an action that finishes while
+    /// another page is open still refreshes the list on return.
+    fn absorb_completed_actions(&mut self) {
+        if self.action_done.swap(false, AtomicOrdering::AcqRel) {
+            self.poll.request();
+        }
+    }
+
+    /// Display name of a driver's service, for dialogs that only know the
+    /// service name.
+    pub fn display_name_of(&self, service_name: &str) -> Option<String> {
+        let Some(Ok(list)) = &self.rows else {
+            return None;
+        };
+        list.iter()
+            .find(|d| !d.service_name.is_empty() && d.service_name == service_name)
+            .map(|d| d.name.clone())
+    }
+}
+
+/// Start `service` on the executor and ask the Drivers tab to refresh once the
+/// start has completed.
+fn start_driver(app: &mut TaskManApp, ctx: &egui::Context, service: String) {
+    let actions = app.actions.clone();
+    let done = app.drivers.action_done_signal();
+    app.run_shell_action(ctx, move || {
+        let result = actions.control_service(&service, ServiceAction::Start);
+        done.store(true, AtomicOrdering::Release);
+        result
+    });
 }
 
 fn driver_key(d: &KernelDriver) -> String {
@@ -121,6 +167,7 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
     if let Some(res) = app.drivers.poll.take() {
         inspector::merge(&mut app.drivers.rows, &mut app.drivers.stale, res);
     }
+    app.drivers.absorb_completed_actions();
 
     let now = Instant::now();
     let every = inspector::page_interval(app.shared.settings.update_speed, REFRESH_FLOOR);
@@ -157,12 +204,7 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
                         i18n::tr(K::StartService),
                         is_stopped,
                     ) {
-                        let actions = app.actions.clone();
-                        let svc = drv.service_name.clone();
-                        app.run_shell_action(ui.ctx(), move || {
-                            actions.control_service(&svc, ServiceAction::Start)
-                        });
-                        app.drivers.request_refresh();
+                        start_driver(app, ui.ctx(), drv.service_name.clone());
                     }
                     if crate::app_ui::header_cmd_button_why(
                         ui,
@@ -585,12 +627,11 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
     app.persist_table(&table);
 
     if let Some((svc, action)) = svc_action {
-        if matches!(action, ServiceAction::Stop | ServiceAction::Restart) {
-            app.pending_service_control = Some((svc, action));
-        } else {
-            let actions = app.actions.clone();
-            app.run_shell_action(&ctx, move || actions.control_service(&svc, action));
-            app.drivers.request_refresh();
+        match action {
+            ServiceAction::Stop | ServiceAction::Restart => {
+                app.pending_service_control = Some((svc, action));
+            }
+            ServiceAction::Start => start_driver(app, &ctx, svc),
         }
     }
     if let Some(p) = open_loc {
@@ -621,6 +662,65 @@ mod tests {
             signature: DriverSignatureStatus::Unknown,
             is_core: false,
         }
+    }
+
+    /// Run one (empty) driver query to completion so the poll counts as
+    /// started and no longer reports itself due.
+    fn settle(state: &mut State) {
+        let ctx = egui::Context::default();
+        state.poll.start(&ctx, "tm-test-drivers", || Ok(Vec::new()));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while state.poll.busy() {
+            assert!(Instant::now() < deadline, "driver query never finished");
+            std::thread::yield_now();
+        }
+        assert!(state.poll.take().is_some());
+    }
+
+    #[test]
+    fn a_finished_control_action_requests_exactly_one_refresh() {
+        let mut state = State::default();
+        settle(&mut state);
+        let now = Instant::now();
+        assert!(!state.poll.due(now, None), "nothing pending after a query");
+
+        // Nothing has completed yet: absorbing must not invent a request. A
+        // refresh requested beside the job (not behind it) would sample the
+        // state from before the action — that is what this signal replaces.
+        state.absorb_completed_actions();
+        assert!(!state.poll.due(now, None));
+
+        state
+            .action_done_signal()
+            .store(true, AtomicOrdering::Release);
+        state.absorb_completed_actions();
+        assert!(
+            state.poll.due(now, None),
+            "a completed action refreshes even while updates are paused"
+        );
+
+        // The request is answered by one query; the flag is not sticky.
+        settle(&mut state);
+        state.absorb_completed_actions();
+        assert!(!state.poll.due(Instant::now(), None));
+    }
+
+    #[test]
+    fn display_name_of_resolves_only_service_backed_drivers() {
+        let mut state = State::default();
+        assert_eq!(state.display_name_of("acpi"), None, "no list yet");
+        let mut svc = drv(ServiceStatus::Running);
+        svc.name = "Microsoft ACPI Driver".into();
+        svc.service_name = "ACPI".into();
+        let mut module = drv(ServiceStatus::Running);
+        module.name = "ntoskrnl.exe".into();
+        state.rows = Some(Ok(vec![svc, module]));
+        assert_eq!(
+            state.display_name_of("ACPI").as_deref(),
+            Some("Microsoft ACPI Driver")
+        );
+        assert_eq!(state.display_name_of(""), None, "modules have no service");
+        assert_eq!(state.display_name_of("missing"), None);
     }
 
     #[test]

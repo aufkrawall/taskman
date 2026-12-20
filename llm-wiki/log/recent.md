@@ -1,3 +1,31 @@
+## 2026-12-20 - Code review of v0.1.43..HEAD: Drivers refresh race, title-bar mouse-leave
+
+- Review of the unreleased commits found two real defects (both fixed here); the rest was nits.
+- **Drivers refresh raced the action.** `control_service` blocks until the target state (Stop: up to
+  15 s), but the Drivers tab requested its refresh right after *spawning* the job, so the list was
+  sampled from before the action and stayed stale for a whole poll interval — forever with updates
+  paused. Same class as the `run_action_refreshing` note in `app.rs`. Fix: workers raise
+  `drivers::State::action_done` when `control_service` returns (`dispatch_control` for the confirmed
+  Stop/Restart, `start_driver` for Start); `show()` folds it into one `Poll::request`. The flag
+  survives until the tab is next shown. `dispatch_control` now takes the service name explicitly —
+  it read `services_selected_name`, so confirming a driver Stop overwrote the Services tab's
+  selection; the confirmation dialog also falls back to the driver's display name.
+- **Title bar never got `WM_NCMOUSELEAVE`.** The message is only sent after
+  `TrackMouseEvent(TME_LEAVE | TME_NONCLIENT)`; winit registers `TME_LEAVE` for the client area only
+  and `WM_NCMOUSEMOVE` is swallowed, so `DefWindowProc` never registers either. The close button
+  sits in the top-right corner, so the usual way out of the window starts on it: the red highlight
+  stayed until an unrelated repaint, and `pressed` stayed armed. Fix: `track_nonclient_leave` on
+  every `WM_NCMOUSEMOVE` (one outstanding registration, renewed per visit; `State::leave_tracked`).
+- Coverage: `drivers::tests::a_finished_control_action_requests_exactly_one_refresh`,
+  `display_name_of_resolves_only_service_backed_drivers`, and two `titlebar::tests` for the
+  registration/press state. The wndproc path and the Stop-then-refresh timing are GUI-only — verify
+  from `target/release/taskman.exe`: Stop a driver and watch the row flip without F5; move the cursor
+  off the window straight from Close and confirm the red clears.
+- Open (not fixed, minor): hard-coded English strings in the Drivers tab (filter labels, stop
+  tooltip, KASLR tooltip); drivers with no `ImagePath` that are not loaded get an empty path
+  (SCM default `System32\drivers\<name>.sys` is not applied); `META_CACHE` is never invalidated;
+  "Disabled (Trigger Start)" shows for disabled services with triggers.
+
 ## 2026-12-20 - Integrated title bar caption hover: live from the cursor, woken on change
 
 - Reported: Minimize/Maximize/Close reacted only after a delay (the X turned red a moment after the

@@ -12,6 +12,14 @@
 //! * A caption button is a *non-client* area, so none of its mouse messages
 //!   reaches egui. A hover the app has to paint therefore needs its own wake
 //!   (`Wake`), or the highlight waits for whatever repaints next.
+//! * A caption button is also where the cursor *leaves* the window: the
+//!   buttons sit in the top-right corner, so the way out of the window usually
+//!   starts on one. Nothing else tells this window the cursor is gone — winit
+//!   only tracks the client area, and `WM_NCMOUSEMOVE` is swallowed below, so
+//!   `DefWindowProc` never registers for it either — hence the explicit
+//!   `TrackMouseEvent(TME_NONCLIENT)` registration. Without it the last
+//!   highlight stays painted (Close in red) and a half-finished press stays
+//!   armed after the cursor is gone.
 //! * The hover is resolved from the **cursor's current position**, never from
 //!   the last shell message. A cached value outlives a hide or a minimize and
 //!   is then painted into the first frame of the next show — the close button
@@ -23,6 +31,9 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent,
+};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetCursorPos, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT,
@@ -82,6 +93,9 @@ struct State {
     hovered: u8,
     /// The caption button a non-client button-down started on.
     pressed: u8,
+    /// A `WM_NCMOUSELEAVE` registration is outstanding. The system delivers it
+    /// once and forgets the request, so it has to be renewed after each leave.
+    leave_tracked: bool,
 }
 
 impl State {
@@ -92,7 +106,23 @@ impl State {
             layout: None,
             hovered: 0,
             pressed: 0,
+            leave_tracked: false,
         }
+    }
+
+    /// Whether a non-client mouse-leave registration has to be made now, and
+    /// if so, consider it made: one request stays outstanding until it fires.
+    fn take_leave_registration(&mut self) -> bool {
+        !std::mem::replace(&mut self.leave_tracked, true)
+    }
+
+    /// The cursor left the non-client area (or the window): the hover is
+    /// re-resolved by the caller, and a press that began on a button does not
+    /// survive the cursor leaving it — releasing over a button later must not
+    /// complete a click that started elsewhere. The registration is spent.
+    fn nonclient_left(&mut self) {
+        self.pressed = 0;
+        self.leave_tracked = false;
     }
 }
 
@@ -167,6 +197,7 @@ pub fn install(hwnd_raw: isize, wake: Wake) {
         // frame and on the next message.
         state.hovered = 0;
         state.pressed = 0;
+        state.leave_tracked = false;
     }
 
     // Extend the DWM frame 1 px into the top edge so Windows 11 keeps rounded
@@ -330,6 +361,26 @@ fn forget_hover() {
     state.pressed = 0;
 }
 
+/// Ask for a `WM_NCMOUSELEAVE` for the cursor's current visit to the
+/// non-client area (a no-op while one is outstanding).
+fn track_nonclient_leave(hwnd: HWND) {
+    if !tm_core::sync::lock(&STATE).take_leave_registration() {
+        return;
+    }
+    let mut request = TRACKMOUSEEVENT {
+        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+        dwFlags: TME_LEAVE | TME_NONCLIENT,
+        hwndTrack: hwnd,
+        dwHoverTime: 0,
+    };
+    if let Err(error) = unsafe { TrackMouseEvent(&mut request) } {
+        // No registration exists: try again on the next non-client move
+        // rather than believing a leave is coming.
+        tm_core::sync::lock(&STATE).leave_tracked = false;
+        tracing::debug!(%error, "cannot track non-client mouse leave");
+    }
+}
+
 fn execute_caption_button(hwnd: HWND, btn: u8) {
     unsafe {
         match btn {
@@ -445,11 +496,12 @@ unsafe extern "system" fn titlebar_subclass_proc(
         WM_NCMOUSEMOVE => {
             // The message carries the button, the cursor is the truth.
             refresh_hover(hwnd);
+            track_nonclient_leave(hwnd);
             // Keep Win32 from painting legacy button glyphs on top.
             return LRESULT(0);
         }
         WM_NCMOUSELEAVE => {
-            tm_core::sync::lock(&STATE).pressed = 0;
+            tm_core::sync::lock(&STATE).nonclient_left();
             refresh_hover(hwnd);
             return LRESULT(0);
         }
@@ -546,6 +598,32 @@ mod tests {
         assert_eq!(caption_button_at(&layout, CLIENT, [500.0, 21.0]), None);
         // Below the bar.
         assert_eq!(caption_button_at(&layout, CLIENT, [1000.0, 60.0]), None);
+    }
+
+    /// A mouse-leave registration is spent when it fires, and the way out of
+    /// the window starts on a caption button: without a fresh registration per
+    /// visit the last hover stays painted and the press stays armed.
+    #[test]
+    fn each_nonclient_visit_registers_for_exactly_one_leave() {
+        let mut state = State::new();
+        assert!(state.take_leave_registration(), "first move registers");
+        assert!(
+            !state.take_leave_registration(),
+            "further moves while one is outstanding do not"
+        );
+        state.nonclient_left();
+        assert!(
+            state.take_leave_registration(),
+            "the next visit registers again"
+        );
+    }
+
+    #[test]
+    fn leaving_the_nonclient_area_drops_a_press_that_began_on_a_button() {
+        let mut state = State::new();
+        state.pressed = CaptionButton::Close.code();
+        state.nonclient_left();
+        assert_eq!(state.pressed, 0);
     }
 
     /// The regression this module's hover tracking exists for: a window that
