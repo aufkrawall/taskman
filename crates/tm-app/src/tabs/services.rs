@@ -15,20 +15,26 @@ use crate::theme;
 use crate::widgets::menu;
 use crate::widgets::tablekit::{self, TmColumn};
 
+pub(crate) const COLUMN_IDS: [&str; 7] = [
+    "name", "pid", "desc", "status", "startup", "account", "group",
+];
+
 fn columns() -> Vec<TmColumn> {
     vec![
-        TmColumn::text("name", i18n::tr(K::ColName), 240.0),
-        TmColumn::num("pid", i18n::tr(K::ColPid), 90.0),
-        TmColumn::text("desc", i18n::tr(K::ColDescription), 460.0),
-        TmColumn::text("status", i18n::tr(K::ColStatus), 130.0),
-        TmColumn::text("group", i18n::tr(K::ColGroup), 150.0),
+        TmColumn::text("name", i18n::tr(K::ColName), 220.0),
+        TmColumn::num("pid", i18n::tr(K::ColPid), 80.0),
+        TmColumn::text("desc", i18n::tr(K::ColDescription), 380.0),
+        TmColumn::text("status", i18n::tr(K::ColStatus), 115.0),
+        TmColumn::text("startup", i18n::tr(K::ColStartupType), 175.0),
+        TmColumn::text("account", i18n::tr(K::ColAccount), 175.0),
+        TmColumn::text("group", i18n::tr(K::ColGroup), 135.0),
     ]
 }
 
 /// The candidate fields the Services page matches the global search against —
-/// name, display name, description, group and pid. The ONE predicate the
-/// visible table and the search commit both use, so Enter can never land on
-/// a row the table would not show.
+/// name, display name, description, group, startup type, account and pid. The
+/// ONE predicate the visible table and the search commit both use, so Enter
+/// can never land on a row the table would not show.
 pub(crate) fn matches_search(q: &search::Query, s: &ServiceInfo) -> bool {
     let pid = s.pid.map(|pid| pid.to_string()).unwrap_or_default();
     q.matches_any([
@@ -36,6 +42,8 @@ pub(crate) fn matches_search(q: &search::Query, s: &ServiceInfo) -> bool {
         s.display_name.as_str(),
         s.description.as_str(),
         s.group.as_str(),
+        s.startup_type.as_str(),
+        s.account.as_str(),
         pid.as_str(),
     ])
 }
@@ -289,12 +297,14 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
                 "",
                 s.display_name.as_str(),
                 status_label(app, s.status),
+                s.startup_type.as_str(),
+                s.account.as_str(),
                 s.group.as_str(),
             ];
             fit[0] = fit[0].max(tablekit::text_width(ui, values[0], tablekit::FONT_ROW) + 66.0);
             let pid = s.pid.map_or_else(|| "—".to_string(), |p| p.to_string());
             fit[1] = fit[1].max(tablekit::text_width(ui, &pid, tablekit::FONT_ROW) + 22.0);
-            for i in 2..5 {
+            for i in 2..7 {
                 fit[i] = fit[i].max(tablekit::text_width(ui, values[i], tablekit::FONT_ROW) + 22.0);
             }
         }
@@ -346,13 +356,44 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
                 );
                 let display_truncated = table.text_cell(ui, rect, 2, &s.display_name, &pal, false);
                 table.text_cell(ui, rect, 3, status_label(app, s.status), &pal, false);
-                let group_truncated = table.text_cell(ui, rect, 4, &s.group, &pal, false);
+                let startup_truncated = table.text_cell(
+                    ui,
+                    rect,
+                    4,
+                    if s.startup_type.is_empty() {
+                        "—"
+                    } else {
+                        &s.startup_type
+                    },
+                    &pal,
+                    s.startup_type.is_empty(),
+                );
+                let account_truncated = table.text_cell(
+                    ui,
+                    rect,
+                    5,
+                    if s.account.is_empty() {
+                        "—"
+                    } else {
+                        &s.account
+                    },
+                    &pal,
+                    s.account.is_empty(),
+                );
+                let group_truncated = table.text_cell(ui, rect, 6, &s.group, &pal, false);
 
                 // A clipped cell cannot show its content; the full value
                 // becomes the row tooltip (before the context menu attaches).
-                let resp = if display_truncated {
+                let pointer = ui.ctx().pointer_latest_pos();
+                let over =
+                    |col: usize| pointer.is_some_and(|p| table.col_rect(col, rect).contains(p));
+                let resp = if display_truncated && over(2) {
                     resp.on_hover_text(s.display_name.as_str())
-                } else if group_truncated {
+                } else if startup_truncated && over(4) {
+                    resp.on_hover_text(s.startup_type.as_str())
+                } else if account_truncated && over(5) {
+                    resp.on_hover_text(s.account.as_str())
+                } else if group_truncated && over(6) {
                     resp.on_hover_text(s.group.as_str())
                 } else {
                     resp
@@ -465,8 +506,9 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
     );
     if let Some(column) = clicked {
         app.services_sort.clicked(column, column == 1);
-        let ids = ["name", "pid", "desc", "status", "group"];
-        app.persist_sort("services", ids[column], app.services_sort.ascending);
+        if let Some(&id) = COLUMN_IDS.get(column) {
+            app.persist_sort("services", id, app.services_sort.ascending);
+        }
     }
     app.persist_table(&table);
 }
@@ -495,6 +537,8 @@ fn compare_services(a: &ServiceInfo, b: &ServiceInfo, sort: tablekit::SortState)
         1 => a.pid.cmp(&b.pid),
         2 => tablekit::cmp_ignore_case(&a.display_name, &b.display_name),
         3 => service_status_rank(a.status).cmp(&service_status_rank(b.status)),
+        4 => tablekit::cmp_ignore_case(&a.startup_type, &b.startup_type),
+        5 => tablekit::cmp_ignore_case(&a.account, &b.account),
         _ => tablekit::cmp_ignore_case(&a.group, &b.group),
     };
     tablekit::directed(primary, sort.ascending)

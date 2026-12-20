@@ -155,9 +155,70 @@ fn enrich(services: &[ServiceInfo]) -> Result<Vec<ServiceInfo>> {
                     .is_ok()
                     {
                         let cfg = &*(buf.as_slice().as_ptr() as *const scm::QUERY_SERVICE_CONFIGW);
-                        info.startup_type = start_type_label(cfg.dwStartType.0).into();
+                        let mut startup = start_type_label(cfg.dwStartType.0).to_string();
                         info.group = pwstr_copy(cfg.lpLoadOrderGroup);
                         info.account = pwstr_copy(cfg.lpServiceStartName);
+
+                        // Detect Delayed Auto-Start for Automatic services.
+                        if cfg.dwStartType == scm::SERVICE_AUTO_START {
+                            let mut needed2: u32 = 0;
+                            let _ = scm::QueryServiceConfig2W(
+                                h,
+                                scm::SERVICE_CONFIG_DELAYED_AUTO_START_INFO,
+                                None,
+                                &mut needed2,
+                            );
+                            if needed2
+                                >= std::mem::size_of::<scm::SERVICE_DELAYED_AUTO_START_INFO>()
+                                    as u32
+                            {
+                                let mut buf2 = super::aligned::AlignedBuf::zeroed(needed2 as usize);
+                                if scm::QueryServiceConfig2W(
+                                    h,
+                                    scm::SERVICE_CONFIG_DELAYED_AUTO_START_INFO,
+                                    Some(buf2.as_mut_slice()),
+                                    &mut needed2,
+                                )
+                                .is_ok()
+                                {
+                                    let delayed = &*(buf2.as_slice().as_ptr()
+                                        as *const scm::SERVICE_DELAYED_AUTO_START_INFO);
+                                    if delayed.fDelayedAutostart.as_bool() {
+                                        startup.push_str(" (Delayed Start)");
+                                    }
+                                }
+                            }
+                        }
+
+                        // Detect Trigger-Start services (e.g. Manual (Trigger Start)).
+                        if !startup.is_empty() {
+                            let mut needed3: u32 = 0;
+                            let _ = scm::QueryServiceConfig2W(
+                                h,
+                                scm::SERVICE_CONFIG_TRIGGER_INFO,
+                                None,
+                                &mut needed3,
+                            );
+                            if needed3 >= std::mem::size_of::<scm::SERVICE_TRIGGER_INFO>() as u32 {
+                                let mut buf3 = super::aligned::AlignedBuf::zeroed(needed3 as usize);
+                                if scm::QueryServiceConfig2W(
+                                    h,
+                                    scm::SERVICE_CONFIG_TRIGGER_INFO,
+                                    Some(buf3.as_mut_slice()),
+                                    &mut needed3,
+                                )
+                                .is_ok()
+                                {
+                                    let trig = &*(buf3.as_slice().as_ptr()
+                                        as *const scm::SERVICE_TRIGGER_INFO);
+                                    if trig.cTriggers > 0 {
+                                        startup.push_str(" (Trigger Start)");
+                                    }
+                                }
+                            }
+                        }
+
+                        info.startup_type = startup;
                     }
                 }
 
