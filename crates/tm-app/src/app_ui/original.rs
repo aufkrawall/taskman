@@ -43,35 +43,166 @@ pub fn top_search_panel(app: &mut TaskManApp, ui_root: &mut egui::Ui, pal: &Pale
     // extra native-title-bar drag regions identical, so the chrome does not
     // jump when switching tabs.
     let searchable = app.tab != crate::app::Tab::Performance;
+    let integrated = tm_platform::is_integrated_titlebar_active();
+    let bar_h = if integrated { 42.0 } else { 34.0 };
+    let v_margin = if integrated { 0 } else { 6 };
+
     egui::Panel::top(egui::Id::new("topsearch"))
         .resizable(false)
         .frame(
             egui::Frame::NONE
                 .fill(pal.window_bg)
-                .inner_margin(egui::Margin::symmetric(0, 6)),
+                .inner_margin(egui::Margin::symmetric(0, v_margin)),
         )
         .show(ui_root, |ui| {
+            let (rect, _) =
+                ui.allocate_exact_size(egui::vec2(ui.available_width(), bar_h), Sense::hover());
+
+            let btn_w = 46.0;
+            let controls_w = if integrated { btn_w * 3.0 } else { 0.0 };
+            let title_reserve = if integrated { 150.0 } else { 0.0 };
+            let max_box_room = (rect.width() - controls_w - title_reserve - 24.0).max(0.0);
             let box_w = if searchable {
-                495.0f32.min(ui.available_width() * 0.7)
+                495.0f32.min(rect.width() * 0.55).min(max_box_room)
             } else {
                 0.0
             };
-            let x = (ui.available_width() - box_w) / 2.0;
-            let (rect, _) =
-                ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), Sense::hover());
+            let box_h = 32.0;
+            let box_left = if integrated {
+                // Center over the window, clamped between title and caption buttons.
+                let ideal = rect.left() + (rect.width() - box_w) * 0.5;
+                ideal
+                    .max(rect.left() + title_reserve + 8.0)
+                    .min(rect.right() - controls_w - box_w - 8.0)
+            } else {
+                rect.left() + (rect.width() - box_w) * 0.5
+            };
             let box_rect = Rect::from_min_size(
-                Pos2::new(rect.left() + x, rect.top()),
-                egui::vec2(box_w, 34.0),
+                Pos2::new(box_left, rect.center().y - box_h * 0.5),
+                egui::vec2(box_w, box_h),
             );
 
-            // Register only the blank left/right pieces as drag handles. Do
-            // not put a transparent drag widget over the search box: that
-            // would steal focus, text selection and double-click gestures.
-            let left_drag = Rect::from_min_max(rect.min, Pos2::new(box_rect.left(), rect.bottom()));
-            let right_drag = Rect::from_min_max(Pos2::new(box_rect.right(), rect.top()), rect.max);
-            for (id, drag_rect) in [("top-drag-left", left_drag), ("top-drag-right", right_drag)] {
-                if drag_rect.width() > 0.0 {
-                    titlebar_drag_region(ui, egui::Id::new(id), drag_rect);
+            if integrated {
+                // Left: compact icon + localized title.
+                let icon_rect = Rect::from_center_size(
+                    Pos2::new(rect.left() + 22.0, rect.center().y),
+                    egui::vec2(16.0, 16.0),
+                );
+                crate::icons::draw_at(ui, icon_rect, Icon::Performance, pal.accent);
+                ui.painter().text(
+                    Pos2::new(rect.left() + 38.0, rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    i18n::tr(K::WindowTitle),
+                    FontId::proportional(12.5),
+                    pal.text,
+                );
+
+                // Right: native-style Windows 11 Minimize / Maximize / Close buttons.
+                let close_rect = Rect::from_min_size(
+                    Pos2::new(rect.right() - btn_w, rect.top()),
+                    egui::vec2(btn_w, rect.height()),
+                );
+                let max_rect = Rect::from_min_size(
+                    Pos2::new(rect.right() - btn_w * 2.0, rect.top()),
+                    egui::vec2(btn_w, rect.height()),
+                );
+                let min_rect = Rect::from_min_size(
+                    Pos2::new(rect.right() - btn_w * 3.0, rect.top()),
+                    egui::vec2(btn_w, rect.height()),
+                );
+
+                let dark = matches!(ui.ctx().theme(), egui::Theme::Dark);
+                let hover_bg = if dark {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 22)
+                } else {
+                    Color32::from_rgba_unmultiplied(0, 0, 0, 16)
+                };
+                let hovered = tm_platform::titlebar_hovered_button();
+                let zoomed = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
+                let glyph_stroke = Stroke::new(1.0, pal.text);
+
+                // Minimize
+                if hovered == Some(tm_platform::TitlebarButton::Minimize) {
+                    ui.painter().rect_filled(min_rect, 0.0, hover_bg);
+                }
+                let mc = min_rect.center();
+                ui.painter().line_segment(
+                    [Pos2::new(mc.x - 5.0, mc.y), Pos2::new(mc.x + 5.0, mc.y)],
+                    glyph_stroke,
+                );
+
+                // Maximize / Restore
+                if hovered == Some(tm_platform::TitlebarButton::Maximize) {
+                    ui.painter().rect_filled(max_rect, 0.0, hover_bg);
+                }
+                let xc = max_rect.center();
+                if zoomed {
+                    let front = Rect::from_center_size(
+                        Pos2::new(xc.x - 1.0, xc.y + 1.0),
+                        egui::vec2(8.0, 8.0),
+                    );
+                    ui.painter()
+                        .rect_stroke(front, 0.0, glyph_stroke, egui::StrokeKind::Middle);
+                    ui.painter().line_segment(
+                        [Pos2::new(xc.x - 3.0, xc.y - 5.0), Pos2::new(xc.x + 5.0, xc.y - 5.0)],
+                        glyph_stroke,
+                    );
+                    ui.painter().line_segment(
+                        [Pos2::new(xc.x + 5.0, xc.y - 5.0), Pos2::new(xc.x + 5.0, xc.y + 3.0)],
+                        glyph_stroke,
+                    );
+                } else {
+                    let sq = Rect::from_center_size(xc, egui::vec2(9.0, 9.0));
+                    ui.painter()
+                        .rect_stroke(sq, 0.0, glyph_stroke, egui::StrokeKind::Middle);
+                }
+
+                // Close
+                let close_hov = hovered == Some(tm_platform::TitlebarButton::Close);
+                let close_fg = if close_hov {
+                    ui.painter()
+                        .rect_filled(close_rect, 0.0, Color32::from_rgb(196, 43, 28));
+                    Color32::WHITE
+                } else {
+                    pal.text
+                };
+                let close_stroke = Stroke::new(1.0, close_fg);
+                let cc = close_rect.center();
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(cc.x - 5.0, cc.y - 5.0),
+                        Pos2::new(cc.x + 5.0, cc.y + 5.0),
+                    ],
+                    close_stroke,
+                );
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(cc.x + 5.0, cc.y - 5.0),
+                        Pos2::new(cc.x - 5.0, cc.y + 5.0),
+                    ],
+                    close_stroke,
+                );
+
+                let to_arr = |r: Rect| [r.left(), r.top(), r.right(), r.bottom()];
+                tm_platform::update_titlebar_layout(tm_platform::TitlebarLayout {
+                    bar_height: rect.bottom(),
+                    search_rect: searchable.then(|| to_arr(box_rect)),
+                    min_btn: Some(to_arr(min_rect)),
+                    max_btn: Some(to_arr(max_rect)),
+                    close_btn: Some(to_arr(close_rect)),
+                });
+            } else {
+                // Non-integrated fallback (Linux/macOS): keep native drag regions.
+                let left_drag =
+                    Rect::from_min_max(rect.min, Pos2::new(box_rect.left(), rect.bottom()));
+                let right_drag =
+                    Rect::from_min_max(Pos2::new(box_rect.right(), rect.top()), rect.max);
+                for (id, drag_rect) in
+                    [("top-drag-left", left_drag), ("top-drag-right", right_drag)]
+                {
+                    if drag_rect.width() > 0.0 {
+                        titlebar_drag_region(ui, egui::Id::new(id), drag_rect);
+                    }
                 }
             }
 

@@ -3383,6 +3383,7 @@ impl TaskManApp {
             let RawWindowHandle::Win32(win32) = handle.as_raw() else {
                 return;
             };
+            tm_platform::install_integrated_titlebar(win32.hwnd.get());
             tm_platform::apply_title_bar(
                 win32.hwnd.get(),
                 caption,

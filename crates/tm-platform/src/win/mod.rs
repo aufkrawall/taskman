@@ -130,6 +130,7 @@ mod taskmgr_replacement;
 /// Sub-pixel (ClearType) text-rendering parameters and their validity gates.
 pub mod text_rendering;
 mod threads_map;
+pub mod titlebar;
 pub(crate) mod users;
 mod version;
 /// Native caption appearance (DWM attributes) — see `window_chrome`.

@@ -115,6 +115,71 @@ pub fn apply_title_bar(
 ) {
 }
 
+/// Which caption button the pointer is currently hovering over in the
+/// integrated Windows 11 title bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TitlebarButton {
+    Minimize,
+    Maximize,
+    Close,
+}
+
+/// Hit-test geometry for the integrated title bar, in logical client pixels.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TitlebarLayout {
+    pub bar_height: f32,
+    pub search_rect: Option<[f32; 4]>,
+    pub min_btn: Option<[f32; 4]>,
+    pub max_btn: Option<[f32; 4]>,
+    pub close_btn: Option<[f32; 4]>,
+}
+
+#[cfg(target_os = "windows")]
+pub fn install_integrated_titlebar(hwnd: isize) {
+    win::titlebar::install(hwnd);
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn install_integrated_titlebar(_hwnd: isize) {}
+
+#[cfg(target_os = "windows")]
+pub fn is_integrated_titlebar_active() -> bool {
+    win::titlebar::is_active()
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn is_integrated_titlebar_active() -> bool {
+    false
+}
+
+#[cfg(target_os = "windows")]
+pub fn update_titlebar_layout(layout: TitlebarLayout) {
+    win::titlebar::update_layout(win::titlebar::TitlebarLayout {
+        bar_height: layout.bar_height,
+        search_rect: layout.search_rect,
+        min_btn: layout.min_btn,
+        max_btn: layout.max_btn,
+        close_btn: layout.close_btn,
+    });
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn update_titlebar_layout(_layout: TitlebarLayout) {}
+
+#[cfg(target_os = "windows")]
+pub fn titlebar_hovered_button() -> Option<TitlebarButton> {
+    win::titlebar::hovered_button().map(|b| match b {
+        win::titlebar::CaptionButton::Minimize => TitlebarButton::Minimize,
+        win::titlebar::CaptionButton::Maximize => TitlebarButton::Maximize,
+        win::titlebar::CaptionButton::Close => TitlebarButton::Close,
+    })
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn titlebar_hovered_button() -> Option<TitlebarButton> {
+    None
+}
+
 /// Make the Windows always-on-top setting win against shell-owned topmost
 /// surfaces too. Non-Windows hosts keep using the toolkit's window level.
 #[cfg(target_os = "windows")]
