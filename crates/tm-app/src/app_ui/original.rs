@@ -144,11 +144,17 @@ pub fn top_search_panel(app: &mut TaskManApp, ui_root: &mut egui::Ui, pal: &Pale
                     ui.painter()
                         .rect_stroke(front, 0.0, glyph_stroke, egui::StrokeKind::Middle);
                     ui.painter().line_segment(
-                        [Pos2::new(xc.x - 3.0, xc.y - 5.0), Pos2::new(xc.x + 5.0, xc.y - 5.0)],
+                        [
+                            Pos2::new(xc.x - 3.0, xc.y - 5.0),
+                            Pos2::new(xc.x + 5.0, xc.y - 5.0),
+                        ],
                         glyph_stroke,
                     );
                     ui.painter().line_segment(
-                        [Pos2::new(xc.x + 5.0, xc.y - 5.0), Pos2::new(xc.x + 5.0, xc.y + 3.0)],
+                        [
+                            Pos2::new(xc.x + 5.0, xc.y - 5.0),
+                            Pos2::new(xc.x + 5.0, xc.y + 3.0),
+                        ],
                         glyph_stroke,
                     );
                 } else {
@@ -186,6 +192,7 @@ pub fn top_search_panel(app: &mut TaskManApp, ui_root: &mut egui::Ui, pal: &Pale
                 let to_arr = |r: Rect| [r.left(), r.top(), r.right(), r.bottom()];
                 tm_platform::update_titlebar_layout(tm_platform::TitlebarLayout {
                     bar_height: rect.bottom(),
+                    ppp: ui.ctx().pixels_per_point(),
                     search_rect: searchable.then(|| to_arr(box_rect)),
                     min_btn: Some(to_arr(min_rect)),
                     max_btn: Some(to_arr(max_rect)),

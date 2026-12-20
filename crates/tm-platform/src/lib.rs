@@ -124,10 +124,13 @@ pub enum TitlebarButton {
     Close,
 }
 
-/// Hit-test geometry for the integrated title bar, in logical client pixels.
+/// Hit-test geometry for the integrated title bar, in egui points.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TitlebarLayout {
     pub bar_height: f32,
+    /// Pixels per egui point (`ui.ctx().pixels_per_point()`), combining DPI
+    /// scaling and the app's UI zoom factor.
+    pub ppp: f32,
     pub search_rect: Option<[f32; 4]>,
     pub min_btn: Option<[f32; 4]>,
     pub max_btn: Option<[f32; 4]>,
@@ -156,6 +159,7 @@ pub fn is_integrated_titlebar_active() -> bool {
 pub fn update_titlebar_layout(layout: TitlebarLayout) {
     win::titlebar::update_layout(win::titlebar::TitlebarLayout {
         bar_height: layout.bar_height,
+        ppp: layout.ppp,
         search_rect: layout.search_rect,
         min_btn: layout.min_btn,
         max_btn: layout.max_btn,

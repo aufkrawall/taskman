@@ -15,11 +15,11 @@ use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTCLOSE, HTLEFT,
-    HTMAXBUTTON, HTMINBUTTON, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsZoomed,
-    NCCALCSIZE_PARAMS, PostMessageW, SM_CXFRAME, SM_CXPADDEDBORDER, SM_CYFRAME, SW_MAXIMIZE,
-    SW_MINIMIZE, SW_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SetWindowPos, ShowWindow, WM_CLOSE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST,
-    WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE,
+    HTMAXBUTTON, HTMINBUTTON, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsZoomed, NCCALCSIZE_PARAMS,
+    PostMessageW, SM_CXFRAME, SM_CXPADDEDBORDER, SM_CYFRAME, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+    ShowWindow, WM_CLOSE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN,
+    WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE,
 };
 use windows::core::{s, w};
 
@@ -34,9 +34,12 @@ pub enum CaptionButton {
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TitlebarLayout {
-    /// Height of the unified top bar in logical pixels (points).
+    /// Height of the unified top bar in egui points.
     pub bar_height: f32,
-    /// `[min_x, min_y, max_x, max_y]` in logical client coordinates.
+    /// Pixels per egui point (`ui.ctx().pixels_per_point()`), combining DPI
+    /// scaling and the app's UI zoom factor.
+    pub ppp: f32,
+    /// `[min_x, min_y, max_x, max_y]` in egui point client coordinates.
     pub search_rect: Option<[f32; 4]>,
     pub min_btn: Option<[f32; 4]>,
     pub max_btn: Option<[f32; 4]>,
@@ -48,6 +51,7 @@ static HOVERED_BTN: AtomicU8 = AtomicU8::new(0);
 static PRESSED_BTN: AtomicU8 = AtomicU8::new(0);
 static LAYOUT: Mutex<TitlebarLayout> = Mutex::new(TitlebarLayout {
     bar_height: 40.0,
+    ppp: 0.0,
     search_rect: None,
     min_btn: None,
     max_btn: None,
@@ -216,8 +220,13 @@ unsafe extern "system" fn titlebar_subclass_proc(
 
             let mut client = RECT::default();
             let _ = unsafe { GetClientRect(hwnd, &mut client) };
+            let layout = *tm_core::sync::lock(&LAYOUT);
             let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
-            let scale = dpi as f32 / 96.0;
+            let scale = if layout.ppp.is_finite() && layout.ppp > 0.0 {
+                layout.ppp
+            } else {
+                dpi as f32 / 96.0
+            };
             let lx = pt.x as f32 / scale;
             let ly = pt.y as f32 / scale;
 
@@ -237,7 +246,6 @@ unsafe extern "system" fn titlebar_subclass_proc(
                 return LRESULT(HTTOP as isize);
             }
 
-            let layout = *tm_core::sync::lock(&LAYOUT);
             if hit_rect(layout.close_btn, lx, ly) {
                 return LRESULT(HTCLOSE as isize);
             }
@@ -285,7 +293,8 @@ unsafe extern "system" fn titlebar_subclass_proc(
             }
         }
         WM_NCDESTROY => {
-            let _ = unsafe { RemoveWindowSubclass(hwnd, Some(titlebar_subclass_proc), SUBCLASS_ID) };
+            let _ =
+                unsafe { RemoveWindowSubclass(hwnd, Some(titlebar_subclass_proc), SUBCLASS_ID) };
             INSTALLED.store(false, Ordering::Relaxed);
         }
         _ => {}
