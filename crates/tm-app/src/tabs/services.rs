@@ -385,9 +385,8 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
                 // A clipped cell cannot show its content; the full value
                 // becomes the row tooltip (before the context menu attaches).
                 let pointer = ui.ctx().pointer_latest_pos();
-                let over = |col: usize| {
-                    pointer.is_some_and(|p| table.col_rect(col, rect).contains(p))
-                };
+                let over =
+                    |col: usize| pointer.is_some_and(|p| table.col_rect(col, rect).contains(p));
                 let resp = if display_truncated && over(2) {
                     resp.on_hover_text(s.display_name.as_str())
                 } else if startup_truncated && over(4) {

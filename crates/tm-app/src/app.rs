@@ -1077,12 +1077,9 @@ impl TaskManApp {
         let startup_sort =
             restored_sort(&settings, "startup", &["name", "pub", "status", "impact"])
                 .unwrap_or_else(|| crate::widgets::tablekit::SortState::new(0, true));
-        let services_sort = restored_sort(
-            &settings,
-            "services",
-            &crate::tabs::services::COLUMN_IDS,
-        )
-        .unwrap_or_else(|| crate::widgets::tablekit::SortState::new(0, true));
+        let services_sort =
+            restored_sort(&settings, "services", &crate::tabs::services::COLUMN_IDS)
+                .unwrap_or_else(|| crate::widgets::tablekit::SortState::new(0, true));
         // The id list is the page's own, in LOGICAL order — a hardcoded copy
         // silently stops persisting the sort of every column added after it.
         let users_sort = restored_sort(&settings, "users", &crate::tabs::users::column_ids())

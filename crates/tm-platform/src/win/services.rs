@@ -168,7 +168,10 @@ fn enrich(services: &[ServiceInfo]) -> Result<Vec<ServiceInfo>> {
                                 None,
                                 &mut needed2,
                             );
-                            if needed2 >= std::mem::size_of::<scm::SERVICE_DELAYED_AUTO_START_INFO>() as u32 {
+                            if needed2
+                                >= std::mem::size_of::<scm::SERVICE_DELAYED_AUTO_START_INFO>()
+                                    as u32
+                            {
                                 let mut buf2 = super::aligned::AlignedBuf::zeroed(needed2 as usize);
                                 if scm::QueryServiceConfig2W(
                                     h,
