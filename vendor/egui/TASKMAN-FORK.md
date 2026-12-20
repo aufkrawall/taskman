@@ -528,6 +528,12 @@ so grayscale text there is reported but not bounded -- TaskMan always selects `U
 **Coverage:** unit tests for `next_frame_slot` and `runs_logic_only`. The event-loop wiring and
 the swapchain path need a display server and have no automated test.
 
+### 23. `epaint`: `TexturesDelta` drop assert must not double-panic during unwind
+
+| File | Change | Why |
+| --- | --- | --- |
+| `crates/epaint/src/textures.rs` | `Drop` skips its `debug_assert!` while `std::thread::panicking()` | A failed UI-test assertion unwinds through a `FullOutput` whose `textures_delta` was not cleared yet; the drop assert then double-panicked into a SIGABRT that killed the whole `tm-app` test binary and hid the failure count (parent repo issue #7). ~90 `out.textures_delta.clear()` call sites in `tm-app` make the test-side direction ("clear before asserting") impractical, so the guard lives here. Std-only and behavior-preserving on normal paths, so this stays plausibly upstreamable. |
+
 ## Rebase runbook
 
 ```
