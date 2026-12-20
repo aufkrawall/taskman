@@ -630,6 +630,11 @@ fn dispatch_control(
         app.shared.toast(i18n::tr(K::ActionFailed));
         app.shared.service_control.end();
     }
+    // Driver Stop/Start/Restart park here too (via pending_service_control);
+    // refresh the Drivers tab as well. Poll::request is an idempotent flag, so
+    // one-click Start and Restart's stop+start are both covered, and the
+    // request survives until the tab is next shown.
+    app.drivers.request_refresh();
 }
 
 /// Confirmation dialog for a parked Stop/Restart (`control` parks instead of
