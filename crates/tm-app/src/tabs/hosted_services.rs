@@ -144,7 +144,7 @@ pub fn show(
                     ui,
                     rect,
                     2,
-                    crate::tabs::services::status_label(app, service.status),
+                    crate::tabs::services::status_label(app.lang(), service.status),
                     pal,
                     false,
                 );
