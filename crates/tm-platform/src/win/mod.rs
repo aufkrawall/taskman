@@ -5,6 +5,7 @@ mod autostart;
 pub mod core_service;
 mod cpu_info;
 pub(crate) mod cpu_load;
+pub(crate) mod disk_bench;
 mod disk_etw;
 mod drivers;
 mod etw;

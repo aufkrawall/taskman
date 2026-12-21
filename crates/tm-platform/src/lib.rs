@@ -6,6 +6,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod actions;
+pub mod bench;
 /// Linux core-service wire protocol, protected manifest and peer policy.
 /// Platform-neutral on purpose so its tests run on every host.
 pub mod linux_core_service;
