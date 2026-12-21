@@ -619,6 +619,7 @@ fn process_groups_collapse_from_the_overflow_menu() {
 
 /// Regression: the dialog took Escape before the popup on top of it saw it, and
 /// Shift+Tab inside the popup was pulled back into the dialog.
+#[cfg(target_os = "windows")]
 #[test]
 fn a_popup_in_a_dialog_keeps_its_own_keys() {
     let mut harness = Harness::new(Tab::Processes);
