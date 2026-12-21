@@ -1090,11 +1090,21 @@ pub mod taskbar_monitor {
                 },
             ];
 
+            // Drive letters are case-insensitive on Windows, while POSIX
+            // mount points remain case-sensitive on other hosts.
+            #[cfg(target_os = "windows")]
             let selections = vec![
                 "c:".to_string(),
                 "D:\\".to_string(),
                 "E:\\".to_string(),
                 "d:".to_string(),
+            ];
+            #[cfg(not(target_os = "windows"))]
+            let selections = vec![
+                "C:\\".to_string(),
+                "D:\\".to_string(),
+                "E:\\".to_string(),
+                "D:\\".to_string(),
             ];
             let metrics = Metrics::from_snapshot_for_volumes(&snap, &selections);
             assert_eq!(metrics.disks.len(), 3, "equivalent mounts are deduplicated");

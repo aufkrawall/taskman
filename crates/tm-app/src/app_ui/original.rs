@@ -3209,6 +3209,7 @@ fn focus_content_after_key_press(ctx: &egui::Context, button: &egui::Response) {
 /// Hand the focus back to `opener` once the popup it opened is gone: egui
 /// drops the focus on the Escape that closes one. For egui's own popups; the
 /// menus in `widgets::menu` do this themselves.
+#[cfg(target_os = "windows")]
 fn return_focus_after_popup(ctx: &egui::Context, opener: &egui::Response) {
     let key = opener.id.with("tm-popup-open");
     if egui::Popup::is_any_open(ctx) {
