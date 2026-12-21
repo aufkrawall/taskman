@@ -3503,7 +3503,277 @@ fn disk_page(app: &mut TaskManApp, ui: &mut egui::Ui, pal: &Palette, entry: &Res
     for chart in &chart_menus {
         time_window_context_menu(app, chart);
     }
+    ui.add_space(10.0);
+    draw_disk_verify_panel(ui, pal, &disk.mount);
     ui.add_space(16.0);
+}
+
+#[derive(Clone)]
+struct DiskVerifyUiState {
+    open: bool,
+    all_space: bool,
+    limit_mib_text: String,
+    endless_verify: bool,
+    control: Option<tm_platform::verify::DiskVerifyControl>,
+    last_snapshot: tm_platform::verify::VerifyProgress,
+    action_msg: Option<String>,
+}
+
+impl Default for DiskVerifyUiState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            all_space: false,
+            limit_mib_text: "64".into(),
+            endless_verify: false,
+            control: None,
+            last_snapshot: tm_platform::verify::VerifyProgress::default(),
+            action_msg: None,
+        }
+    }
+}
+
+fn flat_verify_icon_button(
+    ui: &mut egui::Ui,
+    pal: &Palette,
+    icon: crate::icons::Icon,
+    label: &str,
+) -> bool {
+    let font = egui::FontId::proportional(13.0);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font.clone(), pal.text);
+    let w = 28.0 + galley.size().x + 8.0;
+    let h = 28.0;
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::click());
+    if resp.hovered() || resp.has_focus() {
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::same(4), pal.card_bg_hover);
+    }
+    let icon_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + 14.0, rect.center().y),
+        egui::vec2(16.0, 16.0),
+    );
+    crate::icons::draw(ui, icon, icon_rect, pal.text);
+    ui.painter().text(
+        egui::pos2(rect.left() + 28.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        font,
+        pal.text,
+    );
+    resp.clicked()
+}
+
+fn draw_disk_verify_panel(ui: &mut egui::Ui, pal: &Palette, mount: &str) {
+    use tm_platform::verify::{
+        VerifyConfig, VerifyMode, available_free_bytes, delete_test_files, existing_test_bytes,
+        start_disk_verify,
+    };
+
+    let state_id = ui.make_persistent_id(("disk-verify-ui", mount));
+    let mut st: DiskVerifyUiState = ui
+        .ctx()
+        .data(|d| d.get_temp::<DiskVerifyUiState>(state_id))
+        .unwrap_or_default();
+
+    if let Some(ctrl) = &st.control {
+        let snap = ctrl.poll();
+        let running = snap.running;
+        st.last_snapshot = snap;
+        if running {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(120));
+        } else {
+            st.control = None;
+        }
+    }
+
+    let running = st.control.is_some();
+    let toggle_label = if st.open {
+        "Hide disk capacity test"
+    } else {
+        "Disk capacity test"
+    };
+    if flat_verify_icon_button(ui, pal, crate::icons::Icon::Disk, toggle_label) {
+        st.open = !st.open;
+    }
+
+    if st.open {
+        let target_path = std::path::PathBuf::from(mount);
+        let existing_bytes = existing_test_bytes(&target_path);
+        let free_mib = available_free_bytes(&target_path)
+            .map(|b| b.saturating_sub(64 * 1024 * 1024) / (1024 * 1024));
+
+        ui.add_space(6.0);
+        egui::Frame::group(ui.style())
+            .fill(pal.card_bg)
+            .stroke(egui::Stroke::new(1.0, pal.stroke))
+            .inner_margin(egui::Margin::same(10))
+            .show(ui, |ui| {
+                ui.add_enabled_ui(!running, |ui| {
+                    let all_label = match free_mib {
+                        Some(mib) => format!("All available space ({mib} MiB)"),
+                        None => "All available space".into(),
+                    };
+                    ui.radio_value(&mut st.all_space, true, all_label);
+                    ui.horizontal(|ui| {
+                        ui.radio_value(&mut st.all_space, false, "Only");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut st.limit_mib_text).desired_width(64.0),
+                        );
+                        ui.label("MiB");
+                    });
+                    ui.checkbox(&mut st.endless_verify, "Endless verify");
+                });
+
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if running {
+                        if ui
+                            .add_sized([100.0, 26.0], egui::Button::new("Cancel"))
+                            .clicked()
+                            && let Some(ctrl) = &st.control
+                        {
+                            ctrl.cancel();
+                        }
+                    } else {
+                        if ui
+                            .add_sized([112.0, 26.0], egui::Button::new("Write + Verify"))
+                            .clicked()
+                        {
+                            st.action_msg = None;
+                            let limit = if st.all_space {
+                                Ok(None)
+                            } else {
+                                st.limit_mib_text
+                                    .trim()
+                                    .parse::<u64>()
+                                    .ok()
+                                    .filter(|&v| v > 0)
+                                    .map(Some)
+                                    .ok_or_else(|| "Enter a valid size in MiB (> 0).".to_string())
+                            };
+                            match limit {
+                                Ok(limit_mib) => {
+                                    st.last_snapshot =
+                                        tm_platform::verify::VerifyProgress::default();
+                                    match start_disk_verify(VerifyConfig {
+                                        target_dir: target_path.clone(),
+                                        mode: VerifyMode::WriteAndVerify,
+                                        limit_mib,
+                                        endless_verify: st.endless_verify,
+                                    }) {
+                                        Ok(ctrl) => st.control = Some(ctrl),
+                                        Err(e) => st.action_msg = Some(e),
+                                    }
+                                }
+                                Err(e) => st.action_msg = Some(e),
+                            }
+                        }
+
+                        if ui
+                            .add_enabled(
+                                existing_bytes > 0,
+                                egui::Button::new("Verify").min_size(egui::vec2(76.0, 26.0)),
+                            )
+                            .clicked()
+                        {
+                            st.action_msg = None;
+                            st.last_snapshot = tm_platform::verify::VerifyProgress::default();
+                            match start_disk_verify(VerifyConfig {
+                                target_dir: target_path.clone(),
+                                mode: VerifyMode::VerifyOnly,
+                                limit_mib: None,
+                                endless_verify: st.endless_verify,
+                            }) {
+                                Ok(ctrl) => st.control = Some(ctrl),
+                                Err(e) => st.action_msg = Some(e),
+                            }
+                        }
+
+                        if existing_bytes > 0
+                            && ui
+                                .add_sized([116.0, 26.0], egui::Button::new("Delete test files"))
+                                .clicked()
+                        {
+                            match delete_test_files(&target_path) {
+                                Ok(n) => {
+                                    st.last_snapshot =
+                                        tm_platform::verify::VerifyProgress::default();
+                                    st.action_msg = Some(format!("Removed {n} test file(s)."));
+                                }
+                                Err(e) => st.action_msg = Some(e),
+                            }
+                        }
+                    }
+                });
+
+                ui.add_space(6.0);
+                if existing_bytes > 0 && !running && st.last_snapshot.status.is_empty() {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Existing test data: {:.1} MiB",
+                            existing_bytes as f64 / (1024.0 * 1024.0)
+                        ))
+                        .size(11.0)
+                        .color(pal.text_dim),
+                    );
+                }
+
+                ui.add(
+                    egui::ProgressBar::new(st.last_snapshot.progress)
+                        .desired_width(310.0)
+                        .show_percentage(),
+                );
+                let status_text = if st.last_snapshot.status.is_empty() {
+                    "Ready"
+                } else {
+                    st.last_snapshot.status.as_str()
+                };
+                ui.label(
+                    egui::RichText::new(status_text)
+                        .size(11.0)
+                        .color(pal.text_dim),
+                );
+
+                if st.last_snapshot.verified_ok_bytes > 0 || st.last_snapshot.corrupted_bytes > 0 {
+                    ui.add_space(4.0);
+                    kv_row(
+                        ui,
+                        pal,
+                        "Verified OK",
+                        &format::format_bytes_loc(st.last_snapshot.verified_ok_bytes),
+                    );
+                    kv_row(
+                        ui,
+                        pal,
+                        "Corrupted",
+                        &format::format_bytes_loc(st.last_snapshot.corrupted_bytes),
+                    );
+                    if let Some(off) = st.last_snapshot.first_error_offset {
+                        kv_row(ui, pal, "First error offset", &format!("0x{off:X}"));
+                    }
+                }
+                if let Some(w) = st.last_snapshot.write_mbps {
+                    kv_row(ui, pal, "Write speed", &format!("{w:.1} MB/s"));
+                }
+                if let Some(r) = st.last_snapshot.read_mbps {
+                    kv_row(ui, pal, "Read speed", &format!("{r:.1} MB/s"));
+                }
+
+                if let Some(msg) = st.action_msg.as_ref().or(st.last_snapshot.error.as_ref()) {
+                    let color = if st.last_snapshot.error.is_some() {
+                        pal.heat_high
+                    } else {
+                        pal.text_dim
+                    };
+                    ui.label(egui::RichText::new(msg).size(11.5).color(color));
+                }
+            });
+    }
+
+    ui.ctx().data_mut(|d| d.insert_temp(state_id, st));
 }
 
 // ---------------------------------------------------------------- Network page

@@ -26,6 +26,7 @@ pub mod linux_sensors;
 pub mod linux_telemetry;
 /// SMBIOS Type 16/17 RAM hardware parser shared across Windows and Linux.
 pub mod smbios;
+pub mod verify;
 /// Freedesktop icon-theme lookup, shared by the Unix backends. Platform-
 /// neutral on purpose so its tests run on every host.
 pub mod xdg_icons;
