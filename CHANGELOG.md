@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **Release-bump CI:** metadata-only version-bump commits now carry GitHub's `[skip ci]` and are pushed only after the exact release tree passes the full local gate, avoiding a redundant workflow run on the new SHA. Normal code changes and pull requests still run CI.
+
 ## 0.1.44 - 2026-12-21
 
 ### Fixed

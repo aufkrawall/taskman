@@ -285,15 +285,29 @@ Both ARM64 artifacts are built by default:
    WSL distro for the distro packages and is not expected to leave a complete
    `dist/`) plus `python build.py --audit` for the advisory and secrets scan.
    `--check` ends with the same full artifact set a bare run builds.
-2. Bump `[workspace.package] version` in `Cargo.toml`, run any cargo command
-   so `Cargo.lock` follows, and commit as
-   `chore(release): bump version to X.Y.Z`. Push `main`; the tag points at
-   this commit.
-3. `python build.py` produces the whole set in § Release artifact set and
-   fails unless it is complete: the two Windows zips and their setup
-   installers, the two Linux tarballs, the three distribution packages and a
-   `.sha256` sidecar for each. No second command is needed, and `dist/` holds
-   no half-built release if it exits non-zero.
+2. Bump `[workspace.package] version` in `Cargo.toml` and run any cargo command
+   so `Cargo.lock` follows. Update the packaging versions and changelog, then
+   stage only `Cargo.toml`, `Cargo.lock`, `CHANGELOG.md`,
+   `packaging/arch/.SRCINFO`, `packaging/arch/PKGBUILD`, and
+   `packaging/linux/README.md`. Create the bump locally, without pushing yet:
+
+   ```
+   git commit -m "chore(release): bump version to X.Y.Z" -m "[skip ci]"
+   ```
+
+   The skip instruction is intentional and only for this metadata-only commit.
+   Do not use it for code changes or for a pull request whose required checks
+   must pass; GitHub leaves skipped checks pending.
+3. On that exact bump commit, run `python build.py --check --audit` (plus the
+   stable Clippy pass when required by `AGENTS.md`). This is the release gate:
+   it checks the new SHA locally instead of rerunning the same CI, and produces
+   the whole set in § Release artifact set — the two Windows zips and their
+   setup installers, the two Linux tarballs, the three distribution packages
+   and a `.sha256` sidecar for each. It fails unless the set is complete. Only
+   after it passes, push `main`; GitHub honors `[skip ci]` and does not start
+   another push workflow. The tag points at this commit. Creating the GitHub
+   release/tag itself does not trigger this branch-push workflow. If the gate
+   fails, do not push or publish, and never use the marker to bypass a failure.
 4. Publish with the GitHub CLI, naming the repository: the checkout also holds
    the `egui-upstream` remote the `git subtree` pulls use, so `gh` has no
    default repository to infer and stops with "No default remote repository

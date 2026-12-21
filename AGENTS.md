@@ -60,6 +60,12 @@
   distro, and the deb/rpm payload in a WSL distro when the host is Windows
   (`install-linux.sh --packaged` needs POSIX file modes). See
   `llm-wiki/build.md` § Release artifact set for the asset list.
+- **Release-bump CI:** Keep version-bump commits metadata-only and create them
+  locally with `[skip ci]` in the commit body. Run
+  `python build.py --check --audit` on that exact bump tree and push `main`
+  only after it passes, as documented in `llm-wiki/build.md` § Publishing a
+  release. Never use the marker for code changes or to bypass a failed gate;
+  normal commits and pull requests still run CI.
 - Compile-time policy: profiles are tuned for fast iteration and fast
   releases (thin LTO, parallel codegen units, line-tables-only debuginfo).
   Do NOT reintroduce fat LTO / `codegen-units = 1`; the measured benefit was
