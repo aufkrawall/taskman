@@ -1,3 +1,16 @@
+## 2026-12-21 - Drivers tab: Stop refused with ERROR_INVALID_SERVICE_CONTROL (WireGuard)
+
+- **Symptom:** WireGuard driver started from the Drivers tab; **Stop** was clickable and failed with
+  `ControlService(stop) ... 0x8007041C`. Afterwards SCM reports it `NOT_STOPPABLE`.
+- **Cause (inferred, not reproduced on Windows):** SCM sets `SERVICE_ACCEPT_STOP` on a driver it
+  starts and clears it only when `NtUnloadDriver` refuses with `STATUS_INVALID_DEVICE_REQUEST`
+  (ReactOS `base/system/services/driver.c` does exactly this). So `KernelDriver::can_stop` cannot
+  predict the refusal, and the app cannot unload such a driver.
+- **Handling:** `actions::is_stop_refused` matches the HRESULT (the broker relays errors as text,
+  in the service's locale) and the confirmed Stop/Restart toast explains it; control failures are
+  now logged. Coverage:
+  `win::services::tests::a_refused_stop_stays_recognizable_after_the_broker_relays_it_as_text`.
+
 ## 2026-12-21 - Integrated title bar: dimmed title while the window is inactive
 
 - The title text (`app_ui/original.rs`, `top_search_panel`) uses `Palette::text_dim` instead of

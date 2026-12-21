@@ -469,6 +469,22 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_stop_stays_recognizable_after_the_broker_relays_it_as_text() {
+        use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_INVALID_SERVICE_CONTROL};
+
+        let relayed = |code: windows::Win32::Foundation::WIN32_ERROR| {
+            let local = wrap("ControlService(stop)")(code.to_hresult().into());
+            TmError::platform("core service", local.to_string())
+        };
+        assert!(crate::actions::is_stop_refused(&relayed(
+            ERROR_INVALID_SERVICE_CONTROL
+        )));
+        assert!(!crate::actions::is_stop_refused(&relayed(
+            ERROR_ACCESS_DENIED
+        )));
+    }
+
+    #[test]
     fn restart_proceeds_when_service_is_already_stopped() {
         let steps = std::cell::RefCell::new(Vec::new());
         let res = execute_service_action(

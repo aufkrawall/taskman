@@ -1043,6 +1043,10 @@ keys! {
     // ------------------------------------------------ services tab
     ServicesUnavailable => ["Dienste nicht verfügbar: {}", "Services unavailable: {}"],
     ServiceDoneToast => ["ausgeführt", "action completed for"],
+    ServiceStopRefused => [
+        "\"{}\" unterstützt kein Anhalten und bleibt bis zum Neustart von Windows aktiv.",
+        "\"{}\" does not support being stopped and stays active until Windows restarts."
+    ],
     ServiceStopConfirm => [
         "Dienst \"{}\" wirklich anhalten? Abhängige Dienste und Funktionen können dadurch ausfallen.",
         "Really stop service \"{}\"? Dependent services and functionality may fail."

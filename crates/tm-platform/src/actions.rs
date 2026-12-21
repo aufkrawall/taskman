@@ -378,6 +378,17 @@ pub enum DriverSignatureStatus {
     Unknown,
 }
 
+/// Whether a failed Stop/Restart was Windows refusing the stop itself
+/// (`ERROR_INVALID_SERVICE_CONTROL`), as for a kernel driver that cannot be
+/// unloaded. The SCM lists a freshly started driver as stoppable and withdraws
+/// that only after this refusal, so the UI cannot rule it out beforehand.
+///
+/// Matched on the HRESULT: it is the only locale-independent part of an error
+/// the core service relays as text.
+pub fn is_stop_refused(error: &tm_core::TmError) -> bool {
+    matches!(error, tm_core::TmError::Platform { detail, .. } if detail.contains("0x8007041C"))
+}
+
 /// One loaded or registered kernel driver / system module (SCM `SERVICE_DRIVER` + `SystemModuleInformation`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KernelDriver {

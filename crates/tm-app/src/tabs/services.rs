@@ -628,7 +628,15 @@ fn dispatch_control(
                     &toasts,
                     format!("'{}' {}", name, i18n::tr(K::ServiceDoneToast)),
                 ),
-                Err(e) => crate::app::toast_from(&toasts, i18n::trf(K::ErrMsg, &[&e.to_string()])),
+                Err(e) => {
+                    tracing::warn!(service = %name, ?action, error = %e, "service control failed");
+                    let text = if tm_platform::actions::is_stop_refused(e) {
+                        i18n::trf(K::ServiceStopRefused, &[&name])
+                    } else {
+                        i18n::trf(K::ErrMsg, &[&e.to_string()])
+                    };
+                    crate::app::toast_from(&toasts, text)
+                }
             }
             *tm_core::sync::lock(&services_cache) = None;
             drivers_done.store(true, std::sync::atomic::Ordering::Release);
