@@ -213,6 +213,7 @@ impl SystemCollector for MacCollector {
                 l2_kb: 0,
                 l3_kb: 0,
                 virtualization: "Unknown".into(),
+                temperature_c: None,
             },
             memory: MemoryInfo {
                 total_bytes: self.sys.total_memory(),

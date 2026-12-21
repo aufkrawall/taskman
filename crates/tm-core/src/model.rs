@@ -98,6 +98,10 @@ pub struct CpuInfo {
     pub l3_kb: u64,
     /// "Enabled" / "Disabled" / "Unknown" — hardware virtualization state.
     pub virtualization: String,
+    /// Current CPU / ACPI thermal zone temperature in °C when exposed by the
+    /// platform without kernel drivers (e.g. Windows PDH Thermal Zone).
+    #[serde(default)]
+    pub temperature_c: Option<f32>,
 }
 
 // ---------------------------------------------------------------- memory

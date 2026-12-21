@@ -2787,6 +2787,15 @@ fn cpu_page(app: &mut TaskManApp, ui: &mut egui::Ui, pal: &Palette) {
                         &format::format_freq_ghz(snap.cpu.freq_mhz),
                         w + 30.0,
                     );
+                    if let Some(t) = snap.cpu.temperature_c {
+                        big_stat(
+                            ui,
+                            pal,
+                            i18n::tr(K::StatTemperature),
+                            &format!("{t:.0} °C"),
+                            w,
+                        );
+                    }
                 });
                 ui.horizontal_top(|ui| {
                     med_stat(

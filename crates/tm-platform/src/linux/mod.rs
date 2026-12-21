@@ -1007,6 +1007,7 @@ impl SystemCollector for LinuxCollector {
                 l2_kb: self.cache_kb[1],
                 l3_kb: self.cache_kb[2],
                 virtualization: cpu_virtualization().into(),
+                temperature_c: None,
             },
             memory: {
                 let ram = sensors::ram_static().unwrap_or_default();
