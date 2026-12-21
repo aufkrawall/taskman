@@ -1498,5 +1498,14 @@ fn close_button(ui: &mut Ui, rect: Rect) -> Response {
         .line_segment([rect.left_top(), rect.right_bottom()], stroke);
     ui.painter() // paints /
         .line_segment([rect.right_top(), rect.left_bottom()], stroke);
+    // The cross alone barely changes with keyboard focus; outline it.
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            rect.expand(3.0),
+            visuals.corner_radius,
+            visuals.bg_stroke,
+            StrokeKind::Inside,
+        );
+    }
     response
 }

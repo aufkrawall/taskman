@@ -530,10 +530,11 @@ and the `candidate_codepages` unit tests.
 
 ## Keyboard interaction model (2026-09-25)
 
-**Focus regions.** A page is exactly FOUR egui focus targets, cycled with
-F6 / Shift+F6 (`FocusRegion` in `app.rs`): search box, sidebar, the page's
-command buttons (`finish_toolbar_focus` publishes the current page's button
-list in Tab order), and the page CONTENT. The Performance tab has no search
+**Focus regions.** F6 / Shift+F6 cycle FOUR egui focus targets on a page
+(`FocusRegion` in `app.rs`): search box, sidebar, the page's command buttons
+(`finish_toolbar_focus` publishes the current page's button list in Tab order,
+enabled commands only), and the page CONTENT; while a toast is up its buttons
+are a fifth (`app_ui::toast_stops`, also where Tab goes after a page's table). The Performance tab has no search
 box and is skipped. `search::content_focus_id(tab.key())` is that content
 target — for a table or the Performance card list it is a single
 `Sense::focusable_noninteractive` surface wrapping the whole collection, not
@@ -550,6 +551,18 @@ keyboard alone):
   or Tab skips straight from the commands to the column header.
 - A row command list must use `menu::context_menu_kb` (Enter, Menu key,
   Shift+F10); plain `context_menu` is mouse-only.
+- Only a PAGE's table routes Tab to the shell (`tablekit::on_page`, the
+  background layer); in a dialog egui walks the dialog's own controls.
+- A list that is not a `TmTable` (the Process I/O file grid) is still ONE
+  focus target with its own selection; its cells use `Sense::CLICK`.
+- Read-only values worth copying go through `details::begin_values` /
+  `keyboard_value` (one roving stop), since egui removes labels from Tab.
+- A custom-painted control paints its own focus outline, and so does every
+  frameless `Button`, egui's color button and a focused list with no selected
+  row (`tablekit` draws that one once the user has pressed Tab or F6).
+- A focus target that must be found before it is drawn (header, graph, toast)
+  is checked with `ctx.read_response`: a request for an absent id lands
+  nowhere and the next Tab restarts at the top.
 - A dialog ending in a button row pins `app_ui::CONFIRM_DIALOG_SIZE` (the row
   centres itself in all remaining height, so an open size grows to 420 px);
   with variable content, wrap the row in `ui.horizontal` instead.
@@ -607,7 +620,12 @@ consumed BEFORE `Window::show`):
   egui's focus system, Enter/Space are consumed only while nothing is
   focused, initial focus is anchored on the first control and freshly
   focused controls scroll into view — Settings, Select columns, Process
-  properties, the module filter.
+  properties, Startup properties. An open popup keeps Escape, Enter and the
+  arrows; a focused text field keeps Left/Right.
+- **The opening press never answers.** egui turns Enter/Space into a click
+  without consuming the key, so a dialog opened that way would read it on the
+  same frame: `app.rs` (and Process properties for the unload confirmation)
+  calls `discard_opening_key_press` before drawing a newly opened dialog.
 - **Mirror button row** (`dialog_button_row_mirror`): the app-side focus
   flag follows REAL egui focus instead of pinning it, so Tab can reach the
   affinity dialog's CPU checkboxes.
@@ -633,6 +651,16 @@ NOT egui focus targets, their nodes are attached to the collection through
 `Context::register_accesskit_parent`; the fork makes that public and repairs
 the parent link when it changes after the node was already built (the pointer
 used to be recorded before the node existed and silently lost).
+
+Popups on top of a dialog are on their own layer: the fork's clamp accepts
+them (`Focus::above_modal_interested`), and `restore_closed_menu_focus` hands
+focus back only to a widget of the top dialog. A menu BUTTON pressed by
+keyboard requests first-entry focus like a context menu does.
+
+**Headless coverage** is `tm-app/src/app_keyboard_tests.rs`: the real app on
+a fake backend, driven by key events. It walks every page (both directions),
+dialog and properties page and fails on lost or invisible focus. Add new UI to
+it; it cannot judge how an outline looks or what the native title bar does.
 
 Context menus (`widgets/menu.rs`): Tab closes an open menu,
 ArrowRight/ArrowLeft open and close submenus, and the Menu/Application key

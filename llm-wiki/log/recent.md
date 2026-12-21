@@ -1,3 +1,17 @@
+## 2026-12-21 - App-wide keyboard-only audit
+
+- Method: a headless harness over the real `TaskManApp` (`_new_kittest`, fake
+  `PlatformActions`) replaced guessing; most gaps were invisible to the
+  widget-level tests (`app_keyboard_tests.rs`, contracts in `current.md`).
+- Root causes worth remembering: frame-start `remove_temp` of data the sidebar
+  reads; `register_toolbar_item` checking `Response::enabled()` (the Ui's, not
+  the button's); table Tab routing applied inside dialogs; Enter/Space left in
+  input after the click that opens a dialog; `request_focus` on a widget not
+  drawn; dialog key consumption ahead of popups and text fields.
+- Fork: modal clamp accepts popup layers; window close button outlines focus.
+- GUI-only, unverified: outline looks, Alt+Space on the integrated title bar,
+  native file pickers, the tray menu.
+
 ## 2026-12-21 - Drivers keyboard gaps, Tab order past page controls, tall confirm dialogs
 
 - **Drivers had no keyboard layer** (added after the 2026-09-25 pass): no type-ahead, arrows, search
@@ -12,7 +26,6 @@
   `a_pinned_confirmation_is_compact_and_long_text_stays_above_its_buttons`,
   `drivers::tests::{typing_selects_and_cycles_..., arrow_keys_..., committing_a_search_...,
   the_table_takes_focus_under_the_tab_key}`. GUI-only: dialog looks and the focus outline.
-- Open: no app-wide keyboard-only audit of the other UI added since 2026-09-25.
 
 ## 2026-12-21 - Drivers tab: Stop refused with ERROR_INVALID_SERVICE_CONTROL (WireGuard)
 

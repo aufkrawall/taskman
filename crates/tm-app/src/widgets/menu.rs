@@ -70,6 +70,7 @@ pub fn dropdown_menu(resp: &Response, add: impl FnOnce(&mut Ui)) {
         resp.ctx
             .data_mut(|data| data.insert_temp(egui::Id::new(MENU_RETURN_FOCUS), owner));
     }
+    focus_first_entry_if_keyboard_opened(resp);
     let popup = egui::Popup::menu(resp);
     let popup = if resp.secondary_clicked() {
         popup
@@ -125,7 +126,17 @@ pub fn restore_closed_menu_focus(ctx: &egui::Context, dialog_open: bool) {
     }
     let owner =
         ctx.data_mut(|data| data.remove_temp::<Option<egui::Id>>(egui::Id::new(MENU_RETURN_FOCUS)));
-    if !dialog_open && let Some(Some(owner)) = owner {
+    let Some(Some(owner)) = owner else {
+        return;
+    };
+    // While a dialog is up only a widget of the TOP one may take the focus
+    // back: a menu entry that opened a dialog must not pull it back to the page.
+    let in_top_dialog = || {
+        ctx.read_response(owner).is_some_and(|response| {
+            ctx.memory(|memory| memory.top_modal_layer() == Some(response.layer_id))
+        })
+    };
+    if !dialog_open || in_top_dialog() {
         ctx.memory_mut(|memory| memory.request_focus(owner));
     }
 }
@@ -334,9 +345,21 @@ pub fn menu_button(
         ui.ctx()
             .data_mut(|data| data.insert_temp(egui::Id::new(MENU_RETURN_FOCUS), owner));
     }
+    focus_first_entry_if_keyboard_opened(&response);
     // Same stale-handoff hygiene as the row context menus.
     drop_stale_kb_handoff(ui.ctx());
     response
+}
+
+/// A menu button pressed with Enter or Space hands the first entry the focus,
+/// as a keyboard-opened context menu does. Without it the focus stayed on the
+/// button, which is not an entry, and the arrows moved nothing.
+fn focus_first_entry_if_keyboard_opened(resp: &Response) {
+    if resp.clicked() && !resp.clicked_by(egui::PointerButton::Primary) {
+        let popup_id = egui::Popup::default_response_id(resp);
+        resp.ctx
+            .data_mut(|d| d.insert_temp(kb_initial_focus_key(), popup_id));
+    }
 }
 
 /// What an entry draws besides its label.

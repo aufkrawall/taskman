@@ -1225,11 +1225,33 @@ pub fn show(
 
     let mut sort_change = None;
     let mut selected_clicked = None;
-    let selected_path = state.selected_path.clone();
+    // The file list is ONE keyboard stop, like every other list: the selection
+    // is where the keyboard is.
+    let ctx = ui.ctx().clone();
+    crate::search::set_active_content(&ctx, FILE_LIST_ID);
+    let mut selected_path = state.selected_path.clone();
+    let mut moved = false;
+    if let Some(nav) = crate::search::list_nav(&ctx, app.modal_open()) {
+        let current = selected_path
+            .as_deref()
+            .and_then(|path| display_files.iter().position(|file| file.path == path));
+        if let Some(file) = crate::search::moved_index(display_files.len(), current, nav, 10)
+            .and_then(|index| display_files.get(index))
+        {
+            selected_path = Some(file.path.clone());
+            moved = true;
+        }
+    }
+    let list_focused = crate::search::content_has_focus(&ctx);
+    let keyboard_menu = list_focused && crate::widgets::menu::keyboard_menu_requested(&ctx);
+    let copy_row = list_focused
+        && ctx.input(|input| input.events.iter().any(|e| matches!(e, egui::Event::Copy)))
+        && egui::text_selection::LabelSelectionState::active_selection(&ctx).is_none();
+    let mut selected_row_y = None;
     let now = Instant::now();
     let lang = i18n::lang();
 
-    egui::Grid::new("process-io-files-grid")
+    let grid = egui::Grid::new("process-io-files-grid")
         .num_columns(7)
         .spacing(Vec2::new(FILE_GRID_GAP, 6.0))
         .striped(true)
@@ -1298,7 +1320,17 @@ pub fn show(
                     },
                 );
                 let name_label_resp = name_cell.inner;
-                let name_cell_resp = name_cell.response.interact(egui::Sense::click());
+                if is_selected {
+                    selected_row_y = Some(name_cell.response.rect.y_range());
+                    if moved {
+                        name_cell.response.scroll_to_me(None);
+                    }
+                    if copy_row {
+                        ui.ctx().copy_text(file_row_text(file, now, lang));
+                        app.shared.toast(i18n::tr(K::Copied));
+                    }
+                }
+                let name_cell_resp = name_cell.response.interact(egui::Sense::CLICK);
                 if name_cell_resp.clicked()
                     || name_label_resp.clicked()
                     || name_cell_resp.secondary_clicked()
@@ -1314,6 +1346,7 @@ pub fn show(
                     &name_label_resp,
                     &file.name,
                     &file.path,
+                    false,
                 );
                 file_entry_cell_context_menu(
                     app,
@@ -1321,6 +1354,7 @@ pub fn show(
                     &name_label_resp,
                     &file.name,
                     &file.path,
+                    false,
                 );
 
                 // Path column
@@ -1338,7 +1372,7 @@ pub fn show(
                     },
                 );
                 let path_label_resp = path_cell.inner;
-                let path_cell_resp = path_cell.response.interact(egui::Sense::click());
+                let path_cell_resp = path_cell.response.interact(egui::Sense::CLICK);
                 if path_cell_resp.clicked()
                     || path_label_resp.clicked()
                     || path_cell_resp.secondary_clicked()
@@ -1354,6 +1388,7 @@ pub fn show(
                     &path_label_resp,
                     &file.path,
                     &file.path,
+                    is_selected && keyboard_menu,
                 );
                 file_entry_cell_context_menu(
                     app,
@@ -1361,6 +1396,7 @@ pub fn show(
                     &path_label_resp,
                     &file.path,
                     &file.path,
+                    false,
                 );
 
                 // Numeric columns helper
@@ -1375,7 +1411,7 @@ pub fn show(
                             },
                         );
                         let num_label_resp = num_cell.inner;
-                        let num_cell_resp = num_cell.response.interact(egui::Sense::click());
+                        let num_cell_resp = num_cell.response.interact(egui::Sense::CLICK);
                         if num_cell_resp.clicked()
                             || num_label_resp.clicked()
                             || num_cell_resp.secondary_clicked()
@@ -1391,6 +1427,7 @@ pub fn show(
                             &num_label_resp,
                             raw_str,
                             &file.path,
+                            false,
                         );
                         file_entry_cell_context_menu(
                             app,
@@ -1398,6 +1435,7 @@ pub fn show(
                             &num_label_resp,
                             raw_str,
                             &file.path,
+                            false,
                         );
                     };
 
@@ -1440,9 +1478,61 @@ pub fn show(
             state.file_sort_ascending = col == FileSortColumn::File || col == FileSortColumn::Path;
         }
     }
-    if let Some(path) = selected_clicked {
-        state.selected_path = Some(path);
+    // Interacted after the headers, so Tab goes header, then list.
+    let list = ui.interact(
+        grid.response.rect,
+        crate::search::content_focus_id(FILE_LIST_ID),
+        egui::Sense::focusable_noninteractive(),
+    );
+    list.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Other, true, i18n::tr(K::PropIoFiles))
+    });
+    if list.has_focus() {
+        ctx.memory_mut(|memory| {
+            memory.set_focus_lock_filter(
+                list.id,
+                egui::EventFilter {
+                    vertical_arrows: true,
+                    ..Default::default()
+                },
+            )
+        });
+        let ring = selected_row_y.map_or(list.rect, |y| {
+            egui::Rect::from_x_y_ranges(list.rect.x_range(), y).expand(2.0)
+        });
+        ui.painter().rect_stroke(
+            ring,
+            2.0,
+            Stroke::new(1.5, pal.accent),
+            egui::StrokeKind::Outside,
+        );
     }
+    if let Some(path) = selected_clicked {
+        ctx.memory_mut(|memory| {
+            memory.request_focus(crate::search::content_focus_id(FILE_LIST_ID))
+        });
+        state.selected_path = Some(path);
+    } else {
+        state.selected_path = selected_path;
+    }
+}
+
+const FILE_LIST_ID: &str = "proc_io_files";
+
+/// The whole row as Ctrl+C copies it: the keyboard's counterpart of the
+/// per-cell Copy entries.
+fn file_row_text(file: &TrackedFileIo, now: Instant, lang: i18n::Lang) -> String {
+    [
+        file.name.clone(),
+        file.path.clone(),
+        fmt_optional_bytes(file.read_bytes),
+        fmt_optional_bytes(file.write_bytes),
+        fmt_optional_bytes(file.total_bytes),
+        file.file_size
+            .map_or_else(|| "\u{2014}".to_string(), format::format_bytes_loc),
+        fmt_last_io(file.last_io_at, now, lang),
+    ]
+    .join("\t")
 }
 
 const COL_FILE_MIN_W: f32 = 160.0;
@@ -1581,6 +1671,14 @@ fn show_file_header_cell(
     } else {
         resp
     };
+    if resp.has_focus() {
+        ui.painter().rect_stroke(
+            rect.expand(2.0),
+            2.0,
+            Stroke::new(1.5, pal.accent),
+            egui::StrokeKind::Outside,
+        );
+    }
     if resp.clicked() {
         *sort_change = Some(col);
     }
@@ -1592,6 +1690,7 @@ fn file_entry_cell_context_menu(
     label_resp: &egui::Response,
     fallback_text: &str,
     file_path: &str,
+    keyboard_open: bool,
 ) {
     // The item only reports the pick: dispatching it needs `app` mutably,
     // which the toast callback below has borrowed for the menu's lifetime.
@@ -1603,6 +1702,7 @@ fn file_entry_cell_context_menu(
         label_resp,
         fallback_text,
         file_path,
+        keyboard_open,
     );
     if let Some(path) = reveal.take() {
         let actions = app.actions.clone();
@@ -1617,8 +1717,9 @@ fn file_entry_cell_context_menu_actions(
     label_resp: &egui::Response,
     fallback_text: &str,
     file_path: &str,
+    keyboard_open: bool,
 ) {
-    crate::widgets::menu::context_menu(resp, |ui| {
+    crate::widgets::menu::context_menu_kb(resp, keyboard_open, |ui| {
         let active_sel = egui::text_selection::LabelSelectionState::active_selection(ui.ctx());
         if crate::widgets::menu::item(ui, i18n::tr(K::Copy)).clicked() {
             if let Some(sel) = active_sel {
@@ -3026,6 +3127,7 @@ mod tests {
                     &resp,
                     "test.txt",
                     "C:\\data\\test.txt",
+                    false,
                 );
             });
             output.drop_without_applying_deltas();

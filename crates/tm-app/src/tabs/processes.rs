@@ -603,6 +603,21 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
                 app.processes_state.invalidate();
                 ui.close();
             }
+            // The group headers are not selectable rows, so this is the
+            // keyboard's way to their chevrons.
+            menu::submenu(ui, i18n::tr(K::ExpandedGroups), |ui| {
+                let unclassified = app.latest_snapshot().is_some_and(|snap| {
+                    snap.processes
+                        .iter()
+                        .any(|p| p.category == ProcCategory::Unknown)
+                });
+                for gi in 0..if unclassified { 4 } else { 3 } {
+                    let shown = !app.processes_state.group_collapsed[gi as usize];
+                    if menu::check(ui, group_label(gi), shown).clicked() {
+                        app.processes_state.toggle_group(gi as usize);
+                    }
+                }
+            });
             menu::separator(ui);
             if menu::item(ui, i18n::tr(K::SelectAll)).clicked() {
                 app.select_all_requested = true;
@@ -1397,6 +1412,18 @@ fn prepare_auto_fit_widths(
     table.apply_auto_fit(widths);
 }
 
+fn group_label(gi: u8) -> &'static str {
+    match gi {
+        0 => i18n::tr(K::GroupApps),
+        1 => i18n::tr(K::GroupBackground),
+        3 => i18n::tr(K::GroupUnknown),
+        // The third group is Windows' OS infrastructure; calling it "Windows
+        // processes" on Linux reads wrong, so use the neutral name there.
+        _ if cfg!(target_os = "windows") => i18n::tr(K::GroupWindows),
+        _ => i18n::tr(K::GroupSystem),
+    }
+}
+
 /// Collapsible group header ("Apps [5]") at standard row height so the list
 /// stays virtualizable. The count is in square brackets like every other
 /// process count on this page, because round ones now mean an image name.
@@ -1409,19 +1436,11 @@ fn group_header(
     width: f32,
     row_h: f32,
 ) {
-    let label = match gi {
-        0 => i18n::tr(K::GroupApps),
-        1 => i18n::tr(K::GroupBackground),
-        3 => i18n::tr(K::GroupUnknown),
-        // The third group is Windows' OS infrastructure; calling it "Windows
-        // processes" on Linux reads wrong, so use the neutral name there.
-        _ if cfg!(target_os = "windows") => i18n::tr(K::GroupWindows),
-        _ => i18n::tr(K::GroupSystem),
-    };
+    let label = group_label(gi);
     // Exactly the table's content width — matching the rows keeps the
     // horizontal scroll extents (and thus header/body alignment) identical.
-    // Non-focusable like every row (see `TmTable::row`): the group is
-    // collapsed/expanded through its own click or the tree's Left/Right keys.
+    // Non-focusable like every row (see `TmTable::row`): the keyboard collapses
+    // a group from the page's overflow menu.
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, row_h), egui::Sense::CLICK);
     // TM group headers sit directly on the window background — no fill band
     // (the old subtle tint read as a misplaced stripe).

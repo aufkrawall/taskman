@@ -658,8 +658,11 @@ pub fn properties_dialog(app: &mut TaskManApp, ctx: &egui::Context, _pal: &theme
     }
     let mut open = true;
     // Esc and Enter close, mirroring the Close button.
-    let keys = crate::app_ui::consume_dialog_keys(ctx, false);
+    let keys = crate::app_ui::consume_dialog_keys_tab_through(ctx, false);
     let close_now = keys.escape || keys.enter;
+    ctx.data_mut(|d| {
+        d.insert_temp(egui::Id::new("app-toast-queue"), app.shared.toasts.clone());
+    });
     egui::Window::new(i18n::tr(K::Properties))
         .modal(true)
         .open(&mut open)
@@ -676,25 +679,27 @@ pub fn properties_dialog(app: &mut TaskManApp, ctx: &egui::Context, _pal: &theme
                 .num_columns(2)
                 .spacing([12.0, 6.0])
                 .show(ui, |ui| {
-                    ui.weak(i18n::tr(K::ColName));
-                    ui.label(&item.name);
-                    ui.end_row();
-                    ui.weak(i18n::tr(K::ColPublisher));
-                    ui.label(item.publisher.clone().unwrap_or_default());
-                    ui.end_row();
-                    ui.weak(i18n::tr(K::PropCommand));
-                    ui.label(&item.command);
-                    ui.end_row();
-                    ui.weak(i18n::tr(K::PropLocation));
-                    ui.label(&item.location);
-                    ui.end_row();
-                    ui.weak(i18n::tr(K::ColStatus));
-                    ui.label(if item.enabled {
+                    crate::tabs::details::begin_values(ui.ctx(), egui::Id::new("startup-props"));
+                    let status = if item.enabled {
                         i18n::tr(K::EnabledWord)
                     } else {
                         i18n::tr(K::DisabledWord)
-                    });
-                    ui.end_row();
+                    };
+                    for (name, value) in [
+                        (K::ColName, item.name.as_str()),
+                        (
+                            K::ColPublisher,
+                            item.publisher.as_deref().unwrap_or_default(),
+                        ),
+                        (K::PropCommand, item.command.as_str()),
+                        (K::PropLocation, item.location.as_str()),
+                        (K::ColStatus, status),
+                    ] {
+                        ui.weak(i18n::tr(name));
+                        let shown = ui.label(value);
+                        crate::tabs::details::keyboard_value(ui, &shown, i18n::tr(name), value);
+                        ui.end_row();
+                    }
                 });
             ui.add_space(8.0);
             ui.horizontal(|ui| {

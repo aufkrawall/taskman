@@ -501,13 +501,22 @@ fn page_controls(ctx: &egui::Context, tab: crate::app::Tab) -> Vec<egui::Id> {
 
 /// Where Tab goes after the last header command.
 fn after_toolbar(ctx: &egui::Context, tab: crate::app::Tab) -> egui::Id {
-    page_controls(ctx, tab).first().copied().unwrap_or_else(|| {
-        if tab == crate::app::Tab::Performance {
-            crate::search::content_focus_id(tab.key())
-        } else {
-            egui::Id::new(("tm-header-focus", tab.key()))
-        }
-    })
+    page_controls(ctx, tab)
+        .first()
+        .copied()
+        .unwrap_or_else(|| table_header_or_content(ctx, tab))
+}
+
+/// The page's column header, or its content area while there is no table: the
+/// Performance page, a list still loading and an unsupported one have none, and
+/// a focus request for a widget that does not exist lands nowhere.
+fn table_header_or_content(ctx: &egui::Context, tab: crate::app::Tab) -> egui::Id {
+    let header = egui::Id::new(("tm-header-focus", tab.key()));
+    if ctx.read_response(header).is_some() {
+        header
+    } else {
+        crate::search::content_focus_id(tab.key())
+    }
 }
 
 /// Tab order for the controls a page draws between its header commands and its
@@ -554,7 +563,7 @@ pub fn finish_page_controls(ui: &egui::Ui, tab: crate::app::Tab, controls: &[egu
     } else {
         ids.get(index + 1)
             .copied()
-            .unwrap_or_else(|| egui::Id::new(("tm-header-focus", tab.key())))
+            .unwrap_or_else(|| table_header_or_content(ctx, tab))
     };
     ctx.memory_mut(|m| {
         m.request_focus(target);
@@ -828,9 +837,18 @@ pub fn sidebar(app: &mut TaskManApp, ui_root: &mut egui::Ui, pal: &Palette) {
                         && !input.modifiers.alt
                 });
                 if tab_forward {
+                    // The remembered command is the page's only while the
+                    // page on screen is the one whose header registered it.
                     let first_toolbar = ui.ctx().data(|d| {
-                        d.get_temp::<Option<egui::Id>>(egui::Id::new("tm-first-toolbar-button"))
+                        (d.get_temp::<&'static str>(egui::Id::new("tm-toolbar-owner"))
+                            == Some(app.tab.key()))
+                        .then(|| {
+                            d.get_temp::<Option<egui::Id>>(egui::Id::new(
+                                "tm-last-first-toolbar-button",
+                            ))
                             .flatten()
+                        })
+                        .flatten()
                     });
                     let target = first_toolbar.unwrap_or_else(|| after_toolbar(ui.ctx(), app.tab));
                     ui.ctx().memory_mut(|memory| {
@@ -1102,7 +1120,10 @@ fn icon_button(
             });
             if shift_tab {
                 let target = if app.tab == crate::app::Tab::Performance {
-                    crate::search::content_focus_id("performance")
+                    // Backwards into the page's last stop: a graph, or the
+                    // card list while there is none.
+                    crate::widgets::chart::last_focusable(ui.ctx())
+                        .unwrap_or_else(|| crate::search::content_focus_id("performance"))
                 } else {
                     egui::Id::new("global-search")
                 };
@@ -1318,7 +1339,11 @@ pub fn header_cmd_button_why(
         _ if icon_only => resp.on_hover_text(label),
         _ => resp,
     };
-    register_toolbar_item(ui, &resp);
+    // A disabled command is no stop: it cannot take focus, so listing it sent
+    // Tab and the arrows to nothing.
+    if enabled {
+        register_toolbar_item(ui, &resp);
+    }
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
     if enabled {
         let first_id_key = egui::Id::new("tm-first-toolbar-button");
@@ -2241,10 +2266,16 @@ pub fn settings_dialog(app: &mut TaskManApp, ctx: &egui::Context, _pal: &theme::
                             }
                             if app.shared.settings.taskbar_color_mode == TaskbarColorMode::Custom {
                                 let mut rgb = app.shared.settings.taskbar_custom_color;
-                                if ui.color_edit_button_srgb(&mut rgb).changed() {
+                                let well = ui.color_edit_button_srgb(&mut rgb);
+                                if well.changed() {
                                     app.shared.settings.taskbar_custom_color = rgb;
                                     app.save_settings();
                                 }
+                                // egui's color button shows no focus of its own.
+                                if well.has_focus() {
+                                    focus_ring(ui, well.rect.expand(3.0), 4.0, _pal);
+                                }
+                                return_focus_after_popup(ui.ctx(), &well);
                             }
                         });
                     });
@@ -2781,6 +2812,10 @@ pub fn run_task_dialog(app: &mut TaskManApp, ctx: &egui::Context, _pal: &theme::
     let tab = ctx.input_mut(|input| input.consume_key(Default::default(), egui::Key::Tab));
     if shift_tab || tab {
         focus = focus.next_with_elevated(shift_tab, can_run_elevated);
+        // A disabled OK cannot take the focus.
+        if focus == RunTaskDialogFocus::Ok && app.run_dialog_text.trim().is_empty() {
+            focus = focus.next_with_elevated(shift_tab, can_run_elevated);
+        }
     }
 
     let escape = ctx.input_mut(|input| input.consume_key(Default::default(), egui::Key::Escape));
@@ -2996,6 +3031,7 @@ pub fn draw_toasts_queue(toasts_queue: &crate::app::ToastQueue, ctx: &egui::Cont
     // and "clear all" are for dismissing one sooner.
     toasts.retain(|t| t.born.elapsed() < crate::app::TOAST_TTL);
     if toasts.is_empty() {
+        publish_toast_stops(ctx, Vec::new());
         return;
     }
 
@@ -3005,6 +3041,7 @@ pub fn draw_toasts_queue(toasts_queue: &crate::app::ToastQueue, ctx: &egui::Cont
     // heights painted earlier in THIS frame — no lag, no estimate.
     let mut y_offset = 0.0f32;
     let mut closed_toast = None;
+    let mut stops = Vec::new();
     for toast in toasts.iter() {
         let alpha = toast_alpha(toast.born.elapsed());
         let id = egui::Id::new(("toast", toast.id));
@@ -3039,6 +3076,7 @@ pub fn draw_toasts_queue(toasts_queue: &crate::app::ToastQueue, ctx: &egui::Cont
                             let (btn_rect, btn_resp) =
                                 ui.allocate_exact_size(close_btn_size, Sense::click());
                             let btn_resp = btn_resp.on_hover_text(i18n::tr(K::Close));
+                            stops.push(btn_resp.id);
                             if btn_resp.hovered() {
                                 ui.painter().rect_filled(
                                     btn_rect,
@@ -3066,6 +3104,7 @@ pub fn draw_toasts_queue(toasts_queue: &crate::app::ToastQueue, ctx: &egui::Cont
                             crate::icons::draw(ui, Icon::Close, btn_rect, icon_color);
                             if btn_resp.clicked() {
                                 closed_toast = Some(toast.id);
+                                focus_content_after_key_press(ui.ctx(), &btn_resp);
                             }
                         });
                     });
@@ -3076,7 +3115,9 @@ pub fn draw_toasts_queue(toasts_queue: &crate::app::ToastQueue, ctx: &egui::Cont
     // Dismissing a stack one toast at a time is busywork, so the stack itself
     // carries the bulk action - above the newest toast, where it cannot be hit
     // while aiming for a close button.
-    if toasts.len() > 1 && clear_all_button(ctx, y_offset) {
+    let cleared = toasts.len() > 1 && clear_all_button(ctx, y_offset, &mut stops);
+    publish_toast_stops(ctx, stops);
+    if cleared {
         toasts.clear();
         ctx.request_repaint();
     } else if let Some(id) = closed_toast {
@@ -3101,7 +3142,7 @@ fn scale_alpha(base: u8, alpha: f32) -> u8 {
 
 /// The "clear all" affordance above the toast stack. True on the frame it is
 /// clicked.
-fn clear_all_button(ctx: &egui::Context, y_offset: f32) -> bool {
+fn clear_all_button(ctx: &egui::Context, y_offset: f32, stops: &mut Vec<egui::Id>) -> bool {
     egui::Area::new(egui::Id::new("toast-clear-all"))
         .anchor(Align2::RIGHT_BOTTOM, [-12.0, -12.0 - y_offset])
         .order(egui::Order::Foreground)
@@ -3111,19 +3152,74 @@ fn clear_all_button(ctx: &egui::Context, y_offset: f32) -> bool {
                 .stroke(Stroke::new(1.0, theme::LIGHT.stroke))
                 .inner_margin(egui::Margin::symmetric(8, 4))
                 .show(ui, |ui| {
-                    ui.add(
+                    let clear = ui.add(
                         egui::Button::new(
                             egui::RichText::new(i18n::tr(K::ClearAllToasts))
                                 .size(12.0)
                                 .color(Color32::WHITE),
                         )
                         .frame(false),
-                    )
-                    .clicked()
+                    );
+                    stops.push(clear.id);
+                    // A frameless button paints no focus of its own.
+                    if clear.has_focus() {
+                        ui.painter().rect_stroke(
+                            clear.rect.expand(3.0),
+                            3.0,
+                            Stroke::new(1.5, theme::LIGHT.accent),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    if clear.clicked() {
+                        focus_content_after_key_press(ui.ctx(), &clear);
+                    }
+                    clear.clicked()
                 })
                 .inner
         })
         .inner
+}
+
+const TOAST_STOPS: &str = "tm-toast-stops";
+
+fn publish_toast_stops(ctx: &egui::Context, stops: Vec<egui::Id>) {
+    ctx.data_mut(|data| data.insert_temp(egui::Id::new(TOAST_STOPS), stops));
+}
+
+/// The buttons of the toasts on screen, oldest first. The table body's Tab and
+/// F6 lead there: nothing else in the shell's own Tab cycle reaches them.
+pub fn toast_stops(ctx: &egui::Context) -> Vec<egui::Id> {
+    ctx.data(|data| data.get_temp::<Vec<egui::Id>>(egui::Id::new(TOAST_STOPS)))
+        .unwrap_or_default()
+}
+
+/// A toast button pressed with the keyboard vanishes with the focus on it; hand
+/// the focus back to the page so the arrows keep working.
+fn focus_content_after_key_press(ctx: &egui::Context, button: &egui::Response) {
+    if button.clicked_by(egui::PointerButton::Primary) {
+        return;
+    }
+    if let Some(active) =
+        ctx.data(|data| data.get_temp::<&'static str>(egui::Id::new("tm-active-content")))
+    {
+        ctx.memory_mut(|memory| memory.request_focus(crate::search::content_focus_id(active)));
+    }
+}
+
+/// Hand the focus back to `opener` once the popup it opened is gone: egui
+/// drops the focus on the Escape that closes one. For egui's own popups; the
+/// menus in `widgets::menu` do this themselves.
+fn return_focus_after_popup(ctx: &egui::Context, opener: &egui::Response) {
+    let key = opener.id.with("tm-popup-open");
+    if egui::Popup::is_any_open(ctx) {
+        if opener.has_focus() {
+            ctx.data_mut(|data| data.insert_temp(key, true));
+        }
+    } else if ctx.data_mut(|data| data.remove_temp::<bool>(key)).is_some()
+        && ctx.memory(|memory| memory.focused()).is_none()
+    {
+        opener.request_focus();
+    }
 }
 
 // ---------------------------------------------------------------- F1 help
@@ -3205,6 +3301,7 @@ fn shortcut_rows(lang: i18n::Lang) -> Vec<(String, &'static str)> {
         ("← / →".to_owned(), tr(K::HelpHeaderColumns)),
         (format!("{ctrl}+← / →"), tr(K::HelpResizeColumn)),
         (format!("{}+← / →", tr(K::KeyAlt)), tr(K::HelpReorderColumn)),
+        (format!("{ctrl}+{}", tr(K::KeyEnter)), tr(K::HelpFitColumn)),
         ("← / → / Home / End".to_owned(), tr(K::HelpChartScrub)),
         ("← / → (Performance)".to_owned(), tr(K::HelpPerfSplitter)),
         (tr(K::KeyEnter).to_owned(), tr(K::HelpRowAction)),
@@ -3253,23 +3350,37 @@ pub fn consume_dialog_keys(ctx: &egui::Context, space_is_action: bool) -> Dialog
 ///
 /// Enter and Space are only consumed while NO widget holds keyboard focus, so
 /// a focused control keeps its native Enter/Space activation
-/// (`FAKE_PRIMARY_CLICKED`) instead of the dialog acting on the key; Escape and
-/// the arrows are consumed unconditionally, exactly like
-/// [`consume_dialog_keys`]. The returned `tab`/`shift_tab` are always false.
+/// (`FAKE_PRIMARY_CLICKED`) instead of the dialog acting on the key. An open
+/// popup keeps all of them, and a focused text field keeps Left/Right. The
+/// returned `tab`/`shift_tab` are always false.
 pub fn consume_dialog_keys_tab_through(ctx: &egui::Context, space_is_action: bool) -> DialogKeys {
     let control_focused = ctx.memory(|mem| mem.focused().is_some());
+    // A menu or picker open on top of the dialog owns these keys: Escape closes
+    // it, not the dialog behind it.
+    let popup = egui::Popup::is_any_open(ctx);
+    // Left/Right move the caret of a focused text field.
+    let arrows = !popup && !ctx.text_edit_focused();
+    let take = |key| ctx.input_mut(|i| i.consume_key(Default::default(), key));
     DialogKeys {
-        escape: ctx.input_mut(|i| i.consume_key(Default::default(), egui::Key::Escape)),
-        enter: !control_focused
-            && ctx.input_mut(|i| i.consume_key(Default::default(), egui::Key::Enter)),
-        space: space_is_action
-            && !control_focused
-            && ctx.input_mut(|i| i.consume_key(Default::default(), egui::Key::Space)),
+        escape: !popup && take(egui::Key::Escape),
+        enter: !popup && !control_focused && take(egui::Key::Enter),
+        space: space_is_action && !popup && !control_focused && take(egui::Key::Space),
         tab: false,
         shift_tab: false,
-        left: ctx.input_mut(|i| i.consume_key(Default::default(), egui::Key::ArrowLeft)),
-        right: ctx.input_mut(|i| i.consume_key(Default::default(), egui::Key::ArrowRight)),
+        left: arrows && take(egui::Key::ArrowLeft),
+        right: arrows && take(egui::Key::ArrowRight),
     }
+}
+
+/// The Enter or Space that pressed the button or menu entry which opened a
+/// dialog is still in the input when the dialog reads its keys on that same
+/// frame: take it out, or it answers the dialog too. Call before drawing a
+/// dialog that was opened during this frame.
+pub fn discard_opening_key_press(ctx: &egui::Context) {
+    ctx.input_mut(|input| {
+        input.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
+        input.consume_key(egui::Modifiers::NONE, egui::Key::Space);
+    });
 }
 
 /// Which button of a two-button dialog row a key resolved to.
@@ -4169,14 +4280,14 @@ mod tests {
     fn help_overlay_rows_are_complete_and_localized() {
         for lang in [i18n::Lang::De, i18n::Lang::En] {
             let rows = shortcut_rows(lang);
-            assert_eq!(rows.len(), 24, "{lang:?}: every documented shortcut");
+            assert_eq!(rows.len(), 25, "{lang:?}: every documented shortcut");
             assert!(
                 rows.iter()
                     .all(|(combo, text)| !combo.trim().is_empty() && !text.trim().is_empty()),
                 "{lang:?}: no empty combo or description"
             );
             assert_eq!(rows[0].0, "F5");
-            assert_eq!(rows[23].0, "F1");
+            assert_eq!(rows[24].0, "F1");
             let expected_ctrl = i18n::tr_in(lang, K::KeyCtrl);
             assert_eq!(
                 rows[1].0,
@@ -5395,7 +5506,22 @@ mod tests {
         let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
 
         // 1. Forward Tab from tm-sidebar-settings with no toolbar buttons:
-        // On Processes tab, lands on tm-header-focus
+        // On Processes tab, lands on tm-header-focus. The header is drawn after
+        // the command row, so it is the previous frame's that is known.
+        let mut before = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                ui.interact(
+                    screen,
+                    egui::Id::new(("tm-header-focus", "processes")),
+                    Sense::focusable_noninteractive(),
+                );
+            },
+        );
+        before.textures_delta.clear();
         let raw1 = egui::RawInput {
             screen_rect: Some(screen),
             events: vec![egui::Event::Key {

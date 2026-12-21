@@ -537,6 +537,10 @@ pub(crate) struct Focus {
     /// Focusable widgets encountered on the current top modal layer, in Tab order.
     modal_interested: Vec<Id>,
 
+    /// Focusable widgets on layers above the top modal one: the menus and
+    /// pickers the dialog opened, and whatever else is drawn over it.
+    above_modal_interested: Vec<Id>,
+
     /// A cache of widget IDs that are interested in focus with their corresponding rectangles.
     focus_widgets_cache: IdMap<Rect>,
 }
@@ -572,6 +576,7 @@ impl Focus {
 
     fn begin_pass(&mut self, new_input: &crate::data::input::RawInput) {
         self.modal_interested.clear();
+        self.above_modal_interested.clear();
         self.id_two_frames_ago = self.id_previous_frame;
         self.id_previous_frame = self.focused();
         if let Some(id) = self.id_next_frame.take() {
@@ -630,10 +635,9 @@ impl Focus {
                 self.focused_widget = self.modal_interested.first().copied().map(FocusWidget::new);
                 self.give_to_next = false;
             }
-            if self
-                .id_next_frame
-                .is_some_and(|id| !self.modal_interested.contains(&id))
-            {
+            if self.id_next_frame.is_some_and(|id| {
+                !self.modal_interested.contains(&id) && !self.above_modal_interested.contains(&id)
+            }) {
                 self.id_next_frame = self.modal_interested.last().copied();
             }
         }
@@ -994,8 +998,11 @@ impl Memory {
             return;
         }
         let focus = self.focus_mut();
-        if focus.top_modal_layer_current_frame == Some(layer_id) {
-            focus.modal_interested.push(id);
+        match focus.top_modal_layer_current_frame {
+            Some(modal) if modal == layer_id => focus.modal_interested.push(id),
+            // `allows_interaction` above already refused layers below the modal.
+            Some(_) => focus.above_modal_interested.push(id),
+            None => {}
         }
         focus.interested_in_focus(id);
     }

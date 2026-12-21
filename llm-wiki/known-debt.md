@@ -255,6 +255,13 @@ drag-reorder has a keyboard route like every other reorderable table.
   closure (plus `repaint_row_selected`) so a click highlights same-frame;
   the other pages paint the new highlight on the next frame. Cosmetic
   latency, no keyboard impact.
+- **Pointer-only by design or by egui (audit 2026-12-21).** Hover tooltips
+  (including the I/O file row's access and position) have no keyboard route;
+  drag-selecting static text is not reproduced beyond the copyable values;
+  the colour picker's square and hue bar do not take arrows (its R/G/B fields
+  do). The integrated title bar's caption buttons are not Tab stops, as on any
+  Windows title bar: Alt+F4, Alt+Space and Win+arrows do the same. The taskbar
+  monitor widget cannot take focus; its menu actions are in the tray menu.
 - **Performance cards: the card itself is not a focus stop.** Selection is
   still the indicator and the cards stay non-focusable like table rows, so
   the whole list is ONE egui focus target that paints a ring around the card

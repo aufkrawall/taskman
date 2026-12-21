@@ -1070,6 +1070,20 @@ pub(crate) fn sample_age(axis: Option<TimeAxis>, idx: usize) -> String {
 
 /// Keep a chart's keyboard cursor on a sample timestamp as the rolling
 /// history moves. A live refresh only changes the readout after a key gesture.
+const LAST_GRAPH: &str = "tm-last-graph";
+
+/// Record a graph's focus target as it is drawn: the last one of a frame is
+/// where Shift+Tab enters the page from the front.
+pub(crate) fn note_focusable(ctx: &egui::Context, id: egui::Id) {
+    ctx.data_mut(|data| data.insert_temp(egui::Id::new(LAST_GRAPH), id));
+}
+
+/// See [`note_focusable`]; `None` when that graph is no longer on screen.
+pub(crate) fn last_focusable(ctx: &egui::Context) -> Option<egui::Id> {
+    ctx.data(|data| data.get_temp::<egui::Id>(egui::Id::new(LAST_GRAPH)))
+        .filter(|id| ctx.read_response(*id).is_some())
+}
+
 pub(crate) fn keyboard_sample(
     ui: &mut egui::Ui,
     response: &Response,
@@ -1246,6 +1260,9 @@ fn core_chart_impl(
         egui::Sense::click()
     };
     let (alloc, response) = ui.allocate_exact_size(size, sense);
+    if !grouped {
+        note_focusable(ui.ctx(), response.id);
+    }
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Other, true, label));
     ui.ctx().accesskit_node_builder(response.id, |node| {
         node.set_role(egui::accesskit::Role::Image);
@@ -1469,6 +1486,7 @@ pub fn chart_multi_with_bg(
     bg: Color32,
 ) -> Response {
     let (alloc, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    note_focusable(ui.ctx(), response.id);
     let label = series
         .iter()
         .map(|item| item.label.as_str())

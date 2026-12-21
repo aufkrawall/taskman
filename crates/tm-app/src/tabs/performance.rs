@@ -1095,6 +1095,9 @@ pub struct ResourceEntry {
 /// and charts all share it so their edges line up.
 const GUTTER: f32 = 16.0;
 
+/// The card column's width handle: also the card list's next Tab stop.
+const CARD_SPLITTER_ID: &str = "performance-card-splitter";
+
 /// Kernel-time color. Task Manager draws the kernel share as a deeper band of
 /// the same accent (§14.4) and we did too — as `cpu_graph.gamma_multiply()`,
 /// which is the same cyan at reduced ALPHA, so on a busy core the band and the
@@ -1221,8 +1224,9 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
                     });
                     ui.input_mut(|input| input.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab));
                 } else {
+                    // On to the splitter; egui walks the graphs from there.
                     ui.ctx().memory_mut(|memory| {
-                        memory.request_focus(egui::Id::new("tm-sidebar-toggle"));
+                        memory.request_focus(egui::Id::new(CARD_SPLITTER_ID));
                         memory.move_focus(egui::FocusDirection::None);
                     });
                     ui.input_mut(|input| input.consume_key(Default::default(), egui::Key::Tab));
@@ -1276,7 +1280,7 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
         let (srect, _) = ui.allocate_exact_size(egui::vec2(10.0, split_h), egui::Sense::hover());
         let sresp = ui.interact(
             srect,
-            egui::Id::new("performance-card-splitter"),
+            egui::Id::new(CARD_SPLITTER_ID),
             egui::Sense::click_and_drag(),
         );
         sresp.widget_info(|| {
@@ -2630,6 +2634,7 @@ fn cpu_page(app: &mut TaskManApp, ui: &mut egui::Ui, pal: &Palette) {
                 egui::Id::new("cpu-logical-chart-group"),
                 egui::Sense::focusable_noninteractive(),
             );
+            crate::widgets::chart::note_focusable(ui.ctx(), group.id);
             group.widget_info(|| {
                 egui::WidgetInfo::labeled(
                     egui::WidgetType::Other,

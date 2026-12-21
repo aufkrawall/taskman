@@ -763,6 +763,12 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
             app.selected_user = Some(sessions[i].id);
             tablekit::request_row_scroll(ui.ctx(), "users", tablekit::stable_key(sessions[i].id));
         }
+        // Left/Right are the chevron's keys, as on the Processes tree.
+        if let Some(id) = app.selected_user
+            && !tablekit::header_has_focus(ui.ctx(), "users")
+        {
+            apply_expand_keys(ui.ctx(), &mut app.processes_state, id);
+        }
     }
     let focus_row = tablekit::take_row_scroll(ui.ctx(), "users").and_then(|key| {
         rows.iter().position(|row| match row {
@@ -1109,6 +1115,22 @@ fn user_row_ui(
             ui.close();
         }
     });
+}
+
+/// Right expands session `id`, Left collapses it.
+fn apply_expand_keys(ctx: &egui::Context, state: &mut crate::tabs::processes::State, id: u32) {
+    let (left, right) = ctx.input(|input| {
+        (
+            input.key_pressed(egui::Key::ArrowLeft) && !input.modifiers.any(),
+            input.key_pressed(egui::Key::ArrowRight) && !input.modifiers.any(),
+        )
+    });
+    let changed =
+        (right && state.expanded_users.insert(id)) || (left && state.expanded_users.remove(&id));
+    if changed {
+        state.invalidate();
+        ctx.request_repaint();
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -339,7 +339,9 @@ platform boundary (`tm-core` ← `tm-platform` ← `tm-app` / `tm-service`), and
     action executor, toast ids, demand updates per tab; the global keyboard
     layer lives here — Ctrl+Tab/Ctrl+1..9 page switching via
     `page_switch_target`, the F1 shortcut overlay, `modal_open` gating and
-    the search-commit `commit_search_selection`), `app_ui.rs`
+    the search-commit `commit_search_selection`), `app_keyboard_tests.rs`
+    (the real app driven headlessly by key events; see `current.md`
+    § Keyboard interaction model), `app_ui.rs`
     (chrome + dialogs incl. scrolling settings and Delete confirmation;
     the shared dialog keyboard contract lives in `app_ui/original.rs`:
     `consume_dialog_keys` / `dialog_key_decision` / `dialog_button_row` —

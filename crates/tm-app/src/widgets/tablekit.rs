@@ -508,20 +508,22 @@ pub fn scrolled_rows(
         Sense::focusable_noninteractive(),
     );
     if body_focus.has_focus() {
+        let on_page = on_page(ui);
         ui.ctx().memory_mut(|memory| {
             memory.set_focus_lock_filter(
                 body_focus.id,
                 egui::EventFilter {
-                    tab: true,
+                    tab: on_page,
                     vertical_arrows: true,
                     horizontal_arrows: true,
                     ..Default::default()
                 },
             );
         });
-        let tab_pressed = ui.input(|input| {
-            input.key_pressed(egui::Key::Tab) && !input.modifiers.ctrl && !input.modifiers.alt
-        });
+        let tab_pressed = on_page
+            && ui.input(|input| {
+                input.key_pressed(egui::Key::Tab) && !input.modifiers.ctrl && !input.modifiers.alt
+            });
         let reverse = ui.input(|input| input.modifiers.shift);
         if tab_pressed {
             if reverse {
@@ -531,8 +533,13 @@ pub fn scrolled_rows(
                 });
                 ui.input_mut(|input| input.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab));
             } else {
+                // Toasts sit after the content; the search box starts over.
+                let next = crate::app_ui::toast_stops(ui.ctx())
+                    .first()
+                    .copied()
+                    .unwrap_or_else(|| egui::Id::new("global-search"));
                 ui.ctx().memory_mut(|memory| {
-                    memory.request_focus(egui::Id::new("global-search"));
+                    memory.request_focus(next);
                     memory.move_focus(egui::FocusDirection::None);
                 });
                 ui.input_mut(|input| input.consume_key(Default::default(), egui::Key::Tab));
@@ -582,6 +589,17 @@ pub fn scrolled_rows(
             })
         }
     };
+
+    // The selected row is where the keyboard is. With none on screen a list the
+    // user tabbed to would show nothing, so the body carries the ring then.
+    if body_focus.has_focus() && !table.selection_painted.get() && keyboard_focus_shown(ui.ctx()) {
+        ui.painter().rect_stroke(
+            body_rect,
+            0.0,
+            Stroke::new(1.5, pal.accent),
+            egui::StrokeKind::Inside,
+        );
+    }
 
     store_bar_use(ui, id, body_outer, body.inner_rect);
     ui.ctx()
@@ -759,6 +777,8 @@ pub struct TmTable {
     row_overlay: std::cell::Cell<Option<Color32>>,
     /// Last painted row, used to attach painted cell values to its accessible node.
     current_row: std::cell::Cell<Option<egui::Id>>,
+    /// Whether this frame painted a selected row: the body's focus indicator.
+    selection_painted: std::cell::Cell<bool>,
     layout: std::cell::RefCell<Option<Layout>>,
     dirty: bool,
     /// Full-model intrinsic widths supplied by the tab before `header()`.
@@ -801,6 +821,7 @@ impl TmTable {
             reorderable: 0..0,
             pending_reorder: None,
             current_row: std::cell::Cell::new(None),
+            selection_painted: std::cell::Cell::new(false),
             icon_memo: std::cell::RefCell::new(IconMemo::new()),
             icon_calls: std::cell::Cell::new(0),
             icon_lookups: std::cell::Cell::new(0),
@@ -840,6 +861,18 @@ impl TmTable {
 
     pub fn changed_this_frame(&self) -> bool {
         self.dirty
+    }
+
+    /// Size column `col` to its content, or to its default width while the tab
+    /// registered no measurement.
+    fn fit_column(&mut self, col: usize) {
+        if let Some(column) = self.cols.get_mut(col) {
+            column.width = self.auto_widths[col]
+                .unwrap_or(column.default_w)
+                .clamp(MIN_COL_W, MAX_COL_W);
+            self.layout.borrow_mut().take();
+            self.dirty = true;
+        }
     }
 
     /// Register the exact intrinsic width that separator double-click should
@@ -995,11 +1028,12 @@ impl TmTable {
             .and_then(|key| self.cols.iter().position(|column| column.id == key))
             .unwrap_or(0);
         if header_focused {
+            let on_page = on_page(ui);
             ui.memory_mut(|memory| {
                 memory.set_focus_lock_filter(
                     header_resp.id,
                     egui::EventFilter {
-                        tab: true,
+                        tab: on_page,
                         horizontal_arrows: true,
                         vertical_arrows: true,
                         ..Default::default()
@@ -1016,9 +1050,12 @@ impl TmTable {
                     input.modifiers,
                 )
             });
-            let tab_pressed = ui.input(|input| {
-                input.key_pressed(egui::Key::Tab) && !input.modifiers.ctrl && !input.modifiers.alt
-            });
+            let tab_pressed = on_page
+                && ui.input(|input| {
+                    input.key_pressed(egui::Key::Tab)
+                        && !input.modifiers.ctrl
+                        && !input.modifiers.alt
+                });
             let reverse = ui.input(|input| input.modifiers.shift);
             if tab_pressed && !reverse {
                 ui.memory_mut(|memory| {
@@ -1076,6 +1113,9 @@ impl TmTable {
                     input.consume_key(modifiers, egui::Key::ArrowLeft);
                     input.consume_key(modifiers, egui::Key::ArrowRight);
                 });
+            } else if enter && modifiers.command {
+                self.fit_column(active);
+                ui.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
             } else if enter || space {
                 clicked = Some(active);
                 ui.input_mut(|input| {
@@ -1292,12 +1332,7 @@ impl TmTable {
                     .ctx()
                     .input(|i| i.pointer.button_double_clicked(PointerButton::Primary))
             {
-                let col = i - 1;
-                self.cols[col].width = self.auto_widths[col]
-                    .unwrap_or(self.cols[col].default_w)
-                    .clamp(MIN_COL_W, MAX_COL_W);
-                self.layout.borrow_mut().take();
-                self.dirty = true;
+                self.fit_column(i - 1);
             }
         }
 
@@ -1389,6 +1424,9 @@ impl TmTable {
         ui.ctx()
             .register_accesskit_parent(resp.id, crate::search::content_focus_id(self.id));
         self.current_row.set(Some(resp.id));
+        if selected {
+            self.selection_painted.set(true);
+        }
         ui.ctx().accesskit_node_builder(resp.id, |node| {
             node.set_role(egui::accesskit::Role::Row);
             node.set_selected(selected);
@@ -1749,6 +1787,36 @@ impl TmTable {
     }
 }
 
+/// Whether the table belongs to a page rather than to a dialog. Only a page's
+/// table routes Tab to the shell around it; in a dialog egui walks the dialog's
+/// own controls, and every shell target is blocked anyway, so routing there
+/// dropped the focus and skipped the dialog's footer.
+fn on_page(ui: &egui::Ui) -> bool {
+    ui.layer_id() == egui::LayerId::background()
+}
+
+const KEYBOARD_FOCUS_SHOWN: &str = "tm-keyboard-focus-shown";
+
+/// Track whether focus is being moved with the keyboard: Tab or F6 turns it on,
+/// a pointer press off. Call once per frame before anything consumes the keys.
+pub fn track_keyboard_focus(ctx: &egui::Context) {
+    let (keyboard, pointer) = ctx.input(|input| {
+        (
+            input.key_pressed(egui::Key::Tab) || input.key_pressed(egui::Key::F6),
+            input.pointer.any_pressed(),
+        )
+    });
+    if keyboard || pointer {
+        ctx.data_mut(|data| data.insert_temp(egui::Id::new(KEYBOARD_FOCUS_SHOWN), keyboard));
+    }
+}
+
+/// See [`track_keyboard_focus`].
+pub fn keyboard_focus_shown(ctx: &egui::Context) -> bool {
+    ctx.data(|data| data.get_temp::<bool>(egui::Id::new(KEYBOARD_FOCUS_SHOWN)))
+        .unwrap_or(false)
+}
+
 /// Whether any keyboard-focusable header widget of table `id` (a header cell
 /// or a column resize handle) held keyboard focus on the previous frame. The
 /// tab-level arrow handlers suppress their own movement then: egui's spatial
@@ -1806,14 +1874,16 @@ pub fn row_hover_fill(pal: &Palette) -> Color32 {
 
 /// Whether this frame can use auto-fit widths.
 ///
-/// They are read in exactly one place: the header's column-separator
-/// double-click, on the frame egui reports it. Measuring them means one
+/// They are read by the header alone: on the frame of a column-separator
+/// double-click, or of Ctrl+Enter on a focused column. Measuring them means one
 /// text layout per cell of the WHOLE model (300 processes x 11 Details
 /// columns is ~3,300 per frame), so tabs skip the measurement on every
 /// other frame — which is practically all of them.
 pub fn auto_fit_wanted(ui: &egui::Ui) -> bool {
-    ui.ctx()
-        .input(|i| i.pointer.button_double_clicked(PointerButton::Primary))
+    ui.ctx().input(|i| {
+        i.pointer.button_double_clicked(PointerButton::Primary)
+            || (i.modifiers.command && i.key_pressed(egui::Key::Enter))
+    })
 }
 
 pub fn caret(painter: egui::Painter, c: Pos2, ascending: bool, color: Color32) {

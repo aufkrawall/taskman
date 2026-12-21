@@ -3846,6 +3846,151 @@ fn selectable_text_context_menu(resp: &egui::Response, fallback_text: &str) {
     });
 }
 
+/// Keyboard cursor over the read-only values of a property page: ONE Tab stop
+/// that Up/Down/Home/End move from value to value, where Ctrl+C copies the
+/// value and the Menu key opens the Copy menu the pointer has on each of them.
+#[derive(Clone, Copy, Default)]
+struct ValueCursor {
+    scope: Option<egui::Id>,
+    row: usize,
+    /// Where an arrow moved the cursor to, taken over by the next frame so two
+    /// values never carry it in one.
+    next_row: Option<usize>,
+    /// Values drawn so far this frame.
+    drawn: usize,
+    /// Values the previous frame drew.
+    count: usize,
+    reveal: bool,
+}
+
+fn value_cursor_key() -> egui::Id {
+    egui::Id::new("tm-value-cursor")
+}
+
+/// Start a frame of copyable values. `scope` names the page: another one starts
+/// at its first value.
+pub(crate) fn begin_values(ctx: &egui::Context, scope: egui::Id) {
+    ctx.data_mut(|data| {
+        let cursor = data.get_temp_mut_or_default::<ValueCursor>(value_cursor_key());
+        if cursor.scope != Some(scope) {
+            *cursor = ValueCursor {
+                scope: Some(scope),
+                ..Default::default()
+            };
+        }
+        cursor.count = std::mem::take(&mut cursor.drawn);
+        if let Some(row) = cursor.next_row.take() {
+            cursor.row = row;
+        }
+        if cursor.count > 0 {
+            cursor.row = cursor.row.min(cursor.count - 1);
+        }
+    });
+}
+
+fn copy_value(ctx: &egui::Context, value: &str) {
+    ctx.copy_text(value.to_owned());
+    if let Some(queue) =
+        ctx.data(|d| d.get_temp::<Arc<crate::app::ToastQueue>>(egui::Id::new("app-toast-queue")))
+    {
+        crate::app::toast_from(&queue, i18n::tr(K::Copied));
+    }
+}
+
+/// Register one painted value with the page's keyboard cursor.
+pub(crate) fn keyboard_value(
+    ui: &mut egui::Ui,
+    response: &egui::Response,
+    name: &str,
+    value: &str,
+) {
+    let ctx = ui.ctx().clone();
+    let mut state = ctx
+        .data(|d| d.get_temp::<ValueCursor>(value_cursor_key()))
+        .unwrap_or_default();
+    let index = state.drawn;
+    state.drawn += 1;
+    if index == state.row {
+        let cursor = ui.interact(
+            response.rect,
+            egui::Id::new("tm-value-cursor-stop"),
+            egui::Sense::focusable_noninteractive(),
+        );
+        cursor.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Other, true, format!("{name}: {value}"))
+        });
+        if std::mem::take(&mut state.reveal) {
+            response.scroll_to_me(None);
+        }
+        let mut keyboard_open = false;
+        if cursor.has_focus() {
+            ctx.memory_mut(|memory| {
+                memory.set_focus_lock_filter(
+                    cursor.id,
+                    egui::EventFilter {
+                        vertical_arrows: true,
+                        ..Default::default()
+                    },
+                )
+            });
+            let accent = theme::palette(ui).accent;
+            ui.painter().rect_stroke(
+                response.rect.expand(3.0),
+                3.0,
+                egui::Stroke::new(1.5, accent),
+                egui::StrokeKind::Outside,
+            );
+            let last = state.count.saturating_sub(1);
+            let (target, copy) = ctx.input_mut(|input| {
+                let mut target = None;
+                for (key, row) in [
+                    (egui::Key::ArrowUp, index.saturating_sub(1)),
+                    (egui::Key::ArrowDown, (index + 1).min(last)),
+                    (egui::Key::Home, 0),
+                    (egui::Key::End, last),
+                ] {
+                    if input.consume_key(egui::Modifiers::NONE, key) {
+                        target = Some(row);
+                    }
+                }
+                let copy = input
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, egui::Event::Copy));
+                (target, copy)
+            });
+            if let Some(row) = target {
+                state.next_row = Some(row);
+                state.reveal = true;
+                ctx.request_repaint();
+            }
+            // Selected text is the label selection's to copy.
+            if copy && egui::text_selection::LabelSelectionState::active_selection(&ctx).is_none() {
+                copy_value(&ctx, value);
+            }
+            keyboard_open = menu::keyboard_menu_requested(&ctx);
+        }
+        menu::context_menu_kb(&cursor, keyboard_open, |ui| {
+            if menu::item(ui, i18n::tr(K::Copy)).clicked() {
+                copy_value(ui.ctx(), value);
+                ui.close();
+            }
+        });
+    }
+    ctx.data_mut(|d| d.insert_temp(value_cursor_key(), state));
+}
+
+/// Scroll the enclosing area to a control the keyboard just moved onto. Call at
+/// the end of the area's content.
+fn reveal_focused(ui: &egui::Ui) {
+    if let Some(id) = ui.ctx().memory(|memory| memory.focused())
+        && let Some(response) = ui.ctx().read_response(id)
+        && response.gained_focus()
+    {
+        response.scroll_to_me(None);
+    }
+}
+
 /// One "label: value" row of the properties grid. The returned response is the
 /// value label, so a caller can explain a value the platform could not measure.
 fn property_row(
@@ -3864,6 +4009,7 @@ fn property_row(
     };
     let val_resp = ui.add(egui::Label::new(text).wrap());
     selectable_text_context_menu(&val_resp, &value);
+    keyboard_value(ui, &val_resp, label, &value);
     ui.end_row();
     val_resp
 }
@@ -4654,6 +4800,7 @@ fn process_properties_general(
     };
     let head_resp = ui.heading(proc_name);
     selectable_text_context_menu(&head_resp, proc_name);
+    keyboard_value(ui, &head_resp, i18n::tr(K::ColName), proc_name);
     if let Some(description) = process
         .description
         .as_deref()
@@ -4661,6 +4808,7 @@ fn process_properties_general(
     {
         let desc_resp = ui.label(egui::RichText::new(description).size(13.0));
         selectable_text_context_menu(&desc_resp, description);
+        keyboard_value(ui, &desc_resp, i18n::tr(K::ColDescription), description);
     }
     if let Some(company) = process
         .company
@@ -4669,6 +4817,7 @@ fn process_properties_general(
     {
         let comp_resp = ui.weak(company);
         selectable_text_context_menu(&comp_resp, company);
+        keyboard_value(ui, &comp_resp, i18n::tr(K::ColPublisher), company);
     }
     ui.add_space(10.0);
 
@@ -5225,6 +5374,7 @@ pub fn process_properties_dialog(app: &mut TaskManApp, ctx: &egui::Context) {
     let mut open = true;
     let mut close_clicked = false;
     let mut service_jump = None;
+    let was_confirming = dialog.modules.confirming();
     // A tab-through dialog (same contract as the settings dialog): Tab is NOT
     // consumed, so the tab strip, the footer buttons and the Close button are
     // reached with egui's own focus traversal. Esc closes as before; Enter
@@ -5408,6 +5558,7 @@ pub fn process_properties_dialog(app: &mut TaskManApp, ctx: &egui::Context) {
                                         process,
                                         &pal,
                                     );
+                                    reveal_focused(ui);
                                 });
                         },
                     );
@@ -5418,34 +5569,38 @@ pub fn process_properties_dialog(app: &mut TaskManApp, ctx: &egui::Context) {
                         .max_height(body_height)
                         .max_width(body_width)
                         .auto_shrink([false, true])
-                        .show(ui, |ui| match dialog.tab {
-                            ProcessPropertiesTab::Statistics => {
-                                process_properties_statistics(ui, process)
-                            }
-                            ProcessPropertiesTab::Security => {
-                                #[cfg(target_os = "windows")]
-                                process_properties_security(
+                        .show(ui, |ui| {
+                            begin_values(ctx, egui::Id::new(("properties", dialog.tab as u8)));
+                            match dialog.tab {
+                                ProcessPropertiesTab::Statistics => {
+                                    process_properties_statistics(ui, process)
+                                }
+                                ProcessPropertiesTab::Security => {
+                                    #[cfg(target_os = "windows")]
+                                    process_properties_security(
+                                        ui,
+                                        dialog.security.as_ref(),
+                                        dialog.security_error.as_deref(),
+                                    );
+                                    #[cfg(target_os = "linux")]
+                                    process_properties_security_linux(
+                                        ui,
+                                        dialog.evidence.as_ref(),
+                                        dialog.evidence_error.as_deref(),
+                                        process,
+                                    );
+                                    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+                                    ui.label("—");
+                                }
+                                _ => process_properties_general(
                                     ui,
-                                    dialog.security.as_ref(),
-                                    dialog.security_error.as_deref(),
-                                );
-                                #[cfg(target_os = "linux")]
-                                process_properties_security_linux(
-                                    ui,
-                                    dialog.evidence.as_ref(),
-                                    dialog.evidence_error.as_deref(),
+                                    snapshot,
                                     process,
-                                );
-                                #[cfg(not(any(target_os = "windows", target_os = "linux")))]
-                                ui.label("—");
+                                    &security,
+                                    &app.process_history_cache,
+                                ),
                             }
-                            _ => process_properties_general(
-                                ui,
-                                snapshot,
-                                process,
-                                &security,
-                                &app.process_history_cache,
-                            ),
+                            reveal_focused(ui);
                         });
                 }
             }
@@ -5490,6 +5645,9 @@ pub fn process_properties_dialog(app: &mut TaskManApp, ctx: &egui::Context) {
 
     // Drawn after the dialog so it sits on top of it.
     if dialog.modules.confirming() {
+        if !was_confirming {
+            crate::app_ui::discard_opening_key_press(ctx);
+        }
         crate::tabs::modules::unload_confirmation(app, ctx, &mut dialog.modules, &pal);
     }
     if let Some(name) = service_jump.as_ref() {

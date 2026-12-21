@@ -2247,6 +2247,8 @@ enum FocusRegion {
     Sidebar,
     Commands,
     Content,
+    /// The toasts, while any is on screen.
+    Notifications,
 }
 
 fn region_target(ctx: &egui::Context, tab: Tab, region: FocusRegion) -> Option<egui::Id> {
@@ -2262,6 +2264,7 @@ fn region_target(ctx: &egui::Context, tab: Tab, region: FocusRegion) -> Option<e
                 .flatten()
         }),
         FocusRegion::Content => Some(crate::search::content_focus_id(tab.key())),
+        FocusRegion::Notifications => crate::app_ui::toast_stops(ctx).first().copied(),
     }
 }
 
@@ -2272,6 +2275,9 @@ fn current_region(ctx: &egui::Context, tab: Tab) -> Option<FocusRegion> {
             .is_some_and(|items| items.iter().any(|item| item.0 == focused))
     }) {
         return Some(FocusRegion::Commands);
+    }
+    if crate::app_ui::toast_stops(ctx).contains(&focused) {
+        return Some(FocusRegion::Notifications);
     }
     [
         FocusRegion::Search,
@@ -2289,9 +2295,12 @@ fn next_region(ctx: &egui::Context, tab: Tab, reverse: bool) -> egui::Id {
         FocusRegion::Sidebar,
         FocusRegion::Commands,
         FocusRegion::Content,
+        FocusRegion::Notifications,
     ];
     let current = current_region(ctx, tab)
         .and_then(|region| regions.iter().position(|candidate| *candidate == region))
+        // Focus elsewhere starts at the search box, or backwards at the last
+        // region.
         .unwrap_or(if reverse { 0 } else { regions.len() - 1 });
     for offset in 1..=regions.len() {
         let index = if reverse {
@@ -2594,6 +2603,7 @@ impl eframe::App for TaskManApp {
             ctx.data_mut(|data| data.insert_temp(egui::Id::new("tm-keyboard-initialized"), true));
         }
 
+        crate::widgets::tablekit::track_keyboard_focus(&ctx);
         route_global_keyboard(self, &ctx);
         let last_tab = ctx.data(|d| d.get_temp::<Tab>(egui::Id::new("tm-last-active-tab")));
         if last_tab != Some(self.tab) {
@@ -2606,7 +2616,12 @@ impl eframe::App for TaskManApp {
             ui.disable();
         }
         ctx.data_mut(|d| {
-            d.remove_temp::<Option<egui::Id>>(egui::Id::new("tm-first-toolbar-button"));
+            let first = d
+                .remove_temp::<Option<egui::Id>>(egui::Id::new("tm-first-toolbar-button"))
+                .flatten();
+            // The sidebar is drawn before the header rebuilds its command list,
+            // so its Tab from Settings goes by the previous frame's first one.
+            d.insert_temp(egui::Id::new("tm-last-first-toolbar-button"), first);
             d.remove_temp::<Vec<(egui::Id, f32)>>(egui::Id::new("tm-toolbar-focus-items"));
         });
 
@@ -2646,6 +2661,9 @@ impl eframe::App for TaskManApp {
             });
 
         // ------------------------------------------------ dialogs & toasts
+        if !modal_open && self.modal_open() {
+            crate::app_ui::discard_opening_key_press(&ctx);
+        }
         if self.show_settings {
             crate::app_ui::settings_dialog(self, &ctx, &pal);
             self.sync_taskbar_monitor(&ctx);
@@ -3830,6 +3848,10 @@ pub(crate) fn create_app_actions(mock: bool) -> Arc<dyn PlatformActions> {
         Arc::from(tm_platform::create_actions())
     }
 }
+
+#[cfg(test)]
+#[path = "app_keyboard_tests.rs"]
+mod keyboard_tests;
 
 #[cfg(test)]
 mod tests {
