@@ -3611,6 +3611,7 @@ fn draw_disk_verify_panel(ui: &mut egui::Ui, pal: &Palette, mount: &str) {
             .stroke(egui::Stroke::new(1.0, pal.stroke))
             .inner_margin(egui::Margin::same(10))
             .show(ui, |ui| {
+                ui.set_max_width(340.0);
                 ui.add_enabled_ui(!running, |ui| {
                     let all_label = match free_mib {
                         Some(mib) => format!("All available space ({mib} MiB)"),
@@ -3737,29 +3738,49 @@ fn draw_disk_verify_panel(ui: &mut egui::Ui, pal: &Palette, mount: &str) {
                         .color(pal.text_dim),
                 );
 
-                if st.last_snapshot.verified_ok_bytes > 0 || st.last_snapshot.corrupted_bytes > 0 {
-                    ui.add_space(4.0);
-                    kv_row(
-                        ui,
-                        pal,
-                        "Verified OK",
-                        &format::format_bytes_loc(st.last_snapshot.verified_ok_bytes),
-                    );
-                    kv_row(
-                        ui,
-                        pal,
-                        "Corrupted",
-                        &format::format_bytes_loc(st.last_snapshot.corrupted_bytes),
-                    );
-                    if let Some(off) = st.last_snapshot.first_error_offset {
-                        kv_row(ui, pal, "First error offset", &format!("0x{off:X}"));
-                    }
-                }
-                if let Some(w) = st.last_snapshot.write_mbps {
-                    kv_row(ui, pal, "Write speed", &format!("{w:.1} MB/s"));
-                }
-                if let Some(r) = st.last_snapshot.read_mbps {
-                    kv_row(ui, pal, "Read speed", &format!("{r:.1} MB/s"));
+                ui.add_space(4.0);
+                kv_row(
+                    ui,
+                    pal,
+                    "Verified OK",
+                    &if st.last_snapshot.verified_ok_bytes > 0
+                        || st.last_snapshot.corrupted_bytes > 0
+                    {
+                        format::format_bytes_loc(st.last_snapshot.verified_ok_bytes)
+                    } else {
+                        "\u{2014}".into()
+                    },
+                );
+                kv_row(
+                    ui,
+                    pal,
+                    "Corrupted",
+                    &if st.last_snapshot.verified_ok_bytes > 0
+                        || st.last_snapshot.corrupted_bytes > 0
+                    {
+                        format::format_bytes_loc(st.last_snapshot.corrupted_bytes)
+                    } else {
+                        "\u{2014}".into()
+                    },
+                );
+                kv_row(
+                    ui,
+                    pal,
+                    "Write speed",
+                    &st.last_snapshot
+                        .write_mbps
+                        .map_or_else(|| "\u{2014}".into(), |w| format!("{w:.1} MB/s")),
+                );
+                kv_row(
+                    ui,
+                    pal,
+                    "Read speed",
+                    &st.last_snapshot
+                        .read_mbps
+                        .map_or_else(|| "\u{2014}".into(), |r| format!("{r:.1} MB/s")),
+                );
+                if let Some(off) = st.last_snapshot.first_error_offset {
+                    kv_row(ui, pal, "First error offset", &format!("0x{off:X}"));
                 }
 
                 if let Some(msg) = st.action_msg.as_ref().or(st.last_snapshot.error.as_ref()) {
