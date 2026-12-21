@@ -3607,62 +3607,72 @@ fn draw_disk_benchmark_panel(ui: &mut egui::Ui, pal: &Palette, mount: &str) {
             .stroke(egui::Stroke::new(1.0, pal.stroke))
             .inner_margin(egui::Margin::same(10))
             .show(ui, |ui| {
-                ui.horizontal_centered(|ui| {
-                    let row_h = ui.spacing().interact_size.y;
-                    let btn_text = if running { "Cancel" } else { "All" };
-                    let btn = egui::Button::new(egui::RichText::new(btn_text).strong().size(13.0));
-                    if ui.add_sized([72.0, row_h], btn).clicked() {
-                        if let Some(ctrl) = &st.control {
-                            ctrl.cancel();
-                        } else {
-                            st.start_error = None;
-                            st.last_snapshot = tm_platform::bench::BenchProgress::default();
-                            match start_disk_benchmark(BenchConfig {
-                                target_dir: std::path::PathBuf::from(mount),
-                                size_mib: st.size_mib,
-                                passes: st.passes,
-                            }) {
-                                Ok(ctrl) => st.control = Some(ctrl),
-                                Err(err) => st.start_error = Some(err),
+                egui::Grid::new(("disk-bench-controls", mount))
+                    .spacing([10.0, 2.0])
+                    .show(ui, |ui| {
+                        ui.label("");
+                        ui.label(egui::RichText::new("Passes").size(11.0).color(pal.text_dim));
+                        ui.label(egui::RichText::new("Size").size(11.0).color(pal.text_dim));
+                        ui.label(egui::RichText::new("Unit").size(11.0).color(pal.text_dim));
+                        ui.end_row();
+
+                        let row_h = ui.spacing().interact_size.y;
+                        let btn_text = if running { "Cancel" } else { "All" };
+                        let btn =
+                            egui::Button::new(egui::RichText::new(btn_text).strong().size(13.0));
+                        if ui.add_sized([72.0, row_h], btn).clicked() {
+                            if let Some(ctrl) = &st.control {
+                                ctrl.cancel();
+                            } else {
+                                st.start_error = None;
+                                st.last_snapshot = tm_platform::bench::BenchProgress::default();
+                                match start_disk_benchmark(BenchConfig {
+                                    target_dir: std::path::PathBuf::from(mount),
+                                    size_mib: st.size_mib,
+                                    passes: st.passes,
+                                }) {
+                                    Ok(ctrl) => st.control = Some(ctrl),
+                                    Err(err) => st.start_error = Some(err),
+                                }
                             }
                         }
-                    }
 
-                    ui.add_enabled_ui(!running, |ui| {
-                        egui::ComboBox::from_id_salt(("bench-passes", mount))
-                            .width(48.0)
-                            .selected_text(format!("{}", st.passes))
-                            .show_ui(ui, |ui| {
-                                for p in [1u32, 2, 3, 5] {
-                                    ui.selectable_value(&mut st.passes, p, format!("{p}"));
-                                }
-                            });
-                        egui::ComboBox::from_id_salt(("bench-size", mount))
-                            .width(80.0)
-                            .selected_text(if st.size_mib >= 1024 {
-                                format!("{} GiB", st.size_mib / 1024)
-                            } else {
-                                format!("{} MiB", st.size_mib)
-                            })
-                            .show_ui(ui, |ui| {
-                                for s in [64u32, 128, 256, 512, 1024] {
-                                    let lbl = if s >= 1024 {
-                                        format!("{} GiB", s / 1024)
-                                    } else {
-                                        format!("{s} MiB")
-                                    };
-                                    ui.selectable_value(&mut st.size_mib, s, lbl);
-                                }
-                            });
-                        egui::ComboBox::from_id_salt(("bench-unit", mount))
-                            .width(68.0)
-                            .selected_text(if st.unit_iops { "IOPS" } else { "MB/s" })
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut st.unit_iops, false, "MB/s");
-                                ui.selectable_value(&mut st.unit_iops, true, "IOPS");
-                            });
+                        ui.add_enabled_ui(!running, |ui| {
+                            egui::ComboBox::from_id_salt(("bench-passes", mount))
+                                .width(52.0)
+                                .selected_text(format!("{}", st.passes))
+                                .show_ui(ui, |ui| {
+                                    for p in [1u32, 2, 3, 5] {
+                                        ui.selectable_value(&mut st.passes, p, format!("{p}"));
+                                    }
+                                });
+                            egui::ComboBox::from_id_salt(("bench-size", mount))
+                                .width(80.0)
+                                .selected_text(if st.size_mib >= 1024 {
+                                    format!("{} GiB", st.size_mib / 1024)
+                                } else {
+                                    format!("{} MiB", st.size_mib)
+                                })
+                                .show_ui(ui, |ui| {
+                                    for s in [64u32, 128, 256, 512, 1024] {
+                                        let lbl = if s >= 1024 {
+                                            format!("{} GiB", s / 1024)
+                                        } else {
+                                            format!("{s} MiB")
+                                        };
+                                        ui.selectable_value(&mut st.size_mib, s, lbl);
+                                    }
+                                });
+                            egui::ComboBox::from_id_salt(("bench-unit", mount))
+                                .width(68.0)
+                                .selected_text(if st.unit_iops { "IOPS" } else { "MB/s" })
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut st.unit_iops, false, "MB/s");
+                                    ui.selectable_value(&mut st.unit_iops, true, "IOPS");
+                                });
+                        });
+                        ui.end_row();
                     });
-                });
 
                 ui.add_space(6.0);
                 let unit_hdr = if st.unit_iops { "IOPS" } else { "MB/s" };
