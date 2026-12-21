@@ -292,6 +292,9 @@ fn run_benchmark(
                 }
             }
             done_steps += 1;
+            if p < passes && !cancel.load(Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(400));
+            }
         }
 
         // Write passes
@@ -332,6 +335,9 @@ fn run_benchmark(
                 }
             }
             done_steps += 1;
+            if p < passes && !cancel.load(Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(400));
+            }
         }
     }
 

@@ -3461,14 +3461,18 @@ fn disk_page(app: &mut TaskManApp, ui: &mut egui::Ui, pal: &Palette, entry: &Res
         },
         |ui| {
             ui.vertical(|ui| {
-                if disk.avg_resp_ms > 0.0 {
-                    kv_row(
-                        ui,
-                        pal,
-                        i18n::tr(K::KvAvgResponse),
-                        &format!("{:.1} ms", disk.avg_resp_ms),
-                    );
-                }
+                kv_row(
+                    ui,
+                    pal,
+                    i18n::tr(K::KvAvgResponse),
+                    &if disk.avg_resp_ms > 0.0 {
+                        format!("{:.1} ms", disk.avg_resp_ms)
+                    } else if disk.active_pct.is_some() {
+                        "0.0 ms".into()
+                    } else {
+                        "\u{2014}".into()
+                    },
+                );
                 if !disk.media.label().is_empty() {
                     kv_row(ui, pal, i18n::tr(K::KvDiskType), disk.media.label());
                 }
@@ -3533,6 +3537,38 @@ impl Default for DiskBenchUiState {
     }
 }
 
+fn flat_icon_button(
+    ui: &mut egui::Ui,
+    pal: &Palette,
+    icon: crate::icons::Icon,
+    label: &str,
+) -> bool {
+    let font = egui::FontId::proportional(13.0);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font.clone(), pal.text);
+    let w = 28.0 + galley.size().x + 8.0;
+    let h = 28.0;
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::click());
+    if resp.hovered() || resp.has_focus() {
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::same(4), pal.card_bg_hover);
+    }
+    let icon_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + 14.0, rect.center().y),
+        egui::vec2(16.0, 16.0),
+    );
+    crate::icons::draw(ui, icon, icon_rect, pal.text);
+    ui.painter().text(
+        egui::pos2(rect.left() + 28.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        font,
+        pal.text,
+    );
+    resp.clicked()
+}
+
 fn draw_disk_benchmark_panel(ui: &mut egui::Ui, pal: &Palette, mount: &str) {
     use tm_platform::bench::{BenchConfig, BenchRowId, start_disk_benchmark};
 
@@ -3558,9 +3594,9 @@ fn draw_disk_benchmark_panel(ui: &mut egui::Ui, pal: &Palette, mount: &str) {
     let toggle_label = if st.open {
         "Hide disk speed benchmark"
     } else {
-        "Disk speed benchmark (CrystalDiskMark)"
+        "Disk speed benchmark"
     };
-    if ui.button(toggle_label).clicked() {
+    if flat_icon_button(ui, pal, crate::icons::Icon::Performance, toggle_label) {
         st.open = !st.open;
     }
 
