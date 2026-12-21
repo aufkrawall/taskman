@@ -3607,10 +3607,11 @@ fn draw_disk_benchmark_panel(ui: &mut egui::Ui, pal: &Palette, mount: &str) {
             .stroke(egui::Stroke::new(1.0, pal.stroke))
             .inner_margin(egui::Margin::same(10))
             .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
+                ui.horizontal(|ui| {
+                    let row_h = ui.spacing().interact_size.y;
                     let btn_text = if running { "Cancel" } else { "All" };
                     let btn = egui::Button::new(egui::RichText::new(btn_text).strong().size(13.0))
-                        .min_size(egui::vec2(72.0, 26.0));
+                        .min_size(egui::vec2(72.0, row_h));
                     if ui.add(btn).clicked() {
                         if let Some(ctrl) = &st.control {
                             ctrl.cancel();
@@ -3662,7 +3663,6 @@ fn draw_disk_benchmark_panel(ui: &mut egui::Ui, pal: &Palette, mount: &str) {
                                 ui.selectable_value(&mut st.unit_iops, true, "IOPS");
                             });
                     });
-                    ui.label(egui::RichText::new(mount).size(11.5).color(pal.text_dim));
                 });
 
                 ui.add_space(6.0);

@@ -172,6 +172,21 @@ pub fn start(config: BenchConfig) -> Result<DiskBenchControl, String> {
     Ok(DiskBenchControl::new(cancel, state))
 }
 
+const INTERVAL_SECS: u32 = 5;
+
+fn cooldown_sleep(state: &Mutex<BenchProgress>, cancel: &AtomicBool, progress: f32) -> bool {
+    for remaining in (1..=INTERVAL_SECS).rev() {
+        update_status(state, format!("Interval time ({remaining} s)…"), progress);
+        for _ in 0..10 {
+            if cancel.load(Ordering::Relaxed) {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+    true
+}
+
 fn run_benchmark(
     dir: PathBuf,
     size_bytes: u64,
@@ -292,9 +307,11 @@ fn run_benchmark(
                 }
             }
             done_steps += 1;
-            if p < passes && !cancel.load(Ordering::Relaxed) {
-                std::thread::sleep(std::time::Duration::from_millis(400));
-            }
+        }
+
+        if !cooldown_sleep(&state, &cancel, done_steps as f32 / total_steps as f32) {
+            set_cancelled(&state);
+            return;
         }
 
         // Write passes
@@ -335,9 +352,13 @@ fn run_benchmark(
                 }
             }
             done_steps += 1;
-            if p < passes && !cancel.load(Ordering::Relaxed) {
-                std::thread::sleep(std::time::Duration::from_millis(400));
-            }
+        }
+
+        if idx + 1 < profiles.len()
+            && !cooldown_sleep(&state, &cancel, done_steps as f32 / total_steps as f32)
+        {
+            set_cancelled(&state);
+            return;
         }
     }
 
