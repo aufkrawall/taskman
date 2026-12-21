@@ -3607,12 +3607,11 @@ fn draw_disk_benchmark_panel(ui: &mut egui::Ui, pal: &Palette, mount: &str) {
             .stroke(egui::Stroke::new(1.0, pal.stroke))
             .inner_margin(egui::Margin::same(10))
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_centered(|ui| {
                     let row_h = ui.spacing().interact_size.y;
                     let btn_text = if running { "Cancel" } else { "All" };
-                    let btn = egui::Button::new(egui::RichText::new(btn_text).strong().size(13.0))
-                        .min_size(egui::vec2(72.0, row_h));
-                    if ui.add(btn).clicked() {
+                    let btn = egui::Button::new(egui::RichText::new(btn_text).strong().size(13.0));
+                    if ui.add_sized([72.0, row_h], btn).clicked() {
                         if let Some(ctrl) = &st.control {
                             ctrl.cancel();
                         } else {
@@ -3705,22 +3704,22 @@ fn draw_disk_benchmark_panel(ui: &mut egui::Ui, pal: &Palette, mount: &str) {
                         }
                     });
 
-                if running || st.last_snapshot.progress > 0.0 || !st.last_snapshot.status.is_empty()
-                {
-                    ui.add_space(6.0);
-                    ui.add(
-                        egui::ProgressBar::new(st.last_snapshot.progress)
-                            .desired_width(360.0)
-                            .show_percentage(),
-                    );
-                    if !st.last_snapshot.status.is_empty() {
-                        ui.label(
-                            egui::RichText::new(&st.last_snapshot.status)
-                                .size(11.0)
-                                .color(pal.text_dim),
-                        );
-                    }
-                }
+                ui.add_space(6.0);
+                ui.add(
+                    egui::ProgressBar::new(st.last_snapshot.progress)
+                        .desired_width(292.0)
+                        .show_percentage(),
+                );
+                let status_text = if st.last_snapshot.status.is_empty() {
+                    "Ready"
+                } else {
+                    st.last_snapshot.status.as_str()
+                };
+                ui.label(
+                    egui::RichText::new(status_text)
+                        .size(11.0)
+                        .color(pal.text_dim),
+                );
                 if let Some(err) = st.start_error.as_ref().or(st.last_snapshot.error.as_ref()) {
                     ui.label(egui::RichText::new(err).size(11.5).color(pal.heat_high));
                 }
