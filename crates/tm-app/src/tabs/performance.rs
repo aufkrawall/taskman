@@ -3711,31 +3711,32 @@ fn draw_disk_verify_panel(ui: &mut egui::Ui, pal: &Palette, mount: &str) {
                 });
 
                 ui.add_space(6.0);
-                if existing_bytes > 0 && !running && st.last_snapshot.status.is_empty() {
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "Existing test data: {:.1} MiB",
-                            existing_bytes as f64 / (1024.0 * 1024.0)
-                        ))
-                        .size(11.0)
-                        .color(pal.text_dim),
-                    );
-                }
-
                 ui.add(
                     egui::ProgressBar::new(st.last_snapshot.progress)
                         .desired_width(310.0)
                         .show_percentage(),
                 );
-                let status_text = if st.last_snapshot.status.is_empty() {
-                    "Ready"
+                let (status_text, status_color) = if let Some(err) = &st.last_snapshot.error {
+                    (err.clone(), pal.heat_high)
+                } else if let Some(msg) = &st.action_msg {
+                    (msg.clone(), pal.text_dim)
+                } else if !st.last_snapshot.status.is_empty() {
+                    (st.last_snapshot.status.clone(), pal.text_dim)
+                } else if existing_bytes > 0 && !running {
+                    (
+                        format!(
+                            "Existing test data: {:.1} MiB",
+                            existing_bytes as f64 / (1024.0 * 1024.0)
+                        ),
+                        pal.text_dim,
+                    )
                 } else {
-                    st.last_snapshot.status.as_str()
+                    ("Ready".into(), pal.text_dim)
                 };
                 ui.label(
                     egui::RichText::new(status_text)
                         .size(11.0)
-                        .color(pal.text_dim),
+                        .color(status_color),
                 );
 
                 ui.add_space(4.0);
@@ -3781,15 +3782,6 @@ fn draw_disk_verify_panel(ui: &mut egui::Ui, pal: &Palette, mount: &str) {
                 );
                 if let Some(off) = st.last_snapshot.first_error_offset {
                     kv_row(ui, pal, "First error offset", &format!("0x{off:X}"));
-                }
-
-                if let Some(msg) = st.action_msg.as_ref().or(st.last_snapshot.error.as_ref()) {
-                    let color = if st.last_snapshot.error.is_some() {
-                        pal.heat_high
-                    } else {
-                        pal.text_dim
-                    };
-                    ui.label(egui::RichText::new(msg).size(11.5).color(color));
                 }
             });
     }
