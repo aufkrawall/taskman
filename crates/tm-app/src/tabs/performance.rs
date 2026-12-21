@@ -1564,9 +1564,13 @@ fn build_resource_list(app: &TaskManApp) -> Vec<ResourceEntry> {
         title: "CPU".into(),
         subtitle: String::new(),
         value_line: format!(
-            "{}  {}",
+            "{}  {}{}",
             cpu_util_text(&snap.cpu),
-            format::format_freq_ghz(snap.cpu.freq_mhz)
+            format::format_freq_ghz(snap.cpu.freq_mhz),
+            snap.cpu
+                .temperature_c
+                .map(|t| format!("  ({t:.0} °C)"))
+                .unwrap_or_default()
         ),
     });
 
