@@ -1326,9 +1326,10 @@ pub fn unload_confirmation(
             .open(&mut confirm_open)
             .collapsible(false)
             .resizable(false)
+            .fixed_size(crate::app_ui::CONFIRM_DIALOG_SIZE)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
-                ui.set_max_width(460.0);
+                ui.set_width(400.0);
                 ui.label(i18n::trf(
                     K::UnloadModuleConfirm,
                     &[&module.name, &state.process_name],

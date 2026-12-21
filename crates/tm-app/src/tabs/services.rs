@@ -705,9 +705,10 @@ pub fn control_confirm_dialog(app: &mut TaskManApp, ctx: &egui::Context, pal: &t
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
+        .fixed_size(crate::app_ui::CONFIRM_DIALOG_SIZE)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, -40.0])
         .show(ctx, |ui| {
-            ui.set_width(420.0);
+            ui.set_width(400.0);
             ui.label(body);
             ui.add_space(8.0);
             clicked = crate::app_ui::dialog_button_row(

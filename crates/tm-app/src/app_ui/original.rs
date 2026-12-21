@@ -490,6 +490,82 @@ fn register_toolbar_item(ui: &egui::Ui, response: &egui::Response) {
     });
 }
 
+fn page_controls_key(tab: crate::app::Tab) -> egui::Id {
+    egui::Id::new(("tm-page-controls", tab.key()))
+}
+
+fn page_controls(ctx: &egui::Context, tab: crate::app::Tab) -> Vec<egui::Id> {
+    ctx.data(|d| d.get_temp(page_controls_key(tab)))
+        .unwrap_or_default()
+}
+
+/// Where Tab goes after the last header command.
+fn after_toolbar(ctx: &egui::Context, tab: crate::app::Tab) -> egui::Id {
+    page_controls(ctx, tab).first().copied().unwrap_or_else(|| {
+        if tab == crate::app::Tab::Performance {
+            crate::search::content_focus_id(tab.key())
+        } else {
+            egui::Id::new(("tm-header-focus", tab.key()))
+        }
+    })
+}
+
+/// Tab order for the controls a page draws between its header commands and its
+/// table (filter chips, inline links), given in visual order. Call every frame
+/// the page is enabled, with an empty list when none is shown: the header's Tab
+/// handling reads it on the next frame.
+pub fn finish_page_controls(ui: &egui::Ui, tab: crate::app::Tab, controls: &[egui::Response]) {
+    let ctx = ui.ctx();
+    let ids: Vec<egui::Id> = controls.iter().map(|c| c.id).collect();
+    ctx.data_mut(|d| d.insert_temp(page_controls_key(tab), ids.clone()));
+    let Some(index) = ids.iter().position(|id| ctx.memory(|m| m.has_focus(*id))) else {
+        return;
+    };
+    let pal = crate::theme::palette_ctx(ctx);
+    focus_ring(ui, controls[index].rect.expand(2.0), 4.0, &pal);
+    ctx.memory_mut(|m| {
+        m.set_focus_lock_filter(
+            ids[index],
+            egui::EventFilter {
+                tab: true,
+                ..Default::default()
+            },
+        )
+    });
+    let (tab_pressed, reverse) = ctx.input(|i| {
+        (
+            i.key_pressed(egui::Key::Tab) && !i.modifiers.ctrl && !i.modifiers.alt,
+            i.modifiers.shift,
+        )
+    });
+    if !tab_pressed || ctx.any_popup_open() {
+        return;
+    }
+    let target = if reverse {
+        index.checked_sub(1).map(|i| ids[i]).unwrap_or_else(|| {
+            let items = ctx
+                .data(|d| d.get_temp::<Vec<(egui::Id, f32)>>(egui::Id::new(TOOLBAR_FOCUS_ITEMS)))
+                .unwrap_or_default();
+            items
+                .iter()
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+                .map_or_else(|| egui::Id::new("tm-sidebar-settings"), |item| item.0)
+        })
+    } else {
+        ids.get(index + 1)
+            .copied()
+            .unwrap_or_else(|| egui::Id::new(("tm-header-focus", tab.key())))
+    };
+    ctx.memory_mut(|m| {
+        m.request_focus(target);
+        m.move_focus(egui::FocusDirection::None);
+    });
+    ctx.input_mut(|i| {
+        i.consume_key(Default::default(), egui::Key::Tab);
+        i.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab);
+    });
+}
+
 pub fn finish_toolbar_focus(ctx: &egui::Context, tab: crate::app::Tab) {
     let mut items = ctx.data(|data| {
         data.get_temp::<Vec<(egui::Id, f32)>>(egui::Id::new(TOOLBAR_FOCUS_ITEMS))
@@ -555,34 +631,29 @@ pub fn finish_toolbar_focus(ctx: &egui::Context, tab: crate::app::Tab) {
                 .and_then(|index| items.get(index).map(|item| item.0))
                 .or(Some(egui::Id::new("tm-sidebar-settings")))
         } else {
-            items.get(index + 1).map(|item| item.0).or_else(|| {
-                if tab == crate::app::Tab::Performance {
-                    Some(crate::search::content_focus_id(tab.key()))
-                } else {
-                    Some(egui::Id::new(("tm-header-focus", tab.key())))
-                }
-            })
+            items
+                .get(index + 1)
+                .map(|item| item.0)
+                .or_else(|| Some(after_toolbar(ctx, tab)))
         }
     } else if (ctx.memory(|memory| memory.has_focus(egui::Id::new("tm-sidebar-settings")))
         || ctx.memory(|memory| memory.had_focus_last_frame(egui::Id::new("tm-sidebar-settings"))))
         && !reverse
     {
-        items.first().map(|item| item.0).or_else(|| {
-            if tab == crate::app::Tab::Performance {
-                Some(crate::search::content_focus_id(tab.key()))
-            } else {
-                Some(egui::Id::new(("tm-header-focus", tab.key())))
-            }
-        })
+        items
+            .first()
+            .map(|item| item.0)
+            .or_else(|| Some(after_toolbar(ctx, tab)))
     } else if reverse
         && (ctx.memory(|memory| memory.has_focus(egui::Id::new(("tm-header-focus", tab.key()))))
             || ctx.memory(|memory| {
                 memory.had_focus_last_frame(egui::Id::new(("tm-header-focus", tab.key())))
             }))
     {
-        items
+        page_controls(ctx, tab)
             .last()
-            .map(|item| item.0)
+            .copied()
+            .or_else(|| items.last().map(|item| item.0))
             .or(Some(egui::Id::new("tm-sidebar-settings")))
     } else if reverse
         && tab == crate::app::Tab::Performance
@@ -761,20 +832,12 @@ pub fn sidebar(app: &mut TaskManApp, ui_root: &mut egui::Ui, pal: &Palette) {
                         d.get_temp::<Option<egui::Id>>(egui::Id::new("tm-first-toolbar-button"))
                             .flatten()
                     });
-                    let target = first_toolbar.or_else(|| {
-                        if app.tab == crate::app::Tab::Performance {
-                            Some(crate::search::content_focus_id(app.tab.key()))
-                        } else {
-                            Some(egui::Id::new(("tm-header-focus", app.tab.key())))
-                        }
+                    let target = first_toolbar.unwrap_or_else(|| after_toolbar(ui.ctx(), app.tab));
+                    ui.ctx().memory_mut(|memory| {
+                        memory.request_focus(target);
+                        memory.move_focus(egui::FocusDirection::None);
                     });
-                    if let Some(target) = target {
-                        ui.ctx().memory_mut(|memory| {
-                            memory.request_focus(target);
-                            memory.move_focus(egui::FocusDirection::None);
-                        });
-                        ui.input_mut(|input| input.consume_key(Default::default(), egui::Key::Tab));
-                    }
+                    ui.input_mut(|input| input.consume_key(Default::default(), egui::Key::Tab));
                 }
             }
 
@@ -3336,6 +3399,13 @@ fn dialog_row_button<'a>(label: &'a str, outlined: bool, pal: &Palette) -> egui:
     }
 }
 
+/// Size of a one-question confirmation dialog (the End task dialog's).
+///
+/// Every dialog ending in a button row has to pin its size: the row centres
+/// itself in whatever height is left, so an unpinned window grows to egui's
+/// 420 px default. Longer text still grows the window past this.
+pub const CONFIRM_DIALOG_SIZE: [f32; 2] = [420.0, 124.0];
+
 /// The standard dialog button row: primary rightmost, safe button left of
 /// it, both styled alike. `focused` selects which button carries the accent
 /// outline; pointer-drag hover follow and the per-frame `request_focus`
@@ -3679,6 +3749,130 @@ mod tests {
             walk(&clipped.shape, &mut out);
         }
         out
+    }
+
+    /// Regression: Tab went from the header commands straight to the table
+    /// header, so the Drivers filters and the App history link could not be
+    /// reached by keyboard.
+    #[test]
+    fn tab_walks_from_the_header_commands_through_page_controls_to_the_table() {
+        let tab = crate::app::Tab::Drivers;
+        let ctx = egui::Context::default();
+        let header = egui::Id::new(("tm-header-focus", tab.key()));
+        let first_command = egui::Id::new("tm-first-toolbar-button");
+        // One frame of a page: header commands, two page controls, the table
+        // header. Returns the focused widget and [command, chip, chip].
+        let frame = |events: Vec<egui::Event>| {
+            ctx.data_mut(|d| {
+                d.remove_temp::<Option<egui::Id>>(first_command);
+                d.remove_temp::<Vec<(egui::Id, f32)>>(egui::Id::new(TOOLBAR_FOCUS_ITEMS));
+            });
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 500.0))),
+                events,
+                focused: true,
+                ..Default::default()
+            };
+            let mut widgets = [egui::Id::NULL; 3];
+            let mut out = ctx.run_ui(raw, |ui| {
+                ui.horizontal(|ui| {
+                    header_cmd_button(ui, &theme::DARK, Icon::Play, "Start", true);
+                });
+                finish_toolbar_focus(ui.ctx(), tab);
+                widgets[0] = ctx
+                    .data(|d| d.get_temp::<Option<egui::Id>>(first_command))
+                    .flatten()
+                    .expect("a header command");
+                let all = ui.selectable_label(false, "All");
+                let running = ui.selectable_label(false, "Running");
+                widgets[1] = all.id;
+                widgets[2] = running.id;
+                finish_page_controls(ui, tab, &[all, running]);
+                let area = Rect::from_min_size(Pos2::ZERO, egui::vec2(20.0, 20.0));
+                ui.interact(area, header, Sense::focusable_noninteractive());
+            });
+            out.textures_delta.clear();
+            (ctx.memory(|m| m.focused()), widgets)
+        };
+        let press = |shift: bool| {
+            let modifiers = if shift {
+                egui::Modifiers::SHIFT
+            } else {
+                egui::Modifiers::NONE
+            };
+            let key = egui::Event::Key {
+                key: egui::Key::Tab,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            };
+            frame(vec![egui::Event::ModifiersChanged(modifiers), key]);
+            // egui applies a focus lock filter from the second focused frame.
+            frame(vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)]);
+            frame(vec![]).0
+        };
+
+        let [command, all, running] = frame(vec![]).1;
+        ctx.memory_mut(|m| m.request_focus(command));
+        frame(vec![]);
+        frame(vec![]);
+        let forward = [press(false), press(false), press(false)];
+        let back = [press(true), press(true), press(true)];
+        assert_eq!(forward, [Some(all), Some(running), Some(header)]);
+        assert_eq!(back, [Some(running), Some(all), Some(command)]);
+    }
+
+    /// Regression: the Stop, Sign out, Unload module and UAC confirmations
+    /// left their size open, so the button row stretched them to egui's 420 px
+    /// default height.
+    #[test]
+    fn a_pinned_confirmation_is_compact_and_long_text_stays_above_its_buttons() {
+        let long = "A long confirmation sentence that has to wrap. ".repeat(12);
+        for (body, max_h) in [("Really stop?", 180.0), (long.as_str(), 320.0)] {
+            let ctx = egui::Context::default();
+            let mut window_h = 0.0;
+            let mut text_bottom = 0.0;
+            let mut button_top = 0.0;
+            for _ in 0..4 {
+                let raw = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0))),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(raw, |ui| {
+                    let ctx = ui.ctx().clone();
+                    let shown = egui::Window::new("confirm")
+                        .collapsible(false)
+                        .resizable(false)
+                        .fixed_size(CONFIRM_DIALOG_SIZE)
+                        .show(&ctx, |ui| {
+                            ui.set_width(400.0);
+                            text_bottom = ui.label(body).rect.bottom();
+                            ui.add_space(8.0);
+                            let mut focused = false;
+                            dialog_button_row(
+                                ui,
+                                &ctx,
+                                &theme::DARK,
+                                "Cancel",
+                                Some(("OK", true)),
+                                &mut focused,
+                            );
+                        });
+                    window_h = shown.expect("window is open").response.rect.height();
+                    button_top = ctx
+                        .memory(|m| m.focused())
+                        .and_then(|id| ctx.read_response(id))
+                        .map_or(0.0, |resp| resp.rect.top());
+                });
+                out.textures_delta.clear();
+            }
+            assert!(window_h <= max_h, "dialog is {window_h} px tall");
+            assert!(
+                button_top >= text_bottom,
+                "button at {button_top} overlaps text ending at {text_bottom}"
+            );
+        }
     }
 
     /// Regression: the primary button of a confirmation row (End process,

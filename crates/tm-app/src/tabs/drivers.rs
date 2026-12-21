@@ -14,13 +14,16 @@ use tm_platform::actions::{DriverSignatureStatus, KernelDriver, ServiceAction};
 
 use crate::app::TaskManApp;
 use crate::icons::Icon;
+use crate::search::{self, Query};
 use crate::tabs::inspector::{self, Poll};
 use crate::tabs::services::{service_status_rank, status_label};
 use crate::theme;
 use crate::widgets::menu;
 use crate::widgets::tablekit::{self, TmColumn};
 
-const TABLE_ID: &str = "kernel_drivers";
+/// Must equal `Tab::Drivers.key()`: the table takes keyboard focus under this
+/// id, and Tab, F6 and list navigation look for it under the tab's key.
+const TABLE_ID: &str = "drivers";
 const REFRESH_FLOOR: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -79,6 +82,30 @@ impl State {
     fn absorb_completed_actions(&mut self) {
         if self.action_done.swap(false, AtomicOrdering::AcqRel) {
             self.poll.request();
+        }
+    }
+
+    /// Enter in the global search box: keep the selection when it is on screen,
+    /// else take the first row the table shows, and scroll to it.
+    pub fn commit_search(&mut self, ctx: &egui::Context, q: &Query) {
+        let Some(Ok(list)) = &self.rows else {
+            return;
+        };
+        let rows = display_rows(list, self.filter, q, self.sort, i18n::lang());
+        let kept = self
+            .selected
+            .clone()
+            .filter(|key| rows.iter().any(|d| driver_key(d) == *key));
+        let Some(key) = kept.or_else(|| rows.first().map(|d| driver_key(d))) else {
+            return;
+        };
+        self.selected = Some(key);
+        self.scroll_to_selection(ctx);
+    }
+
+    pub fn scroll_to_selection(&self, ctx: &egui::Context) {
+        if let Some(key) = &self.selected {
+            tablekit::request_row_scroll(ctx, TABLE_ID, tablekit::stable_key(key));
         }
     }
 
@@ -151,6 +178,111 @@ fn status_color(status: ServiceStatus, pal: &theme::Palette) -> egui::Color32 {
         ServiceStatus::Stopped => pal.text_dim,
         _ => egui::Color32::from_rgb(235, 185, 70),
     }
+}
+
+/// The rows the table shows, in its order.
+fn display_rows<'a>(
+    list: &'a [KernelDriver],
+    filter: Filter,
+    q: &Query,
+    sort: tablekit::SortState,
+    lang: i18n::Lang,
+) -> Vec<&'a KernelDriver> {
+    let mut rows: Vec<&KernelDriver> = list
+        .iter()
+        .filter(|d| {
+            let filter_ok = match filter {
+                Filter::All => true,
+                Filter::Running => d.status == ServiceStatus::Running,
+                Filter::Stopped => d.status == ServiceStatus::Stopped,
+                Filter::Microsoft => d.signature == DriverSignatureStatus::Microsoft,
+                Filter::Signed => d.signature == DriverSignatureStatus::Signed,
+                Filter::Unsigned => d.signature == DriverSignatureStatus::Unsigned,
+            };
+            if !filter_ok {
+                return false;
+            }
+            if q.is_empty() {
+                return true;
+            }
+            q.matches_any([
+                d.name.as_str(),
+                d.service_name.as_str(),
+                status_label(lang, d.status),
+                // Also match the English label so keyword search works in both
+                // languages regardless of the active UI language.
+                status_label(i18n::Lang::En, d.status),
+                d.startup_type.as_str(),
+                d.description.as_str(),
+                d.publisher.as_str(),
+                d.path.as_str(),
+                sig_label(d.signature),
+            ])
+        })
+        .collect();
+
+    rows.sort_by(|a, b| {
+        let ord = match sort.column {
+            0 => a
+                .name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase()),
+            1 => service_status_rank(a.status).cmp(&service_status_rank(b.status)),
+            2 => a.startup_type.cmp(&b.startup_type),
+            3 => a
+                .description
+                .to_ascii_lowercase()
+                .cmp(&b.description.to_ascii_lowercase()),
+            4 => a
+                .publisher
+                .to_ascii_lowercase()
+                .cmp(&b.publisher.to_ascii_lowercase()),
+            5 => a.signature.cmp(&b.signature),
+            6 => a.base_address.cmp(&b.base_address),
+            7 => a
+                .path
+                .to_ascii_lowercase()
+                .cmp(&b.path.to_ascii_lowercase()),
+            _ => Ordering::Equal,
+        };
+        let ord = if sort.ascending { ord } else { ord.reverse() };
+        ord.then_with(|| {
+            a.name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+        })
+    });
+    rows
+}
+
+/// The row the keyboard moves the selection to this frame, if any: type-ahead
+/// over the Name column, or arrow/Home/End/Page movement, in display order.
+fn keyboard_target(
+    ctx: &egui::Context,
+    rows: &[&KernelDriver],
+    selected: Option<&str>,
+    dialog_open: bool,
+) -> Option<String> {
+    if let Some(typed) = search::list_type_ahead(ctx, TABLE_ID, dialog_open) {
+        let candidates = rows
+            .iter()
+            .map(|d| (driver_key(d), d.name.as_str()))
+            .collect::<Vec<_>>();
+        if let Some(key) = search::type_ahead_match(candidates, selected.map(str::to_owned), &typed)
+        {
+            return Some(key);
+        }
+    }
+    let nav = search::list_nav(ctx, dialog_open)
+        .filter(|_| !tablekit::header_has_focus(ctx, TABLE_ID))?;
+    let current = selected.and_then(|key| rows.iter().position(|d| driver_key(d) == key));
+    let page_rows =
+        tablekit::page_rows(ctx, TABLE_ID, tablekit::ROW_H_DENSE).unwrap_or_else(|| {
+            (ctx.content_rect().height() / tablekit::ROW_H_DENSE)
+                .floor()
+                .max(1.0) as usize
+        });
+    search::moved_index(rows.len(), current, nav, page_rows).map(|i| driver_key(rows[i]))
 }
 
 pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
@@ -286,6 +418,7 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
         .filter(|d| d.signature == DriverSignatureStatus::Unsigned)
         .count();
 
+    let mut chips = Vec::new();
     ui.horizontal_wrapped(|ui| {
         ui.add_space(10.0);
         for (f, label) in [
@@ -308,12 +441,11 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
                 format!("{} ({unsigned_count})", i18n::tr(K::FilterUnsigned)),
             ),
         ] {
-            if ui
-                .selectable_label(app.drivers.filter == f, label)
-                .clicked()
-            {
+            let chip = ui.selectable_label(app.drivers.filter == f, label);
+            if chip.clicked() {
                 app.drivers.filter = f;
             }
+            chips.push(chip);
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.add_space(10.0);
@@ -332,6 +464,9 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
             );
         });
     });
+    if ui.is_enabled() {
+        crate::app_ui::finish_page_controls(ui, app.tab, &chips);
+    }
     ui.horizontal(|ui| {
         ui.add_space(10.0);
         ui.label(
@@ -344,70 +479,18 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
 
     let lang = i18n::lang();
     let q = crate::search::Query::new(&app.search);
-    let mut rows: Vec<&KernelDriver> = list
-        .iter()
-        .filter(|d| {
-            let filter_ok = match app.drivers.filter {
-                Filter::All => true,
-                Filter::Running => d.status == ServiceStatus::Running,
-                Filter::Stopped => d.status == ServiceStatus::Stopped,
-                Filter::Microsoft => d.signature == DriverSignatureStatus::Microsoft,
-                Filter::Signed => d.signature == DriverSignatureStatus::Signed,
-                Filter::Unsigned => d.signature == DriverSignatureStatus::Unsigned,
-            };
-            if !filter_ok {
-                return false;
-            }
-            if q.is_empty() {
-                return true;
-            }
-            q.matches_any([
-                d.name.as_str(),
-                d.service_name.as_str(),
-                status_label(lang, d.status),
-                // Also match the English label so keyword search works in both
-                // languages regardless of the active UI language.
-                status_label(i18n::Lang::En, d.status),
-                d.startup_type.as_str(),
-                d.description.as_str(),
-                d.publisher.as_str(),
-                d.path.as_str(),
-                sig_label(d.signature),
-            ])
-        })
-        .collect();
-
     let sort = app.drivers.sort;
-    rows.sort_by(|a, b| {
-        let ord = match sort.column {
-            0 => a
-                .name
-                .to_ascii_lowercase()
-                .cmp(&b.name.to_ascii_lowercase()),
-            1 => service_status_rank(a.status).cmp(&service_status_rank(b.status)),
-            2 => a.startup_type.cmp(&b.startup_type),
-            3 => a
-                .description
-                .to_ascii_lowercase()
-                .cmp(&b.description.to_ascii_lowercase()),
-            4 => a
-                .publisher
-                .to_ascii_lowercase()
-                .cmp(&b.publisher.to_ascii_lowercase()),
-            5 => a.signature.cmp(&b.signature),
-            6 => a.base_address.cmp(&b.base_address),
-            7 => a
-                .path
-                .to_ascii_lowercase()
-                .cmp(&b.path.to_ascii_lowercase()),
-            _ => Ordering::Equal,
-        };
-        let ord = if sort.ascending { ord } else { ord.reverse() };
-        ord.then_with(|| {
-            a.name
-                .to_ascii_lowercase()
-                .cmp(&b.name.to_ascii_lowercase())
-        })
+    let rows = display_rows(list, app.drivers.filter, &q, sort, lang);
+
+    let dialog_open = app.modal_open();
+    let selected = app.drivers.selected.as_deref();
+    if let Some(key) = keyboard_target(&ctx, &rows, selected, dialog_open) {
+        tablekit::request_row_scroll(&ctx, TABLE_ID, tablekit::stable_key(&key));
+        app.drivers.selected = Some(key);
+    }
+    let focus_row = tablekit::take_row_scroll(&ctx, TABLE_ID).and_then(|wanted| {
+        rows.iter()
+            .position(|d| tablekit::stable_key(driver_key(d)) == wanted)
     });
 
     // Use `app.make_table` + `app.persist_table` so column resizing, reordering,
@@ -460,7 +543,7 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
         None,
         rows.len(),
         (!q.is_empty()).then_some(i18n::tr(K::NoMatches)),
-        None,
+        focus_row,
         None,
         |ui, table, _avail, _content_w, range| {
             for ri in range {
@@ -571,7 +654,19 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
                     d.path
                 );
 
-                menu::context_menu(&resp, |ui| {
+                // Enter, the Menu key and Shift+F10 open the row's command
+                // list, as on the Services page: Restart and Copy exist only
+                // there.
+                let selected_row = app.drivers.selected.as_deref() == Some(driver_key(d).as_str());
+                let enter_open = search::row_action_gate(ui.ctx(), dialog_open)
+                    && ui.ctx().input(|i| i.key_pressed(egui::Key::Enter));
+                let keyboard_open = selected_row
+                    && (enter_open
+                        || (!ui.ctx().any_popup_open() && menu::keyboard_menu_requested(ui.ctx())))
+                    && (search::content_has_focus(ui.ctx())
+                        || ui.ctx().memory(|m| m.focused().is_none()))
+                    && !dialog_open;
+                menu::context_menu_kb(&resp, keyboard_open, |ui| {
                     if !svc_name.is_empty() && can_control_svc {
                         if is_stopped && menu::item(ui, i18n::tr(K::StartService)).clicked() {
                             svc_action = Some((svc_name.clone(), ServiceAction::Start));
@@ -721,6 +816,110 @@ mod tests {
         );
         assert_eq!(state.display_name_of(""), None, "modules have no service");
         assert_eq!(state.display_name_of("missing"), None);
+    }
+
+    fn named(name: &str) -> KernelDriver {
+        let mut d = drv(ServiceStatus::Running);
+        d.name = name.into();
+        d.service_name = name.into();
+        d
+    }
+
+    /// One frame's input with the drivers table holding keyboard focus.
+    fn feed(ctx: &egui::Context, time: f64, event: egui::Event) {
+        search::set_active_content(ctx, crate::app::Tab::Drivers.key());
+        ctx.memory_mut(|m| m.request_focus(search::content_focus_id(TABLE_ID)));
+        ctx.input_mut(|i| {
+            i.time = time;
+            i.events = vec![event];
+        });
+    }
+
+    #[test]
+    fn the_table_takes_focus_under_the_tab_key() {
+        assert_eq!(TABLE_ID, crate::app::Tab::Drivers.key());
+    }
+
+    #[test]
+    fn typing_selects_and_cycles_through_drivers_in_display_order() {
+        let list = [named("acpi"), named("WireGuard"), named("wd"), named("usb")];
+        let rows: Vec<&KernelDriver> = list.iter().collect();
+        let ctx = egui::Context::default();
+        let typed = |time: f64, c: &str, selected: Option<&str>| {
+            feed(&ctx, time, egui::Event::Text(c.into()));
+            keyboard_target(&ctx, &rows, selected, false)
+        };
+
+        assert_eq!(typed(0.0, "w", None).as_deref(), Some("svc:WireGuard"));
+        assert_eq!(
+            typed(5.0, "w", Some("svc:WireGuard")).as_deref(),
+            Some("svc:wd")
+        );
+        assert_eq!(
+            typed(10.0, "w", Some("svc:wd")).as_deref(),
+            Some("svc:WireGuard"),
+            "wraps"
+        );
+        // Typed quickly, the letters form one prefix.
+        typed(20.0, "w", None);
+        assert_eq!(
+            typed(20.1, "d", Some("svc:WireGuard")).as_deref(),
+            Some("svc:wd")
+        );
+
+        feed(&ctx, 30.0, egui::Event::Text("u".into()));
+        assert_eq!(
+            keyboard_target(&ctx, &rows, None, true),
+            None,
+            "a dialog owns the keyboard"
+        );
+    }
+
+    #[test]
+    fn arrow_keys_move_the_driver_selection() {
+        let list = [named("acpi"), named("usb")];
+        let rows: Vec<&KernelDriver> = list.iter().collect();
+        let ctx = egui::Context::default();
+        feed(
+            &ctx,
+            0.0,
+            egui::Event::Key {
+                key: egui::Key::ArrowDown,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        );
+        assert_eq!(
+            keyboard_target(&ctx, &rows, Some("svc:acpi"), false).as_deref(),
+            Some("svc:usb")
+        );
+    }
+
+    #[test]
+    fn committing_a_search_lands_on_a_visible_driver() {
+        let ctx = egui::Context::default();
+        let mut state = State {
+            rows: Some(Ok(vec![named("usbhub"), named("acpi"), named("usbccgp")])),
+            selected: Some("svc:acpi".into()),
+            ..State::default()
+        };
+
+        state.commit_search(&ctx, &Query::new("usb"));
+        assert_eq!(state.selected.as_deref(), Some("svc:usbccgp"));
+        assert_eq!(
+            tablekit::take_row_scroll(&ctx, TABLE_ID),
+            Some(tablekit::stable_key("svc:usbccgp".to_string()))
+        );
+
+        state.selected = Some("svc:usbhub".into());
+        state.commit_search(&ctx, &Query::new("usb"));
+        assert_eq!(
+            state.selected.as_deref(),
+            Some("svc:usbhub"),
+            "a match stays"
+        );
     }
 
     #[test]

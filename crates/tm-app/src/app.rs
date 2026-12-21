@@ -2991,7 +2991,7 @@ impl TaskManApp {
                     crate::widgets::tablekit::stable_key(&self.perf_selected_key),
                 );
             }
-            Tab::Drivers => {}
+            Tab::Drivers => self.drivers.scroll_to_selection(ctx),
         }
     }
 
@@ -3134,7 +3134,7 @@ impl TaskManApp {
                     crate::widgets::tablekit::stable_key(&name),
                 );
             }
-            Tab::Drivers => {}
+            Tab::Drivers => self.drivers.commit_search(ctx, &q),
         }
     }
 

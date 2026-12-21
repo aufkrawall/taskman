@@ -1185,6 +1185,7 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
         },
     );
 
+    let mut clear_filter = None;
     if !app.details_state.filter.is_empty() {
         ui.horizontal(|ui| {
             ui.add_space(16.0);
@@ -1193,18 +1194,20 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
                     .size(13.0)
                     .color(pal.accent),
             );
-            if ui
-                .add(
-                    // `×` (U+00D7) rather than `✕`: the dingbat is missing
-                    // from several UI fonts and renders as a tofu box.
-                    egui::Button::new(egui::RichText::new("×").size(13.0).color(pal.text_dim))
-                        .frame(false),
-                )
-                .clicked()
-            {
+            // `×` (U+00D7) rather than `✕`: the dingbat is missing from
+            // several UI fonts and renders as a tofu box.
+            let clear = ui.add(
+                egui::Button::new(egui::RichText::new("×").size(13.0).color(pal.text_dim))
+                    .frame(false),
+            );
+            if clear.clicked() {
                 app.details_state.filter.clear();
             }
+            clear_filter = Some(clear);
         });
+    }
+    if ui.is_enabled() {
+        crate::app_ui::finish_page_controls(ui, app.tab, clear_filter.as_slice());
     }
 
     if let Some(focus) = app.pending_details_focus.take() {
@@ -2998,9 +3001,10 @@ pub fn uac_virtualization_dialog(app: &mut TaskManApp, ctx: &egui::Context) {
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
+        .fixed_size(crate::app_ui::CONFIRM_DIALOG_SIZE)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, -40.0])
         .show(ctx, |ui| {
-            ui.set_width(430.0);
+            ui.set_width(400.0);
             ui.label(i18n::trf(K::UacVirtualizationConfirm, &[&pending.name]));
             ui.add_space(10.0);
             match crate::app_ui::dialog_button_row(
@@ -5654,14 +5658,18 @@ pub fn affinity_dialog(app: &mut TaskManApp, ctx: &egui::Context, pal: &theme::P
                 .on_disabled_hover_text(i18n::tr(K::SaveRuleNeedsPath));
             }
             ui.add_space(8.0);
-            match crate::app_ui::dialog_button_row_mirror(
-                ui,
-                ctx,
-                pal,
-                i18n::tr(K::Cancel),
-                Some((i18n::tr(K::Apply), apply_enabled)),
-                &mut focused,
-            ) {
+            // The row centres itself in the height left over, so give it one line.
+            let clicked = ui.horizontal(|ui| {
+                crate::app_ui::dialog_button_row_mirror(
+                    ui,
+                    ctx,
+                    pal,
+                    i18n::tr(K::Cancel),
+                    Some((i18n::tr(K::Apply), apply_enabled)),
+                    &mut focused,
+                )
+            });
+            match clicked.inner {
                 crate::app_ui::DialogButtonClick::Safe => cancel = true,
                 crate::app_ui::DialogButtonClick::Primary => apply = true,
                 crate::app_ui::DialogButtonClick::None => {}

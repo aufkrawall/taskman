@@ -1,3 +1,19 @@
+## 2026-12-21 - Drivers keyboard gaps, Tab order past page controls, tall confirm dialogs
+
+- **Drivers had no keyboard layer** (added after the 2026-09-25 pass): no type-ahead, arrows, search
+  commit or row menu key, and `TABLE_ID = "kernel_drivers"` never matched the tab key, so body/header
+  focus was invisible to F6 and the list gates. Renaming it to `drivers` resets saved column widths.
+  A first type-ahead test passed against the broken id because it set focus under `TABLE_ID`;
+  tests must set the active content from `Tab::key()`.
+- **Tab skipped page controls:** header commands jumped to `tm-header-focus`. New
+  `app_ui::finish_page_controls` (Drivers chips, App history link, Details filter clear).
+- **Tall dialogs:** `dialog_button_row` takes all remaining height; see `current.md` keyboard rules.
+- Coverage: `tab_walks_from_the_header_commands_through_page_controls_to_the_table`,
+  `a_pinned_confirmation_is_compact_and_long_text_stays_above_its_buttons`,
+  `drivers::tests::{typing_selects_and_cycles_..., arrow_keys_..., committing_a_search_...,
+  the_table_takes_focus_under_the_tab_key}`. GUI-only: dialog looks and the focus outline.
+- Open: no app-wide keyboard-only audit of the other UI added since 2026-09-25.
+
 ## 2026-12-21 - Drivers tab: Stop refused with ERROR_INVALID_SERVICE_CONTROL (WireGuard)
 
 - **Symptom:** WireGuard driver started from the Drivers tab; **Stop** was clickable and failed with

@@ -215,20 +215,21 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
                     .size(12.0)
                     .color(pal.text_dim),
             );
-            if ui
-                .add(
-                    egui::Button::new(
-                        egui::RichText::new(i18n::tr(K::ClearHistoryLink))
-                            .size(13.0)
-                            .color(pal.accent),
-                    )
-                    .frame(false),
+            let clear = ui.add(
+                egui::Button::new(
+                    egui::RichText::new(i18n::tr(K::ClearHistoryLink))
+                        .size(13.0)
+                        .color(pal.accent),
                 )
-                .clicked()
-            {
+                .frame(false),
+            );
+            if clear.clicked() {
                 // Clearing wipes the whole database; park behind a confirm
                 // like every other destructive command.
                 app.pending_app_history_clear = true;
+            }
+            if ui.is_enabled() {
+                crate::app_ui::finish_page_controls(ui, app.tab, &[clear]);
             }
         });
     });
@@ -467,10 +468,7 @@ pub fn clear_history_dialog(app: &mut TaskManApp, ctx: &egui::Context, pal: &the
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
-        // Pin the outer size like the End task dialog: without `fixed_size` the
-        // egui `Window` default size ([340, 420]) applies and the dialog opens
-        // far taller than its content.
-        .fixed_size([420.0, 124.0])
+        .fixed_size(crate::app_ui::CONFIRM_DIALOG_SIZE)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, -40.0])
         .show(ctx, |ui| {
             ui.set_width(400.0);

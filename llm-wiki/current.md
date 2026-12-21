@@ -540,6 +540,20 @@ target — for a table or the Performance card list it is a single
 one stop per row, and the active page's key is published under
 `tm-active-content`.
 
+**Rules for a new page or dialog** (the whole program must be operable by
+keyboard alone):
+
+- A table's id must equal `Tab::key()`: its body and header take focus under
+  the table id, while Tab, F6 and the list gates look under the tab key.
+- Controls drawn between the header commands and the table (filter chips,
+  inline links) must be passed to `app_ui::finish_page_controls` every frame,
+  or Tab skips straight from the commands to the column header.
+- A row command list must use `menu::context_menu_kb` (Enter, Menu key,
+  Shift+F10); plain `context_menu` is mouse-only.
+- A dialog ending in a button row pins `app_ui::CONFIRM_DIALOG_SIZE` (the row
+  centres itself in all remaining height, so an open size grows to 420 px);
+  with variable content, wrap the row in `ui.horizontal` instead.
+
 **Selection is the focus.** The visible selection IS the keyboard focus, the
 way native Task Manager behaves: table rows and Performance cards are
 click-sensing but never Tab-focusable (`tablekit` allocates them with

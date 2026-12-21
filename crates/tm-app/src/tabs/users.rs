@@ -1268,9 +1268,10 @@ pub fn session_logoff_dialog(app: &mut TaskManApp, ctx: &egui::Context, _pal: &t
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
+        .fixed_size(crate::app_ui::CONFIRM_DIALOG_SIZE)
         .anchor(Align2::CENTER_CENTER, [0.0, -40.0])
         .show(ctx, |ui| {
-            ui.set_width(420.0);
+            ui.set_width(400.0);
             ui.label(i18n::trf(K::SignOutConfirm, &[&name]));
             ui.add_space(8.0);
             clicked = crate::app_ui::dialog_button_row(
