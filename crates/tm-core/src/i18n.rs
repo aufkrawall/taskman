@@ -144,8 +144,8 @@ keys! {
     Settings => ["Einstellungen", "Settings"],
     GatheringData => ["Sammle Daten…", "Gathering data…"],
     NoMatches => ["Keine Treffer für die aktuelle Suche", "No matches for the current search"],
-    TrayOpen => ["TaskMan öffnen", "Open TaskMan"],
-    TrayExit => ["TaskMan beenden", "Exit TaskMan"],
+    TrayOpen => ["TRusty Task Man öffnen", "Open TRusty Task Man"],
+    TrayExit => ["TRusty Task Man beenden", "Exit TRusty Task Man"],
 
     // ------------------------------------------------ command bar
     RunNewTask => ["Neuen Task ausführen", "Run new task"],
@@ -934,8 +934,8 @@ keys! {
         "Running without elevated privileges; actions on protected processes may be limited."
     ],
     ElevatedViaService => [
-        "Ohne Root-Rechte ausgeführt; Aktionen für geschützte Prozesse und Dienste übernimmt der installierte TaskMan-Dienst.",
-        "Running without root; actions on protected processes and services are carried out by the installed TaskMan service."
+        "Ohne Root-Rechte ausgeführt; Aktionen für geschützte Prozesse und Dienste übernimmt der installierte Dienst von TRusty Task Man.",
+        "Running without root; actions on protected processes and services are carried out by the installed TRusty Task Man service."
     ],
     RestartElevated => ["Mit erhöhten Rechten neu starten", "Restart with elevated privileges"],
     ElevatedUnknown => [
@@ -946,7 +946,7 @@ keys! {
         "Immer mit erhöhten Rechten starten",
         "Always start with elevated privileges"
     ],
-    CoreServiceHeading => ["TaskMan-Core-Dienst", "TaskMan core service"],
+    CoreServiceHeading => ["Core-Dienst von TRusty Task Man", "TRusty Task Man core service"],
     CheckingAdvancedState => ["Status wird geprüft…", "Checking status…"],
     CoreServiceNotInstalled => [
         "Nicht installiert. Geschützte Aktionen verwenden bei Bedarf weiterhin die Benutzerrechte oder UAC.",
@@ -964,8 +964,8 @@ keys! {
     ],
     CoreServiceDegraded => ["Dienstproblem: {}", "Service problem: {}"],
     CoreServiceForeignClient => [
-        "Der Dienst läuft, aber dieses TaskMan-Programm ist nicht die installierte Kopie — der Dienst akzeptiert nur den geschützten Installationsort, etwa nach einem Neubau oder beim Start aus dem Build-Ordner. 'Reparieren' installiert diese Version, 'Wechseln' startet die installierte Kopie.",
-        "The service is running, but this TaskMan executable is not the installed copy — the service only accepts the protected install location, e.g. after a rebuild or when started from a build folder. 'Repair' installs this build; 'Switch' starts the installed copy."
+        "Der Dienst läuft, aber dieses Programm ist nicht die installierte Kopie — der Dienst akzeptiert nur den geschützten Installationsort, etwa nach einem Neubau oder beim Start aus dem Build-Ordner. 'Reparieren' installiert diese Version, 'Wechseln' startet die installierte Kopie.",
+        "The service is running, but this TRusty Task Man executable is not the installed copy — the service only accepts the protected install location, e.g. after a rebuild or when started from a build folder. 'Repair' installs this build; 'Switch' starts the installed copy."
     ],
     CoreServiceSwitchRequested => [
         "Wechsle zur installierten Kopie…",
@@ -1013,8 +1013,8 @@ keys! {
         "Another application currently replaces Task Manager: {}"
     ],
     CoreServiceInstallRequested => [
-        "Dienstinstallation angefordert. TaskMan danach schließen und neu öffnen; der geschützte Start erfolgt automatisch.",
-        "Service installation requested. Close and reopen TaskMan afterward; the protected copy starts automatically."
+        "Dienstinstallation angefordert. TRusty Task Man danach schließen und neu öffnen; der geschützte Start erfolgt automatisch.",
+        "Service installation requested. Close and reopen TRusty Task Man afterward; the protected copy starts automatically."
     ],
     CoreServiceRemoveRequested => [
         "Dienstentfernung angefordert",
@@ -1166,22 +1166,22 @@ keys! {
     ],
     WifiDetailsHint => [
         "Windows wertet SSID und Signalstärke als Standortdaten. Beim ersten Anzeigen der Netzwerkkarte kann eine einmalige Standortfreigabe angefragt werden; abgefragt wird nur, solange diese Karte sichtbar ist.",
-        "Windows treats SSID and signal strength as location data. The first time the network card is shown a one-time location permission prompt may appear; TaskMan queries only while that card is visible."
+        "Windows treats SSID and signal strength as location data. The first time the network card is shown a one-time location permission prompt may appear; TRusty Task Man queries only while that card is visible."
     ],
     FileIoTrackingLabel => ["Datei-I/O-Erfassung:", "Per-file I/O tracking:"],
     FileIoTrackingOnDemand => ["Bei Bedarf", "On demand"],
-    FileIoTrackingWhileRunning => ["Solange TaskMan läuft", "While TaskMan runs"],
+    FileIoTrackingWhileRunning => ["Solange TRusty Task Man läuft", "While TRusty Task Man runs"],
     FileIoTrackingAlways => ["Immer (Kerndienst)", "Always (core service)"],
     FileIoTrackingHintOnDemand => [
         "Erfasst Datei-I/O erst beim Öffnen von Prozesseigenschaften → I/O und beendet die Verfolgung 60 s nach dem Schließen. Keine Hintergrund-Kernelverfolgung im Leerlauf oder beim Spielen.",
         "Traces per-file I/O only while Process Properties → I/O is open and stops 60 s after closing. Zero background kernel tracing while idle or gaming."
     ],
     FileIoTrackingHintWhileRunning => [
-        "Hält die Datei-I/O-Verfolgung aktiv, solange TaskMan läuft (auch im Infobereich), und beendet sie sofort beim Beenden von TaskMan. Verwendet unter Windows ausschließlich private ETW-Sitzungen.",
-        "Keeps per-file I/O tracing active while TaskMan is running (including in the tray) and stops it immediately when TaskMan exits. Uses private ETW sessions only on Windows."
+        "Hält die Datei-I/O-Verfolgung aktiv, solange TRusty Task Man läuft (auch im Infobereich), und beendet sie sofort beim Beenden von TRusty Task Man. Verwendet unter Windows ausschließlich private ETW-Sitzungen.",
+        "Keeps per-file I/O tracing active while TRusty Task Man is running (including in the tray) and stops it immediately when TRusty Task Man exits. Uses private ETW sessions only on Windows."
     ],
     FileIoTrackingHintAlways => [
-        "Hält die Datei-I/O-Verfolgung des Kerndienstes ab Systemstart aktiv, sodass auch bei einem Kaltstart von TaskMan frühere Dateizugriffe sichtbar sind. Benötigt den installierten Kerndienst.",
+        "Hält die Datei-I/O-Verfolgung des Kerndienstes ab Systemstart aktiv, sodass auch bei einem Kaltstart von TRusty Task Man frühere Dateizugriffe sichtbar sind. Benötigt den installierten Kerndienst.",
         "Keeps the core service's per-file I/O trace active from boot so earlier file activity is already recorded on a cold launch. Requires the installed core service."
     ],
     WifiDeniedHint => [
@@ -1411,8 +1411,18 @@ keys! {
     ],
     HelpToggleHelp => ["Diese Hilfe ein- oder ausblenden", "Show or hide this help"],
 
+    // ------------------------------------------------ about (settings)
+    AboutHeading => ["Über", "About"],
+    AboutVersion => ["Version {}", "Version {}"],
+    AboutLicense => ["MIT-Lizenz", "MIT License"],
+    AboutShowLicense => ["Lizenztext", "License text"],
+    AboutComponents => [
+        "Enthält angepasste Versionen von egui (MIT oder Apache 2.0) und winit (Apache 2.0).",
+        "Contains modified versions of egui (MIT or Apache 2.0) and winit (Apache 2.0)."
+    ],
+
     // ------------------------------------------------ window title
-    WindowTitle => ["Task-Manager", "Task Manager"],
+    WindowTitle => [crate::APP_NAME, crate::APP_NAME],
 
     // ------------------------------------------------ taskbar monitor
     TaskbarMonitorHeading => ["Taskleisten-Monitor", "Taskbar monitor"],
@@ -1421,8 +1431,8 @@ keys! {
         "Show performance in taskbar",
     ],
     TaskbarMonitorHint => [
-        "Zeigt CPU, RAM, Netzwerk und optional freien Speicherplatz neben dem Infobereich. Solange aktiv, bleibt TaskMan beim Schließen im Infobereich.",
-        "Displays CPU, RAM, network, and optional free disk space next to the system tray. While active, closing the window keeps TaskMan in the tray.",
+        "Zeigt CPU, RAM, Netzwerk und optional freien Speicherplatz neben dem Infobereich. Solange aktiv, bleibt TRusty Task Man beim Schließen im Infobereich.",
+        "Displays CPU, RAM, network, and optional free disk space next to the system tray. While active, closing the window keeps TRusty Task Man in the tray.",
     ],
     TaskbarMetricsLabel => ["Angezeigte Werte:", "Displayed metrics:"],
     TaskbarMetricCpu => ["CPU", "CPU"],
@@ -1458,8 +1468,8 @@ keys! {
         "Note: Enumerating kernel drivers may trigger anti-cheat protection in some games (e.g. EAC, BattlEye)."
     ],
     DriversBaseAddressesUnavailable => [
-        "Basisadressen nicht verfügbar: Dieses Fenster läuft ohne erhöhte Rechte, und der TaskMan-Dienst kann die Abfrage nicht beantworten.",
-        "Base addresses unavailable: this window is not elevated and the TaskMan service cannot answer."
+        "Basisadressen nicht verfügbar: Dieses Fenster läuft ohne erhöhte Rechte, und der Dienst von TRusty Task Man kann die Abfrage nicht beantworten.",
+        "Base addresses unavailable: this window is not elevated and the TRusty Task Man service cannot answer."
     ],
     DriversBaseNotMapped => [
         "Nicht im Kernel geladen — ein nicht geladener Treiber hat keine Basisadresse.",

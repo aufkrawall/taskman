@@ -3366,7 +3366,7 @@ fn validate_mutation_target(pid: u32) -> Result<()> {
     if pid <= 1 || pid == std::process::id() {
         return Err(tm_core::TmError::platform(
             "process mutation",
-            format!("pid {pid} is TaskMan itself or the init process"),
+            format!("pid {pid} is TRusty Task Man itself or the init process"),
         ));
     }
     Ok(())

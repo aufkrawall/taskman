@@ -1,5 +1,10 @@
 # Agent Instructions
 
+The program is called **TRusty Task Man** (`tm_core::APP_NAME`). Use that name
+in everything a user sees. Files, folders, registry keys, the service, trace
+sessions and packages keep `taskman`/`TaskMan`, because installed copies are
+found by those names. The wiki and code comments may say TaskMan for short.
+
 ## Critical workflow
 
 - **Platform/toolchain baseline:** Windows 11 dev machine, Git Bash, Rust

@@ -19,7 +19,7 @@ public class W2 {
 [W2]::SetProcessDPIAware() | Out-Null
 $p = Start-Process -FilePath $exe -PassThru -WindowStyle Minimized
 $h = [IntPtr]::Zero
-for ($i=0; $i -lt 100; $i++) { Start-Sleep -Milliseconds 200; if ($p.HasExited) { throw "exited" }; $h=[W2]::Find("Task-Manager"); if ($h -ne [IntPtr]::Zero) { break } }
+for ($i=0; $i -lt 100; $i++) { Start-Sleep -Milliseconds 200; if ($p.HasExited) { throw "exited" }; $h=[W2]::Find("TRusty Task Man"); if ($h -ne [IntPtr]::Zero) { break } }
 [W2]::ShowWindow($h, 9) | Out-Null
 Start-Sleep -Milliseconds 800
 [W2]::SetWindowPos($h, [IntPtr](-1), 40, 40, 0, 0, 0x1 -bor 0x10) | Out-Null

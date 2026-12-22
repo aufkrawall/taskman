@@ -1,12 +1,12 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
-  TaskMan application mark: the same dark monitor panel and cyan activity trace
+  TRusty Task Man application mark: the same dark monitor panel and cyan activity trace
   as crates/tm-app/assets/icon_64.raw, rebuilt as pure vector geometry so the
   scalable hicolor directory needs no raster fallback. Everything is inline —
   no filters, gradients referencing external files or embedded fonts — because
   icon caches and desktop shells rasterize this at dozens of sizes.
 -->
-<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-label="TaskMan">
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-label="TRusty Task Man">
   <defs>
     <linearGradient id="panel" x1="0.1" y1="0" x2="0.55" y2="1">
       <stop offset="0" stop-color="#17375c"/>

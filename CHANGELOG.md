@@ -2,8 +2,14 @@
 
 ## Unreleased
 
+### New
+
+- **New name:** the program is now called **TRusty Task Man**: in the window title, tray, taskbar menu, setup, Start menu, Settings > Apps and the service's display name. Installing over an older version keeps all settings and replaces the old "Task Manager" shortcuts. The files (`taskman.exe`), folders, packages and the GitHub address keep their names.
+- **About section:** the end of the settings shows the version, the copyright and the license, with a button for the full license text and one for the GitHub page.
+
 ### Improved
 
+- **Name and version of the program files:** Windows now shows them for `taskman.exe`, the service and the setup, for example in the file properties. Before, there was only the file name.
 - **Resizable columns on the I/O page:** the file list of Process Properties → I/O now has the same column headers as the other tables. Drag a separator to resize a column, double-click it to fit the content, or use **Ctrl+Left/Right** and **Ctrl+Enter** on a focused header. The widths are saved, and **Default widths** in Settings resets them too. Text that does not fit ends in "…".
 
 ### Fixed

@@ -143,7 +143,7 @@ pub(super) fn run_privileged_action(action: &PrivilegedAction) -> Result<()> {
 /// cannot perform what the GUI refuses to ask for.
 fn unsupported_process_action() -> TmError {
     TmError::Unsupported(
-        "privileged process action in a portable installation; run TaskMan from a protected install",
+        "privileged process action in a portable installation; run TRusty Task Man from a protected install",
     )
 }
 

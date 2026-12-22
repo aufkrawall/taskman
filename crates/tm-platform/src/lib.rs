@@ -765,7 +765,7 @@ pub mod taskbar_monitor {
                 net_unit_mode: TaskbarNetUnit::Auto,
                 color_mode: TaskbarColorMode::Auto,
                 custom_color: [255, 255, 255],
-                menu_open_label: "Task Manager".into(),
+                menu_open_label: tm_core::APP_NAME.into(),
                 menu_settings_label: "Settings".into(),
                 menu_exit_label: "Exit".into(),
                 menu_dark: true,

@@ -30,7 +30,10 @@ const EXTRA_ENTRIES: &[&str] = &["LICENSE"];
 pub const APP_EXE: &str = "taskman.exe";
 pub const SERVICE_EXE: &str = "taskman-service.exe";
 pub const SETUP_EXE: &str = "taskman-setup.exe";
-pub const SHORTCUT_NAME: &str = "Task Manager.lnk";
+pub const SHORTCUT_NAME: &str = "TRusty Task Man.lnk";
+/// The shortcut's name up to 0.1.44.
+#[cfg(windows)]
+const OLD_SHORTCUT_NAME: &str = "Task Manager.lnk";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StepState {
@@ -68,7 +71,7 @@ pub fn install_steps(opts: &Options) -> Vec<&'static str> {
         // embedded payload) or a corrupt artifact must fail here, not after
         // the running app has been stopped.
         "Extract installer payload",
-        "Stop running Task Manager",
+        "Stop running TRusty Task Man",
         // With the service on, files and SCM registration are one elevated
         // helper transaction; splitting it into two "steps" would report one
         // of them twice.
@@ -85,7 +88,7 @@ pub fn install_steps(opts: &Options) -> Vec<&'static str> {
         steps.push("Create shortcuts");
     }
     if opts.launch {
-        steps.push("Launch Task Manager");
+        steps.push("Launch TRusty Task Man");
     }
     steps
 }
@@ -94,7 +97,7 @@ pub fn install_steps(opts: &Options) -> Vec<&'static str> {
 pub fn uninstall_steps() -> Vec<&'static str> {
     vec![
         "Restore Windows Task Manager",
-        "Stop running Task Manager",
+        "Stop running TRusty Task Man",
         "Remove background service",
         "Remove shortcuts",
         "Remove program files",
@@ -113,6 +116,26 @@ pub fn describe(opts: &Options) -> Vec<String> {
         .enumerate()
         .map(|(index, label)| format!("{}. {label}", index + 1))
         .collect()
+}
+
+/// Replace our shortcut of the old name in `dir`, if there is one. A shortcut
+/// of that name to anything else, such as Windows' own Task Manager, stays.
+#[cfg(windows)]
+fn rename_old_shortcut(dir: &std::path::Path, gui: &std::path::Path) -> Result<bool> {
+    let old = dir.join(OLD_SHORTCUT_NAME);
+    if !win::shortcut_points_to(&old, gui) {
+        return Ok(false);
+    }
+    let work_dir = gui.parent().unwrap_or(gui);
+    win::create_shortcut(
+        &dir.join(SHORTCUT_NAME),
+        gui,
+        work_dir,
+        gui,
+        tm_core::APP_NAME,
+    )?;
+    std::fs::remove_file(&old).map_err(|error| fail("remove old shortcut", error.to_string()))?;
+    Ok(true)
 }
 
 #[cfg(any(windows, test))]
@@ -143,12 +166,12 @@ fn launch_outcome(started: Result<()>) -> (StepState, String) {
         Ok(()) => (StepState::Done, "started".to_string()),
         Err(error) => (
             StepState::Skipped,
-            format!("Task Manager was not started automatically: {error}"),
+            format!("TRusty Task Man was not started automatically: {error}"),
         ),
     }
 }
 
-/// Install (or upgrade) Task Manager. Safe to run over an existing install:
+/// Install (or upgrade) TRusty Task Man. Safe to run over an existing install:
 /// the service helper stops the old service generation before replacing files.
 pub fn install(opts: &Options, emit: Sink<'_>) -> Result<()> {
     #[cfg(not(windows))]
@@ -161,7 +184,7 @@ pub fn install(opts: &Options, emit: Sink<'_>) -> Result<()> {
         if !win::is_elevated() {
             return Err(fail(
                 "install",
-                "administrator rights are required to install Task Manager",
+                "administrator rights are required to install TRusty Task Man",
             ));
         }
         let user = crate::user::InstallUser::resolve()?;
@@ -274,13 +297,26 @@ pub fn install(opts: &Options, emit: Sink<'_>) -> Result<()> {
             env!("CARGO_PKG_VERSION"),
             win::dir_size_kb(&install_dir),
         )?;
+        // Shortcuts from before the rename follow it, whatever was ticked.
+        let gui = install_dir.join(APP_EXE);
+        let mut note = String::new();
+        for dir in [user.start_menu_dir(), user.desktop_dir()]
+            .into_iter()
+            .flatten()
+        {
+            match rename_old_shortcut(&dir, &gui) {
+                Ok(true) => note.push_str("; renamed the old shortcut"),
+                Ok(false) => {}
+                Err(error) => note.push_str(&format!("; old shortcut kept: {error}")),
+            }
+        }
         step(
             at,
             StepState::Done,
             if copied {
-                "registered in Settings > Apps".into()
+                format!("registered in Settings > Apps{note}")
             } else {
-                "registered in Settings > Apps (uninstaller already in place)".into()
+                format!("registered in Settings > Apps (uninstaller already in place){note}")
             },
         );
         at += 1;
@@ -288,14 +324,13 @@ pub fn install(opts: &Options, emit: Sink<'_>) -> Result<()> {
         // 5. Shortcuts belong to the desktop user, not the UAC administrator.
         if opts.start_menu || opts.desktop {
             step(at, StepState::Running, "writing shortcuts".into());
-            let gui = install_dir.join(APP_EXE);
             if opts.start_menu {
                 let lnk = user.start_menu_dir()?.join(SHORTCUT_NAME);
-                win::create_shortcut(&lnk, &gui, &install_dir, &gui, "Task Manager")?;
+                win::create_shortcut(&lnk, &gui, &install_dir, &gui, tm_core::APP_NAME)?;
             }
             if opts.desktop {
                 let lnk = user.desktop_dir()?.join(SHORTCUT_NAME);
-                win::create_shortcut(&lnk, &gui, &install_dir, &gui, "Task Manager")?;
+                win::create_shortcut(&lnk, &gui, &install_dir, &gui, tm_core::APP_NAME)?;
             }
             step(at, StepState::Done, "shortcuts created".into());
             at += 1;
@@ -306,7 +341,7 @@ pub fn install(opts: &Options, emit: Sink<'_>) -> Result<()> {
         //    reported on this step (and in the setup log) without turning a
         //    successful install into a failed one.
         if opts.launch {
-            step(at, StepState::Running, "starting Task Manager".into());
+            step(at, StepState::Running, "starting TRusty Task Man".into());
             let (state, detail) = launch_outcome(user.launch(&install_dir.join(APP_EXE)));
             step(at, state, detail);
         }
@@ -315,7 +350,7 @@ pub fn install(opts: &Options, emit: Sink<'_>) -> Result<()> {
     }
 }
 
-/// Uninstall Task Manager: service, shortcuts, ARP entry and program files.
+/// Uninstall TRusty Task Man: service, shortcuts, ARP entry and program files.
 ///
 /// Per-user settings are preserved (they live in the user profile, not in the
 /// install tree).
@@ -331,7 +366,7 @@ pub fn uninstall(opts: &Options, emit: Sink<'_>) -> Result<()> {
         if !win::is_elevated() {
             return Err(fail(
                 "uninstall",
-                "administrator rights are required to uninstall Task Manager",
+                "administrator rights are required to uninstall TRusty Task Man",
             ));
         }
         let user = crate::user::InstallUser::resolve()?;
@@ -401,7 +436,7 @@ pub fn uninstall(opts: &Options, emit: Sink<'_>) -> Result<()> {
             step(
                 at,
                 StepState::Done,
-                "installed Task Manager missing; service removed directly".into(),
+                "installed TRusty Task Man missing; service removed directly".into(),
             );
         }
         at += 1;
@@ -412,8 +447,11 @@ pub fn uninstall(opts: &Options, emit: Sink<'_>) -> Result<()> {
             .into_iter()
             .flatten()
         {
-            let lnk = dir.join(SHORTCUT_NAME);
-            if std::fs::remove_file(&lnk).is_ok() {
+            if std::fs::remove_file(dir.join(SHORTCUT_NAME)).is_ok() {
+                removed += 1;
+            }
+            let old = dir.join(OLD_SHORTCUT_NAME);
+            if win::shortcut_points_to(&old, &installed_gui) && std::fs::remove_file(&old).is_ok() {
                 removed += 1;
             }
         }
@@ -513,6 +551,26 @@ mod tests {
     use super::*;
     use crate::options::Mode;
 
+    /// An update renames our own "Task Manager" shortcut and leaves anybody
+    /// else's alone.
+    #[cfg(windows)]
+    #[test]
+    fn only_our_old_shortcut_is_renamed() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let (gui, other) = (dir.join(APP_EXE), dir.join("Taskmgr.exe"));
+        let (old, new) = (dir.join(OLD_SHORTCUT_NAME), dir.join(SHORTCUT_NAME));
+        assert!(!rename_old_shortcut(dir, &gui).unwrap(), "nothing there");
+
+        win::create_shortcut(&old, &other, dir, &other, "Task Manager").unwrap();
+        assert!(!rename_old_shortcut(dir, &gui).unwrap());
+        assert!(old.exists() && !new.exists());
+
+        win::create_shortcut(&old, &gui, dir, &gui, "Task Manager").unwrap();
+        assert!(rename_old_shortcut(dir, &gui).unwrap());
+        assert!(!old.exists() && win::shortcut_points_to(&new, &gui));
+    }
+
     #[test]
     fn service_opt_out_stops_and_removes_the_old_broker_before_copying() {
         let order = std::cell::RefCell::new(Vec::new());
@@ -578,11 +636,11 @@ mod tests {
             steps,
             [
                 "Extract installer payload",
-                "Stop running Task Manager",
+                "Stop running TRusty Task Man",
                 "Install program files and register service",
                 "Register uninstaller in Settings",
                 "Create shortcuts",
-                "Launch Task Manager",
+                "Launch TRusty Task Man",
             ]
         );
 
@@ -594,7 +652,7 @@ mod tests {
             steps,
             [
                 "Extract installer payload",
-                "Stop running Task Manager",
+                "Stop running TRusty Task Man",
                 "Install program files without background service",
                 "Register uninstaller in Settings",
             ],
@@ -613,7 +671,9 @@ mod tests {
             "payload check must be the first step: {steps:?}"
         );
         assert!(
-            steps.iter().position(|s| *s == "Stop running Task Manager")
+            steps
+                .iter()
+                .position(|s| *s == "Stop running TRusty Task Man")
                 > steps.iter().position(|s| *s == "Extract installer payload"),
             "stopping the app may not come before the payload check: {steps:?}"
         );
@@ -675,12 +735,12 @@ mod tests {
     #[test]
     fn a_failed_post_install_launch_does_not_fail_the_install() {
         let (state, detail) = launch_outcome(Err(TmError::platform(
-            "launch Task Manager",
+            "launch TRusty Task Man",
             "no desktop user token is available",
         )));
         assert_eq!(state, StepState::Skipped);
         assert!(
-            detail.starts_with("Task Manager was not started automatically:")
+            detail.starts_with("TRusty Task Man was not started automatically:")
                 && detail.contains("no desktop user token is available"),
             "the step must keep the reason: {detail}"
         );
@@ -700,12 +760,12 @@ mod tests {
             ..Options::default()
         };
         let steps = install_steps(&opts);
-        assert_eq!(steps.last(), Some(&"Launch Task Manager"), "{steps:?}");
+        assert_eq!(steps.last(), Some(&"Launch TRusty Task Man"), "{steps:?}");
         assert!(
             steps
                 .iter()
                 .position(|s| *s == "Register uninstaller in Settings")
-                < steps.iter().position(|s| *s == "Launch Task Manager"),
+                < steps.iter().position(|s| *s == "Launch TRusty Task Man"),
             "{steps:?}"
         );
     }

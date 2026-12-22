@@ -178,8 +178,9 @@ CRT/Windows SDK import libraries and links with `lld-link`. **MSVC, not
 `/CETCOMPAT`) and the installer's security properties (`/DELAYLOAD` +
 `delayimp.lib`, the hybrid CRT, `/MANIFESTUAC requireAdministrator`; see
 `installer.md`) are MSVC-linker features, so a mingw build would ship a
-weaker installer. `app.res` is a committed compiled resource, so no resource
-compiler is needed. There is no code signing on either host.
+weaker installer. `app.res` (the icon) is a committed compiled resource, and
+`crates/build_support/version_resource.rs` writes the name and version resource of all three
+binaries at build time, so no resource compiler is needed. There is no code signing on either host.
 
 Toolchain resolution (`windows_cross_toolchain()`): the **private toolchain
 in `<checkout>/.cross`** first, then an ambient `cargo-xwin` (PATH or

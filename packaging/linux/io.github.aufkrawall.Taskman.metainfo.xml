@@ -3,7 +3,7 @@
   <id>io.github.aufkrawall.Taskman</id>
   <metadata_license>MIT</metadata_license>
   <project_license>MIT</project_license>
-  <name>TaskMan</name>
+  <name>TRusty Task Man</name>
   <summary>Native task manager and system monitor</summary>
 
   <developer id="io.github.aufkrawall">
@@ -12,7 +12,7 @@
 
   <description>
     <p>
-      TaskMan is a fast, native task manager: processes with their CPU, memory,
+      TRusty Task Man is a fast, native task manager: processes with their CPU, memory,
       disk, network and GPU activity, per-core performance graphs, services,
       startup entries and detailed per-process evidence, rendered by its own
       CPU renderer or by the GPU.
@@ -21,7 +21,7 @@
       On Linux the application runs as an ordinary user. Privileged actions
       (ending another user's process, changing its priority, controlling a
       service) and the kernel evidence an unelevated process cannot read are
-      served by the optional TaskMan core service, a systemd unit that accepts
+      served by the optional TRusty Task Man core service, a systemd unit that accepts
       a fixed allowlist of requests over a local socket from the user the
       package was installed for.
     </p>

@@ -249,7 +249,7 @@ pub(super) fn write_core_dump(
     if pid == std::process::id() {
         return Err(TmError::platform(
             "create dump",
-            "cannot ptrace-dump the Task Manager process itself",
+            "cannot ptrace-dump TRusty Task Man itself",
         ));
     }
     if EM_HOST == 0 || REGSET_BYTES == 0 {

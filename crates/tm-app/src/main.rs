@@ -758,7 +758,7 @@ fn run_gui(mock: bool, args: &[String]) {
         let opts = options(renderer);
         StartupTrace::mark("window_options_built");
 
-        match eframe::run_native("Task-Manager", opts, Box::new(creator)) {
+        match eframe::run_native(tm_core::APP_NAME, opts, Box::new(creator)) {
             Ok(()) => return,
             Err(e) => {
                 // A renderer attempt that got as far as creating its window

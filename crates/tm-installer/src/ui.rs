@@ -52,7 +52,7 @@ pub fn run(opts: Options) -> tm_core::error::Result<()> {
 }
 
 fn window_title() -> String {
-    format!("Task Manager {} Setup", env!("CARGO_PKG_VERSION"))
+    format!("TRusty Task Man {} Setup", env!("CARGO_PKG_VERSION"))
 }
 
 fn icon_data() -> egui::IconData {
@@ -379,7 +379,7 @@ fn header_band(ui: &mut egui::Ui, pal: &theme::Palette, app: &SetupApp) {
                 ui.add_space(12.0);
                 ui.vertical(|ui| {
                     ui.label(
-                        egui::RichText::new("Task Manager")
+                        egui::RichText::new("TRusty Task Man")
                             .font(theme::font_semibold_in(ui, 22.0))
                             .color(pal.text),
                     );
@@ -466,7 +466,7 @@ fn footer_band(ui: &mut egui::Ui, pal: &theme::Palette, app: &mut SetupApp) -> V
                             btn(ui, "Working...", false);
                         }
                         Page::Done => {
-                            // Only "Close" here: "Launch Task Manager when setup
+                            // Only "Close" here: "Launch TRusty Task Man when setup
                             // completes" on the Options page already starts the
                             // app at the end of the install (see `install.rs`), so
                             // offering a second launch button would ask twice.
@@ -486,7 +486,7 @@ fn welcome_page(ui: &mut egui::Ui, pal: &theme::Palette, app: &mut SetupApp) {
         "An existing installation was found. Installing again updates it in \
          place; your settings are preserved."
     } else {
-        "This wizard installs Task Manager on this computer. The background \
+        "This wizard installs TRusty Task Man on this computer. The background \
          service is installed along with it, so the app works without UAC \
          prompts on first start."
     };
@@ -542,7 +542,7 @@ fn welcome_page(ui: &mut egui::Ui, pal: &theme::Palette, app: &mut SetupApp) {
 fn options_page(ui: &mut egui::Ui, pal: &theme::Palette, app: &mut SetupApp) {
     if app.opts.mode == Mode::Uninstall {
         ui.label(
-            egui::RichText::new("Remove Task Manager")
+            egui::RichText::new("Remove TRusty Task Man")
                 .size(15.5)
                 .color(pal.text),
         );
@@ -599,7 +599,7 @@ fn options_page(ui: &mut egui::Ui, pal: &theme::Palette, app: &mut SetupApp) {
     ));
     ui.add(egui::Checkbox::new(
         &mut app.opts.launch,
-        egui::RichText::new("Launch Task Manager when setup completes").size(13.0),
+        egui::RichText::new("Launch TRusty Task Man when setup completes").size(13.0),
     ));
     ui.add_space(10.0);
     if let Some(dir) = install::install_dir_for_display() {
@@ -622,9 +622,9 @@ fn working_page(ui: &mut egui::Ui, pal: &theme::Palette, app: &SetupApp) {
     );
     ui.label(
         egui::RichText::new(if app.opts.mode == Mode::Uninstall {
-            "Removing Task Manager..."
+            "Removing TRusty Task Man..."
         } else {
-            "Installing Task Manager..."
+            "Installing TRusty Task Man..."
         })
         .size(15.5)
         .color(pal.text),
@@ -664,14 +664,14 @@ fn done_page(ui: &mut egui::Ui, pal: &theme::Palette, app: &SetupApp) {
     match &app.finished {
         Some(Ok(())) if app.opts.mode == Mode::Uninstall => {
             ui.label(
-                egui::RichText::new("Task Manager was removed from this computer.")
+                egui::RichText::new("TRusty Task Man was removed from this computer.")
                     .size(13.0)
                     .color(pal.text),
             );
         }
         Some(Ok(())) => {
             ui.label(
-                egui::RichText::new("Task Manager was installed successfully.")
+                egui::RichText::new("TRusty Task Man was installed successfully.")
                     .size(13.0)
                     .color(pal.text),
             );
@@ -688,7 +688,7 @@ fn done_page(ui: &mut egui::Ui, pal: &theme::Palette, app: &SetupApp) {
             }
             // An optional step that did not happen (the post-install launch)
             // keeps its reason: the install is complete, but the user has to
-            // know why Task Manager did not come up.
+            // know why TRusty Task Man did not come up.
             for (_, state, detail) in &app.steps {
                 if *state == StepState::Skipped && !detail.is_empty() {
                     ui.add_space(4.0);
@@ -946,7 +946,7 @@ mod tests {
         );
     }
 
-    /// Regression: "run Task Manager after install" is offered exactly once -
+    /// Regression: "run TRusty Task Man after install" is offered exactly once -
     /// as the Options checkbox. The Done page must not ask a second time with a
     /// launch button; it only needs "Close".
     #[test]
@@ -957,7 +957,7 @@ mod tests {
         let buttons = footer_buttons(&ctx, &mut app);
         let labels: Vec<&str> = buttons.iter().map(|(label, _, _)| *label).collect();
         assert!(
-            !labels.contains(&"Launch Task Manager"),
+            !labels.contains(&"Launch TRusty Task Man"),
             "Done page must not repeat the launch option the checkbox covers; got {labels:?}"
         );
         assert_eq!(
@@ -968,7 +968,7 @@ mod tests {
         // The checkbox that actually drives the post-install launch stays.
         app.page = Page::Options;
         let texts = painted_texts(&ctx, &mut app);
-        text_rect(&texts, "Launch Task Manager when setup completes");
+        text_rect(&texts, "Launch TRusty Task Man when setup completes");
     }
 
     /// A skipped optional step (the post-install launch) must not read as a
@@ -983,17 +983,17 @@ mod tests {
         let index = app
             .steps
             .iter()
-            .position(|(label, _, _)| label == "Launch Task Manager")
+            .position(|(label, _, _)| label == "Launch TRusty Task Man")
             .expect("default options plan the launch step");
         app.steps[index].1 = StepState::Skipped;
-        app.steps[index].2 = "Task Manager was not started automatically: platform API \
-                             failure: start Task Manager: setup has no interactive desktop \
+        app.steps[index].2 = "TRusty Task Man was not started automatically: platform API \
+                             failure: start TRusty Task Man: setup has no interactive desktop \
                              to start it on (deployment); start it from the Start menu"
             .into();
         let texts = painted_texts(&ctx, &mut app);
         text_rect(&texts, "Completed");
-        text_rect(&texts, "Task Manager was installed successfully.");
-        text_rect(&texts, "Task Manager was not started automatically");
+        text_rect(&texts, "TRusty Task Man was installed successfully.");
+        text_rect(&texts, "TRusty Task Man was not started automatically");
         assert!(
             !texts
                 .iter()

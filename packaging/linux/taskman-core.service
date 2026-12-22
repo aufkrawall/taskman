@@ -1,4 +1,4 @@
-# TaskMan protected core service.
+# TRusty Task Man protected core service.
 #
 # The GUI stays an ordinary user process. This unit owns the one socket the
 # product's privileged operations travel over (/run/taskman/core.sock), the
@@ -10,7 +10,7 @@
 # installer cannot drift apart.
 
 [Unit]
-Description=TaskMan protected core service
+Description=TRusty Task Man protected core service
 Documentation=https://github.com/aufkrawall/taskman
 # The manifest is the authorization policy: the broker refuses to listen
 # without it. Starting the unit anyway would only produce a restart loop.

@@ -145,7 +145,7 @@ fn desktop_entry(executable: &Path, start_minimized: bool) -> Result<String> {
         "[Desktop Entry]\n\
          Type=Application\n\
          Version=1.0\n\
-         Name=Taskman\n\
+         Name={}\n\
          Comment=Cross-platform task manager and system monitor\n\
          Exec={exec}{start_mode}\n\
          Icon=utilities-system-monitor\n\
@@ -155,7 +155,8 @@ fn desktop_entry(executable: &Path, start_minimized: bool) -> Result<String> {
         StartupNotify=false\n\
          Hidden=false\n\
          X-GNOME-Autostart-enabled=true\n\
-         {OWNED_MARKER}\n"
+         {OWNED_MARKER}\n",
+        tm_core::APP_NAME
     ))
 }
 
@@ -242,7 +243,7 @@ fn write_owned_entry(path: &Path, contents: &str) -> Result<()> {
         if !is_replaceable_entry(&existing) {
             return Err(TmError::platform(
                 "XDG autostart",
-                "refusing to replace an entry not owned by TaskMan",
+                "refusing to replace an entry not owned by TRusty Task Man",
             ));
         }
         // Tighten the mode only after TaskMan's marker proved ownership: a
@@ -358,7 +359,7 @@ fn remove_owned_entry(path: &Path) -> Result<()> {
     if !is_owned_entry(&contents) {
         return Err(TmError::platform(
             "XDG autostart",
-            "refusing to remove an entry not owned by TaskMan",
+            "refusing to remove an entry not owned by TRusty Task Man",
         ));
     }
     let current = fs::symlink_metadata(path).map_err(TmError::from)?;
@@ -599,7 +600,10 @@ mod tests {
         write_entry_at(&config, Path::new("/opt/taskman"), false).unwrap();
 
         let text = fs::read_to_string(&path).unwrap();
-        assert!(is_owned_entry(&text), "the entry becomes TaskMan's own");
+        assert!(
+            is_owned_entry(&text),
+            "the entry becomes TRusty Task Man's own"
+        );
         assert!(text.contains("Exec=/opt/taskman"));
         assert!(!text.contains("Hidden=true"));
         let _ = fs::remove_dir_all(config);

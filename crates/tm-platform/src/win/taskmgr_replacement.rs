@@ -300,13 +300,13 @@ fn launch_then_restore(original: &str) -> Result<()> {
         (Ok(()), Err(restore)) => Err(TmError::platform(
             "Windows Task Manager",
             format!(
-                "Task Manager was launched, but TaskMan's interception could not be restored: {restore}"
+                "Task Manager was launched, but TRusty Task Man's interception could not be restored: {restore}"
             ),
         )),
         (Err(launch), Err(restore)) => Err(TmError::platform(
             "Windows Task Manager",
             format!(
-                "launch failed: {launch}; restoring TaskMan's interception also failed: {restore}"
+                "launch failed: {launch}; restoring TRusty Task Man's interception also failed: {restore}"
             ),
         )),
     }

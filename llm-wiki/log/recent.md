@@ -1,3 +1,13 @@
+## 2026-12-22 - renamed to TRusty Task Man, About section
+
+- Only the visible name changed (`tm_core::APP_NAME`). Install folder, `taskman.exe`, service
+  `TaskmanCore`, pipe, registry keys, trace sessions, app id and package names stay: setup, the
+  broker's path check, autostart and the settings folder depend on them.
+- Setup replaces "Task Manager.lnk" with the new name, but only if it points to our `taskman.exe`.
+- `crates/build_support/version_resource.rs` gives the three Windows binaries a version resource.
+- The settings end with an About section (`about_section` in `app_ui/original.rs`).
+- The README's screenshots still show the old title.
+
 ## 2026-12-22 - all dependencies and build tools updated
 
 - Every crate is at its newest release, except what others hold back: egui's text crates (held by

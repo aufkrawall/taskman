@@ -1,3 +1,5 @@
+include!("../build_support/version_resource.rs");
+
 fn main() {
     // Build scripts are compiled for the HOST, so `cfg!(target_os = "windows")`
     // here would describe the build machine, not the artifact. A Windows host
@@ -9,6 +11,11 @@ fn main() {
     let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
 
     if target_os == "windows" {
+        let version = write_version_resource("TRusty Task Man Setup", "taskman-setup.exe");
+        println!(
+            "cargo:rustc-link-arg-bin=taskman-setup={}",
+            version.display()
+        );
         // The setup carries the product icon so Explorer, the taskbar and the
         // title bar show the same icon as the app. The compiled resource is
         // shared with tm-app rather than duplicated.
@@ -63,6 +70,7 @@ fn main() {
         }
     }
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=../build_support/version_resource.rs");
 }
 
 /// Non-KnownDLL imports of `taskman-setup` (across the per-package and the

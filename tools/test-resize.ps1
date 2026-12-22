@@ -83,7 +83,7 @@ $hwnd = [IntPtr]::Zero
 for ($i = 0; $i -lt 150; $i++) {
     Start-Sleep -Milliseconds 200
     if ($p.HasExited) { throw "taskman exited early" }
-    $hwnd = [WinDrag]::FindByTitle("Task-Manager")
+    $hwnd = [WinDrag]::FindByTitle("TRusty Task Man")
     if ($hwnd -ne [IntPtr]::Zero) { break }
 }
 if ($hwnd -eq [IntPtr]::Zero) { throw "no window" }

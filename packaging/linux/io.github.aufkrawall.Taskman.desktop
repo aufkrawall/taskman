@@ -1,7 +1,7 @@
 [Desktop Entry]
 Version=1.5
 Type=Application
-Name=TaskMan
+Name=TRusty Task Man
 GenericName=Task Manager
 Comment=Cross-platform task manager and system monitor
 Exec=taskman

@@ -8,6 +8,10 @@
 // tm-platform's job. This is an invariant, not a style preference.
 #![deny(unsafe_code)]
 
+/// The program's name. Files, folders, services and registry keys keep the
+/// short `taskman`/`TaskMan`, because installed copies are found by it.
+pub const APP_NAME: &str = "TRusty Task Man";
+
 pub mod app_history;
 pub mod classify;
 pub mod demand;

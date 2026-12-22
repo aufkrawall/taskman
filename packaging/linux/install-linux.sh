@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# TaskMan Linux installer, uninstaller and package scriptlet.
+# TRusty Task Man Linux installer, uninstaller and package scriptlet.
 #
 # The install layout is documented in llm-wiki/linux-core-service.md:
 #
@@ -92,7 +92,7 @@ TEMP_FILES=()
 
 usage() {
   cat <<'EOF'
-TaskMan Linux installer.
+TRusty Task Man Linux installer.
 
 Usage: install-linux.sh [options]
 
@@ -879,7 +879,7 @@ restart_gui() {
 }
 
 do_install() {
-  local headline=TaskMan
+  local headline="TRusty Task Man"
   resolve_self
   resolve_source_dir "${SOURCE_DIR:-}"
   validate_sources
@@ -896,7 +896,7 @@ do_install() {
   collect_manifest_policy
 
   if [ -n "$ROOT" ]; then
-    headline="TaskMan into $ROOT"
+    headline="TRusty Task Man into $ROOT"
   fi
   if [ -n "$RESOLVED_UID" ]; then
     headline="$headline for uid $RESOLVED_UID ($RESOLVED_USER_NAME)"
@@ -1024,7 +1024,7 @@ do_uninstall() {
   if [ -z "$ROOT" ]; then
     reload_units
     refresh_caches
-    log "removed TaskMan and $UNIT_NAME; the GUI's own settings under ~/.config/taskman are untouched"
+    log "removed TRusty Task Man and $UNIT_NAME; the GUI's own settings under ~/.config/taskman are untouched"
   else
     log "removed the staged files below $ROOT"
   fi

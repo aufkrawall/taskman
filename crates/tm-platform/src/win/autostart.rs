@@ -129,7 +129,7 @@ pub fn retarget_if_registered(exe: &std::path::Path) -> Result<()> {
             let _ = RegCloseKey(key);
             return Err(TmError::platform(
                 "RegQueryValueExW(Run)",
-                "existing TaskMan startup value is malformed",
+                "existing TRusty Task Man startup value is malformed",
             ));
         }
         let mut data = vec![0u8; bytes as usize];
@@ -150,7 +150,7 @@ pub fn retarget_if_registered(exe: &std::path::Path) -> Result<()> {
         {
             return Err(TmError::platform(
                 "RegQueryValueExW(Run)",
-                "could not read the existing TaskMan startup value",
+                "could not read the existing TRusty Task Man startup value",
             ));
         }
         let units = data[..bytes as usize]
@@ -187,8 +187,8 @@ fn registered_start_minimized(
         Ok(false)
     } else {
         Err(TmError::platform(
-            "retarget TaskMan autostart",
-            "the existing Run value is not owned by this TaskMan executable",
+            "retarget TRusty Task Man autostart",
+            "the existing Run value is not owned by this TRusty Task Man executable",
         ))
     }
 }

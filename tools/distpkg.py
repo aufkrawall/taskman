@@ -25,7 +25,7 @@ HOMEPAGE = "https://github.com/aufkrawall/taskman"
 MAINTAINER = "aufkrawall <aufkrawall@users.noreply.github.com>"
 SUMMARY = "Cross-platform task manager and system monitor"
 DESCRIPTION = (
-    "TaskMan is a task manager and system monitor. The package installs the GUI "
+    "TRusty Task Man is a task manager and system monitor. The package installs the GUI "
     "and the protected core service (taskman-core.service) that performs "
     "privileged actions on behalf of authorized desktop users."
 )

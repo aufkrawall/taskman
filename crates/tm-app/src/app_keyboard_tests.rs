@@ -564,6 +564,19 @@ fn settings_tabs_through_visible_stops() {
     assert!(stops.iter().any(|stop| stop == i18n::tr(i18n::K::Close)));
 }
 
+/// The license opens in place, without a mouse.
+#[test]
+fn settings_show_the_license_from_the_keyboard() {
+    let mut harness = Harness::new(Tab::Processes);
+    harness.app.show_settings = true;
+    harness.settle();
+    assert!(harness.tab_to(i18n::tr(i18n::K::AboutShowLicense)));
+    harness.press(Key::Space);
+    let open = egui::Id::unique("settings-license-open");
+    assert_eq!(harness.ctx.data(|data| data.get_temp(open)), Some(true));
+    assert!(harness.app.show_settings);
+}
+
 /// Regression: Tab from a list page's table asked for the search box behind the
 /// dialog, so focus vanished and the footer buttons were skipped.
 #[test]

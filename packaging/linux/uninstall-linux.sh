@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Remove TaskMan from this system.
+# Remove TRusty Task Man from this system.
 #
 # The file list lives in install-linux.sh because one script has to own the
 # layout: a second copy of it here would be the first thing to drift, and a

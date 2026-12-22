@@ -2427,6 +2427,9 @@ pub fn settings_dialog(app: &mut TaskManApp, ctx: &egui::Context, _pal: &theme::
             }
 
             ui.add_space(14.0);
+            about_section(app, ui, _pal);
+
+            ui.add_space(14.0);
             ui.separator();
             ui.horizontal(|ui| {
                 if ui.button(i18n::tr(K::ResetColWidths)).clicked() {
@@ -2492,6 +2495,57 @@ pub fn settings_dialog(app: &mut TaskManApp, ctx: &egui::Context, _pal: &theme::
             app.save_settings_forced();
         }
     }
+}
+
+const PROJECT_URL: &str = "https://github.com/aufkrawall/taskman";
+const LICENSE_TEXT: &str = include_str!("../../../../LICENSE");
+
+/// Name, version and license at the end of the settings.
+fn about_section(app: &mut TaskManApp, ui: &mut egui::Ui, pal: &Palette) {
+    let small = |text: &str| egui::RichText::new(text).size(11.5).color(pal.text_dim);
+    ui.heading(i18n::tr(K::AboutHeading));
+    ui.label(tm_core::APP_NAME);
+    let version = i18n::trf(K::AboutVersion, &[env!("CARGO_PKG_VERSION")]);
+    ui.label(small(&version));
+    ui.label(small(&format!(
+        "© 2026 aufkrawall · {}",
+        i18n::tr(K::AboutLicense)
+    )));
+    ui.label(small(i18n::tr(K::AboutComponents)));
+    let id = egui::Id::unique("settings-license-open");
+    let mut open = ui.data(|data| data.get_temp(id)).unwrap_or(false);
+    let mut opened = false;
+    ui.horizontal(|ui| {
+        if ui
+            .add(egui::Button::new(i18n::tr(K::AboutShowLicense)).selected(open))
+            .clicked()
+        {
+            open = !open;
+            opened = open;
+            ui.data_mut(|data| data.insert_temp(id, open));
+        }
+        if ui.button("GitHub").on_hover_text(PROJECT_URL).clicked() {
+            let actions = app.actions.clone();
+            app.run_shell_action(ui.ctx(), move || actions.open_url(PROJECT_URL));
+        }
+    });
+    if open {
+        let text = ui.label(small(&unwrap_lines(LICENSE_TEXT)));
+        if opened {
+            text.scroll_to_me(None);
+        }
+    }
+}
+
+/// Join the hard-wrapped lines of each paragraph, so that the text wraps at
+/// the width it is shown in.
+fn unwrap_lines(text: &str) -> String {
+    let text = text.replace("\r\n", "\n");
+    let paragraphs = text.trim().split("\n\n");
+    paragraphs
+        .map(|paragraph| paragraph.replace('\n', " "))
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 /// Confirmation for the Delete-key shortcut and for any termination that

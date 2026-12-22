@@ -49,7 +49,7 @@ public class WinEnum2 {
             var sb = new StringBuilder(512);
             GetWindowText(h, sb, 512);
             string title = sb.ToString();
-            if (title != "Task-Manager" && title != "Task Manager") return true;
+            if (title != "TRusty Task Man") return true;
             RECT r; GetWindowRect(h, out r);
             long area = (r.Right - r.Left) * (long)(r.Bottom - r.Top);
             if (area > best) { best = area; found = h; }

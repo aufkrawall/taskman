@@ -557,7 +557,7 @@ pub fn stop_running_gui(image: &Path) -> Result<usize> {
             stopped += 1;
         } else {
             return Err(err(
-                "stop Task Manager",
+                "stop TRusty Task Man",
                 format!("process {pid} survived both close and terminate"),
             ));
         }
@@ -569,15 +569,14 @@ pub fn stop_running_gui(image: &Path) -> Result<usize> {
 // Shortcuts (COM IShellLink)
 // ---------------------------------------------------------------------------
 
-/// Create a `.lnk` shortcut. COM is initialized per call because the wizard
-/// runs install work off the UI thread.
-pub fn create_shortcut(
-    lnk: &Path,
-    target: &Path,
-    working_dir: &Path,
-    icon: &Path,
-    description: &str,
-) -> Result<()> {
+/// Run `job` with a new shell link. COM is initialized per call because the
+/// wizard runs install work off the UI thread.
+fn with_shell_link<T>(
+    job: impl FnOnce(
+        &windows::Win32::UI::Shell::IShellLinkW,
+        &windows::Win32::System::Com::IPersistFile,
+    ) -> Result<T>,
+) -> Result<T> {
     use windows::Win32::System::Com::{
         CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
         CoUninitialize, IPersistFile,
@@ -591,29 +590,13 @@ pub fn create_shortcut(
         let init = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let owned = init.is_ok();
 
-        let result = (|| -> Result<()> {
+        let result = (|| -> Result<T> {
             let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
                 .map_err(|error| err("create shortcut", error.to_string()))?;
-            let target_w = wide(target);
-            let work_w = wide(working_dir);
-            let icon_w = wide(icon);
-            let desc_w = wide(description);
-            let lnk_w = wide(lnk);
-            link.SetPath(PCWSTR(target_w.as_ptr()))
-                .map_err(|error| err("shortcut target", error.to_string()))?;
-            link.SetWorkingDirectory(PCWSTR(work_w.as_ptr()))
-                .map_err(|error| err("shortcut workdir", error.to_string()))?;
-            link.SetIconLocation(PCWSTR(icon_w.as_ptr()), 0)
-                .map_err(|error| err("shortcut icon", error.to_string()))?;
-            link.SetDescription(PCWSTR(desc_w.as_ptr()))
-                .map_err(|error| err("shortcut description", error.to_string()))?;
             let persist: IPersistFile = link
                 .cast()
                 .map_err(|error| err("shortcut persistence", error.to_string()))?;
-            persist
-                .Save(PCWSTR(lnk_w.as_ptr()), true)
-                .map_err(|error| err("write shortcut", error.to_string()))?;
-            Ok(())
+            job(&link, &persist)
         })();
 
         if owned {
@@ -621,6 +604,55 @@ pub fn create_shortcut(
         }
         result
     }
+}
+
+/// Create a `.lnk` shortcut.
+pub fn create_shortcut(
+    lnk: &Path,
+    target: &Path,
+    working_dir: &Path,
+    icon: &Path,
+    description: &str,
+) -> Result<()> {
+    let target_w = wide(target);
+    let work_w = wide(working_dir);
+    let icon_w = wide(icon);
+    let desc_w = wide(description);
+    let lnk_w = wide(lnk);
+    with_shell_link(|link, persist| unsafe {
+        link.SetPath(PCWSTR(target_w.as_ptr()))
+            .map_err(|error| err("shortcut target", error.to_string()))?;
+        link.SetWorkingDirectory(PCWSTR(work_w.as_ptr()))
+            .map_err(|error| err("shortcut workdir", error.to_string()))?;
+        link.SetIconLocation(PCWSTR(icon_w.as_ptr()), 0)
+            .map_err(|error| err("shortcut icon", error.to_string()))?;
+        link.SetDescription(PCWSTR(desc_w.as_ptr()))
+            .map_err(|error| err("shortcut description", error.to_string()))?;
+        persist
+            .Save(PCWSTR(lnk_w.as_ptr()), true)
+            .map_err(|error| err("write shortcut", error.to_string()))
+    })
+}
+
+/// Whether `lnk` is a shortcut to `target`. Anything unreadable is not.
+pub fn shortcut_points_to(lnk: &Path, target: &Path) -> bool {
+    use windows::Win32::System::Com::STGM_READ;
+    use windows::Win32::UI::Shell::SLGP_RAWPATH;
+    if !lnk.is_file() {
+        return false;
+    }
+    let lnk_w = wide(lnk);
+    let mut path = [0u16; 1024];
+    let read = with_shell_link(|link, persist| unsafe {
+        persist
+            .Load(PCWSTR(lnk_w.as_ptr()), STGM_READ)
+            .map_err(|error| err("read shortcut", error.to_string()))?;
+        link.GetPath(&mut path, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32)
+            .map_err(|error| err("read shortcut target", error.to_string()))
+    });
+    let len = path.iter().position(|unit| *unit == 0).unwrap_or(0);
+    read.is_ok()
+        && normalize(Path::new(&String::from_utf16_lossy(&path[..len]))) == normalize(target)
 }
 
 // ---------------------------------------------------------------------------
@@ -707,7 +739,7 @@ pub fn write_arp(install_dir: &Path, version: &str, estimated_size_kb: u32) -> R
     }
 
     let result = (|| -> Result<()> {
-        set_sz(key, "DisplayName", "Task Manager")?;
+        set_sz(key, "DisplayName", tm_core::APP_NAME)?;
         set_sz(key, "DisplayVersion", version)?;
         set_sz(key, "Publisher", "aufkrawall")?;
         set_sz(key, "DisplayIcon", &gui.to_string_lossy())?;
