@@ -61,10 +61,11 @@ this page.
   commands over a local named pipe with kernel-derived PID +
   executable-path checks, protected DACLs, and staged hash-verified upgrades
   in Program Files.
-- **A vendored egui fork** (`vendor/egui`, tag 0.36.1) that adds sub-pixel
-  (ClearType) text rasterization and a native CPU renderer presenting via
-  `softbuffer`, alongside the glow/wgpu backends. See
-  `vendor/egui/TASKMAN-FORK.md` for the divergence inventory.
+- **Our own egui fork**, [egui-clearcpu](https://github.com/aufkrawall/egui-clearcpu),
+  which adds sub-pixel (ClearType) text rasterization and a native CPU
+  renderer, alongside the glow/wgpu backends. Its
+  [FORK.md](https://github.com/aufkrawall/egui-clearcpu/blob/clearcpu/FORK.md)
+  lists every difference from upstream egui.
 - Tray with close-to-tray and autostart, single-instance coordination, an
   optional Task Manager replacement (IFEO), German/English localization,
   and light/dark themes.
@@ -121,7 +122,7 @@ Window Rules).
 cargo build -p tm-app
 
 # full quality gate: fmt --check + clippy -D warnings + all workspace tests
-# (including Windows integration tests) + the vendored-egui fork gate
+# (including Windows integration tests) + the winit fork gate
 python build.py --check
 
 # release build of the host binary
@@ -181,7 +182,7 @@ DXGI swapchain, so the driver never considers TaskMan a VRR candidate.
 | `crates/tm-app` | The eframe GUI |
 | `crates/tm-service` | The optional Windows service executable |
 | `crates/tm-installer` | The self-contained Windows setup (`taskman-setup.exe`) |
-| `vendor/egui` | Vendored egui fork (sub-pixel text + CPU renderer) |
+| `vendor/winit` | Vendored winit with a few window and event-loop patches |
 | `audit.md`, `hardening/`, `llm-wiki/` | Parity audit, security-analysis artifacts, and maintainer documentation |
 
 ## Diagnostics
@@ -216,5 +217,5 @@ projects would also profit from donations — see [Support](#support) at the top
 
 ## License
 
-MIT — see [LICENSE](LICENSE). The vendored egui fork retains its
-MIT OR Apache-2.0 licensing.
+MIT — see [LICENSE](LICENSE). The [egui fork](https://github.com/aufkrawall/egui-clearcpu)
+is MIT OR Apache-2.0; the vendored winit is Apache-2.0.

@@ -1,8 +1,8 @@
-"""The Python fork-gate fallback must run the same steps as tools/check-fork.ps1."""
+"""The gate for the vendored winit fork, and the pin of the egui fork."""
 
 import importlib.util
 from pathlib import Path
-import re
+import tomllib
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -10,25 +10,35 @@ spec = importlib.util.spec_from_file_location("taskman_build", ROOT / "build.py"
 build = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(build)
 
+EGUI_FORK = "https://github.com/aufkrawall/egui-clearcpu"
 
-class ForkGateFallbackTests(unittest.TestCase):
-    def test_package_list_matches_the_powershell_gate(self):
-        script = (ROOT / "tools" / "check-fork.ps1").read_text(encoding="utf-8")
-        block = re.search(r"\$packages = @\((.*?)\)", script, re.S).group(1)
-        names = re.findall(r"'([^']+)'", block)
-        # The script appends egui_software when the crate exists.
-        self.assertIn("$packages += 'egui_software'", script)
-        self.assertEqual(tuple(names) + ("egui_software",), build.FORK_PACKAGES)
-        self.assertIn(f"$eframeSoftware = '{build.FORK_EFRAME_SOFTWARE}'", script)
 
-    def test_fallback_covers_fmt_lint_and_tests_for_both_forks(self):
+class ForkTests(unittest.TestCase):
+    def test_the_gate_lints_and_tests_the_winit_fork(self):
         steps = build.fork_gate_commands()
+        self.assertTrue(all((cwd / "Cargo.toml").exists() for cwd, _ in steps))
         commands = [" ".join(cmd[1:]) for _, cmd in steps]
-        self.assertTrue(any(c.startswith("fmt ") and "--check" in c for c in commands))
-        self.assertTrue(any("egui_software" in c and "-D warnings" in c for c in commands))
-        self.assertTrue(any(c.startswith("test ") and "software" in c for c in commands))
-        winit = [cmd for cwd, cmd in steps if cwd.name == "winit"]
-        self.assertEqual(len(winit), 2, "winit fork gets clippy -D warnings and tests")
+        self.assertEqual(commands, ["clippy --all-targets -- -D warnings", "test"])
+
+    def test_every_egui_crate_comes_from_the_same_fork_tag(self):
+        """Mixing sources puts two incompatible copies of egui into the build."""
+        root = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))
+        app = tomllib.loads((ROOT / "crates/tm-app/Cargo.toml").read_text(encoding="utf-8"))
+        lock = tomllib.loads((ROOT / "Cargo.lock").read_text(encoding="utf-8"))
+
+        patches = {k: v for k, v in root["patch"]["crates-io"].items() if k != "winit"}
+        pins = {(v["git"], v["tag"]) for v in patches.values()}
+        software = app["dev-dependencies"]["egui_software"]
+        pins.add((software["git"], software["tag"]))
+        self.assertEqual(len(pins), 1, f"mixed pins: {pins}")
+        url, tag = pins.pop()
+        self.assertEqual(url, EGUI_FORK)
+
+        ours = {*patches, "egui_software"}
+        sources = {p["name"]: p.get("source", "") for p in lock["package"] if p["name"] in ours}
+        self.assertEqual(set(sources), ours)
+        for name, source in sources.items():
+            self.assertTrue(source.startswith(f"git+{url}?tag={tag}#"), f"{name}: {source}")
 
 
 if __name__ == "__main__":

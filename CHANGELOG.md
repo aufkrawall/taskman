@@ -11,6 +11,7 @@
 
 ### Changed
 
+- **egui fork in its own repository:** the modified egui that TaskMan draws with now lives in [egui-clearcpu](https://github.com/aufkrawall/egui-clearcpu) instead of `vendor/egui`. Its `FORK.md` lists every difference from upstream egui. Building TaskMan from source now downloads it from GitHub.
 - **Release-bump CI:** metadata-only version-bump commits now carry GitHub's `[skip ci]` and are pushed only after the exact release tree passes the full local gate, avoiding a redundant workflow run on the new SHA. Normal code changes and pull requests still run CI.
 
 ## 0.1.44 - 2026-12-21

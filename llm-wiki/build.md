@@ -1,6 +1,6 @@
 # Build System
 
-Last verified: 2026-11-27
+Last verified: 2026-12-22
 
 Primary sources:
 - `build.py`
@@ -333,34 +333,37 @@ pushed to a throwaway `release/vX.Y.Z-*` branch; GitHub keeps those workflows
 listed after the branch and file are deleted. The local `gh release create`
 path above is simpler and directly verifiable.
 
-## Pushing: no git-LFS pointers may enter this repository
+## The egui fork
 
-Vendoring egui made the repository unpushable, in two places at once:
+egui comes from our fork [github.com/aufkrawall/egui-clearcpu](https://github.com/aufkrawall/egui-clearcpu), pinned by tag in
+`[patch.crates-io]` (root `Cargo.toml`) and once more for `egui_software`
+(`crates/tm-app/Cargo.toml`). `Cargo.lock` holds the exact commit, so `--locked` builds
+notice a moved tag. `tools/tests/test_build_fork.py` checks that all egui crates use the same
+tag.
 
-```
-Git LFS upload failed: (missing) vendor/egui/.../dpi_2.00.png     # local pre-push hook
-remote: error: GH008: Your push referenced at least 214 unknown Git LFS objects
-```
+**Update:** change the tag in both files, then `cargo update -p eframe -p egui_software` and
+the full gate. `cargo tree -d` must not list an egui crate twice. The fork's `FORK-CHANGELOG.md`
+lists behaviour and API changes.
 
-egui tracks its demo/kittest snapshot PNGs in git-LFS, and those objects 404 from
-upstream's LFS server — so the subtree brought ~230 pointer files describing content that
-exists nowhere. GitHub validates every pointer in a push against the repository's LFS store
-and declines the push when one is missing.
-
-The stubs are therefore **deleted from this fork's history**, and `git subtree pull` must
-delete them again each time it re-adds them. Nothing here builds those crates. Neither the
-local hook nor GitHub's check consults `.gitattributes`, so disabling the `*.png
-filter=lfs` rules (which this fork does, and which is what stops a clone from trying to
-smudge them) does not substitute for removing the files. See
-`vendor/egui/TASKMAN-FORK.md` for the removal procedure and why it has to key on blob OID
-rather than on path.
-
-If a clone ends up with LFS machinery active anyway, this disarms it locally:
+**Work on both at once:** build against a local checkout with one flag instead of editing
+`Cargo.toml`. The checkout must have the same egui version:
 
 ```bash
-git lfs uninstall --local
-git config --local lfs.allowincompletepush true
+cargo build -p tm-app --config ../egui-clearcpu/scripts/local-checkout.toml
+git restore Cargo.lock
 ```
+
+Cargo's shorter `paths = [...]` override also works but warns that it will become an error.
+
+A change is finished only when it is tagged in the fork and the tag here is updated.
+
+**What the gate covers:** `build.py --check` compiles the fork for all targets TaskMan ships, but
+does not run its tests or lints. Those run in the fork (`python scripts/check_fork.py`, also its
+CI).
+
+Until 0.1.44 the fork was vendored at `vendor/egui`. That needed upstream's Git LFS pointer files
+removed from the history, because GitHub rejects pushes with pointers it has no objects for. Do
+not vendor egui here again.
 
 ## Quality gate
 
@@ -373,14 +376,12 @@ git config --local lfs.allowincompletepush true
   The host gate cannot see `cfg`-gated platform code, and this is exactly the
   check that was missing when both non-Windows backends stopped compiling
   (2026-09-08 audit; CI installs both targets so the gate is complete there).
-- `tools/check-fork.ps1` -- the vendored egui fork's own fmt/clippy/test (`probe_powershell()` tries `pwsh` then `powershell` with a 10 s timeout, falls back cleanly from an inaccessible WindowsApps stub, and makes the gate fail if a shell exists but cannot run). A host with no PowerShell at all (a normal Linux box) runs the same steps from Python (`fork_gate_commands()`; `tools/tests/test_build_fork.py` keeps its package list and eframe feature set in sync with the script) — it used to skip, leaving both forks ungated on the hosts whose Wayland/X11 paths they carry. **Not
-  redundant:** `cargo clippy --workspace -- -D warnings` only passes those flags to the
-  packages cargo selected, and `vendor/egui` is a deliberately excluded separate
-  workspace. Without this step the fork's crates sit outside the gate entirely.
-  It lints `--all-targets`, so a vendored fork's examples must build too —
-  including their image assets. The repo-wide `*.png` ignore is scoped with
-  `!vendor/**/*.png` for exactly that reason; an untracked vendored asset is
-  invisible locally and only fails on a fresh CI checkout.
+- clippy with `-D warnings` and the tests of `vendor/winit` (`check_fork()`). **Not redundant:**
+  `cargo clippy --workspace -- -D warnings` only passes those flags to the packages cargo
+  selected, and `vendor/winit` is excluded from the workspace. It lints `--all-targets`, so the
+  examples must build too, including their image assets. The repo-wide `*.png` ignore is scoped
+  with `!vendor/**/*.png` for exactly that reason; an untracked vendored asset is invisible
+  locally and only fails on a fresh CI checkout. The egui fork has its own gate, see above.
 
 Nested inside a release artifact build when run as
 `python build.py --host-only --check`.

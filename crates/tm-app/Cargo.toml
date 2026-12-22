@@ -34,11 +34,11 @@ eframe = { version = "=0.36.1", default-features = false, features = [
 tracing = { workspace = true }
 serde_json = { workspace = true }
 rfd = "0.15"
-# Vendored egui fork, reached by path like egui_software below: used for the
-# pointer-tracking hint that keeps at-pointer hover visuals repainting while
-# the fork's egui-winit coalesces cursor-move repaints (fork divergence #10).
+# From our egui fork through [patch.crates-io]: used for the pointer-tracking hint
+# that keeps at-pointer hover visuals repainting while the fork's egui-winit
+# coalesces cursor-move repaints (fork divergence #10).
 # Default features stay off; eframe already enables the winit features it needs.
-egui-winit = { path = "../../vendor/egui/crates/egui-winit", default-features = false }
+egui-winit = { version = "=0.36.1", default-features = false }
 
 [package.metadata.notes]
 renderer = "CPU default; D3D12 on Windows, Vulkan on Linux, Metal on macOS"
@@ -82,9 +82,9 @@ wgpu = { version = "30", default-features = false, features = ["metal"], optiona
 
 [dev-dependencies]
 # Headless CPU rendering of the real widgets (src/render_snapshot.rs). `egui_software`
-# is our CPU painter in the vendored egui fork; it is not published, so it is reached by
-# path rather than through [patch.crates-io].
-egui_software = { path = "../../vendor/egui/crates/egui_software" }
+# is our CPU painter in the egui fork; it is not on crates.io, so it is named directly
+# rather than through [patch.crates-io]. Keep the tag equal to the one there.
+egui_software = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.36.1-clearcpu.1" }
 png = "0.18"
 
 [target.'cfg(windows)'.dev-dependencies]

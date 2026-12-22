@@ -1807,111 +1807,28 @@ def audit_scan() -> bool:
     return ok
 
 
-def probe_powershell() -> tuple[str | None, str | None]:
-    """Return ``(path, problem)`` for a runnable PowerShell.
-
-    ``problem`` is set when a PowerShell was found but could not be probed
-    (an inaccessible WindowsApps alias, a policy block, or a wedged process).
-    That is different from "not installed": the fork gate must not silently
-    skip when the shell it needs exists but is unusable.
-    """
-    problem: str | None = None
-    for candidate in ("pwsh", "powershell"):
-        path = shutil.which(candidate)
-        if path is None:
-            continue
-        try:
-            proc = subprocess.run(
-                [path, "-NoProfile", "-Command", "exit 0"],
-                capture_output=True,
-                timeout=10,
-            )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            problem = f"{candidate} at {path}: {exc}"
-            continue
-        if proc.returncode == 0:
-            return path, None
-        problem = f"{candidate} at {path} exited {proc.returncode}"
-    return None, problem
-
-
-def find_powershell() -> str | None:
-    """Return a runnable PowerShell binary, skipping inaccessible WindowsApps aliases."""
-    return probe_powershell()[0]
-
-
 def check_fork() -> bool:
-    """Lint and test the vendored egui fork at vendor/egui.
+    """Lint and test the vendored winit fork at vendor/winit.
 
     The workspace gate above cannot cover it: `cargo clippy --workspace` only passes
-    `-D warnings` to the packages it selected, and vendor/egui is deliberately an excluded
-    separate workspace (it needs its own `workspace = true` field inheritance). Without
-    this step the fork's crates -- including the CPU renderer -- sit outside the gate.
+    `-D warnings` to the packages it selected, and vendor/winit is reached through
+    [patch.crates-io] as an excluded package. No `cargo fmt`: upstream's tree is not
+    formatted with this nightly rustfmt, and reformatting it would turn every rebase into
+    a churn exercise.
 
-    Skipped with a note when the fork is absent, so a checkout that has not run
-    `git subtree add` yet still builds.
+    The egui fork is a repository of its own with its own CI gate, so it is not covered
+    here (llm-wiki/build.md, "The egui fork").
     """
-    fork = ROOT / "vendor" / "egui"
-    if not (fork / "Cargo.toml").exists():
-        log("vendor/egui not present - skipping fork gate")
-        return True
-    script = ROOT / "tools" / "check-fork.ps1"
-    shell, problem = probe_powershell()
-    if shell is None:
-        if problem:
-            log(
-                f"PowerShell was found but cannot run ({problem}); "
-                "the vendored fork gate cannot run"
-            )
-            return False
-        # A Linux/macOS host normally has no PowerShell at all. Skipping there
-        # left both vendored forks — the CPU renderer, the event loop, the
-        # Wayland window code — outside every local gate on exactly the hosts
-        # whose code paths they carry, so run the same steps from Python.
-        log("no pwsh/powershell found - running the fork gate steps directly")
-        return all(run(cmd, cwd=cwd) for cwd, cmd in fork_gate_commands())
-    return run([shell, "-NoProfile", "-File", str(script)])
-
-
-# The crates taskman ships from the egui fork; must match `$packages` in
-# tools/check-fork.ps1 (a build test pins that).
-FORK_PACKAGES = (
-    "emath",
-    "ecolor",
-    "epaint",
-    "epaint_default_fonts",
-    "egui",
-    "egui-winit",
-    "egui_glow",
-    "egui-wgpu",
-    "eframe",
-    "egui_software",
-)
-# eframe's feature set for the software renderer, as in tools/check-fork.ps1.
-FORK_EFRAME_SOFTWARE = "accesskit,default_fonts,software,wayland,x11"
+    return all(run(cmd, cwd=cwd) for cwd, cmd in fork_gate_commands())
 
 
 def fork_gate_commands() -> list[tuple[Path, list[str]]]:
-    """The steps of tools/check-fork.ps1 (check mode), for hosts without PowerShell."""
-    egui = ROOT / "vendor" / "egui"
     winit = ROOT / "vendor" / "winit"
     c = cargo()
-    pkgs = [arg for name in FORK_PACKAGES for arg in ("-p", name)]
-    software = ["-p", "eframe", "--no-default-features", "--features", FORK_EFRAME_SOFTWARE]
-    steps: list[tuple[Path, list[str]]] = [
-        (egui, [c, "fmt", *pkgs, "--", "--check"]),
-        (egui, [c, "clippy", *pkgs, "--all-targets"]),
-        (egui, [c, "clippy", "-p", "egui_software", "--all-targets", "--", "-D", "warnings"]),
-        (egui, [c, "clippy", *software, "--all-targets"]),
-        (egui, [c, "test", *pkgs]),
-        (egui, [c, "test", *software]),
+    return [
+        (winit, [c, "clippy", "--all-targets", "--", "-D", "warnings"]),
+        (winit, [c, "test"]),
     ]
-    if (winit / "Cargo.toml").exists():
-        steps += [
-            (winit, [c, "clippy", "--all-targets", "--", "-D", "warnings"]),
-            (winit, [c, "test"]),
-        ]
-    return steps
 
 
 def is_elevated() -> bool:

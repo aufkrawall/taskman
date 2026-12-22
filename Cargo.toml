@@ -1,12 +1,9 @@
 [workspace]
 resolver = "2"
 members = ["crates/tm-core", "crates/tm-platform", "crates/tm-ui", "crates/tm-app", "crates/tm-service", "crates/tm-installer"]
-# `vendor/egui` is our egui fork (see llm-wiki/render-pipeline.md). It carries its own
-# [workspace] and uses `workspace = true` field inheritance plus relative path deps, so it
-# must stay a separate workspace; it is reached only through [patch.crates-io] below.
 # `vendor/winit` is a single-crate patch (window band 16 for always-on-top, see
-# llm-wiki/render-pipeline.md) reached the same way.
-exclude = ["vendor/egui", "vendor/winit"]
+# llm-wiki/render-pipeline.md), reached only through [patch.crates-io] below.
+exclude = ["vendor/winit"]
 
 [workspace.package]
 version = "0.1.44"
@@ -69,28 +66,29 @@ debug = "line-tables-only"
 # Optimize heavy third-party deps even in dev so wgpu/sysinfo stay usable while debugging.
 opt-level = 2
 
-# --- Vendored egui fork -------------------------------------------------------
+# --- egui fork ----------------------------------------------------------------
 #
-# Sub-pixel (ClearType) text and the native CPU renderer both live in a fork of
-# emilk/egui, vendored at `vendor/egui` via `git subtree --squash` from tag 0.36.1.
+# Sub-pixel (ClearType) text and the native CPU renderer both live in our fork of
+# emilk/egui: https://github.com/aufkrawall/egui-clearcpu. It has its own CI gate;
+# `cargo clippy/test --workspace` here does not cover it.
 #
-# EVERY egui-repo crate that appears in Cargo.lock must be patched. Patching only
-# some of them puts two incompatible copies of egui in the graph, and the errors
-# that produces ("expected `egui::Context`, found `egui::Context`") are miserable
-# to diagnose. Verify with `cargo tree -d` after any change here.
+# EVERY egui-repo crate that appears in Cargo.lock must be patched, all from the same
+# tag. Patching only some of them puts two incompatible copies of egui in the graph, and
+# the errors that produces ("expected `egui::Context`, found `egui::Context`") are
+# miserable to diagnose. Verify with `cargo tree -d` after any change here.
+# `egui_software` in crates/tm-app/Cargo.toml names the same tag.
 #
-# Note that `cargo clippy/test --workspace` does NOT reach an excluded workspace:
-# the fork has its own quality gate, `tools/check-fork.ps1`, run by build.py --check.
+# To update, or to try a local checkout, see llm-wiki/build.md, "The egui fork".
 [patch.crates-io]
-emath = { path = "vendor/egui/crates/emath" }
-ecolor = { path = "vendor/egui/crates/ecolor" }
-epaint = { path = "vendor/egui/crates/epaint" }
-epaint_default_fonts = { path = "vendor/egui/crates/epaint_default_fonts" }
-egui = { path = "vendor/egui/crates/egui" }
-egui-winit = { path = "vendor/egui/crates/egui-winit" }
-egui_glow = { path = "vendor/egui/crates/egui_glow" }
-egui-wgpu = { path = "vendor/egui/crates/egui-wgpu" }
-eframe = { path = "vendor/egui/crates/eframe" }
+emath = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.36.1-clearcpu.1" }
+ecolor = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.36.1-clearcpu.1" }
+epaint = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.36.1-clearcpu.1" }
+epaint_default_fonts = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.36.1-clearcpu.1" }
+egui = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.36.1-clearcpu.1" }
+egui-winit = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.36.1-clearcpu.1" }
+egui_glow = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.36.1-clearcpu.1" }
+egui-wgpu = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.36.1-clearcpu.1" }
+eframe = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.36.1-clearcpu.1" }
 
 # --- Vendored winit patch -----------------------------------------------------
 #

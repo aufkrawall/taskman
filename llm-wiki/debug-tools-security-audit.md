@@ -655,7 +655,7 @@ Durable TaskMan facts for security-relevant auditing. Keep incident history in
   dev/test profiles keep `debug = "line-tables-only"`. Release binaries carry
   no usable symbols, so crash-dump stack naming needs a dev/test build or an
   authorized rebuild with full debug info; never ship an unstripped release.
-- `vendor/egui` is a git-subtree fork of egui. Treat it as third-party code,
+- egui is built from the git dependency https://github.com/aufkrawall/egui-clearcpu. Treat it as third-party code,
   not TaskMan-authored source.
 - Windows 11 is the primary host; the Linux/macOS backends are built by
   `build.py` and must remain valid.

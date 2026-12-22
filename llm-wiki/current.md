@@ -49,7 +49,7 @@ An external audit of Linux CPU spikes was checked claim by claim; the rules it l
   that stays in the totals and in the omitted remainder.
 - Frame pacing per backend: Wayland by frame callback, Windows by `WM_PAINT`, GPU by
   vsync, and the CPU renderer on X11 by `next_frame_due`
-  (`vendor/egui/TASKMAN-FORK.md` #22).
+  ([egui fork](https://github.com/aufkrawall/egui-clearcpu/blob/clearcpu/FORK.md) #22).
 
 ## Processes findability round (2026-12-03)
 
@@ -417,7 +417,7 @@ pass. The durable outcomes that outlive the individual fixes:
   one 750 ms deadline caps output at 64 KiB and timed-out children are killed and reaped.
   Linux still has one process-wide fontconfig policy; there is no per-monitor signal.
 - **GPU execution remains manual.** The hardware `egui_kittest` tests are ignored unless
-  `TASKMAN_RUN_GPU_SUBPIXEL_TESTS=1`, and they fail if no non-CPU D3D12/Vulkan
+  `CLEARCPU_RUN_GPU_TESTS=1`, and they fail if no non-CPU D3D12/Vulkan
   dual-source adapter is present. They are not portable CI coverage.
 - **Validated in the integration pass:** `cargo check` for the app/installer, the normal
   `egui-wgpu` unit/Naga suite, and the manual D3D12/Vulkan hardware suite all pass. The
@@ -1093,10 +1093,9 @@ Ten reported gaps in one pass; `log/recent.md` carries the root causes.
 
 ## Recently landed (2026-09-01 — CPU renderer and ClearType text)
 
-egui is now vendored as a fork at `vendor/egui` (subtree, tag 0.36.1). Two things
-that stock egui cannot do are implemented there; `llm-wiki/render-pipeline.md` is
-the design and `vendor/egui/TASKMAN-FORK.md` is the divergence inventory and
-rebase runbook.
+egui comes from our own fork, [egui-clearcpu](https://github.com/aufkrawall/egui-clearcpu). Two things that stock egui
+cannot do are implemented there; `llm-wiki/render-pipeline.md` is the design and the
+fork's [FORK.md](https://github.com/aufkrawall/egui-clearcpu/blob/clearcpu/FORK.md) is the divergence inventory and rebase runbook.
 
 - **A native CPU renderer.** New `egui_software` crate plus
   `eframe::Renderer::Software`, presenting through `softbuffer` (`CreateDIBSection`
@@ -1116,9 +1115,8 @@ rebase runbook.
 - CPU rendering is the default. Graphics settings can select D3D12 on Windows,
   Vulkan on Linux, and Metal or OpenGL on macOS. The saved choice applies at
   the next launch. WGPU falls back to native CPU rendering if it cannot start.
-- The fork has its own quality gate, `tools/check-fork.ps1`, run by
-  `build.py --check`: `cargo clippy --workspace` does not reach an excluded
-  workspace, so without it the fork's crates sat outside the gate entirely.
+- The fork has its own quality gate, run in its own repository: `cargo clippy
+  --workspace` here does not reach it.
 - `tools/measure-cpu.ps1` measures the app's own CPU cost per renderer.
 
 ## Recently landed (2026-08-31 — identity/priority fallback, tray, tree sort)

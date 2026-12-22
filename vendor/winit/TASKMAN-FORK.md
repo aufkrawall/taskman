@@ -180,7 +180,7 @@ commit that maps it anew; the compositor answers with a fresh configure.
   - `is_visible()` reports `Some(false)` while `is_hidden()`, otherwise `None`
     as upstream.
 
-The client side of the contract lives in eframe (`vendor/egui/TASKMAN-FORK.md`):
+The client side of the contract lives in eframe ([egui fork](https://github.com/aufkrawall/egui-clearcpu/blob/clearcpu/FORK.md)):
 painters must not present while `is_visible() == Some(false)` — including the
 CPU renderer's first-frame exception — or the present maps the surface (or
 violates the protocol while a remap configure is pending).
@@ -218,7 +218,7 @@ calls this method. See `llm-wiki/linux-core-service.md`.
 
 ## 7. `listen_device_events` takes effect on Wayland and at once on X11
 
-eframe asks for `DeviceEvents::Never` (`vendor/egui/TASKMAN-FORK.md` #9), because
+eframe asks for `DeviceEvents::Never` ([egui fork](https://github.com/aufkrawall/egui-clearcpu/blob/clearcpu/FORK.md) #9), because
 nothing in TaskMan reads raw input. Upstream's Wayland backend ignores the filter
 and always holds a `zwp_relative_pointer_v1`, so every mouse packet over the
 window arrived as a `DeviceEvent::MouseMotion` and repainted it, past all pointer
@@ -243,7 +243,7 @@ Both need a display server to observe, so there is no automated test.
    `Cargo.lock` deleted).
 2. Re-apply the seven changes above; the marker comments start with
    `TaskMan fork:` (`grep -n "TaskMan fork:" vendor/winit/src` lists them).
-3. `pwsh tools/check-fork.ps1` (clippy + tests for this fork; `cargo fmt` is
+3. `python build.py --check` (runs clippy + tests for this fork; `cargo fmt` is
    deliberately skipped because upstream's tree is not formatted with this
    nightly rustfmt).
 4. `python build.py --check` for the full workspace gate.

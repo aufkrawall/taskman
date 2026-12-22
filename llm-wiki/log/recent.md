@@ -1,3 +1,17 @@
+## 2026-12-22 - egui fork moved to its own repository
+
+- `vendor/egui` is gone. egui now comes from https://github.com/aufkrawall/egui-clearcpu
+  (branch `clearcpu`, one commit per topic), pinned by tag in the root `Cargo.toml` and for
+  `egui_software` in `crates/tm-app/Cargo.toml`. How to update or use a local checkout:
+  `build.md`, "The egui fork".
+- Same code as before at tag `0.36.1-clearcpu.1`: the tree was compared file by file with
+  `vendor/egui` at `7cfcaa52`. Only comments, the test variables of the manual GPU suite
+  (`TASKMAN_*` became `CLEARCPU_*`) and one author field differ.
+- `tools/check-fork.ps1` and the PowerShell probing in `build.py` are gone. The egui gate runs in
+  the fork's repository; `build.py --check` still gates `vendor/winit`.
+- Older entries below that name `vendor/egui/...` mean the same paths in the fork, and
+  `vendor/egui/TASKMAN-FORK.md` is now its `FORK.md`.
+
 ## 2026-12-22 - CPU renderer: blank window areas after reveal cycles (painter exonerated, present path fixed)
 
 - Reported (screenshot, Drivers tab): after scrolling/sorting, whole regions — the title strip and

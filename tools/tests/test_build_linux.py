@@ -4,7 +4,6 @@ import importlib.util
 import os
 from pathlib import Path
 import platform
-import subprocess
 from types import SimpleNamespace
 import tempfile
 import unittest
@@ -105,27 +104,6 @@ class LinuxBuildToolingTests(unittest.TestCase):
                 self.assertTrue(musl.exists())
                 self.assertTrue(musl_sha.exists())
 
-    def test_find_powershell_skips_inaccessible_pwsh_alias(self):
-        def fake_which(name: str):
-            return {
-                "pwsh": r"C:\WindowsApps\pwsh.EXE",
-                "powershell": r"C:\Windows\System32\powershell.exe",
-            }.get(name)
-
-        def fake_run(cmd, **_kwargs):
-            if "pwsh" in cmd[0]:
-                raise OSError(1920, "The file cannot be accessed by the system")
-            return subprocess.CompletedProcess(cmd, 0)
-
-        with (
-            patch.object(build.shutil, "which", side_effect=fake_which),
-            patch.object(build.subprocess, "run", side_effect=fake_run),
-        ):
-            self.assertEqual(
-                build.find_powershell(),
-                r"C:\Windows\System32\powershell.exe",
-            )
-
     def test_zigbuild_env_exposes_the_discovered_zig(self):
         zig = Path("/opt/zig/zig")
         with (
@@ -145,21 +123,6 @@ class LinuxBuildToolingTests(unittest.TestCase):
         ):
             env = build.linux_cross_env(["cargo", "build"], "release")
         self.assertNotIn("ZIG", env)
-
-    def test_check_fork_skips_only_when_powershell_is_absent(self):
-        with patch.object(build, "probe_powershell", return_value=(None, None)):
-            self.assertTrue(build.check_fork())
-
-    def test_check_fork_fails_when_powershell_exists_but_cannot_run(self):
-        with (
-            patch.object(
-                build,
-                "probe_powershell",
-                return_value=(None, "pwsh at C:\\WindowsApps\\pwsh.EXE: access denied"),
-            ),
-            patch.object(build, "log"),
-        ):
-            self.assertFalse(build.check_fork())
 
     def test_build_linux_uses_native_host_build_when_target_matches_host(self):
         native_exe = Path("/tmp/target/release/taskman")

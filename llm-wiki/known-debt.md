@@ -93,7 +93,7 @@ items across Phases 2–6. The following concrete gaps remain:
     forbidden from compiling or running tests. Parent-side integration then passed
     `cargo check` for the app/installer, the normal `egui-wgpu` unit/Naga suite, and the
     manual D3D12/Vulkan hardware suite with
-    `TASKMAN_RUN_GPU_SUBPIXEL_TESTS=1`. The final release gate and user-visible visual
+    `CLEARCPU_RUN_GPU_TESTS=1`. The final release gate and user-visible visual
     review remain separate checks; portable CI still has no GPU hardware claim.
   - **Color-glyph hardware residual:** current epaint has no COLR/CBDT source, so the
     manual GPU suite cannot create a real color glyph. Synthetic premultiplied color
@@ -246,7 +246,7 @@ Recorded so the next accessibility pass does not re-derive them; the
 interaction model itself is in `current.md`.
 
 Resolved later the same day and moved to `current.md`: dialogs are now real
-modals (the fork grew `Window::modal`, see `vendor/egui/TASKMAN-FORK.md`), the
+modals (the fork grew `Window::modal`, see its [FORK.md](https://github.com/aufkrawall/egui-clearcpu/blob/clearcpu/FORK.md)), the
 chart hover readout is no longer pointer-only, and the Users column
 drag-reorder has a keyboard route like every other reorderable table.
 

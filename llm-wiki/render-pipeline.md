@@ -2,13 +2,14 @@
 
 Last verified: 2026-11-27 (render-time polarity grayscale curve in all renderers, inverse-surface GPU LCD calibration, weight measured against native DirectWrite, hardware CPU/GPU parity numbers)
 
-Primary sources:
-- `vendor/egui/TASKMAN-FORK.md` (what diverges from upstream egui, and why)
+Primary sources (paths starting with `egui:` are in our fork
+[egui-clearcpu](https://github.com/aufkrawall/egui-clearcpu)):
+- `egui:FORK.md` (what diverges from upstream egui, and why)
+- `egui:crates/egui_software/` (the CPU rasterizer)
+- `egui:crates/egui-wgpu/src/{renderer.rs,egui_lcd.wgsl}` (the GPU LCD path)
+- `egui:crates/eframe/src/native/software_integration.rs`
 - `vendor/winit/TASKMAN-FORK.md` (window-band, event-loop, Win32 reliability, and Wayland
   suspended-state patches)
-- `vendor/egui/crates/egui_software/` (the CPU rasterizer)
-- `vendor/egui/crates/egui-wgpu/src/{renderer.rs,egui_lcd.wgsl}` (the GPU LCD path)
-- `vendor/egui/crates/eframe/src/native/software_integration.rs`
 - `crates/tm-platform/src/{fontconfig_text.rs,win/text_rendering.rs}`
 
 ## Why there is a fork
@@ -23,10 +24,10 @@ Two requirements met in one place:
    was WARP: a D3D12 driver emulated on the CPU, costing ~14 cores at 2.9 fps because it
    emulates a whole graphics stack to draw a 2D UI.
 
-The CPU renderer still satisfies both requirements without a GPU stack. The vendored
+The CPU renderer still satisfies both requirements without a GPU stack. The fork's
 WGPU path extends the same atlas contract to D3D12/Vulkan when the hardware exposes
-dual-source blending. egui is vendored at `vendor/egui` (see `TASKMAN-FORK.md` for the
-divergence inventory and the rebase runbook).
+dual-source blending. The fork's
+[FORK.md](https://github.com/aufkrawall/egui-clearcpu/blob/clearcpu/FORK.md) has the divergence inventory and the rebase runbook.
 
 ## The layers
 
@@ -366,7 +367,7 @@ and OutOfMemory error scopes with a bounded 250 ms resolution wait, popped in LI
 Any parse, shader or pipeline failure logs, drops only `lcd_pipeline`, retains the ordinary pipeline and leaves
 `has_subpixel_pipeline()` false. It cannot panic or block startup indefinitely.
 HLSL/SPIR-V generation is deliberately not part of that CPU test: it would require
-enabling additional Naga backend features in the vendored workspace, and it does not
+enabling additional Naga backend features in the fork's workspace, and it does not
 replace the required per-driver pipeline run.
 
 For the managed atlas, `egui_lcd.wgsl` emits source color at location 0 / source 0 and
@@ -496,7 +497,7 @@ policy.
 
 Everything below is headless; none of it opens a window.
 
-- `cargo test -p egui_software` — the rasterizer's own suite. The two that matter most are
+- In the fork: `cargo test -p egui_software` — the rasterizer's own suite. The two that matter most are
   `a_shared_edge_is_rasterized_exactly_once` and
   `thin_vertical_strips_tile_without_cracks_or_overlap`: they count *hits* rather than
   compare colours, which is what distinguishes a crack from a double-blend.
@@ -517,7 +518,7 @@ Everything below is headless; none of it opens a window.
   own case in `widgets::chart`'s unit tests, which is also where the geometry rules
   (`ChartGeometry`) are pinned. The gate exists for the artifact where a missing sample was
   drawn as a straight stroke across the plot.
-- `(cd vendor/egui && cargo test -p egui-wgpu)` - pure coverage for feature detection/request policy, atlas
+- In the fork: `cargo test -p egui-wgpu` - pure coverage for feature detection/request policy, atlas
   full/partial state transitions, managed-texture-only pipeline selection, transform
   fallback policy, all-white untextured exclusion, RGB/BGR/contrast uniform fields, the
   32-byte uniform layout, and Naga parse/validation of both LCD fragment entry points.
@@ -525,16 +526,16 @@ Everything below is headless; none of it opens a window.
   antialias false, malformed output, lcd filter mapping, trusted program/parent metadata,
   absolute font-file policy, bounded output and timeout kill/reap. Windows tests cover
   placement-key changes and conflicting-monitor fail-closed policy.
-- **Manual GPU path:** `(cd vendor/egui && TASKMAN_RUN_GPU_SUBPIXEL_TESTS=1 cargo test
+- **Manual GPU path:** `(cd ../egui-clearcpu && CLEARCPU_RUN_GPU_TESTS=1 cargo test
   -p egui_kittest --features wgpu --test subpixel_text -- --ignored --test-threads=1 --nocapture)`.
   The tests are ignored by default and fail if the opt-in variable or a non-CPU D3D12/Vulkan
-  dual-source adapter is missing (`TASKMAN_GPU_BACKEND=dx12|vulkan` narrows the run). They cover
+  dual-source adapter is missing (`CLEARCPU_GPU_BACKEND=dx12|vulkan` narrows the run). They cover
   plain/off-grid text, BGR, neutral/tinted contrast, opaque/translucent and colored text,
   hardware filtering, dithering and the sRGB entry point, and the CPU-vs-GPU parity of the real
   shaders: ClearType and grayscale, page and toast surfaces, the bundled face and the system UI
   face with `Sharp` hinting, 1.0-2.0 `ppp`. Each case prints its measured upright/italic
   max/mean; bounds are the measurements above plus a small margin, and
-  `TASKMAN_PARITY_DUMP=<dir>` keeps both frames of a failing case. Grayscale on sRGB targets is
+  `CLEARCPU_PARITY_DUMP=<dir>` keeps both frames of a failing case. Grayscale on sRGB targets is
   reported, not bounded: the stock ordinary pipeline blends every fill in linear space there,
   and TaskMan always selects `Unorm`. The `egui-wgpu` unit test of the calibration is a Rust
   MODEL of the shader (Naga validates WGSL but cannot run it); this suite is the check for the
@@ -617,8 +618,8 @@ on this host.
   1. Desktop policy: `fc-match -v sans-serif | grep -E 'rgba|lcdfilter|hintstyle|antialias'`
      and the face. KDE defaults to `rgba=rgb`, `lcdfilter=lcddefault`, `hintslight`, Noto
      Sans; GNOME to grayscale. TaskMan enables LCD text only for horizontal `rgb`/`bgr`.
-  2. GPU parity, real driver: `(cd vendor/egui && TASKMAN_GPU_BACKEND=vulkan
-     TASKMAN_RUN_GPU_SUBPIXEL_TESTS=1 TASKMAN_PARITY_DUMP=/tmp/parity cargo test -p egui_kittest
+  2. GPU parity, real driver: `(cd ../egui-clearcpu && CLEARCPU_GPU_BACKEND=vulkan
+     CLEARCPU_RUN_GPU_TESTS=1 CLEARCPU_PARITY_DUMP=/tmp/parity cargo test -p egui_kittest
      --features wgpu --test subpixel_text -- --ignored --test-threads=1 --nocapture)`. Compare
      the printed max/mean with the Windows numbers above; the system face is found if it is
      Adwaita/Noto/DejaVu at a listed path.

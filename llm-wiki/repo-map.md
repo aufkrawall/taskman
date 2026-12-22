@@ -685,8 +685,8 @@ platform boundary (`tm-core` ← `tm-platform` ← `tm-app` / `tm-service`), and
 
 ## Rendering
 
-`vendor/egui/` is a vendored fork of egui (subtree, tag 0.36.1). It exists for a
-few things that stock egui cannot do: sub-pixel (ClearType-like) text on both
+egui comes from our fork [egui-clearcpu](https://github.com/aufkrawall/egui-clearcpu), pinned by tag in the
+root `Cargo.toml` (`llm-wiki/build.md`, "The egui fork"). It exists for a few things that stock egui cannot do: sub-pixel (ClearType-like) text on both
 the native CPU renderer and capability-gated D3D12/Vulkan WGPU, a native CPU
 renderer, the keyboard Menu/Application key (`Key::ContextMenu`, fork
 divergence #5), and genuinely modal `Window`s plus public accesskit
@@ -706,14 +706,10 @@ placement/monitor/DPI key and fails closed across conflicting monitors; Linux
 remains one process-wide fontconfig policy. `egui-wgpu` has a normal Naga
 parse/validation test, and hardware rendering tests are ignored/manual rather
 than portable CI.
-`vendor/egui/TASKMAN-FORK.md` is the divergence inventory and rebase runbook;
-`llm-wiki/render-pipeline.md` is the design. The fork has its own quality gate,
-`tools/check-fork.ps1`, because `cargo clippy --workspace` does not reach an excluded
-workspace; it also lints and unit-tests `eframe` with the shipped software feature
-set (`accesskit,default_fonts,software,wayland,x11`, never its defaults + `software`),
-which no workspace clippy or test run reached before. The script is host-only, so the
-Linux-only present surface still depends on `build.py`'s target cross-check to be
-compiled at all.
+The fork's `FORK.md` is the divergence inventory and rebase runbook;
+`llm-wiki/render-pipeline.md` is the design as TaskMan uses it. The fork's tests and lints run
+in its own repository, on Windows and Linux. `build.py`'s target cross-check compiles its
+Linux-only present surface as part of TaskMan.
 
 `vendor/winit/` is a patch of winit 0.30.13: `TASKMAN_WINDOW_BAND` makes window
 creation use `CreateWindowInBand` so an always-on-top TaskMan window can be
@@ -721,5 +717,5 @@ created in native Task Manager's band 16, above the Start menu; other patches
 reset failed event-loop creation, harden Windows painting/capture/DPI paths, and
 expose xdg-shell `SUSPENDED` as Wayland's minimized/hidden signal.
 `vendor/winit/TASKMAN-FORK.md` documents the changes and rebase steps;
-`tools/check-fork.ps1` gates it too (clippy + tests, no fmt — upstream's tree
+`build.py --check` gates it separately (clippy + tests, no fmt — upstream's tree
 is not formatted with this nightly rustfmt).

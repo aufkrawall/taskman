@@ -2,9 +2,9 @@
 #
 # This PKGBUILD builds taskman from THIS repository checkout, not from a
 # tarball source: run makepkg from packaging/arch inside the checkout
-# (`cd packaging/arch && makepkg -si`). It has no `source` array and needs no
-# network, because the release binaries are compiled from the checkout that
-# already contains the vendored egui/winit patches.
+# (`cd packaging/arch && makepkg -si`). It has no `source` array, because the
+# release binaries are compiled from the checkout. Cargo downloads the pinned
+# dependencies, including our egui fork, itself.
 #
 # The payload itself is produced by packaging/linux/install-linux.sh --packaged,
 # the same installer the tarball uses. Do not add file paths here: a second

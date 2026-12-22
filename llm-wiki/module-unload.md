@@ -42,4 +42,4 @@ The v2 `ModuleUnload` response remains backward-decodable. Older responses conta
 
 The Windows integration test explicitly loads `WTSAPI32.dll` three times in a spawned child through remote `LoadLibraryW`. It pins the **platform primitive** by proving that three explicit one-release calls are required: the first two leave the DLL mapped and the third removes it. The same test asserts that a PID-only unload is refused. The Modules UI force policy is layered above this primitive and repeatedly invokes it only after revalidation.
 
-The repository quality gate is `python build.py --check`; it covers formatting, clippy, tests, and the vendored-fork gate. Live behavior against elevated/protected third-party targets still belongs in a disposable Windows test session because unloading arbitrary DLLs can crash or corrupt the target by design.
+The repository quality gate is `python build.py --check`; it covers formatting, clippy, tests, and the winit fork gate. Live behavior against elevated/protected third-party targets still belongs in a disposable Windows test session because unloading arbitrary DLLs can crash or corrupt the target by design.
