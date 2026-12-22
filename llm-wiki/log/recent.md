@@ -1,3 +1,13 @@
+## 2026-12-22 - I/O page: resizable file columns
+
+- Asked: resize the columns of Process Properties -> I/O like in the other tables. The list was an
+  `egui::Grid` with fixed widths; it is a `TmTable` now. Kept: selectable cell text, Copy per cell,
+  the row tooltip, stripes and the row height.
+- Found on the way: the dialog consumed Left/Right, so the headers of every table in Process
+  Properties were stuck on the first column; and the sort arrow covered the label of number columns
+  in one-line headers. Both are fixed for all tables.
+- Checked with the keyboard harness and with headless pictures in both themes.
+
 ## 2026-12-22 - smaller egui patches (fork tag 0.38.1-clearcpu.2)
 
 - Every fork patch was reviewed. Upstream's own files get 3,539 added lines instead of 8,446; what

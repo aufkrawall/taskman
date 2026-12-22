@@ -733,6 +733,78 @@ fn the_file_list_is_one_stop_with_arrows_copy_and_menu() {
     assert_eq!(harness.label(), files);
 }
 
+/// Regression: the dialog consumed Left/Right, so only the first column of its
+/// tables could be sorted or resized without a mouse.
+#[test]
+fn arrows_move_between_the_columns_of_a_table_in_a_dialog() {
+    let mut harness = Harness::new(Tab::Details);
+    harness.open_properties_page(i18n::tr(i18n::K::Modules));
+    harness.wait_for_rows("modules");
+    assert!(harness.tab_to(i18n::tr(i18n::K::ColName)));
+    harness.press(Key::ArrowRight);
+    assert_eq!(harness.label(), i18n::tr(i18n::K::ColBaseAddress));
+    harness.press(Key::Enter);
+    let sort = &harness.app.shared.settings.table_sort["modules"];
+    assert_eq!(sort.column, "base");
+    harness.press(Key::ArrowLeft);
+    assert_eq!(harness.label(), i18n::tr(i18n::K::ColName));
+}
+
+/// The file list of Process Properties used to have fixed columns.
+#[test]
+fn the_file_list_columns_resize_with_keyboard_and_pointer() {
+    const TABLE: &str = "proc_io_files";
+    let mut harness = Harness::new(Tab::Details);
+    harness.open_properties_page(i18n::tr(i18n::K::TabIo));
+    harness.wait_for_rows(i18n::tr(i18n::K::PropIoFiles));
+    let width =
+        |harness: &Harness, column: &str| harness.app.shared.settings.col_widths[TABLE][column];
+    assert!(!harness.app.shared.settings.col_widths.contains_key(TABLE));
+
+    // Keyboard: Ctrl+Right on the first column, and all columns in reach.
+    assert!(harness.tab_to(i18n::tr(i18n::K::PropIoColFile)));
+    harness.press_with(Key::ArrowRight, Modifiers::CTRL);
+    let name = width(&harness, "name");
+    harness.press_with(Key::ArrowRight, Modifiers::CTRL);
+    assert!(width(&harness, "name") > name);
+    for _ in 0..40 {
+        harness.press_with(Key::ArrowRight, Modifiers::CTRL | Modifiers::SHIFT);
+    }
+    for _ in 0..6 {
+        harness.press(Key::ArrowRight);
+    }
+    assert_eq!(harness.label(), i18n::tr(i18n::K::PropIoColLastIo));
+    let header = |harness: &Harness, column: &str| {
+        let table = egui::Id::unique(("tmtable", TABLE));
+        let cell = harness.ctx.read_response(table.with(("hdr", column)));
+        cell.expect("the header cell")
+    };
+    let last = header(&harness, "last_io");
+    assert!(
+        last.interact_rect.width() > 0.9 * last.rect.width(),
+        "the focused column is scrolled into view: {:?} of {:?}",
+        last.interact_rect,
+        last.rect
+    );
+
+    // Pointer: drag the separator after "Total" to the left. The value cells
+    // move with the header.
+    let total = header(&harness, "total").rect;
+    let before = width(&harness, "total");
+    let at = |x: f32| egui::pos2(x, total.center().y);
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    harness.send(egui::Event::PointerMoved(at(total.right())));
+    harness.send(button(at(total.right()), true));
+    harness.send(egui::Event::PointerMoved(at(total.right() - 30.0)));
+    harness.send(button(at(total.right() - 30.0), false));
+    assert!((width(&harness, "total") - (before - 30.0)).abs() < 1.0);
+}
+
 #[test]
 fn users_expand_and_collapse_with_the_arrows() {
     let mut harness = Harness::new(Tab::Users);

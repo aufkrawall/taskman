@@ -1789,7 +1789,7 @@ const PROPERTIES_CHROME_WIDTH: f32 = 64.0;
 /// page's file list shows its Size and Last I/O columns without scrolling.
 /// Too wide for the screen, egui clamps it to the viewport.
 const PROPERTIES_DEFAULT_WIDTH: f32 =
-    crate::tabs::process_io::FILE_GRID_MIN_WIDTH + PROPERTIES_CHROME_WIDTH;
+    crate::tabs::process_io::FILE_TABLE_WIDTH + PROPERTIES_CHROME_WIDTH;
 
 fn persist_column_prefs(app: &mut TaskManApp) {
     const TABLE: &str = "details";

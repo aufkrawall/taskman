@@ -3350,15 +3350,14 @@ pub fn consume_dialog_keys(ctx: &egui::Context, space_is_action: bool) -> Dialog
 /// Enter and Space are only consumed while NO widget holds keyboard focus, so
 /// a focused control keeps its native Enter/Space activation
 /// (`FAKE_PRIMARY_CLICKED`) instead of the dialog acting on the key. An open
-/// popup keeps all of them, and a focused text field keeps Left/Right. The
-/// returned `tab`/`shift_tab` are always false.
+/// popup keeps all of them. Left and Right always stay with the controls: they
+/// move the caret of a text field and the active column of a table header. The
+/// returned `tab`/`shift_tab`/`left`/`right` are always false.
 pub fn consume_dialog_keys_tab_through(ctx: &egui::Context, space_is_action: bool) -> DialogKeys {
     let control_focused = ctx.memory(|mem| mem.focused().is_some());
     // A menu or picker open on top of the dialog owns these keys: Escape closes
     // it, not the dialog behind it.
     let popup = egui::Popup::is_any_open(ctx);
-    // Left/Right move the caret of a focused text field.
-    let arrows = !popup && !ctx.text_edit_focused();
     let take = |key| ctx.input_mut(|i| i.consume_key(Default::default(), key));
     DialogKeys {
         escape: !popup && take(egui::Key::Escape),
@@ -3366,8 +3365,8 @@ pub fn consume_dialog_keys_tab_through(ctx: &egui::Context, space_is_action: boo
         space: space_is_action && !popup && !control_focused && take(egui::Key::Space),
         tab: false,
         shift_tab: false,
-        left: arrows && take(egui::Key::ArrowLeft),
-        right: arrows && take(egui::Key::ArrowRight),
+        left: false,
+        right: false,
     }
 }
 
@@ -4553,11 +4552,12 @@ mod tests {
         out.textures_delta.clear();
         assert!(!keys.tab && !keys.shift_tab, "Tab stays with egui");
 
-        // Nothing focused (fresh dialog session): Enter, Escape and the
-        // arrows are the dialog's keys again, and nothing activates.
+        // Nothing focused (fresh dialog session): Enter and Escape are the
+        // dialog's keys again, and nothing activates. The arrows are not.
         let fresh = egui::Context::default();
         let mut keys = DialogKeys::default();
         let mut activated = false;
+        let mut arrow_left = false;
         let mut out = fresh.run_ui(
             raw(vec![
                 key(egui::Key::Escape, none),
@@ -4566,11 +4566,16 @@ mod tests {
             ]),
             |ui| {
                 keys = consume_dialog_keys_tab_through(ui.ctx(), false);
+                arrow_left = ui.input(|i| i.key_pressed(egui::Key::ArrowLeft));
                 activated = ui.button("Ok").clicked();
             },
         );
         out.textures_delta.clear();
-        assert!(keys.escape && keys.left && keys.enter);
+        assert!(keys.escape && keys.enter);
+        assert!(
+            arrow_left && !keys.left,
+            "the arrows stay with the controls"
+        );
         assert!(!activated, "nothing is focused, so nothing activates");
 
         // The hard-trap contract is unchanged: it still consumes Tab so the

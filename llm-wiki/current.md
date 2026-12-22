@@ -115,8 +115,16 @@ Driven by a side-by-side capture against native Windows 11 Task Manager.
   the full `order` (hidden columns keep their slots) and persists through
   `persist_column_prefs`.
 - **Process Properties width.** The window's default width is
-  `process_io::FILE_GRID_MIN_WIDTH` (sum of the file grid's column widths and
-  gaps, pinned by a test) plus `PROPERTIES_CHROME_WIDTH`.
+  `process_io::FILE_TABLE_WIDTH` (sum of the file table's default column widths)
+  plus `PROPERTIES_CHROME_WIDTH`.
+- **I/O page file table.** A `TmTable` (`proc_io_files`) for the header, the
+  widths and the row background, but with its own cells (`show_file_cell`),
+  because their text can be selected. It does not use `scrolled_rows`: the whole
+  page scrolls, so the page also scrolls sideways to the header column that the
+  keyboard is on (`TmTable::focused_column`).
+- **Left/Right in dialogs.** `consume_dialog_keys_tab_through` leaves them to the
+  controls, because table headers in dialogs need them. Only the two-button
+  dialogs (`consume_dialog_keys`) take them.
 - **Processes optional columns.** `InfoColumn` (Type, Publisher, PID,
   Process name, Command line; ids `type`/`publisher`/`pid`/`image`/`cmdline`)
   are toggled from a header right-click or Menu key on a focused header
@@ -553,8 +561,8 @@ keyboard alone):
   Shift+F10); plain `context_menu` is mouse-only.
 - Only a PAGE's table routes Tab to the shell (`tablekit::on_page`, the
   background layer); in a dialog egui walks the dialog's own controls.
-- A list that is not a `TmTable` (the Process I/O file grid) is still ONE
-  focus target with its own selection; its cells use `Sense::CLICK`.
+- A list that is not drawn by `scrolled_rows` (the Process I/O file table) is still
+  ONE focus target with its own selection; its cells use `Sense::CLICK`.
 - Read-only values worth copying go through `details::begin_values` /
   `keyboard_value` (one roving stop), since egui removes labels from Tab.
 - A custom-painted control paints its own focus outline, and so does every

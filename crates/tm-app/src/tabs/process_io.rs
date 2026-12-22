@@ -15,6 +15,7 @@ use crate::app::{ProcessIdentity, TaskManApp};
 use crate::tabs::inspector::{self, Poll};
 use crate::theme;
 use crate::widgets::chart::{self, MultiSeries, TimeAxis, ValueFmt};
+use crate::widgets::tablekit::{self, TmColumn, TmTable};
 
 const MAX_RETAINED_IO_ROWS: usize = 4096;
 
@@ -90,6 +91,9 @@ pub struct State {
     pub file_sort_column: FileSortColumn,
     pub file_sort_ascending: bool,
     pub selected_path: Option<String>,
+    /// The file table's column the keyboard is on, and whether to scroll to it.
+    header_column: Option<usize>,
+    reveal_header_column: bool,
     pub file_error: Option<String>,
     pub file_stale: Option<String>,
     pub file_loading: bool,
@@ -111,6 +115,8 @@ impl Default for State {
             file_sort_column: FileSortColumn::Written,
             file_sort_ascending: false,
             selected_path: None,
+            header_column: None,
+            reveal_header_column: false,
             file_error: None,
             file_stale: None,
             file_loading: false,
@@ -1248,28 +1254,92 @@ pub fn show(
     let copy_row = list_focused
         && ctx.input(|input| input.events.iter().any(|e| matches!(e, egui::Event::Copy)))
         && egui::text_selection::LabelSelectionState::active_selection(&ctx).is_none();
-    let mut selected_row_y = None;
+    let mut selected_shown = false;
     let now = Instant::now();
     let lang = i18n::lang();
 
-    let grid = egui::Grid::new("process-io-files-grid")
-        .num_columns(7)
-        .spacing(Vec2::new(FILE_GRID_GAP, 6.0))
-        .striped(true)
-        .show(ui, |ui| {
-            // Header Row
-            show_file_header_row(
-                ui,
-                pal,
-                state.file_sort_column,
-                state.file_sort_ascending,
-                &mut sort_change,
-            );
-            ui.end_row();
+    let mut table = app
+        .make_table(FILE_LIST_ID, file_table_columns())
+        .with_row_height(FILE_ROW_H);
+    if tablekit::auto_fit_wanted(ui) {
+        let widths = file_table_fit(ui, &display_files, now, lang);
+        table.apply_auto_fit(widths);
+    }
+    let sorted = FILE_COLUMNS
+        .iter()
+        .position(|column| *column == state.file_sort_column)
+        .unwrap_or(0);
+    let list_id = crate::search::content_focus_id(FILE_LIST_ID);
+    // The header and the rows name this node as their parent, so it has to
+    // exist before them.
+    let describe_list = |row_count: usize| {
+        ctx.accesskit_node_builder(list_id, |node| {
+            node.set_role(egui::accesskit::Role::Table);
+            node.set_label(i18n::tr(K::PropIoFiles));
+            node.set_row_count(row_count);
+            node.set_column_count(FILE_COLUMNS.len());
+        });
+    };
+    let file_count = display_files.len();
+    describe_list(file_count);
+    let mut header_column = None;
+    let mut reveal_header_column = false;
 
-            // Rows
-            for file in display_files {
+    let list_rect = ui
+        .scope(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::ZERO;
+            let header = egui::Rect::from_min_size(
+                ui.cursor().min,
+                egui::vec2(table.total_width(), tablekit::HEADER_H1),
+            );
+            sort_change = table
+                .header(ui, pal, Some((sorted, state.file_sort_ascending)), None)
+                .and_then(|column| FILE_COLUMNS.get(column).copied());
+            // The page scrolls sideways, not the table, so the keyboard has to
+            // take the page along. One frame later, because the page scrolls to
+            // the whole header in the frame that focuses it.
+            header_column = table.focused_column(&ctx);
+            if let Some(column) = header_column {
+                if state.reveal_header_column {
+                    ui.scroll_to_rect(table.col_rect(column, header), None);
+                }
+                let resized = table.changed_this_frame() && !ctx.input(|i| i.pointer.any_down());
+                reveal_header_column = resized || header_column != state.header_column;
+                if reveal_header_column {
+                    ctx.request_repaint();
+                }
+            }
+
+            for (index, file) in display_files.into_iter().enumerate() {
                 let is_selected = selected_path.as_deref() == Some(&file.path);
+                if index % 2 == 0 {
+                    let stripe = egui::Rect::from_min_size(
+                        ui.cursor().min,
+                        egui::vec2(table.total_width(), FILE_ROW_H),
+                    );
+                    ui.painter()
+                        .rect_filled(stripe, 0.0, ui.visuals().faint_bg_color);
+                }
+                let (row, row_resp) = table.row(ui, pal, is_selected, &file.path);
+                table.describe_row(ui, &row_resp, &file.name, index);
+                // The cells lie on top of the row, so it never counts as
+                // hovered itself.
+                if row_resp.contains_pointer() && !is_selected {
+                    ui.painter()
+                        .rect_filled(row, 0.0, tablekit::row_hover_fill(pal));
+                }
+                if is_selected {
+                    selected_shown = true;
+                    if moved {
+                        // Only up or down: the row can be wider than the page.
+                        let x = egui::Rangef::point(ui.clip_rect().center().x);
+                        ui.scroll_to_rect(egui::Rect::from_x_y_ranges(x, row.y_range()), None);
+                    }
+                    if copy_row {
+                        ui.ctx().copy_text(file_row_text(file, now, lang));
+                        app.shared.toast(i18n::tr(K::Copied));
+                    }
+                }
 
                 let hover_info = format!(
                     "{}\nAccess: {}{}\nPosition: {}\nSize: {}",
@@ -1296,180 +1366,51 @@ pub fn show(
                         .map_or("—".to_string(), format::format_bytes_loc),
                 );
 
-                // File column
-                let name_cell = ui.allocate_ui_with_layout(
-                    egui::vec2(COL_FILE_MIN_W, 18.0),
-                    egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| {
-                        ui.set_min_size(egui::vec2(COL_FILE_MIN_W, 18.0));
-                        let name_text = if is_selected {
-                            egui::RichText::new(&file.name)
-                                .font(crate::theme::font_semibold_in(ui, 13.0))
-                                .color(pal.accent)
-                        } else {
-                            egui::RichText::new(&file.name)
-                                .font(crate::theme::font_semibold_in(ui, 13.0))
-                        };
-                        let l_resp =
-                            ui.add(egui::Label::new(name_text).selectable(true).truncate());
-                        if file.open_handles == 0 {
-                            ui.weak("(closed)");
-                        } else if file.open_handles > 1 {
-                            ui.weak(format!("({} handles)", file.open_handles));
-                        }
-                        l_resp
-                    },
-                );
-                let name_label_resp = name_cell.inner;
-                if is_selected {
-                    selected_row_y = Some(name_cell.response.rect.y_range());
-                    if moved {
-                        name_cell.response.scroll_to_me(None);
+                for (column, value) in file_cells(file, now, lang).into_iter().enumerate() {
+                    table.describe_cell(ui, column, &value);
+                    let (cell, label) = show_file_cell(
+                        ui,
+                        &table,
+                        column,
+                        row,
+                        row_resp.id.with(("cell", column)),
+                        &value,
+                        (column == 0).then(|| handle_note(file)).flatten(),
+                    );
+                    if cell.clicked()
+                        || label.clicked()
+                        || cell.secondary_clicked()
+                        || label.secondary_clicked()
+                    {
+                        selected_clicked = Some(file.path.clone());
                     }
-                    if copy_row {
-                        ui.ctx().copy_text(file_row_text(file, now, lang));
-                        app.shared.toast(i18n::tr(K::Copied));
-                    }
-                }
-                let name_cell_resp = name_cell.response.interact(egui::Sense::CLICK);
-                if name_cell_resp.clicked()
-                    || name_label_resp.clicked()
-                    || name_cell_resp.secondary_clicked()
-                    || name_label_resp.secondary_clicked()
-                {
-                    selected_clicked = Some(file.path.clone());
-                }
-                name_cell_resp.clone().on_hover_text(&hover_info);
-                name_label_resp.clone().on_hover_text(&hover_info);
-                file_entry_cell_context_menu(
-                    app,
-                    &name_cell_resp,
-                    &name_label_resp,
-                    &file.name,
-                    &file.path,
-                    false,
-                );
-                file_entry_cell_context_menu(
-                    app,
-                    &name_label_resp,
-                    &name_label_resp,
-                    &file.name,
-                    &file.path,
-                    false,
-                );
-
-                // Path column
-                let path_cell = ui.allocate_ui_with_layout(
-                    egui::vec2(COL_PATH_MIN_W, 18.0),
-                    egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| {
-                        ui.set_min_size(egui::vec2(COL_PATH_MIN_W, 18.0));
-                        let path_text = if is_selected {
-                            egui::RichText::new(&file.path).color(pal.accent)
-                        } else {
-                            egui::RichText::new(&file.path)
-                        };
-                        ui.add(egui::Label::new(path_text).selectable(true).truncate())
-                    },
-                );
-                let path_label_resp = path_cell.inner;
-                let path_cell_resp = path_cell.response.interact(egui::Sense::CLICK);
-                if path_cell_resp.clicked()
-                    || path_label_resp.clicked()
-                    || path_cell_resp.secondary_clicked()
-                    || path_label_resp.secondary_clicked()
-                {
-                    selected_clicked = Some(file.path.clone());
-                }
-                path_cell_resp.clone().on_hover_text(&hover_info);
-                path_label_resp.clone().on_hover_text(&hover_info);
-                file_entry_cell_context_menu(
-                    app,
-                    &path_cell_resp,
-                    &path_label_resp,
-                    &file.path,
-                    &file.path,
-                    is_selected && keyboard_menu,
-                );
-                file_entry_cell_context_menu(
-                    app,
-                    &path_label_resp,
-                    &path_label_resp,
-                    &file.path,
-                    &file.path,
-                    false,
-                );
-
-                // Numeric columns helper
-                let mut show_num_cell =
-                    |ui: &mut egui::Ui, text: egui::RichText, raw_str: &str, width: f32| {
-                        let num_cell = ui.allocate_ui_with_layout(
-                            egui::vec2(width, 18.0),
-                            egui::Layout::right_to_left(egui::Align::Center),
-                            |ui| {
-                                ui.set_min_size(egui::vec2(width, 18.0));
-                                ui.add(egui::Label::new(text).selectable(true))
-                            },
-                        );
-                        let num_label_resp = num_cell.inner;
-                        let num_cell_resp = num_cell.response.interact(egui::Sense::CLICK);
-                        if num_cell_resp.clicked()
-                            || num_label_resp.clicked()
-                            || num_cell_resp.secondary_clicked()
-                            || num_label_resp.secondary_clicked()
-                        {
-                            selected_clicked = Some(file.path.clone());
-                        }
-                        num_cell_resp.clone().on_hover_text(&hover_info);
-                        num_label_resp.clone().on_hover_text(&hover_info);
+                    for (resp, keyboard_open) in [
+                        (&cell, column == 1 && is_selected && keyboard_menu),
+                        (&label, false),
+                    ] {
+                        resp.clone().on_hover_text(&hover_info);
                         file_entry_cell_context_menu(
                             app,
-                            &num_cell_resp,
-                            &num_label_resp,
-                            raw_str,
+                            resp,
+                            &label,
+                            &value,
                             &file.path,
-                            false,
+                            keyboard_open,
                         );
-                        file_entry_cell_context_menu(
-                            app,
-                            &num_label_resp,
-                            &num_label_resp,
-                            raw_str,
-                            &file.path,
-                            false,
-                        );
-                    };
-
-                // Read bytes
-                let s = fmt_optional_bytes(file.read_bytes);
-                show_num_cell(ui, egui::RichText::new(&s), &s, COL_READ_W);
-
-                // Written bytes
-                let s = fmt_optional_bytes(file.write_bytes);
-                show_num_cell(ui, egui::RichText::new(&s), &s, COL_WRITE_W);
-
-                // Total bytes
-                let s = fmt_optional_bytes(file.total_bytes);
-                show_num_cell(
-                    ui,
-                    egui::RichText::new(&s).font(crate::theme::font_semibold_in(ui, 13.0)),
-                    &s,
-                    COL_TOTAL_W,
-                );
-
-                // File size
-                let s = file
-                    .file_size
-                    .map_or_else(|| "—".to_string(), format::format_bytes_loc);
-                show_num_cell(ui, egui::RichText::new(&s), &s, COL_SIZE_W);
-
-                // Time since the last transfer
-                let s = fmt_last_io(file.last_io_at, now, lang);
-                show_num_cell(ui, egui::RichText::new(&s), &s, COL_LAST_IO_W);
-
-                ui.end_row();
+                    }
+                }
             }
-        });
+            // Room to grab the last column's separator when scrolled to the end.
+            ui.expand_to_include_x(header.left() + table.total_width() + 6.0);
+            egui::Rect::from_min_max(
+                header.left_bottom(),
+                egui::pos2(header.left() + table.total_width(), ui.min_rect().bottom()),
+            )
+        })
+        .inner;
+    app.persist_table(&table);
+    state.header_column = header_column;
+    state.reveal_header_column = reveal_header_column;
 
     if let Some(col) = sort_change {
         if state.file_sort_column == col {
@@ -1479,15 +1420,12 @@ pub fn show(
             state.file_sort_ascending = col == FileSortColumn::File || col == FileSortColumn::Path;
         }
     }
-    // Interacted after the headers, so Tab goes header, then list.
-    let list = ui.interact(
-        grid.response.rect,
-        crate::search::content_focus_id(FILE_LIST_ID),
-        egui::Sense::focusable_noninteractive(),
-    );
+    // Interacted after the header, so Tab goes header, then list.
+    let list = ui.interact(list_rect, list_id, egui::Sense::focusable_noninteractive());
     list.widget_info(|| {
         egui::WidgetInfo::labeled(egui::Role::Unknown, true, i18n::tr(K::PropIoFiles))
     });
+    describe_list(file_count);
     if list.has_focus() {
         ctx.memory_mut(|memory| {
             memory.set_focus_lock_filter(
@@ -1498,15 +1436,15 @@ pub fn show(
                 },
             )
         });
-        let ring = selected_row_y.map_or(list.rect, |y| {
-            egui::Rect::from_x_y_ranges(list.rect.x_range(), y).expand(2.0)
-        });
-        ui.painter().rect_stroke(
-            ring,
-            2.0,
-            Stroke::new(1.5, pal.accent),
-            egui::StrokeKind::Outside,
-        );
+        // The selected row shows where the keyboard is; without one, the list does.
+        if !selected_shown {
+            ui.painter().rect_stroke(
+                list.rect.expand(2.0),
+                2.0,
+                Stroke::new(1.5, pal.accent),
+                egui::StrokeKind::Outside,
+            );
+        }
     }
     if let Some(path) = selected_clicked {
         ctx.memory_mut(|memory| {
@@ -1520,9 +1458,51 @@ pub fn show(
 
 const FILE_LIST_ID: &str = "proc_io_files";
 
-/// The whole row as Ctrl+C copies it: the keyboard's counterpart of the
-/// per-cell Copy entries.
-fn file_row_text(file: &TrackedFileIo, now: Instant, lang: i18n::Lang) -> String {
+/// Height of a file row.
+const FILE_ROW_H: f32 = 24.0;
+/// Space between a cell's edge and its text, as in the other tables.
+const FILE_CELL_PAD: f32 = 10.0;
+
+/// The file table's columns in display order.
+const FILE_COLUMNS: [FileSortColumn; 7] = [
+    FileSortColumn::File,
+    FileSortColumn::Path,
+    FileSortColumn::Read,
+    FileSortColumn::Written,
+    FileSortColumn::Total,
+    FileSortColumn::Size,
+    FileSortColumn::LastIo,
+];
+/// Default widths of [`FILE_COLUMNS`].
+const FILE_COLUMN_WIDTHS: [f32; 7] = [180.0, 280.0, 100.0, 115.0, 110.0, 100.0, 100.0];
+/// Width of the file table with the default column widths; the Process
+/// Properties window opens at least this wide (plus its chrome).
+pub(crate) const FILE_TABLE_WIDTH: f32 = {
+    let mut total = 0.0;
+    let mut i = 0;
+    while i < FILE_COLUMN_WIDTHS.len() {
+        total += FILE_COLUMN_WIDTHS[i];
+        i += 1;
+    }
+    total
+};
+
+fn file_table_columns() -> Vec<TmColumn> {
+    let [name, path, read, written, total, size, last_io] = FILE_COLUMN_WIDTHS;
+    vec![
+        TmColumn::text("name", i18n::tr(K::PropIoColFile), name),
+        TmColumn::text("path", i18n::tr(K::ColPath), path),
+        TmColumn::num("read", i18n::tr(K::PropIoColRead), read),
+        TmColumn::num("written", i18n::tr(K::PropIoColWritten), written),
+        TmColumn::num("total", i18n::tr(K::PropIoColTotal), total),
+        TmColumn::num("size", i18n::tr(K::PropIoColSize), size),
+        TmColumn::num("last_io", i18n::tr(K::PropIoColLastIo), last_io)
+            .with_tooltip(i18n::tr(K::PropIoLastIoTooltip)),
+    ]
+}
+
+/// The cells of one file row, in the order of [`FILE_COLUMNS`].
+fn file_cells(file: &TrackedFileIo, now: Instant, lang: i18n::Lang) -> [String; 7] {
     [
         file.name.clone(),
         file.path.clone(),
@@ -1533,156 +1513,126 @@ fn file_row_text(file: &TrackedFileIo, now: Instant, lang: i18n::Lang) -> String
             .map_or_else(|| "\u{2014}".to_string(), format::format_bytes_loc),
         fmt_last_io(file.last_io_at, now, lang),
     ]
-    .join("\t")
 }
 
-const COL_FILE_MIN_W: f32 = 160.0;
-const COL_PATH_MIN_W: f32 = 260.0;
-const COL_READ_W: f32 = 85.0;
-const COL_WRITE_W: f32 = 95.0;
-const COL_TOTAL_W: f32 = 105.0;
-const COL_SIZE_W: f32 = 90.0;
-const COL_LAST_IO_W: f32 = 80.0;
-/// Horizontal gap between the file grid's columns.
-const FILE_GRID_GAP: f32 = 16.0;
-/// Width the file grid needs to show every column without scrolling; the
-/// Process Properties window opens at least this wide (plus its chrome).
-pub(crate) const FILE_GRID_MIN_WIDTH: f32 = COL_FILE_MIN_W
-    + COL_PATH_MIN_W
-    + COL_READ_W
-    + COL_WRITE_W
-    + COL_TOTAL_W
-    + COL_SIZE_W
-    + COL_LAST_IO_W
-    + 6.0 * FILE_GRID_GAP;
+/// The whole row as Ctrl+C copies it: the keyboard's counterpart of the
+/// per-cell Copy entries.
+fn file_row_text(file: &TrackedFileIo, now: Instant, lang: i18n::Lang) -> String {
+    file_cells(file, now, lang).join("\t")
+}
 
-/// Paint all seven column headers of the file table.
-fn show_file_header_row(
-    ui: &mut egui::Ui,
-    pal: &theme::Palette,
-    active_col: FileSortColumn,
-    ascending: bool,
-    sort_change: &mut Option<FileSortColumn>,
-) {
-    const COLUMNS: [(K, FileSortColumn, f32, bool); 7] = [
-        (
-            K::PropIoColFile,
-            FileSortColumn::File,
-            COL_FILE_MIN_W,
-            false,
-        ),
-        (K::ColPath, FileSortColumn::Path, COL_PATH_MIN_W, false),
-        (K::PropIoColRead, FileSortColumn::Read, COL_READ_W, true),
-        (
-            K::PropIoColWritten,
-            FileSortColumn::Written,
-            COL_WRITE_W,
-            true,
-        ),
-        (K::PropIoColTotal, FileSortColumn::Total, COL_TOTAL_W, true),
-        (K::PropIoColSize, FileSortColumn::Size, COL_SIZE_W, true),
-        (
-            K::PropIoColLastIo,
-            FileSortColumn::LastIo,
-            COL_LAST_IO_W,
-            true,
-        ),
-    ];
-    for (key, col, width, numeric) in COLUMNS {
-        show_file_header_cell(
+/// What the File column says after the name, unless it is one open handle.
+fn handle_note(file: &TrackedFileIo) -> Option<String> {
+    match file.open_handles {
+        0 => Some("(closed)".to_owned()),
+        1 => None,
+        handles => Some(format!("({handles} handles)")),
+    }
+}
+
+fn file_cell_text(ui: &egui::Ui, column: usize, value: &str) -> egui::RichText {
+    let text = egui::RichText::new(value);
+    match FILE_COLUMNS[column] {
+        FileSortColumn::File | FileSortColumn::Total => {
+            text.font(theme::font_semibold_in(ui, tablekit::FONT_ROW))
+        }
+        _ => text,
+    }
+}
+
+fn rich_text_width(ui: &egui::Ui, text: egui::RichText) -> f32 {
+    egui::WidgetText::from(text)
+        .into_galley(
             ui,
-            pal,
-            i18n::tr(key),
-            col,
-            width,
-            numeric,
-            active_col,
-            ascending,
-            sort_change,
-        );
-    }
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::TextStyle::Body,
+        )
+        .size()
+        .x
 }
 
-/// Paint one clickable file-table header cell with a vector sort caret instead
-/// of Unicode triangle glyphs (which render as tofu boxes on fonts lacking U+25B2/U+25BC).
-#[allow(clippy::too_many_arguments)]
-fn show_file_header_cell(
+/// Space between a file name and its [`handle_note`].
+const HANDLE_NOTE_GAP: f32 = 8.0;
+
+/// Widths that show every value of `files` in full, for a double-click on a
+/// column separator.
+fn file_table_fit(
+    ui: &egui::Ui,
+    files: &[&TrackedFileIo],
+    now: Instant,
+    lang: i18n::Lang,
+) -> [f32; 7] {
+    let mut widths = [0.0f32; 7];
+    for (width, column) in widths.iter_mut().zip(file_table_columns()) {
+        // Padding and the sort arrow.
+        *width = tablekit::text_width(ui, column.label, tablekit::FONT_HDR_LABEL) + 34.0;
+    }
+    for file in files {
+        for (column, value) in file_cells(file, now, lang).iter().enumerate() {
+            let mut width = rich_text_width(ui, file_cell_text(ui, column, value));
+            if column == 0
+                && let Some(note) = handle_note(file)
+            {
+                width += HANDLE_NOTE_GAP + rich_text_width(ui, egui::RichText::new(note));
+            }
+            widths[column] = widths[column].max(width + 2.0 * FILE_CELL_PAD + 1.0);
+        }
+    }
+    widths
+}
+
+/// One cell of a file row: its text can be selected, and a value that does not
+/// fit ends in "…". Returns the responses of the cell and of its text.
+fn show_file_cell(
     ui: &mut egui::Ui,
-    pal: &theme::Palette,
-    label: &str,
-    col: FileSortColumn,
-    width: f32,
-    numeric: bool,
-    active_col: FileSortColumn,
-    ascending: bool,
-    sort_change: &mut Option<FileSortColumn>,
-) {
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 18.0), egui::Sense::click());
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
-    let is_sorted = active_col == col;
-    let text_color = if resp.hovered() {
-        pal.text
+    table: &TmTable,
+    column: usize,
+    row: egui::Rect,
+    id: egui::Id,
+    value: &str,
+    note: Option<String>,
+) -> (egui::Response, egui::Response) {
+    let rect = table.col_rect(column, row);
+    let cell = ui.interact(rect, id, egui::Sense::CLICK);
+    let layout = if table.cols[column].numeric {
+        egui::Layout::right_to_left(egui::Align::Center)
     } else {
-        ui.visuals().text_color()
+        egui::Layout::left_to_right(egui::Align::Center)
     };
-    let painter = ui.painter_at(rect);
-    let galley = painter.layout_no_wrap(
-        label.to_owned(),
-        crate::theme::font_semibold_in(ui, 13.0),
-        text_color,
-    );
-    let center_y = rect.center().y;
-    const CARET_SPACE: f32 = 14.0;
-    if numeric {
-        let label_right = if is_sorted {
-            rect.right() - CARET_SPACE
-        } else {
-            rect.right()
-        };
-        let label_pos = egui::Align2::RIGHT_CENTER
-            .anchor_size(Pos2::new(label_right, center_y), galley.size())
-            .min;
-        painter.galley(label_pos, galley, text_color);
-        if is_sorted {
-            crate::widgets::tablekit::caret(
-                painter,
-                Pos2::new(rect.right() - 5.0, center_y),
-                ascending,
-                pal.text_dim,
-            );
-        }
-    } else {
-        let label_w = galley.size().x;
-        let label_pos = egui::Align2::LEFT_CENTER
-            .anchor_size(Pos2::new(rect.left(), center_y), galley.size())
-            .min;
-        painter.galley(label_pos, galley, text_color);
-        if is_sorted {
-            crate::widgets::tablekit::caret(
-                painter,
-                Pos2::new(rect.left() + label_w + 9.0, center_y),
-                ascending,
-                pal.text_dim,
-            );
-        }
-    }
-    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-    let resp = if col == FileSortColumn::LastIo {
-        resp.on_hover_text(i18n::tr(K::PropIoLastIoTooltip))
-    } else {
-        resp
+    let text = file_cell_text(ui, column, value);
+    let note = note.map(|note| {
+        let note = egui::RichText::new(note).weak();
+        (HANDLE_NOTE_GAP + rich_text_width(ui, note.clone()), note)
+    });
+    let mut label = |salt: &str, x: egui::Rangef, text: egui::RichText| {
+        let area = egui::Rect::from_x_y_ranges(x, rect.y_range());
+        // Ids of the file, not of the position: a new sort order must not hand
+        // a text selection or an open menu to another file.
+        let builder = egui::UiBuilder::new()
+            .scope_id(id.with(salt))
+            .max_rect(area)
+            .layout(layout);
+        let mut child = ui.new_child(builder);
+        child.shrink_clip_rect(area);
+        child.add(
+            egui::Label::new(text)
+                .selectable(true)
+                .truncate()
+                // The row's tooltip has the full name and path already.
+                .show_tooltip_when_elided(column > 1),
+        )
     };
-    if resp.has_focus() {
-        ui.painter().rect_stroke(
-            rect.expand(2.0),
-            2.0,
-            Stroke::new(1.5, pal.accent),
-            egui::StrokeKind::Outside,
-        );
-    }
-    if resp.clicked() {
-        *sort_change = Some(col);
-    }
+    let inner = rect.shrink2(egui::vec2(FILE_CELL_PAD, 0.0)).x_range();
+    let Some((note_width, note)) = note else {
+        return (cell, label("text", inner, text));
+    };
+    // The name gives way to the note, not the other way round.
+    let name_max = (inner.max - note_width).max(inner.min);
+    let name = label("text", egui::Rangef::new(inner.min, name_max), text);
+    let note_min = (name.rect.right() + HANDLE_NOTE_GAP).min(inner.max);
+    label("note", egui::Rangef::new(note_min, inner.max), note);
+    (cell, name)
 }
 
 fn file_entry_cell_context_menu(
@@ -3166,45 +3116,66 @@ mod tests {
         );
     }
 
+    /// The window opens as wide as the default columns, so these have to fit
+    /// their labels, with the sort arrow, and the widest usual values.
     #[test]
-    fn the_file_grid_fits_the_width_the_properties_window_opens_with() {
-        // The window's default width is derived from this constant; if the
-        // header grows past it, Size and Last I/O start behind a scroll bar
-        // again.
-        let pal = theme::DARK;
+    fn the_default_columns_fit_their_labels_and_values() {
         let ctx = egui::Context::default();
-        let screen = egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(2000.0, 100.0));
-        let mut width = 0.0;
-        let output = ctx.run_ui(
-            egui::RawInput {
-                screen_rect: Some(screen),
-                ..Default::default()
-            },
-            |ui| {
-                let mut sort_change = None;
-                width = egui::Grid::new("fit-file-header-grid")
-                    .num_columns(7)
-                    .spacing(Vec2::new(FILE_GRID_GAP, 6.0))
-                    .show(ui, |ui| {
-                        show_file_header_row(
-                            ui,
-                            &pal,
-                            FileSortColumn::Total,
-                            false,
-                            &mut sort_change,
-                        );
-                        ui.end_row();
-                    })
-                    .response
-                    .rect
-                    .width();
-            },
-        );
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for (column, width) in FILE_COLUMN_WIDTHS.into_iter().enumerate() {
+                let key = [
+                    K::PropIoColFile,
+                    K::ColPath,
+                    K::PropIoColRead,
+                    K::PropIoColWritten,
+                    K::PropIoColTotal,
+                    K::PropIoColSize,
+                    K::PropIoColLastIo,
+                ][column];
+                for lang in [i18n::Lang::En, i18n::Lang::De] {
+                    let label = i18n::tr_in(lang, key);
+                    let needed = tablekit::text_width(ui, label, tablekit::FONT_HDR_LABEL) + 34.0;
+                    assert!(needed <= width, "{label}: {needed} > {width}");
+                }
+                let value = rich_text_width(ui, file_cell_text(ui, column, "1,023.99 MB"));
+                assert!(value + 2.0 * FILE_CELL_PAD <= width, "column {column}");
+            }
+        });
         output.drop_without_applying_deltas();
-        assert!(
-            (width - FILE_GRID_MIN_WIDTH).abs() < 1.0,
-            "grid {width} vs constant {FILE_GRID_MIN_WIDTH}"
-        );
+        assert_eq!(FILE_TABLE_WIDTH, FILE_COLUMN_WIDTHS.iter().sum::<f32>());
+        assert_eq!(file_table_columns().len(), FILE_COLUMNS.len());
+    }
+
+    /// A narrow File column shortens the name, not the note behind it.
+    #[test]
+    fn a_narrow_file_column_keeps_the_handle_note() {
+        let ctx = egui::Context::default();
+        let mut table = TmTable::new(FILE_LIST_ID, file_table_columns(), None);
+        table.cols[0].width = 120.0;
+        let mut shown = Vec::new();
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let row = egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(1000.0, FILE_ROW_H));
+            let (cell, name) = show_file_cell(
+                ui,
+                &table,
+                0,
+                row,
+                egui::Id::unique("cell"),
+                "a_rather_long_file_name.log",
+                Some("(closed)".to_owned()),
+            );
+            assert!(name.rect.right() < cell.rect.right() - 40.0);
+        });
+        for clipped in &output.shapes {
+            if let egui::Shape::Text(text) = &clipped.shape {
+                shown.push((text.visual_bounding_rect(), text.galley.elided));
+            }
+        }
+        output.drop_without_applying_deltas();
+        let [(name, true), (note, false)] = shown[..] else {
+            panic!("expected a shortened name and a whole note: {shown:?}");
+        };
+        assert!(name.right() < note.left() && note.right() <= 120.0 - FILE_CELL_PAD + 0.5);
     }
 
     #[test]
@@ -3213,20 +3184,19 @@ mod tests {
         let render_header = |active_col: FileSortColumn, ascending: bool| {
             let ctx = egui::Context::default();
             let screen = egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 100.0));
-            let mut sort_change = None;
             let output = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(screen),
                     ..Default::default()
                 },
                 |ui| {
-                    egui::Grid::new("test-file-header-grid")
-                        .num_columns(6)
-                        .spacing(Vec2::new(16.0, 6.0))
-                        .show(ui, |ui| {
-                            show_file_header_row(ui, &pal, active_col, ascending, &mut sort_change);
-                            ui.end_row();
-                        });
+                    let sorted = FILE_COLUMNS.iter().position(|c| *c == active_col);
+                    TmTable::new(FILE_LIST_ID, file_table_columns(), None).header(
+                        ui,
+                        &pal,
+                        sorted.map(|column| (column, ascending)),
+                        None,
+                    );
                 },
             );
             let mut text_has_triangle = false;

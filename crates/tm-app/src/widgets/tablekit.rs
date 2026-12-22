@@ -1284,8 +1284,12 @@ impl TmTable {
                 pal.text_dim,
             );
             if let Some((_, asc)) = sorted {
-                let cx = if col.numeric {
+                // Beside the label, except where it has the aggregate's line to
+                // itself.
+                let cx = if two_line {
                     cell.right() - 16.0
+                } else if col.numeric {
+                    tx - label_galley.size().x - 9.0
                 } else {
                     tx + label_galley.size().x + 9.0
                 };
@@ -1390,6 +1394,19 @@ impl TmTable {
             .data_mut(|d| d.insert_temp(egui::Id::unique(("tm-hdrfocus", self.id)), focused_now));
 
         clicked
+    }
+
+    /// The column the keyboard is on while the header has the focus, for a page
+    /// that scrolls the table sideways itself.
+    pub fn focused_column(&self, ctx: &egui::Context) -> Option<usize> {
+        let header = egui::Id::unique(("tm-header-focus", self.id));
+        if !ctx.memory(|memory| memory.has_focus(header)) {
+            return None;
+        }
+        let active = ctx.data(|data| {
+            data.get_temp::<&'static str>(egui::Id::unique(("tm-header-active", self.id)))
+        })?;
+        self.cols.iter().position(|column| column.id == active)
     }
 
     /// Display slot the pointer is over, clamped into the reorderable range.
@@ -1531,7 +1548,9 @@ impl TmTable {
         });
     }
 
-    fn describe_cell(&self, ui: &egui::Ui, column: usize, value: &str) {
+    /// Expose a cell of the row painted last to a screen reader. The cell
+    /// painters do this themselves; only a caller that draws its own needs it.
+    pub fn describe_cell(&self, ui: &egui::Ui, column: usize, value: &str) {
         let Some(id) = self.current_row.get() else {
             return;
         };
@@ -2859,6 +2878,31 @@ mod tests {
         });
         out.textures_delta.clear();
         left.get()
+    }
+
+    #[test]
+    fn the_sort_arrow_never_covers_the_label() {
+        let ctx = egui::Context::default();
+        for column in 0..table().cols.len() {
+            let label = table().cols[column].label;
+            let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                table().header(ui, &crate::theme::DARK, Some((column, false)), None);
+            });
+            let mut arrow = None;
+            let mut text = None;
+            for clipped in &output.shapes {
+                match &clipped.shape {
+                    egui::Shape::Path(path) => arrow = Some(Rect::from_points(&path.points)),
+                    egui::Shape::Text(shape) if shape.galley.text() == label => {
+                        text = Some(shape.visual_bounding_rect());
+                    }
+                    _ => {}
+                }
+            }
+            output.drop_without_applying_deltas();
+            let (arrow, text) = (arrow.expect("an arrow"), text.expect("a label"));
+            assert!(!arrow.intersects(text), "{label}: {arrow:?} over {text:?}");
+        }
     }
 
     #[test]
