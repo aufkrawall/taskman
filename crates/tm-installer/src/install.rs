@@ -129,6 +129,25 @@ fn install_program_files(
     }
 }
 
+/// Classify the optional post-install launch.
+///
+/// The install is complete and already removable at this point (program files,
+/// service, Add/Remove Programs entry and shortcuts are done), so a launch that
+/// cannot happen is a *skipped optional step* with its reason — never a failed
+/// install. A machine with UAC disabled (`EnableLUA=0`), a credential-elevated
+/// setup token, or a desktop-less deployment each end here, and reporting
+/// "Setup failed" for them claimed the files were not installed.
+#[cfg(any(windows, test))]
+fn launch_outcome(started: Result<()>) -> (StepState, String) {
+    match started {
+        Ok(()) => (StepState::Done, "started".to_string()),
+        Err(error) => (
+            StepState::Skipped,
+            format!("Task Manager was not started automatically: {error}"),
+        ),
+    }
+}
+
 /// Install (or upgrade) Task Manager. Safe to run over an existing install:
 /// the service helper stops the old service generation before replacing files.
 pub fn install(opts: &Options, emit: Sink<'_>) -> Result<()> {
@@ -147,9 +166,6 @@ pub fn install(opts: &Options, emit: Sink<'_>) -> Result<()> {
         }
         let user = crate::user::InstallUser::resolve()?;
         let sid = user.sid()?;
-        if opts.launch {
-            user.ensure_launchable()?;
-        }
         let install_dir = win::install_dir()?;
         // The payload and the uninstaller copy come from the image pinned at
         // startup, never from re-opening the launch path.
@@ -285,11 +301,14 @@ pub fn install(opts: &Options, emit: Sink<'_>) -> Result<()> {
             at += 1;
         }
 
-        // 6. Optional launch.
+        // 6. Optional launch. Best-effort by design: everything above is
+        //    installed and removable, so a refused or failed autostart is
+        //    reported on this step (and in the setup log) without turning a
+        //    successful install into a failed one.
         if opts.launch {
             step(at, StepState::Running, "starting Task Manager".into());
-            user.launch(&install_dir.join(APP_EXE))?;
-            step(at, StepState::Done, "started".into());
+            let (state, detail) = launch_outcome(user.launch(&install_dir.join(APP_EXE)));
+            step(at, state, detail);
         }
 
         Ok(())
@@ -647,5 +666,47 @@ mod tests {
         let lines = describe(&Options::default());
         assert_eq!(lines.len(), install_steps(&Options::default()).len());
         assert!(lines[0].starts_with("1. "));
+    }
+
+    /// Report of a real install (UAC disabled, `EnableLUA=0`): the post-install
+    /// launch failed and the wizard said "Setup failed" for an installation
+    /// that had already completed. The launch is optional and the last step, so
+    /// it reports as skipped-with-reason and the install still succeeds.
+    #[test]
+    fn a_failed_post_install_launch_does_not_fail_the_install() {
+        let (state, detail) = launch_outcome(Err(TmError::platform(
+            "launch Task Manager",
+            "no desktop user token is available",
+        )));
+        assert_eq!(state, StepState::Skipped);
+        assert!(
+            detail.starts_with("Task Manager was not started automatically:")
+                && detail.contains("no desktop user token is available"),
+            "the step must keep the reason: {detail}"
+        );
+
+        let (state, detail) = launch_outcome(Ok(()));
+        assert_eq!(state, StepState::Done);
+        assert_eq!(detail, "started");
+    }
+
+    /// The launch is the LAST step: everything before it has to stand on its
+    /// own, otherwise "skipped" would hide a half-finished install.
+    #[test]
+    fn the_launch_step_is_last_and_after_the_uninstaller_registration() {
+        let opts = Options {
+            desktop: true,
+            launch: true,
+            ..Options::default()
+        };
+        let steps = install_steps(&opts);
+        assert_eq!(steps.last(), Some(&"Launch Task Manager"), "{steps:?}");
+        assert!(
+            steps
+                .iter()
+                .position(|s| *s == "Register uninstaller in Settings")
+                < steps.iter().position(|s| *s == "Launch Task Manager"),
+            "{steps:?}"
+        );
     }
 }

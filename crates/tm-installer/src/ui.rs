@@ -686,6 +686,15 @@ fn done_page(ui: &mut egui::Ui, pal: &theme::Palette, app: &SetupApp) {
                     .color(pal.text_dim),
                 );
             }
+            // An optional step that did not happen (the post-install launch)
+            // keeps its reason: the install is complete, but the user has to
+            // know why Task Manager did not come up.
+            for (_, state, detail) in &app.steps {
+                if *state == StepState::Skipped && !detail.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new(detail).size(11.0).color(pal.text_dim));
+                }
+            }
         }
         Some(Err(error)) => {
             if let Some((label, _, _)) = app.steps.iter().find(|step| step.1 == StepState::Failed) {
@@ -960,6 +969,38 @@ mod tests {
         app.page = Page::Options;
         let texts = painted_texts(&ctx, &mut app);
         text_rect(&texts, "Launch Task Manager when setup completes");
+    }
+
+    /// A skipped optional step (the post-install launch) must not read as a
+    /// failed install: the page keeps "Completed" and still names the reason,
+    /// so "UAC is disabled here" or "start it from the Start menu" is visible
+    /// instead of "Setup failed".
+    #[test]
+    fn done_page_reports_a_skipped_launch_as_completed_with_its_reason() {
+        let (ctx, mut app) = harness();
+        app.page = Page::Done;
+        app.finished = Some(Ok(()));
+        let index = app
+            .steps
+            .iter()
+            .position(|(label, _, _)| label == "Launch Task Manager")
+            .expect("default options plan the launch step");
+        app.steps[index].1 = StepState::Skipped;
+        app.steps[index].2 = "Task Manager was not started automatically: platform API \
+                             failure: start Task Manager: setup has no interactive desktop \
+                             to start it on (deployment); start it from the Start menu"
+            .into();
+        let texts = painted_texts(&ctx, &mut app);
+        text_rect(&texts, "Completed");
+        text_rect(&texts, "Task Manager was installed successfully.");
+        text_rect(&texts, "Task Manager was not started automatically");
+        assert!(
+            !texts
+                .iter()
+                .any(|(text, _)| text.starts_with("Setup failed")),
+            "a skipped optional step must not claim setup failed: {:?}",
+            texts.iter().map(|(t, _)| t).collect::<Vec<_>>()
+        );
     }
 
     /// A bare build output must be refused up front - before the wizard lets

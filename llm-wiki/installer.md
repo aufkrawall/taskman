@@ -73,9 +73,14 @@ Steps (visible in the wizard and in `--dry-run`):
    removable even if a later step fails. The copy is skipped when setup
    already runs from that file (file identity, not path text).
 5. Shortcuts (per-user Start menu by default, desktop opt-in).
-6. Optional launch with the desktop user's unelevated token and environment
-   (`CreateProcessWithTokenW`); no elevated fallback. Token elevation is checked
-   before touching the installation when launch is requested.
+6. Optional launch with the desktop user's token and environment
+   (`CreateProcessWithTokenW`); no elevated fallback from setup's own token.
+   Token elevation is checked before the process is created, and the launch is
+   **best-effort**: everything is installed and removable by the time it runs
+   (program files, service, Add/Remove Programs entry, shortcuts), so a
+   refused or failed launch reports on that step and in the setup log and the
+   install still succeeds. It used to abort the whole setup, which turned a
+   complete install into "Setup failed" (report of a real machine).
    The duplicated primary token needs `TOKEN_ADJUST_DEFAULT` and
    `TOKEN_ADJUST_SESSIONID` in addition to query/duplicate/assign-primary rights:
    the Secondary Logon launch path otherwise returns access denied (`0x80070005`).
@@ -118,8 +123,18 @@ Deliberate constraints:
   enroll the administrator instead of the desktop user. Only setup's existing
   debug privilege is enabled to open another account's shell token; no global
   debugger settings change. Without a shell, the calling account owns enrollment
-  and shortcuts, and elevated post-install launch is refused. A launch failure
-  after installation reports the failure without rolling back installed files.
+  and shortcuts.
+  **Launch eligibility comes from the token, not from "elevated or not"**
+  (`launchable`/`require_launchable`): an unelevated token is always fine; an
+  elevated token is fine only if it came from the shell *and* is not a UAC-split
+  token (`TokenElevationTypeDefault`); a split (`Full`) token and an elevated
+  token from setup's own process (LocalSystem/session-0 deployment) are refused
+  with the reason. Keying on `TokenIsElevated` alone broke every install on a
+  machine with UAC fully disabled (`EnableLUA=0`): the shell token is elevated
+  there, but it is the account's *only* token, so launching with it is exactly
+  what the Start menu shortcut does. Setup used to refuse before doing any work,
+  so nothing was installed at all. A launch failure after installation reports
+  the failure without rolling back installed files.
 - **Install directory is fixed** at `%ProgramFiles%\TaskMan` and `/D=` is
   rejected with an explanation: the broker pins the installed GUI/service
   path (see `core-service.md`), so a custom directory would break the service
@@ -199,7 +214,16 @@ surfaced; wizard and silent progress both reach the setup log.
   the header/footer bands' 18px), each option's description is indented under
   its checkbox label, and the Done page offers only "Close" — the "run Task
   Manager when setup completes" Options checkbox is the single launch prompt
-  (it drives `install.rs`'s post-install launch), never a second button.
+  (it drives `install.rs`'s post-install launch), never a second button. The
+  Done page must also keep "Completed" and name the reason when the launch step
+  was skipped (a machine with UAC disabled, a consent-elevated desktop token).
+- Launch eligibility is pinned as a matrix in `user.rs`
+  (`uac_disabled_shell_token_is_launchable`,
+  `uac_consent_elevation_is_refused_even_from_the_shell`,
+  `desktopless_native_elevated_token_is_refused`,
+  `unelevated_tokens_stay_launchable_from_any_source`) and
+  `install.rs`'s `launch_outcome` classification keeps a failed launch out of
+  the install result (`a_failed_post_install_launch_does_not_fail_the_install`).
 - `taskman-payload verify <setup.exe>` re-parses a finished artifact and
   hash-checks every embedded entry. `build.py` embeds into
   `target/<profile>/<name>.partial`, verifies that, and only then moves it

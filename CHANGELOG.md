@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Fixed
+
+- **Setup on PCs with UAC turned off:** installing failed with "Setup failed – launch Task Manager: no unelevated desktop token is available" and left nothing installed. With UAC disabled (`EnableLUA=0`) there is no unelevated token at all — the shell already runs as administrator — and setup treated that as fatal. The post-install launch now accepts a desktop token that the system never filtered (`TokenElevationTypeDefault`), while still refusing a UAC-consent/credential-elevated administrator token and a desktop-less deployment token.
+- **Post-install launch no longer fails the install:** the optional "Launch Task Manager when setup completes" step runs after program files, the background service, the uninstaller registration and the shortcuts are done, so a launch that is refused or fails is now reported on that step (and in the setup log) instead of turning a complete installation into "Setup failed". The completion page keeps "Completed" and names the reason. Silent installs deployed by a system account (`/S` as LocalSystem, no interactive shell) used to exit with an error for the same reason and now simply skip the launch.
+
 ### Changed
 
 - **Release-bump CI:** metadata-only version-bump commits now carry GitHub's `[skip ci]` and are pushed only after the exact release tree passes the full local gate, avoiding a redundant workflow run on the new SHA. Normal code changes and pull requests still run CI.
