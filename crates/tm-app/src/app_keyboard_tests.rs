@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use tm_platform::actions::*;
 
 /// Every capability on and a few rows per list, so each page and properties
-/// sub-page draws its real controls.
-struct FullActions;
+/// sub-page draws its real controls. Shared with `damage_tests.rs`.
+pub(crate) struct FullActions;
 
 impl PlatformActions for FullActions {
     fn capabilities(&self) -> Capabilities {

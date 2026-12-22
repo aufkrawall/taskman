@@ -256,6 +256,18 @@ pub fn is_window_cloaked(_hwnd: isize) -> bool {
     false
 }
 
+/// Mark the whole client area as needing a repaint, without erasing it — the
+/// repair after any cycle that can cost the window its composed content (see
+/// [`win::window_chrome::invalidate_client_area`]). Non-Windows hosts ignore
+/// it.
+#[cfg(target_os = "windows")]
+pub fn invalidate_client_area(hwnd: isize) {
+    win::window_chrome::invalidate_client_area(hwnd);
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn invalidate_client_area(_hwnd: isize) {}
+
 /// Install the presentation gate on the main window: keep it off the compositor
 /// until a real frame is on screen, and give its client area the app's own
 /// background colour so no erase can show white.

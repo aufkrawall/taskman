@@ -15,6 +15,7 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_CLOAK, DWMWA_SYSTEMBACKDROP_TYPE,
     DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWINDOWATTRIBUTE, DwmSetWindowAttribute,
 };
+use windows::Win32::Graphics::Gdi::InvalidateRect;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
     EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, HWND_NOTOPMOST, HWND_TOPMOST, IsIconic,
@@ -327,6 +328,37 @@ pub(super) fn set_cloaked_raw(hwnd: isize, cloaked: bool) {
             cloaked,
             "DWM refused the window cloak state"
         );
+    }
+}
+
+/// Mark the whole client area of `hwnd` as needing a repaint, without erasing
+/// it (`bErase = FALSE`).
+///
+/// This is the repair for every path that can cost the window its composed
+/// content: a hide/show cycle drops it (`set_cloaked` documents this for
+/// SW_HIDE), a cloak suspends composition, and a cloaked window still
+/// receives WM_PAINT, whose BeginPaint erases the update region with the
+/// presentation gate's background brush. The software renderer cannot see any
+/// of that — `IsWindowVisible` stays true across a cloak, so its
+/// `presented_while_visible` flag stays set and every present afterwards is
+/// damage-only: the retained DIB holds the correct last frame, but nothing
+/// re-blits the regions the cycle lost, and they stay background-coloured
+/// until some unrelated damage (a hover) covers them.
+///
+/// Invalidating everything forces the next frame — a WM_PAINT always runs one
+/// synchronously — to merge the full update rect into its present set and
+/// re-blit the whole client area from the DIB. Because nothing is erased, a
+/// frame that cannot run leaves the region invalid instead of destroying
+/// more pixels, and the next frame that does run repaints it.
+pub fn invalidate_client_area(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    // SAFETY: `hwnd` is a live window handle on the calling thread (all
+    // callers pass the main window's handle from the window thread); a null
+    // rect invalidates the whole client area.
+    unsafe {
+        let _ = InvalidateRect(Some(HWND(hwnd as *mut std::ffi::c_void)), None, false);
     }
 }
 

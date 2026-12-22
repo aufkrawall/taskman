@@ -1184,6 +1184,11 @@ struct NativeApp {
     present_gate_ticks: u8,
     #[cfg(target_os = "windows")]
     present_gate_started: Option<std::time::Instant>,
+    /// Last cloak state DWM reported for the window, watched so an uncloak
+    /// nobody here performed (virtual-desktop switch, shell) is answered with
+    /// a full repaint — see `finish_reveal`.
+    #[cfg(target_os = "windows")]
+    cloak_observed: bool,
     /// Latest monitor size egui reported; a change means the display layout
     /// changed under the window.
     #[cfg(target_os = "windows")]
@@ -1262,6 +1267,8 @@ impl NativeApp {
             present_gate_ticks: 0,
             #[cfg(target_os = "windows")]
             present_gate_started: None,
+            #[cfg(target_os = "windows")]
+            cloak_observed: false,
             #[cfg(target_os = "windows")]
             last_monitor_size: None,
             #[cfg(target_os = "windows")]
@@ -2201,9 +2208,13 @@ impl NativeApp {
         // A window another party (virtual desktops, the shell) left cloaked
         // would be "shown" yet invisible: repair that before anything is
         // answered. A cloak that outlived the gate would leave the window
-        // unreachable, so it is cleared whichever side set it.
+        // unreachable, so it is cleared whichever side set it. The uncloak
+        // itself can cost the composed content, so the client area is
+        // invalidated too — the next frame re-blits everything from the
+        // retained buffer (see `window_chrome::invalidate_client_area`).
         if tm_platform::present_gate_held() || tm_platform::is_window_cloaked(hwnd) {
             tm_platform::set_window_cloaked(hwnd, false);
+            tm_platform::invalidate_client_area(hwnd);
         }
         // Re-fit: the restore ran before the window had its final geometry, so
         // a monitor that went away can leave it at its old off-screen place.
@@ -2302,6 +2313,24 @@ impl NativeApp {
         if self.show_ack_pending && !self.present_gate_held && answered {
             tm_platform::win::instance::acknowledge_show();
             self.show_ack_pending = false;
+        }
+        // Watch the compositor's cloak bit. An uncloak nobody here performed
+        // (a virtual-desktop switch back, the shell) can cost the window its
+        // composed content, and the software renderer cannot see cloaks —
+        // `IsWindowVisible` stays true — so its presents stay damage-only and
+        // never re-blit what was lost; the missing regions then recover only
+        // where some unrelated damage (a hover) happens to land. Invalidate
+        // so the next frame repaints everything from the retained buffer.
+        // Our own gate release invalidates already; this catches the cycles
+        // nobody here drove.
+        if hwnd != 0 {
+            let cloaked = tm_platform::is_window_cloaked(hwnd);
+            if cloaked != self.cloak_observed {
+                self.cloak_observed = cloaked;
+                if !cloaked {
+                    tm_platform::invalidate_client_area(hwnd);
+                }
+            }
         }
         if self.show_ack_pending || self.present_gate_held {
             // The countdown must not stall on an idle, event-driven UI.

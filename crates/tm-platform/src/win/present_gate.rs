@@ -499,6 +499,12 @@ pub fn present_gate_release(hwnd: isize) -> bool {
     }
     let target = if hwnd != 0 { hwnd } else { held_hwnd };
     if target != 0 {
+        // Invalidate BEFORE uncloaking, so the paint request is already
+        // queued when the window becomes composable. See
+        // `window_chrome::invalidate_client_area` for why a hold/release
+        // cycle can cost the window its composed content while the software
+        // renderer's presents stay damage-only.
+        super::window_chrome::invalidate_client_area(target);
         super::window_chrome::set_cloaked_raw(target, false);
     }
     tracing::debug!(hwnd = target, "presentation gate released the window");

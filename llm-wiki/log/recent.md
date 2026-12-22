@@ -1,3 +1,46 @@
+## 2026-12-22 - CPU renderer: blank window areas after reveal cycles (painter exonerated, present path fixed)
+
+- Reported (screenshot, Drivers tab): after scrolling/sorting, whole regions — the title strip and
+  the sidebar — stayed blank in the app's background colour, recovering only where the cursor
+  hovered. CPU renderer, Windows.
+- **The tile-damage painter was exonerated first.** New headless gate `crates/tm-app/src/damage_tests.rs`
+  drives the real `TaskManApp` frame by frame (wheel scroll, sort clicks, a hover sweep over the
+  whole window, page switches, selection) and after EVERY frame asserts the incrementally painted
+  buffer is bit-identical to a from-scratch full repaint of the same shapes — mirroring
+  `software_integration.rs` (texture deltas before paint, freed after; live shape context; DIB age
+  1). Runs at ppp 1.0 and 1.5 (the field machine is 150 %). Both pass, so the DIB always holds the
+  correct frame; the loss is screen-side.
+- **Screenshot forensics:** the missing regions align exactly to the 64 px tile grid (tile rows 0-2
+  full width; tile column 4 painted while columns 0-3 are blank) and are coloured exactly
+  (25,25,25) — `palette.window_bg`, which is the presentation gate's WM_ERASEBKGND brush colour.
+  No app paint produces that colour in the sidebar area (sidebar fill is (32,32,32), the eframe
+  clear colour is (12,12,12)), so the screen was erased/invalidated and never re-blitted; the
+  painted fragments are the tiles that did get re-blitted (presents blit tile-aligned dirty rects).
+- **Root cause class:** a reveal cycle can cost the window its composed content (hide/show drops
+  it; a cloak suspends composition; a cloaked window still gets WM_PAINT, whose BeginPaint erases
+  update regions with the gate brush). The software renderer cannot see a cloak — `IsWindowVisible`
+  stays true — so `presented_while_visible` stays set and every present afterwards is damage-only;
+  on an event-driven idle window nothing re-blits the lost regions until a hover damages them.
+  `present_gate_release` uncloaked without forcing any re-blit, and the app-side "painted" signal
+  is the `ui` pass, not a successful present (known-debt acknowledged this).
+- **Field evidence:** today's log shows 6 cold starts, 3 "show request from another launch"
+  restores, and 4× "present gate: uncovered the window without a painted frame ticks=8
+  waited_ms=513" timeouts on a loaded machine (slow sampling ticks of 1-2 s); window 2563x1754 px
+  at ppp 1.5, sub-pixel text Rgb, system fonts applied after the first frame.
+- **Fix:** `window_chrome::invalidate_client_area` (new; `InvalidateRect(..., bErase=FALSE)` —
+  non-destructive, a bailing frame leaves the region invalid instead of erasing it).
+  `present_gate_release` invalidates the whole client area BEFORE uncloaking, so the queued
+  WM_PAINT forces a frame that merges the full update rect and re-blits everything from the
+  retained DIB. `NativeApp::release_present_gate` also invalidates when clearing a third-party
+  cloak, and `finish_reveal` now watches DWM's cloak bit every logic pass and invalidates on any
+  uncloak nobody here performed (virtual-desktop switch, shell) — closing the documented
+  third-party-cloak residual. GPU backends were never affected (full-swapchain presents).
+- **Residual / unverified end to end:** the exact trigger sequence was not reproduced live (the
+  user's instance was in the tray); the fix restores the invariant "after every reveal the screen
+  equals the retained buffer" for the whole class. GUI confirmation is manual: restart and
+  scroll/sort/restore. If it recurs, instrument `present_rects` (log dirty rects vs OS update rect)
+  and check whether a WM_PAINT arrived whose frame bailed.
+
 ## 2026-12-22 - Driver base addresses over broker protocol v16
 
 - Reported: the Drivers tab's **Base address** column was empty for every row while the elevation

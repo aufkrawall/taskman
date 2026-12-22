@@ -229,6 +229,22 @@ cached handle cannot strand a cloak. The hold is released from
 (`REVEAL_MIN_TICKS = 2`), bounded by 8 passes / 2 s — a held window is always
 revealed, because an invisible task manager is worse than a flash.
 
+**Every release re-blits everything.** A hold/release cycle can cost the window
+its composed content (hide/show drops it; a cloak suspends composition; a
+cloaked window still receives WM_PAINT, whose BeginPaint erases update regions
+with the gate brush), and the software renderer cannot see a cloak —
+`IsWindowVisible` stays true, so `presented_while_visible` stays set and its
+presents remain damage-only. `present_gate_release` therefore invalidates the
+whole client area (`window_chrome::invalidate_client_area`, `bErase = FALSE`)
+BEFORE uncloaking: the queued WM_PAINT forces a frame that merges the full
+update rect and re-blits everything from the retained DIB, which a headless
+gate (`app::damage_tests`) proves always holds the correct frame. `finish_reveal`
+also watches DWM's cloak bit every logic pass and invalidates on any uncloak
+nobody here performed (virtual-desktop switch, shell) — a third-party uncloak
+carries no message, so this poll is the only way to see it. Before this, lost
+regions stayed background-coloured until a hover damaged them (field report,
+2026-12-22; see `log/recent.md`).
+
 A third-party uncloak (virtual-desktop switch, shell) carries no message, so it
 is not a gate transition: the cloak is cleared on release if DWM still reports
 the window cloaked.
@@ -552,7 +568,10 @@ on this host.
   are covered by unit tests over their pure policy and by the whole workspace gate, but the
   scenario that matters — a display mode change, an exclusive-fullscreen game, a hung
   renderer — cannot be reproduced headlessly. `tools/test-resize.ps1` and the
-  `TASKMAN_FPS_PROBE=1` overlay are the intended manual checks.
+  `TASKMAN_FPS_PROBE=1` overlay are the intended manual checks. The 2026-12-22 blank-region
+  report added one more manual check: reveal/restore cycles (tray, Ctrl+Shift+Esc, taskbar)
+  followed by scrolling — the release-time client-area invalidation is the repair, and a
+  recurrence means a WM_PAINT arrived whose frame bailed (instrument `present_rects`).
 - **DirectWrite as the glyph source.** The blend parameters already come from DirectWrite;
   the *rasterization* is still epaint's own 3x path. `IDWriteGlyphRunAnalysis` with
   `DWRITE_TEXTURE_CLEARTYPE_3x1` would give bitmaps identical to Windows'. It also requires
@@ -621,7 +640,7 @@ on this host.
   - Uniform untextured triangle fast paths (opaque and translucent) with single-branch edge testing.
   - Text blitting with hoisted `linear_u16` LUTs, clamped row slices, and solid-glyph interior bypass.
   - Full-target memset clear path.
-  - 64×64 tile damage tracking (`egui_software::damage`, `Painter::paint_shapes_damaged`, the `age() == 1` present-in-damage path — `BitBlt` + `ValidateRect` per dirty rect on Windows, `softbuffer::Buffer::present_with_damage` elsewhere — and not restored from hidden), skipping unchanged frames completely and repainting/presenting only dirty tiles on partial updates. The buffer's age is the SURFACE's to report: the tracker compares shapes, not pixels, so an incremental paint is sound only when the buffer it is handed really holds the previous frame. Windows answers with its DIB's presented flag; the softbuffer surface must answer with `softbuffer::Buffer::age()`. A local "we presented something" flag is not equivalent and was the Linux corruption: nothing in it changes when the backend hands back a *different* buffer. Softbuffer's Wayland backend keeps two `wl_shm` buffers and swaps them per present, so a leased buffer is 0 or 2 frames old and never 1 — Wayland therefore full-paints every frame, while X11 (one SHM segment per surface, age reset when it is reallocated) keeps the incremental path and a resize forces a full paint instead of painting into a reallocated segment. Restoring tile skipping behind a ring needs a damage cache per buffer slot; see `known-debt.md`.
+  - 64×64 tile damage tracking (`egui_software::damage`, `Painter::paint_shapes_damaged`, the `age() == 1` present-in-damage path — `BitBlt` + `ValidateRect` per dirty rect on Windows, `softbuffer::Buffer::present_with_damage` elsewhere — and not restored from hidden), skipping unchanged frames completely and repainting/presenting only dirty tiles on partial updates. The buffer's age is the SURFACE's to report: the tracker compares shapes, not pixels, so an incremental paint is sound only when the buffer it is handed really holds the previous frame. Windows answers with its DIB's presented flag; the softbuffer surface must answer with `softbuffer::Buffer::age()`. A local "we presented something" flag is not equivalent and was the Linux corruption: nothing in it changes when the backend hands back a *different* buffer. Softbuffer's Wayland backend keeps two `wl_shm` buffers and swaps them per present, so a leased buffer is 0 or 2 frames old and never 1 — Wayland therefore full-paints every frame, while X11 (one SHM segment per surface, age reset when it is reallocated) keeps the incremental path and a resize forces a full paint instead of painting into a reallocated segment. Restoring tile skipping behind a ring needs a damage cache per buffer slot; see `known-debt.md`. The painter's soundness is pinned end-to-end by `app::damage_tests` (real app frames, damaged vs full repaint bit-for-bit, ppp 1.0 and 1.5) — added 2026-12-22 when a blank-region field report initially suspected this tracker; the loss turned out to be screen-side (see the presentation-gate section).
   - Taskman process table caching by reference, avoiding per-frame vector cloning.
   - IconCache O(1) lazy expiration and direct unmultiplied upload.
   Remaining potential work: SIMD for span fills.

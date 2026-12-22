@@ -473,7 +473,15 @@ remain follow-up rather than being simulated in headless tests:
   software backend's `present_rects`; a failed present therefore still lets
   the ack deadline fire with a warning. A precise signal needs a post-present
   callback in the eframe fork; the minimized-window re-fit now happens in the
-  ack path.
+  ack path. Related, fixed 2026-12-22: because the signal is not a present
+  proof and `IsWindowVisible` stays true across a cloak, a reveal cycle could
+  leave the screen showing erased regions that damage-only presents never
+  re-blitted (blank areas recovering on hover) — `present_gate_release` now
+  invalidates the whole client area on every release and `finish_reveal`
+  watches DWM's cloak bit for third-party uncloaks, so the next frame
+  re-blits everything from the retained DIB. Remaining residual: a present
+  that fails *after* the release invalidation is answered only by the
+  paint-error retry, not by the ack.
 - **Startup rows and their derived targets are published under two locks.**
   The worker writes `startup_derived` then `startup_cache`, and the UI reads
   them in that order; a descheduled writer can still present new targets with

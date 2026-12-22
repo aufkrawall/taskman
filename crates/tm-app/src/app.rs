@@ -3854,6 +3854,10 @@ pub(crate) fn create_app_actions(mock: bool) -> Arc<dyn PlatformActions> {
 mod keyboard_tests;
 
 #[cfg(test)]
+#[path = "damage_tests.rs"]
+mod damage_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
