@@ -1,3 +1,18 @@
+## 2026-12-22 - all dependencies and build tools updated
+
+- Every crate is at its newest release, except what others hold back: egui's text crates (held by
+  upstream egui), and second copies of `windows` 0.62 (wgpu-hal, gpu-allocator, accesskit) and `zbus` 5
+  (accesskit_unix, atspi). The "unmaintained" notes for zvariant 5 and zbus_names stay until those move.
+- `sysinfo` 0.40 returns errors where it used to return zeros, so `SystemMisc::uptime_s` and
+  `boot_epoch_s` are `Option`s now, and an unknown uptime opens no startup-impact window.
+- `zbus` 6 has no blocking API. The tray thread wraps each bus round trip in `zbus::block_on`; between
+  them zbus's helper thread serves the panel's calls. Never wait synchronously inside such a future.
+  Standard D-Bus errors arrive as `zbus::Error::FDO`, no longer as `MethodError`.
+- `the_icon_answers_while_its_thread_waits` runs the tray against a fake panel on a real session bus;
+  CI's Linux job runs it with `dbus-run-session`.
+- Zig pin 0.17.1; an older release below `.zig` is no longer picked up. CI uses the v7 actions and
+  Python 3.15. Minimum Rust version 1.95.
+
 ## 2026-12-22 - I/O page: resizable file columns
 
 - Asked: resize the columns of Process Properties -> I/O like in the other tables. The list was an

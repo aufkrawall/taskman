@@ -538,7 +538,7 @@ impl Sampler {
     /// (user map, disk/network lists, first full refresh) is built lazily on
     /// the first `sample()` call, which runs on the engine thread.
     pub fn new() -> Self {
-        let mut sys = System::new();
+        let mut sys = System::new().expect("sysinfo supports this system");
         // Lightweight warmup only. Even the static CPU/SMBIOS probes are
         // deferred: they parse firmware tables and must not run on whatever
         // thread constructed us (implement.md §6.1).
@@ -548,8 +548,8 @@ impl Sampler {
 
         Self {
             sys,
-            disks: Disks::new(),
-            networks: Networks::new(),
+            disks: Disks::new().expect("sysinfo supports this system"),
+            networks: Networks::new().expect("sysinfo supports this system"),
             cpu_static: None,
             prev_net_totals: HashMap::new(),
             last_tick: None,
@@ -593,7 +593,7 @@ impl Sampler {
         self.cpu_static = Some(cpu_info::CpuStatic::probe());
         self.ram_static = Some(memory_info::probe());
         self.static_hostname = hostname();
-        self.static_os_name = System::name().unwrap_or_else(|| "Windows".into());
+        self.static_os_name = System::name().unwrap_or_else(|_| "Windows".into());
         self.static_os_version = System::long_os_version().unwrap_or_default();
         self.static_kernel_version = System::kernel_version().unwrap_or_default();
         // Do NOT enable SeDebugPrivilege globally here: background sampling is
@@ -601,9 +601,9 @@ impl Sampler {
         // holding SeDebugPrivilege idle on a sampler process is an unnecessary
         // anti-cheat / EDR heuristic signal.
         self.self_elevated = process_ops::is_elevated();
-        self.disks = Disks::new_with_refreshed_list();
+        self.disks = Disks::new_with_refreshed_list().expect("sysinfo supports this system");
         self.disks_refreshed_at = Some(Instant::now());
-        self.networks = Networks::new_with_refreshed_list();
+        self.networks = Networks::new_with_refreshed_list().expect("sysinfo supports this system");
         self.initialized = true;
     }
 
@@ -1355,7 +1355,6 @@ impl Sampler {
     ) -> (Vec<DiskInfo>, Vec<VolumeInfo>) {
         let volumes: Vec<(String, MediaKind, u64, u64)> = self
             .disks
-            .list()
             .iter()
             .map(|d| {
                 let media = match d.kind() {
@@ -1480,10 +1479,11 @@ impl Sampler {
         let wifi = self.collect_wifi(Instant::now());
         let mut nets = Vec::new();
         for (name, data) in &self.networks {
+            let name = name.to_string_lossy();
             let recv_total = data.total_received();
             let sent_total = data.total_transmitted();
             let (recv_bps, sent_bps) = match (
-                self.prev_net_totals.get(name.as_str()).copied(),
+                self.prev_net_totals.get(name.as_ref()).copied(),
                 self.first_tick_done,
             ) {
                 (Some((pr, ps)), true) => (
@@ -1492,13 +1492,13 @@ impl Sampler {
                 ),
                 _ => (0.0, 0.0),
             };
-            let ai = adapter_info.get(name.as_str());
+            let ai = adapter_info.get(name.as_ref());
             let wifi_info =
                 ai.and_then(|a| wifi.as_ref().and_then(|w| w.by_guid.get(&a.interface_guid)));
             nets.push(NetworkInfo {
                 name: name.to_string(),
                 desc: ai.map_or_else(String::new, |a| a.desc.clone()),
-                kind: classify_adapter(name),
+                kind: classify_adapter(&name),
                 oper_up: ai.is_some_and(|a| a.oper_up),
                 recv_bps,
                 sent_bps,
@@ -2132,8 +2132,10 @@ impl Sampler {
                 os_name: self.static_os_name.clone(),
                 os_version: self.static_os_version.clone(),
                 kernel_version: self.static_kernel_version.clone(),
-                uptime_s: System::uptime(),
-                boot_epoch_s: System::boot_time() as i64,
+                uptime_s: System::uptime().ok(),
+                boot_epoch_s: System::boot_time()
+                    .ok()
+                    .and_then(|boot| i64::try_from(boot).ok()),
                 process_count: n_procs,
                 thread_count: threads_global,
                 handle_count: handles_global,

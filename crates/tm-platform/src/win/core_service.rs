@@ -474,7 +474,11 @@ fn sha256_reader(reader: &mut impl Read) -> std::io::Result<String> {
         }
         digest.update(&buffer[..read]);
     }
-    Ok(format!("{:x}", digest.finalize()))
+    Ok(hex(&digest.finalize()))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn process_image_path(pid: u32) -> std::result::Result<PathBuf, BrokerCallError> {
@@ -5103,6 +5107,12 @@ mod tests {
     /// Tests that flip the process-global app-trace retry window took this lock
     /// so they cannot interleave and read each other's failure timestamp.
     static TEST_OVERRIDE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// The install manifest stores hashes in this form.
+    #[test]
+    fn hashes_are_written_as_lowercase_hex() {
+        assert_eq!(hex(&[0x00, 0x0a, 0xff]), "000aff");
+    }
 
     #[test]
     fn service_required_privileges_include_system_profile_as_multi_sz() {

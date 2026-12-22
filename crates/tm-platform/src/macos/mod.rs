@@ -43,7 +43,7 @@ impl SystemCollector for MacCollector {
             RefreshKind::nothing()
                 .with_cpu(
                     sysinfo::CpuRefreshKind::nothing()
-                        .with_cpu_usage()
+                        .with_usage()
                         .with_frequency(),
                 )
                 .with_memory(MemoryRefreshKind::nothing().with_ram().with_swap()),
@@ -73,7 +73,7 @@ impl SystemCollector for MacCollector {
 
         let cpus = self.sys.cpus();
         let logical = cpus.len().max(1);
-        let utilization = cpus.iter().map(|c| c.cpu_usage()).sum::<f32>() / logical as f32;
+        let utilization = cpus.iter().map(|c| c.usage()).sum::<f32>() / logical as f32;
         let freq = cpus.iter().map(|c| c.frequency() as f32).sum::<f32>() / logical as f32;
         let nb_cpus = logical as f32;
 
@@ -142,10 +142,11 @@ impl SystemCollector for MacCollector {
 
         let mut nets = Vec::new();
         for (name, data) in &self.networks {
+            let name = name.to_string_lossy();
             let recv_total = data.total_received();
             let sent_total = data.total_transmitted();
             let (recv_bps, sent_bps) = match (
-                self.prev_net_totals.get(name.as_str()).copied(),
+                self.prev_net_totals.get(name.as_ref()).copied(),
                 self.first_tick_done,
             ) {
                 (Some((pr, ps)), true) => (
@@ -196,10 +197,7 @@ impl SystemCollector for MacCollector {
                 architecture: std::env::consts::ARCH.into(),
                 utilization_pct_available: true,
                 utilization_pct: utilization.clamp(0.0, 100.0),
-                per_core_pct: cpus
-                    .iter()
-                    .map(|c| c.cpu_usage().clamp(0.0, 100.0))
-                    .collect(),
+                per_core_pct: cpus.iter().map(|c| c.usage().clamp(0.0, 100.0)).collect(),
                 // macOS exposes no user/kernel split through sysinfo, so the
                 // kernel overlay stays honestly empty (rendered as "—").
                 per_core_kernel_pct: Vec::new(),
@@ -229,7 +227,6 @@ impl SystemCollector for MacCollector {
             },
             disks: self
                 .disks
-                .list()
                 .iter()
                 .map(|d| {
                     volumes.push(VolumeInfo {
@@ -279,11 +276,13 @@ impl SystemCollector for MacCollector {
             processes,
             system: SystemMisc {
                 hostname: hostname(),
-                os_name: System::name().unwrap_or_else(|| "macOS".into()),
+                os_name: System::name().unwrap_or_else(|_| "macOS".into()),
                 os_version: System::os_version().unwrap_or_default(),
                 kernel_version: System::kernel_version().unwrap_or_default(),
-                uptime_s: System::uptime(),
-                boot_epoch_s: System::boot_time() as i64,
+                uptime_s: System::uptime().ok(),
+                boot_epoch_s: System::boot_time()
+                    .ok()
+                    .and_then(|boot| i64::try_from(boot).ok()),
                 process_count: n_procs,
                 thread_count: threads_total(&self.sys),
                 handle_count: open_file_count(),
@@ -666,9 +665,9 @@ fn verify_process_identity(pid: u32, expected_start_epoch_s: Option<i64>) -> Res
 
 pub fn create_collector() -> MacCollector {
     MacCollector {
-        sys: System::new_all(),
-        disks: Disks::new_with_refreshed_list(),
-        networks: Networks::new_with_refreshed_list(),
+        sys: System::new_all().expect("sysinfo supports this system"),
+        disks: Disks::new_with_refreshed_list().expect("sysinfo supports this system"),
+        networks: Networks::new_with_refreshed_list().expect("sysinfo supports this system"),
         prev_net_totals: HashMap::new(),
         last_tick: None,
         first_tick_done: false,

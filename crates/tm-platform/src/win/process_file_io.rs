@@ -570,7 +570,7 @@ fn inspect_duplicated_handle(
         )
     }
     .is_ok();
-    if std_ok && std_info.Directory {
+    if std_ok && std_info.Directory != 0 {
         return Ok(None);
     }
     let file_size = std_ok.then(|| std_info.EndOfFile.max(0) as u64);

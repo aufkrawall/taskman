@@ -1062,7 +1062,7 @@ fn remove_file_at_exact_path(path: &Path) -> Result<bool> {
             ),
         ));
     }
-    let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
     unsafe {
         SetFileInformationByHandle(
             HANDLE(file.as_raw_handle()),

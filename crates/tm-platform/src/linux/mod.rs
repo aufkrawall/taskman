@@ -910,10 +910,11 @@ impl SystemCollector for LinuxCollector {
         let network_metadata = net_meta::collect();
         let mut nets = Vec::new();
         for (name, data) in &self.networks {
+            let name = name.to_string_lossy();
             let recv_total = data.total_received();
             let sent_total = data.total_transmitted();
             let (recv_bps, sent_bps) = match (
-                self.prev_net_totals.get(name.as_str()).copied(),
+                self.prev_net_totals.get(name.as_ref()).copied(),
                 self.first_tick_done,
             ) {
                 (Some((pr, ps)), true) => (
@@ -923,7 +924,7 @@ impl SystemCollector for LinuxCollector {
                 _ => (0.0, 0.0),
             };
             let meta = network_metadata
-                .get(name.as_str())
+                .get(name.as_ref())
                 .cloned()
                 .unwrap_or_default();
             nets.push(NetworkInfo {
@@ -1051,8 +1052,10 @@ impl SystemCollector for LinuxCollector {
                 os_name: self.static_os_name.clone(),
                 os_version: self.static_os_version.clone(),
                 kernel_version: self.static_kernel_version.clone(),
-                uptime_s: System::uptime(),
-                boot_epoch_s: System::boot_time() as i64,
+                uptime_s: System::uptime().ok(),
+                boot_epoch_s: System::boot_time()
+                    .ok()
+                    .and_then(|boot| i64::try_from(boot).ok()),
                 process_count: n_procs,
                 thread_count: thread_total,
                 handle_count: open_file_handles(),
@@ -1472,7 +1475,6 @@ fn collect_disks(
         return (Vec::new(), Vec::new());
     };
     let volumes: Vec<crate::linux_disks::Volume> = mounted
-        .list()
         .iter()
         .map(|d| crate::linux_disks::Volume {
             device: block_device_name(&d.name().to_string_lossy()),
@@ -1537,7 +1539,6 @@ fn collect_disks(
 
 fn username_for_uid(users: &sysinfo::Users, uid: &sysinfo::Uid) -> Option<String> {
     users
-        .list()
         .iter()
         .find(|u| u.id() == uid)
         .map(|u| u.name().to_string())
@@ -3630,10 +3631,11 @@ pub fn create_collector() -> LinuxCollector {
                 .with_cpu(sysinfo::CpuRefreshKind::nothing())
                 .with_memory(MemoryRefreshKind::nothing().with_ram().with_swap())
                 .with_processes(process_refresh_kind()),
-        ),
-        disks: Disks::new_with_refreshed_list(),
-        networks: Networks::new_with_refreshed_list(),
-        users: sysinfo::Users::new_with_refreshed_list(),
+        )
+        .expect("sysinfo supports this system"),
+        disks: Disks::new_with_refreshed_list().expect("sysinfo supports this system"),
+        networks: Networks::new_with_refreshed_list().expect("sysinfo supports this system"),
+        users: sysinfo::Users::new_with_refreshed_list().expect("sysinfo supports this system"),
         cpu_stats: cpu_stat::CpuStatSampler::default(),
         process_cpu: process_cpu::ProcessCpuSampler::new(linux_clk_tck()),
         prev_net_totals: HashMap::new(),
@@ -3655,7 +3657,7 @@ pub fn create_collector() -> LinuxCollector {
         net_totals: HashMap::new(),
         broker_refused_until: None,
         static_hostname: hostname(),
-        static_os_name: System::name().unwrap_or_else(|| "Linux".into()),
+        static_os_name: System::name().unwrap_or_else(|_| "Linux".into()),
         static_os_version: System::os_version().unwrap_or_default(),
         static_kernel_version: System::kernel_version().unwrap_or_default(),
     }

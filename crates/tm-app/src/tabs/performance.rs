@@ -1803,7 +1803,10 @@ fn cpu_page(app: &mut TaskManApp, ui: &mut egui::Ui, pal: &Palette) {
                     ui,
                     pal,
                     i18n::tr(K::StatUptime),
-                    &format::format_uptime(snap.system.uptime_s),
+                    &snap
+                        .system
+                        .uptime_s
+                        .map_or_else(|| "—".to_owned(), format::format_uptime),
                     w + 60.0,
                 );
             });

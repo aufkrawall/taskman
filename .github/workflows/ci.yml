@@ -10,7 +10,7 @@ jobs:
     name: build.py --check (fmt, clippy, tests, winit fork gate)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -19,9 +19,9 @@ jobs:
           # release phase cross-builds the Linux musl artifact with rust-lld.
           targets: x86_64-unknown-linux-gnu, aarch64-apple-darwin, x86_64-unknown-linux-musl
       - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
-          python-version: '3.12'
+          python-version: '3.15'
       - name: Full quality gate
         # The runner has no WSL distro, so the pacman package and the deb/rpm
         # staging cannot be built here: `--allow-missing` keeps the completeness
@@ -39,16 +39,16 @@ jobs:
     name: Linux backend (tests, clippy, glibc artifact)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
-          python-version: '3.12'
+          python-version: '3.15'
       - name: Install script-lint tooling
-        run: sudo apt-get update && sudo apt-get install -y shellcheck
+        run: sudo apt-get update && sudo apt-get install -y shellcheck dbus-daemon
       - name: Formatting
         run: cargo fmt --all -- --check
       - name: Clippy (Linux code, warnings are errors)
@@ -56,6 +56,8 @@ jobs:
       - name: Tests (Linux-only modules included)
         # --no-fail-fast so one crate's failure still reports the others.
         run: cargo test --workspace --all-features --no-fail-fast
+      - name: Tray icon on a session bus
+        run: dbus-run-session -- cargo test -p tm-app -- --ignored the_icon_answers
       - name: Packaging scripts
         run: |
           bash -n packaging/linux/install-linux.sh
@@ -70,7 +72,7 @@ jobs:
         run: python tools/tests/test_build_linux.py && python tools/tests/test_build_host.py && python tools/tests/test_build_arch.py && python tools/tests/test_build_distro_packages.py && python tools/tests/test_distpkg.py
       - name: glibc GUI artifact (build.py cannot make this on Windows)
         run: packaging/linux/build-artifact.sh --verify
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: taskman-linux-glibc
           path: dist/taskman-v*-linux-x86_64.tar.gz
@@ -86,7 +88,7 @@ jobs:
     steps:
       - name: Tooling
         run: pacman -Syu --noconfirm --needed git base-devel shellcheck systemd desktop-file-utils
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: .SRCINFO matches makepkg
         working-directory: packaging/arch
         # Process substitution, so this step needs bash rather than the

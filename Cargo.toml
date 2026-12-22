@@ -8,7 +8,7 @@ exclude = ["vendor/winit"]
 [workspace.package]
 version = "0.1.44"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.95"
 license = "MIT"
 
 [workspace.dependencies]
@@ -18,21 +18,21 @@ tm-ui = { path = "crates/tm-ui" }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha2 = "0.10"
+sha2 = "0.11"
 # Pure-Rust deflate (miniz_oxide backend): the installer payload archive must
 # stay free of native compression libraries ("100% Rust" installer).
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
-dirs = "6"
+dirs = "7"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "local-time"] }
 tracing-appender = "0.2"
-sysinfo = "0.39"
-windows = { version = "0.62", features = [
+sysinfo = "0.40"
+windows = { version = "0.101", features = [
   "Win32_Foundation",
   "Win32_System_SystemInformation",
   "Win32_System_Com",
 ] }
-windows-service = "0.8.0"
+windows-service = "0.8.1"
 
 [profile.release]
 # Compile-time-first choice: thin LTO + parallel codegen units keep release
@@ -80,15 +80,15 @@ opt-level = 2
 #
 # To update, or to try a local checkout, see llm-wiki/build.md, "The egui fork".
 [patch.crates-io]
-emath = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.38.1-clearcpu.2" }
-ecolor = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.38.1-clearcpu.2" }
-epaint = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.38.1-clearcpu.2" }
-epaint_default_fonts = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.38.1-clearcpu.2" }
-egui = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.38.1-clearcpu.2" }
-egui-winit = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.38.1-clearcpu.2" }
-egui_glow = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.38.1-clearcpu.2" }
-egui-wgpu = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.38.1-clearcpu.2" }
-eframe = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.38.1-clearcpu.2" }
+emath = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.38.1-clearcpu.3" }
+ecolor = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.38.1-clearcpu.3" }
+epaint = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.38.1-clearcpu.3" }
+epaint_default_fonts = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.38.1-clearcpu.3" }
+egui = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.38.1-clearcpu.3" }
+egui-winit = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.38.1-clearcpu.3" }
+egui_glow = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.38.1-clearcpu.3" }
+egui-wgpu = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.38.1-clearcpu.3" }
+eframe = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.38.1-clearcpu.3" }
 
 # --- Vendored winit patch -----------------------------------------------------
 #

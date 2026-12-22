@@ -65,17 +65,18 @@ fn call_file_manager1(method: &str, path: &Path) -> std::result::Result<(), ()> 
     let spawned = std::thread::Builder::new()
         .name("tm-filemanager1".into())
         .spawn(move || {
-            let res = (|| -> zbus::Result<()> {
-                let conn = zbus::blocking::Connection::session()?;
+            let res: zbus::Result<()> = zbus::block_on(async {
+                let conn = zbus::Connection::session().await?;
                 conn.call_method(
                     Some("org.freedesktop.FileManager1"),
                     "/org/freedesktop/FileManager1",
                     Some("org.freedesktop.FileManager1"),
                     method.as_str(),
                     &(vec![uri], ""),
-                )?;
+                )
+                .await?;
                 Ok(())
-            })();
+            });
             let _ = tx.send(res.is_ok());
         });
     if spawned.is_err() {

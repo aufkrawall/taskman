@@ -129,7 +129,7 @@ def cargo() -> str:
     fallback = Path.home() / ".cargo" / "bin" / exe
     if fallback.exists():
         return str(fallback)
-    raise SystemExit("cargo not found - install Rust 1.88+ or add ~/.cargo/bin to PATH")
+    raise SystemExit("cargo not found - install Rust 1.95+ or add ~/.cargo/bin to PATH")
 
 
 def release_flag_list(windows_target: bool, arm64: bool = False) -> list[str]:
@@ -208,7 +208,7 @@ def find_cargo_tool(name: str) -> str | None:
 # zig drives the Linux cross builds (`cargo zigbuild`). The release is pinned
 # because `cargo-zigbuild` only drives a range of zig versions, so a silent
 # major bump would change the linker under a release build.
-ZIG_VERSION = "0.15.2"
+ZIG_VERSION = "0.17.1"
 ZIG_INDEX_URL = "https://ziglang.org/download/index.json"
 # Project-local zig, gitignored the same way `.cross` is (see .gitignore). It
 # lives in the checkout rather than in a user cache because the agent sandbox
@@ -217,10 +217,13 @@ ZIG_DIR = ROOT / ".zig"
 
 
 def _provisioned_zig() -> Path | None:
-    """The `zig` inside the checkout that `ensure_zig` unpacked, if any."""
+    """The pinned `zig` inside the checkout that `ensure_zig` unpacked, if any.
+
+    An older release left there by an earlier pin does not count.
+    """
     exe_name = "zig.exe" if platform.system() == "Windows" else "zig"
     try:
-        for candidate in sorted(ZIG_DIR.glob(f"*/{exe_name}"), reverse=True):
+        for candidate in sorted(ZIG_DIR.glob(f"zig-*-{ZIG_VERSION}/{exe_name}"), reverse=True):
             if candidate.is_file():
                 return candidate
     except OSError:

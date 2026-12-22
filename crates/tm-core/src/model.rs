@@ -1051,9 +1051,9 @@ pub struct SystemMisc {
     pub os_version: String,
     /// Kernel version where applicable.
     pub kernel_version: String,
-    /// Seconds since boot.
-    pub uptime_s: u64,
-    pub boot_epoch_s: i64,
+    /// Seconds since boot; `None` when the system does not say.
+    pub uptime_s: Option<u64>,
+    pub boot_epoch_s: Option<i64>,
     pub process_count: usize,
     pub thread_count: usize,
     pub handle_count: usize,

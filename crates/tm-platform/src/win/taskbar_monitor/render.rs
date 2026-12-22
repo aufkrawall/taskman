@@ -993,7 +993,7 @@ impl Renderer {
                     let _ = tl.SetMaxHeight(layout.row_h);
                     let _ = tl.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
                     self.dc_rt.DrawTextLayout(
-                        windows_numerics::Vector2 { X: x, Y: y },
+                        windows_numerics::Vector2 { x, y },
                         &tl,
                         brush,
                         D2D1_DRAW_TEXT_OPTIONS_NONE,

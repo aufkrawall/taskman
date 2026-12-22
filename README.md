@@ -104,7 +104,7 @@ shortcuts above stand down until the dialog is closed.
 
 - Windows 11 (developed for and tested on; Linux/macOS platform backends
   exist in the tree but are secondary)
-- Rust 1.88+ (edition 2024; let-chains and `slice::as_chunks` are used)
+- Rust 1.95+ (edition 2024; the dependencies need it)
 - Python 3.10+ for the `build.py` release driver
 
 ### Linux / Wayland

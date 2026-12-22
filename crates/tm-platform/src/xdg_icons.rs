@@ -1901,7 +1901,12 @@ fn rasterize_svg(path: &Path) -> Option<(u32, u32, Vec<u8>)> {
     if data.len() as u64 > MAX_SVG_BYTES {
         return None;
     }
-    let tree = usvg::Tree::from_data(&data, &usvg::Options::default()).ok()?;
+    let tree = usvg::Tree::from_data(
+        &data,
+        &usvg::Options::default(),
+        &usvg::Resolvers::default(),
+    )
+    .ok()?;
     let size = tree.size();
     let (width, height) = (size.width(), size.height());
     if !(width.is_finite() && height.is_finite()) || width <= 0.0 || height <= 0.0 {

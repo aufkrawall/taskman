@@ -23,9 +23,9 @@
 //!
 //! `NewStatus` is emitted with `Connection::emit_signal` rather than through a
 //! `#[zbus(signal)]` declaration. The declaration would only be reachable as an
-//! `async fn` that needs an executor this crate does not have, and the emit has
-//! to happen on the tray thread — so the signal is hand-built and this note is
-//! the reason the introspection XML does not list it. No StatusNotifier host
+//! `async fn` on an interface reference, and the emit has to happen on the tray
+//! thread — so the signal is hand-built and this note is the reason the
+//! introspection XML does not list it. No StatusNotifier host
 //! reads this interface's introspection; they all watch the signal itself.
 
 use std::collections::HashMap;
@@ -33,7 +33,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 
-use zbus::zvariant::{self, ObjectPath, OwnedValue, Value};
+use zbus::{ObjectPath, OwnedVariant, Variant};
 
 use super::{
     MENU_ITEMS, TrayAction, action_for_menu_id, children_for_depth, event_is_click, menu_label,
@@ -93,9 +93,9 @@ type IconPixmap = (i32, i32, Vec<u8>);
 /// `ToolTip`: icon name, pixmaps, title, subtitle.
 type ToolTip = (String, Vec<IconPixmap>, String, String);
 /// Properties of a menu entry, as the `a{sv}` every dbusmenu call exchanges.
-type ItemProperties = HashMap<String, OwnedValue>;
+type ItemProperties = HashMap<String, OwnedVariant>;
 /// One dbusmenu layout item: `(id, properties, children)`.
-type LayoutItem = (i32, ItemProperties, Vec<OwnedValue>);
+type LayoutItem = (i32, ItemProperties, Vec<OwnedVariant>);
 
 /// Revision of the menu layout. A host compares it against the layout it
 /// already holds; the entries themselves never change, so it only moves when a
@@ -224,9 +224,9 @@ impl TrayShell {
 ///
 /// The connection is created here and never on the UI thread: a blocking
 /// connect, a name request and the watcher calls are all bus round trips, and
-/// the frame pipeline must not wait for the session bus. While this thread
-/// waits, the connection's own executor thread dispatches the incoming D-Bus
-/// calls, so waiting costs nothing.
+/// the frame pipeline must not wait for the session bus. Each round trip is one
+/// `zbus::block_on`; between them, while this thread waits for the UI, zbus's
+/// helper thread runs the connection and dispatches the incoming D-Bus calls.
 fn tray_thread_main(shared: Arc<Shared>, wake: Receiver<Wake>) {
     let Some((connection, unique_name)) = serve_icon(&shared) else {
         shared.state.store(FAILED, Ordering::Release);
@@ -304,24 +304,19 @@ fn tray_thread_main(shared: Arc<Shared>, wake: Receiver<Wake>) {
 /// Open the session bus, serve both objects on it and register the icon with
 /// the panel's watcher. `None` means there is no icon, and the reason has been
 /// logged once.
-fn serve_icon(shared: &Arc<Shared>) -> Option<(zbus::blocking::Connection, String)> {
+fn serve_icon(shared: &Arc<Shared>) -> Option<(zbus::Connection, String)> {
     let service = format!("org.kde.StatusNotifierItem-{}-1", std::process::id());
-    let builder = match zbus::blocking::connection::Builder::session() {
-        Ok(builder) => builder,
-        Err(error) => {
-            tracing::warn!(%error, "cannot open a session bus connection for the tray icon");
-            return None;
-        }
-    };
-    let connection = builder
-        .serve_at(
-            SNI_PATH,
-            StatusNotifierItem {
-                shared: Arc::clone(shared),
-            },
-        )
-        .and_then(|builder| builder.serve_at(MENU_PATH, TrayMenu))
-        .and_then(|builder| builder.build());
+    let connection = zbus::block_on(
+        zbus::connection::Builder::session()
+            .serve_at(
+                SNI_PATH,
+                StatusNotifierItem {
+                    shared: Arc::clone(shared),
+                },
+            )
+            .serve_at(MENU_PATH, TrayMenu)
+            .build(),
+    );
     let connection = match connection {
         Ok(connection) => connection,
         Err(error) => {
@@ -329,7 +324,7 @@ fn serve_icon(shared: &Arc<Shared>) -> Option<(zbus::blocking::Connection, Strin
             return None;
         }
     };
-    if let Err(error) = connection.request_name(service.as_str()) {
+    if let Err(error) = zbus::block_on(connection.request_name(service.as_str())) {
         tracing::warn!(%error, service, "cannot own the tray icon's bus name");
         return None;
     }
@@ -350,20 +345,19 @@ fn serve_icon(shared: &Arc<Shared>) -> Option<(zbus::blocking::Connection, Strin
 /// D-Bus activation file is exactly what this call starts, and a missing one
 /// comes back from the call itself as `ServiceUnknown`/`NameHasNoOwner`.
 fn register_with_watcher(
-    connection: &zbus::blocking::Connection,
+    connection: &zbus::Connection,
     unique_name: &str,
 ) -> Result<(), zbus::Error> {
     // The unique name is what the watcher needs: it reads the icon off this
     // connection at the spec's fixed object path.
-    connection
-        .call_method(
-            Some(WATCHER_SERVICE),
-            WATCHER_PATH,
-            Some(WATCHER_INTERFACE),
-            "RegisterStatusNotifierItem",
-            &(unique_name,),
-        )
-        .map(|_| ())
+    zbus::block_on(connection.call_method(
+        Some(WATCHER_SERVICE),
+        WATCHER_PATH,
+        Some(WATCHER_INTERFACE),
+        "RegisterStatusNotifierItem",
+        &(unique_name,),
+    ))
+    .map(|_| ())
 }
 
 /// One line for the reason the icon will not appear.
@@ -383,28 +377,25 @@ fn log_registration_failure(error: &zbus::Error) {
 
 /// Does this error mean "nothing on the bus owns the watcher name"?
 fn is_missing_watcher(error: &zbus::Error) -> bool {
-    match error {
-        zbus::Error::MethodError(name, _, _) => matches!(
-            name.as_str(),
-            "org.freedesktop.DBus.Error.ServiceUnknown"
-                | "org.freedesktop.DBus.Error.NameHasNoOwner"
-        ),
-        _ => false,
-    }
+    use zbus::fdo::Error;
+    matches!(
+        error,
+        zbus::Error::FDO(error)
+            if matches!(**error, Error::ServiceUnknown(_) | Error::NameHasNoOwner(_))
+    )
 }
 
 /// The unique bus name of the panel's StatusNotifierWatcher, or `None` when
 /// nothing owns the well-known name right now.
-fn watcher_owner(connection: &zbus::blocking::Connection) -> Option<String> {
-    let reply = connection
-        .call_method(
-            Some(DBUS_SERVICE),
-            DBUS_PATH,
-            Some(DBUS_INTERFACE),
-            "GetNameOwner",
-            &(WATCHER_SERVICE,),
-        )
-        .ok()?;
+fn watcher_owner(connection: &zbus::Connection) -> Option<String> {
+    let reply = zbus::block_on(connection.call_method(
+        Some(DBUS_SERVICE),
+        DBUS_PATH,
+        Some(DBUS_INTERFACE),
+        "GetNameOwner",
+        &(WATCHER_SERVICE,),
+    ))
+    .ok()?;
     let body = reply.body();
     body.deserialize::<String>().ok()
 }
@@ -414,10 +405,14 @@ fn watcher_owner(connection: &zbus::blocking::Connection) -> Option<String> {
 /// `NewStatus` is the signal every StatusNotifier host watches, and a panel
 /// that hides passive items is driven by exactly this one; the generic
 /// `PropertiesChanged` is deliberately not sent for the property.
-fn publish_status(connection: &zbus::blocking::Connection, status: &'static str) {
-    if let Err(error) =
-        connection.emit_signal(None::<&str>, SNI_PATH, SNI_INTERFACE, "NewStatus", &status)
-    {
+fn publish_status(connection: &zbus::Connection, status: &'static str) {
+    if let Err(error) = zbus::block_on(connection.emit_signal(
+        None::<&str>,
+        SNI_PATH,
+        SNI_INTERFACE,
+        "NewStatus",
+        &status,
+    )) {
         tracing::debug!(%error, "cannot publish the tray status");
     }
 }
@@ -568,7 +563,7 @@ impl TrayMenu {
 
     /// One property of one entry.
     #[zbus(out_args("value"))]
-    fn get_property(&self, id: i32, name: String) -> zbus::fdo::Result<OwnedValue> {
+    fn get_property(&self, id: i32, name: String) -> zbus::fdo::Result<OwnedVariant> {
         let Some(action) = action_for_menu_id(id) else {
             return Err(zbus::fdo::Error::InvalidArgs(format!("no menu item {id}")));
         };
@@ -578,7 +573,7 @@ impl TrayMenu {
     }
 
     /// A host reporting that the user activated an entry.
-    fn event(&self, id: i32, event_id: String, _data: OwnedValue, _timestamp: u32) {
+    fn event(&self, id: i32, event_id: String, _data: OwnedVariant, _timestamp: u32) {
         if event_is_click(&event_id) {
             dispatch_menu_entry(id);
         }
@@ -586,7 +581,7 @@ impl TrayMenu {
 
     /// The batched form of `Event`, which hosts use when several entries change
     /// state at once.
-    fn event_group(&self, events: Vec<(i32, String, OwnedValue, u32)>) {
+    fn event_group(&self, events: Vec<(i32, String, OwnedVariant, u32)>) {
         for (id, event_id, _data, _timestamp) in events {
             if event_is_click(&event_id) {
                 dispatch_menu_entry(id);
@@ -633,7 +628,7 @@ fn dispatch_menu_entry(id: i32) {
 
 /// One leaf entry per menu item, in the `av` shape a layout item carries its
 /// children in.
-fn menu_children() -> zbus::fdo::Result<Vec<OwnedValue>> {
+fn menu_children() -> zbus::fdo::Result<Vec<OwnedVariant>> {
     MENU_ITEMS
         .iter()
         .map(|(id, action)| menu_entry(*id, *action))
@@ -641,9 +636,9 @@ fn menu_children() -> zbus::fdo::Result<Vec<OwnedValue>> {
 }
 
 /// One leaf entry, converted to the variant a child list holds.
-fn menu_entry(id: i32, action: TrayAction) -> zbus::fdo::Result<OwnedValue> {
+fn menu_entry(id: i32, action: TrayAction) -> zbus::fdo::Result<OwnedVariant> {
     let item: LayoutItem = (id, label_properties(action)?, Vec::new());
-    OwnedValue::try_from(Value::from(item)).map_err(dbus_failure)
+    OwnedVariant::try_from(Variant::from(item)).map_err(dbus_failure)
 }
 
 /// The properties a layout item serves: the translated label plus the two flags
@@ -651,14 +646,14 @@ fn menu_entry(id: i32, action: TrayAction) -> zbus::fdo::Result<OwnedValue> {
 fn label_properties(action: TrayAction) -> zbus::fdo::Result<ItemProperties> {
     let mut properties = ItemProperties::with_capacity(3);
     properties.insert("label".to_owned(), owned_string(menu_label(action))?);
-    properties.insert("enabled".to_owned(), OwnedValue::from(true));
-    properties.insert("visible".to_owned(), OwnedValue::from(true));
+    properties.insert("enabled".to_owned(), OwnedVariant::from(true));
+    properties.insert("visible".to_owned(), OwnedVariant::from(true));
     Ok(properties)
 }
 
 /// A variant holding a string, the shape an `a{sv}` entry needs.
-fn owned_string(value: &str) -> zbus::fdo::Result<OwnedValue> {
-    OwnedValue::try_from(Value::from(value)).map_err(dbus_failure)
+fn owned_string(value: &str) -> zbus::fdo::Result<OwnedVariant> {
+    OwnedVariant::try_from(Variant::from(value)).map_err(dbus_failure)
 }
 
 /// The app icon as the spec wants it: one 64x64 pixmap in ARGB32 network order.
@@ -677,6 +672,115 @@ fn revision() -> u32 {
 }
 
 /// A D-Bus error for a value that could not be built.
-fn dbus_failure(error: zvariant::Error) -> zbus::fdo::Error {
+fn dbus_failure(error: zbus::Error) -> zbus::fdo::Error {
     zbus::fdo::Error::Failed(error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// zbus 6 reports the standard errors as `Error::FDO`. A desktop without a
+    /// tray must still get the hint about it, not a generic rejection.
+    #[test]
+    fn a_missing_watcher_is_recognized() {
+        use zbus::fdo::Error;
+        for (error, missing) in [
+            (Error::ServiceUnknown(String::new()), true),
+            (Error::NameHasNoOwner(String::new()), true),
+            (Error::AccessDenied(String::new()), false),
+        ] {
+            assert_eq!(
+                is_missing_watcher(&zbus::Error::FDO(Box::new(error))),
+                missing
+            );
+        }
+        assert!(!is_missing_watcher(&zbus::Error::InvalidReply));
+    }
+
+    /// The menu travels as nested variants; every entry has to survive that.
+    #[test]
+    fn menu_entries_keep_their_shape() {
+        let entries = menu_children().expect("menu");
+        assert_eq!(entries.len(), MENU_ITEMS.len());
+        for entry in entries {
+            assert_eq!(entry.value_signature().to_string(), "(ia{sv}av)");
+        }
+    }
+
+    /// The panel's side of the protocol, for the test below.
+    struct Watcher(Sender<String>);
+
+    #[zbus::interface(name = "org.kde.StatusNotifierWatcher")]
+    impl Watcher {
+        fn register_status_notifier_item(&self, service: String) {
+            let _ = self.0.send(service);
+        }
+    }
+
+    /// The icon answers the panel while the tray thread only waits for the UI,
+    /// notices a restarted panel, and leaves the bus when the app quits.
+    #[test]
+    #[ignore = "needs a session bus without a tray: dbus-run-session -- cargo test -p tm-app -- --ignored the_icon_answers"]
+    fn the_icon_answers_while_its_thread_waits() {
+        let deadline = std::time::Duration::from_secs(20);
+        let (registered, registrations) = std::sync::mpsc::channel();
+        let serve_panel = || {
+            let panel = zbus::block_on(
+                zbus::connection::Builder::session()
+                    .serve_at(WATCHER_PATH, Watcher(registered.clone()))
+                    .name(WATCHER_SERVICE)
+                    .build(),
+            );
+            panel.expect("a session bus without a tray")
+        };
+        let panel = serve_panel();
+        let mut tray = TrayShell::new(false).expect("tray thread");
+        let item = registrations.recv_timeout(deadline).expect("registered");
+        let status = |panel: &zbus::Connection| {
+            let reply = zbus::block_on(panel.call_method(
+                Some(item.as_str()),
+                SNI_PATH,
+                Some("org.freedesktop.DBus.Properties"),
+                "Get",
+                &(SNI_INTERFACE, "Status"),
+            ));
+            let reply = reply.expect("the icon answers");
+            let value: OwnedVariant = reply.body().deserialize().expect("a variant");
+            String::try_from(value).expect("a string")
+        };
+        assert_eq!(status(&panel), "Passive");
+        let layout = zbus::block_on(panel.call_method(
+            Some(item.as_str()),
+            MENU_PATH,
+            Some("com.canonical.dbusmenu"),
+            "GetLayout",
+            &(0i32, -1i32, Vec::<String>::new()),
+        ));
+        let layout = layout.expect("the menu answers");
+        let (_, (_, _, entries)): (u32, LayoutItem) = layout.body().deserialize().expect("a menu");
+        assert_eq!(entries.len(), MENU_ITEMS.len());
+        tray.set_visible(true);
+        assert_eq!(status(&panel), "Active");
+
+        // The panel restarts: the icon registers with the new one by itself.
+        zbus::block_on(panel.close()).expect("close");
+        let panel = serve_panel();
+        assert_eq!(registrations.recv_timeout(deadline).expect("again"), item);
+
+        tray.shutdown();
+        let until = std::time::Instant::now() + deadline;
+        while zbus::block_on(panel.call_method(
+            Some(DBUS_SERVICE),
+            DBUS_PATH,
+            Some(DBUS_INTERFACE),
+            "GetNameOwner",
+            &(item.as_str(),),
+        ))
+        .is_ok()
+        {
+            assert!(std::time::Instant::now() < until, "the icon left the bus");
+            std::thread::yield_now();
+        }
+    }
 }

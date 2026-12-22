@@ -43,6 +43,19 @@ class LinuxBuildToolingTests(unittest.TestCase):
                 # junction) does not compare short vs long spellings.
                 self.assertEqual(found.resolve(), zig_bin.resolve())
 
+    def test_provisioned_zig_ignores_an_older_release(self):
+        exe_name = "zig.exe" if platform.system() == "Windows" else "zig"
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(build, "ZIG_DIR", Path(tmp)),
+        ):
+            for version in ("0.9.9", build.ZIG_VERSION):
+                self.assertIsNone(build._provisioned_zig())
+                zig = Path(tmp) / f"zig-x86_64-windows-{version}" / exe_name
+                zig.parent.mkdir()
+                zig.write_bytes(b"")
+            self.assertEqual(build._provisioned_zig(), zig)
+
     def test_linux_cross_command_prefers_zigbuild_when_zig_resolved_off_path(self):
         with (
             patch.object(

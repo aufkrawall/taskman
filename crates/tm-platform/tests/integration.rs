@@ -42,7 +42,7 @@ fn live_etw_is_required() -> bool {
 fn wait_until_visible(pid: u32) {
     let found = poll_for(
         || {
-            let mut system = sysinfo::System::new();
+            let mut system = sysinfo::System::new().expect("sysinfo");
             system.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
             system
                 .processes()

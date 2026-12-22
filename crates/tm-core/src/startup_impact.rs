@@ -93,14 +93,14 @@ pub struct StartupImpactTracker {
 
 impl StartupImpactTracker {
     /// `uptime_s` and `boot_epoch_s` come from the first snapshot: the window
-    /// is open only while the machine is still inside its startup.
-    pub fn new(uptime_s: u64, boot_epoch_s: i64) -> Self {
+    /// is open only while the machine is known to be inside its startup.
+    pub fn new(uptime_s: Option<u64>, boot_epoch_s: Option<i64>) -> Self {
         Self {
             window_s: STARTUP_WINDOW_S,
-            boot_epoch_s: Some(boot_epoch_s),
+            boot_epoch_s,
             totals: HashMap::new(),
             prev: HashMap::new(),
-            active: uptime_s < STARTUP_WINDOW_S,
+            active: uptime_s.is_some_and(|uptime| uptime < STARTUP_WINDOW_S),
             dirty: false,
         }
     }
@@ -125,7 +125,10 @@ impl StartupImpactTracker {
         if !self.active {
             return false;
         }
-        if snapshot.system.uptime_s >= self.window_s {
+        let Some(uptime_s) = snapshot.system.uptime_s else {
+            return false;
+        };
+        if uptime_s >= self.window_s {
             self.active = false;
             return self.dirty;
         }
@@ -372,8 +375,8 @@ mod tests {
     /// A one-process snapshot at 10 s uptime with cumulative counters.
     fn snapshot_with(cpu_s: f64, io_bytes: u64, uptime_s: u64) -> Snapshot {
         let mut snap = crate::mock::snapshot(1);
-        snap.system.uptime_s = uptime_s;
-        snap.system.boot_epoch_s = 1_000;
+        snap.system.uptime_s = Some(uptime_s);
+        snap.system.boot_epoch_s = Some(1_000);
         snap.processes.truncate(1);
         let process = &mut snap.processes[0];
         process.pid = 42;
@@ -386,11 +389,18 @@ mod tests {
         snap
     }
 
+    /// Without an uptime nobody knows whether the machine is still starting.
+    #[test]
+    fn an_unknown_uptime_opens_no_window() {
+        assert!(StartupImpactTracker::new(Some(5), None).is_active());
+        assert!(!StartupImpactTracker::new(None, Some(1_000)).is_active());
+    }
+
     #[test]
     fn tracker_accumulates_deltas_only_inside_the_window() {
         let key = crate::settings::process_rule_key(Path::new(r"C:\Apps\Launcher.EXE"));
         let first = snapshot_with(1.0, 1_000, 10);
-        let mut tracker = StartupImpactTracker::new(first.system.uptime_s, 1_000);
+        let mut tracker = StartupImpactTracker::new(first.system.uptime_s, Some(1_000));
         assert!(tracker.is_active());
         assert!(
             !tracker.observe(&first),
@@ -421,7 +431,7 @@ mod tests {
         let key = crate::settings::process_rule_key(Path::new(r"C:\Apps\Launcher.EXE"));
         let mut first = snapshot_with(0.8, 5 * 1024 * 1024, 30);
         first.processes[0].start_epoch_s = Some(1_020);
-        let mut tracker = StartupImpactTracker::new(first.system.uptime_s, 1_000);
+        let mut tracker = StartupImpactTracker::new(first.system.uptime_s, Some(1_000));
         assert!(tracker.observe(&first));
         let sample = tracker.totals().get(&key).copied().expect("measured");
         assert!((sample.cpu_ms - 800.0).abs() < 0.001, "{sample:?}");
@@ -438,7 +448,7 @@ mod tests {
     #[test]
     fn a_recycled_pid_does_not_bridge_two_processes() {
         let first = snapshot_with(1.0, 1_000, 10);
-        let mut tracker = StartupImpactTracker::new(first.system.uptime_s, 1_000);
+        let mut tracker = StartupImpactTracker::new(first.system.uptime_s, Some(1_000));
         tracker.observe(&first);
 
         // Same pid, new creation time: the baseline must reset instead of
@@ -456,7 +466,7 @@ mod tests {
     #[test]
     fn an_unknown_current_identity_does_not_reuse_the_old_baseline() {
         let first = snapshot_with(1.0, 1_000, 10);
-        let mut tracker = StartupImpactTracker::new(first.system.uptime_s, 1_000);
+        let mut tracker = StartupImpactTracker::new(first.system.uptime_s, Some(1_000));
         tracker.observe(&first);
 
         let mut reused = snapshot_with(500.0, 10_000_000, 11);

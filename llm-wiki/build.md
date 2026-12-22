@@ -519,7 +519,7 @@ be applied as-is (no rustfmt.toml; defaults, max 100).
 
 **CI clippy is stable, the dev box is nightly, and their lint sets differ
 in both directions.** `dtolnay/rust-toolchain@stable` gave 1.98.0 on
-2026-09-11 while the local default is nightly 1.99; a `for i in 0..N` loop
+2026-09-11 while the local default was nightly 1.99; a `for i in 0..N` loop
 in `normalize_heat` (`tabs/processes.rs`) passed nightly clippy and failed
 CI with `needless_range_loop`. `build.py --check` uses whatever the default
 toolchain is, so it cannot see this class of failure. Reproduce CI's clippy
