@@ -93,23 +93,26 @@ impl PlatformActions for FullActions {
         true
     }
 
-    fn list_kernel_drivers(&self) -> tm_core::error::Result<Vec<KernelDriver>> {
-        Ok(["acpi", "usb"]
-            .into_iter()
-            .map(|name| KernelDriver {
-                name: name.into(),
-                service_name: name.into(),
-                status: tm_core::model::ServiceStatus::Running,
-                startup_type: "Boot".into(),
-                can_stop: true,
-                base_address: 0x1000,
-                path: format!("C:\\{name}.sys"),
-                description: name.into(),
-                publisher: "Microsoft".into(),
-                signature: DriverSignatureStatus::Microsoft,
-                is_core: false,
-            })
-            .collect())
+    fn list_kernel_drivers(&self) -> tm_core::error::Result<KernelDriverList> {
+        Ok(KernelDriverList {
+            base_addresses_known: true,
+            drivers: ["acpi", "usb"]
+                .into_iter()
+                .map(|name| KernelDriver {
+                    name: name.into(),
+                    service_name: name.into(),
+                    status: tm_core::model::ServiceStatus::Running,
+                    startup_type: "Boot".into(),
+                    can_stop: true,
+                    base_address: 0x1000,
+                    path: format!("C:\\{name}.sys"),
+                    description: name.into(),
+                    publisher: "Microsoft".into(),
+                    signature: DriverSignatureStatus::Microsoft,
+                    is_core: false,
+                })
+                .collect(),
+        })
     }
 
     fn list_process_modules(

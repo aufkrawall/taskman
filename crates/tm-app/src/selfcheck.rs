@@ -829,6 +829,70 @@ fn ms_rounded(elapsed: Duration) -> f64 {
     (elapsed.as_secs_f64() * 1000.0 * 100.0).round() / 100.0
 }
 
+/// Report what the Drivers page can see: how many rows it enumerated, how many
+/// carry a base address, and whether the addresses were disclosed at all.
+///
+/// The Drivers page cannot say why a base address is missing, and the answer
+/// depends on a privilege no page can report: Windows 11 24H2 and later zero
+/// every kernel `ImageBase` unless `SeDebugPrivilege` is enabled in the calling
+/// token, so an unelevated run legitimately shows nothing. Running this twice —
+/// in a normal and in an administrator prompt, with and without the service —
+/// separates "Windows withheld the addresses" from "the list is empty".
+pub fn run_drivers() -> i32 {
+    let actions = tm_platform::create_actions();
+    if !actions.supports_kernel_drivers() {
+        let error = "this platform exposes no kernel driver surface";
+        tracing::error!(error, "driver selfcheck: unsupported");
+        eprintln!("{}", serde_json::json!({"ok": false, "error": error}));
+        return 1;
+    }
+    let list = match actions.list_kernel_drivers() {
+        Ok(list) => list,
+        Err(error) => {
+            tracing::error!(%error, "driver selfcheck: enumeration failed");
+            eprintln!(
+                "{}",
+                serde_json::json!({"ok": false, "error": error.to_string()})
+            );
+            return 1;
+        }
+    };
+    if list.drivers.is_empty() {
+        let error = "no drivers enumerated";
+        tracing::error!(error, "driver selfcheck: empty list");
+        eprintln!("{}", serde_json::json!({"ok": false, "error": error}));
+        return 1;
+    }
+    let with_base = list
+        .drivers
+        .iter()
+        .filter(|driver| driver.base_address != 0)
+        .count();
+    // The kernel is the reference row: it is always mapped, so its address is
+    // the one a disclosed map cannot be missing.
+    let kernel_base = list
+        .drivers
+        .iter()
+        .find(|driver| driver.name.eq_ignore_ascii_case("ntoskrnl.exe"))
+        .map(|driver| driver.base_address)
+        .filter(|base| *base != 0)
+        .map(|base| format!("0x{base:016X}"));
+    println!(
+        "{}",
+        serde_json::json!({
+            "ok": true,
+            "backend": actions.backend_name(),
+            "elevated": actions.is_elevated(),
+            "service": format!("{:?}", actions.core_service_state()),
+            "drivers": list.drivers.len(),
+            "with_base": with_base,
+            "bases_known": list.base_addresses_known,
+            "kernel_base": kernel_base,
+        })
+    );
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

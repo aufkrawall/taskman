@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::time::{Duration, Instant};
 use tm_core::i18n::{self, K};
 use tm_core::model::ServiceStatus;
-use tm_platform::actions::{DriverSignatureStatus, KernelDriver, ServiceAction};
+use tm_platform::actions::{DriverSignatureStatus, KernelDriver, KernelDriverList, ServiceAction};
 
 use crate::app::TaskManApp;
 use crate::icons::Icon;
@@ -38,8 +38,8 @@ pub enum Filter {
 }
 
 pub struct State {
-    poll: Poll<Vec<KernelDriver>>,
-    rows: Option<Result<Vec<KernelDriver>, String>>,
+    poll: Poll<KernelDriverList>,
+    rows: Option<Result<KernelDriverList, String>>,
     stale: Option<String>,
     filter: Filter,
     sort: tablekit::SortState,
@@ -91,7 +91,7 @@ impl State {
         let Some(Ok(list)) = &self.rows else {
             return;
         };
-        let rows = display_rows(list, self.filter, q, self.sort, i18n::lang());
+        let rows = display_rows(&list.drivers, self.filter, q, self.sort, i18n::lang());
         let kept = self
             .selected
             .clone()
@@ -115,7 +115,8 @@ impl State {
         let Some(Ok(list)) = &self.rows else {
             return None;
         };
-        list.iter()
+        list.drivers
+            .iter()
             .find(|d| !d.service_name.is_empty() && d.service_name == service_name)
             .map(|d| d.name.clone())
     }
@@ -315,7 +316,12 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
             .rows
             .as_ref()
             .and_then(|r| r.as_ref().ok())
-            .and_then(|list| list.iter().find(|d| driver_key(d) == *sel_key).cloned())
+            .and_then(|list| {
+                list.drivers
+                    .iter()
+                    .find(|d| driver_key(d) == *sel_key)
+                    .cloned()
+            })
     });
     let can_control_svc = app.actions.capabilities().services_control;
 
@@ -388,13 +394,17 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
         ui.centered_and_justified(|ui| ui.label(i18n::tr(K::GatheringData)));
         return;
     };
-    let list = match res {
-        Ok(list) => list,
+    let drivers = match res {
+        Ok(drivers) => drivers,
         Err(err) => {
             ui.centered_and_justified(|ui| ui.colored_label(pal.heat_high, err));
             return;
         }
     };
+    // Without a privileged module map the addresses are unknown, not "not
+    // loaded" — the page says so instead of leaving the column looking broken.
+    let bases_known = drivers.base_addresses_known;
+    let list = &drivers.drivers;
 
     let total_count = list.len();
     let running_count = list
@@ -475,6 +485,16 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
                 .color(pal.text_dim),
         );
     });
+    if !bases_known {
+        ui.horizontal(|ui| {
+            ui.add_space(10.0);
+            ui.label(
+                egui::RichText::new(i18n::tr(K::DriversBaseAddressesUnavailable))
+                    .size(11.0)
+                    .color(pal.text_dim),
+            );
+        });
+    }
     ui.add_space(4.0);
 
     let lang = i18n::lang();
@@ -620,9 +640,11 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
                 } else if pub_trunc && over(4) {
                     Some(d.publisher.as_str())
                 } else if d.base_address == 0 && over(6) {
-                    Some(
-                        "Hidden by Windows KASLR without administrator privileges (or driver not currently loaded)",
-                    )
+                    Some(if bases_known {
+                        i18n::tr(K::DriversBaseNotMapped)
+                    } else {
+                        i18n::tr(K::DriversBaseUnavailable)
+                    })
                 } else if path_trunc && over(7) {
                     Some(d.path.as_str())
                 } else {
@@ -763,7 +785,9 @@ mod tests {
     /// started and no longer reports itself due.
     fn settle(state: &mut State) {
         let ctx = egui::Context::default();
-        state.poll.start(&ctx, "tm-test-drivers", || Ok(Vec::new()));
+        state
+            .poll
+            .start(&ctx, "tm-test-drivers", || Ok(KernelDriverList::default()));
         let deadline = Instant::now() + Duration::from_secs(10);
         while state.poll.busy() {
             assert!(Instant::now() < deadline, "driver query never finished");
@@ -809,7 +833,10 @@ mod tests {
         svc.service_name = "ACPI".into();
         let mut module = drv(ServiceStatus::Running);
         module.name = "ntoskrnl.exe".into();
-        state.rows = Some(Ok(vec![svc, module]));
+        state.rows = Some(Ok(KernelDriverList {
+            drivers: vec![svc, module],
+            base_addresses_known: true,
+        }));
         assert_eq!(
             state.display_name_of("ACPI").as_deref(),
             Some("Microsoft ACPI Driver")
@@ -901,7 +928,10 @@ mod tests {
     fn committing_a_search_lands_on_a_visible_driver() {
         let ctx = egui::Context::default();
         let mut state = State {
-            rows: Some(Ok(vec![named("usbhub"), named("acpi"), named("usbccgp")])),
+            rows: Some(Ok(KernelDriverList {
+                drivers: vec![named("usbhub"), named("acpi"), named("usbccgp")],
+                base_addresses_known: true,
+            })),
             selected: Some("svc:acpi".into()),
             ..State::default()
         };

@@ -1,9 +1,10 @@
 //! Kernel driver / system module enumeration (`NtQuerySystemInformation(SystemModuleInformation)`)
 //! with path normalization, version metadata, and offline Authenticode verification.
 
-use crate::actions::{DriverSignatureStatus, KernelDriver};
+use crate::actions::{DriverSignatureStatus, KernelDriver, KernelDriverList};
 use crate::win::services::map_status;
 use crate::win::version;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
@@ -727,8 +728,23 @@ fn clean_service_binary_path(raw: &str, win_dir: &str) -> String {
     normalize_driver_path(trimmed, win_dir)
 }
 
-fn loaded_module_bases(win_dir: &str) -> HashMap<String, (String, u64, String)> {
-    let mut map: HashMap<String, (String, u64, String)> = HashMap::new();
+/// One module the kernel has mapped, as `SystemModuleInformation` reports it.
+///
+/// `base_address` is the loaded image base — the value Windows zeroes for
+/// callers without administrator rights on Windows 11 24H2 and later. It is
+/// kept distinguishable from "not loaded": a module only appears here when the
+/// kernel has it mapped, so a zero base always means "not disclosed", never
+/// "no address".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LoadedKernelModule {
+    pub name: String,
+    pub path: String,
+    pub base_address: u64,
+}
+
+fn query_system_modules(win_dir: &str) -> Vec<LoadedKernelModule> {
+    let mut modules: Vec<LoadedKernelModule> = Vec::new();
     let mut size: u32 = 64 * 1024;
     let mut buf: Vec<u64> = Vec::new();
     loop {
@@ -749,7 +765,7 @@ fn loaded_module_bases(win_dir: &str) -> HashMap<String, (String, u64, String)> 
             size = needed.saturating_add(4096);
             continue;
         }
-        return map;
+        return modules;
     }
 
     let base = buf.as_ptr().cast::<u8>();
@@ -771,12 +787,47 @@ fn loaded_module_bases(win_dir: &str) -> HashMap<String, (String, u64, String)> 
         let name_offset = (m.offset_to_file_name as usize).min(nul);
         let name = String::from_utf8_lossy(&m.full_path_name[name_offset..nul]).to_string();
         let path = normalize_driver_path(&raw_path, win_dir);
-        let key = name.to_ascii_lowercase();
-        if !key.is_empty() {
-            map.insert(key, (name, m.image_base as u64, path));
+        if !name.is_empty() {
+            modules.push(LoadedKernelModule {
+                name,
+                path,
+                base_address: m.image_base as u64,
+            });
         }
     }
-    map
+    modules
+}
+
+/// Every module the kernel currently has mapped, with the base address it was
+/// loaded at.
+///
+/// This is the list that makes a driver's base address knowable at all: a
+/// registered driver that is not loaded has no entry.
+///
+/// Windows 11 24H2 and later zero every `ImageBase` unless
+/// `SeDebugPrivilege` is ENABLED in the calling token. Merely being elevated
+/// is not enough — an administrator token holds the privilege disabled — and
+/// the service deliberately keeps it disabled while idle, so the enumeration
+/// takes the scoped guard itself. For an ordinary token the guard is a no-op
+/// and the list comes back with zero addresses, which is why the caller
+/// derives "addresses known" from the data instead of from its own elevation.
+pub fn loaded_kernel_modules() -> Vec<LoadedKernelModule> {
+    let _debug_privilege = super::process_ops::acquire_debug_privilege();
+    let win_dir = windows_dir();
+    let mut modules = query_system_modules(&win_dir);
+    if !modules.is_empty() && modules.iter().all(|module| module.base_address == 0) {
+        // A running kernel is never mapped at 0, so this is Windows withholding
+        // the addresses rather than a machine without modules: either this
+        // token cannot hold SeDebugPrivilege, or enabling it was refused.
+        tracing::debug!(
+            modules = modules.len(),
+            "kernel module bases withheld by Windows (SeDebugPrivilege not enabled)"
+        );
+    }
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    modules.retain(|module| seen.insert(module.name.to_ascii_lowercase()));
+    modules.sort_by_key(|module| module.name.to_ascii_lowercase());
+    modules
 }
 
 fn query_service_config(mgr: scm::SC_HANDLE, svc_name: PCWSTR) -> (String, String) {
@@ -818,11 +869,59 @@ fn query_service_config(mgr: scm::SC_HANDLE, svc_name: PCWSTR) -> (String, Strin
     result
 }
 
-pub fn list_kernel_drivers() -> Result<Vec<KernelDriver>> {
+/// The module names an SCM driver row can match, in order: the file name of its
+/// `ImagePath`, then `<service name>.sys`.
+///
+/// `SystemModuleInformation` names files, not services, and a driver's
+/// `ImagePath` may be missing or disagree with the module's file name, so the
+/// service name is the fallback rather than the only key.
+fn driver_module_keys(path: &str, service_name: &str) -> [String; 2] {
+    [
+        path.rsplit(['\\', '/'])
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase(),
+        format!("{}.sys", service_name.to_ascii_lowercase()),
+    ]
+}
+
+pub fn list_kernel_drivers() -> Result<KernelDriverList> {
+    list_kernel_drivers_with_bases(None)
+}
+
+/// Enumerate every registered driver plus every loaded kernel module.
+///
+/// `loaded` is a module list a privileged caller already read — the
+/// authenticated broker, for the default unelevated GUI. `None` reads it in
+/// this process through [`loaded_kernel_modules`], which only yields real base
+/// addresses when the token can enable `SeDebugPrivilege`; the list itself (and
+/// every non-address column) is the same either way, because
+/// `SystemModuleInformation` reports paths to everyone.
+pub fn list_kernel_drivers_with_bases(
+    loaded: Option<&[LoadedKernelModule]>,
+) -> Result<KernelDriverList> {
     use windows::Win32::Foundation::ERROR_MORE_DATA;
 
+    // The module map is the authority on whether addresses are real: a running
+    // kernel is never mapped at 0, so an all-zero map is Windows withholding
+    // them. Deriving it from the data keeps elevation, the service and unusual
+    // tokens from having to be modelled here, and a zero base then means
+    // "not mapped" only when this flag holds.
     let win_dir = windows_dir();
-    let mut loaded_mods = loaded_module_bases(&win_dir);
+    let modules: Vec<LoadedKernelModule> = match loaded {
+        Some(modules) => modules.to_vec(),
+        None => loaded_kernel_modules(),
+    };
+    let base_addresses_known = modules.iter().any(|module| module.base_address != 0);
+    let mut loaded_mods: HashMap<String, (String, u64, String)> = modules
+        .into_iter()
+        .map(|module| {
+            (
+                module.name.to_ascii_lowercase(),
+                (module.name, module.base_address, module.path),
+            )
+        })
+        .collect();
 
     let mgr = unsafe {
         scm::OpenSCManagerW(
@@ -904,20 +1003,16 @@ pub fn list_kernel_drivers() -> Result<Vec<KernelDriver>> {
                 query_service_config(mgr, PCWSTR(entry.lpServiceName.0));
             let mut path = clean_service_binary_path(&raw_bin_path, &win_dir);
 
-            let file_key = path.rsplit('\\').next().unwrap_or("").to_ascii_lowercase();
+            let [file_key, svc_sys_key] = driver_module_keys(&path, &service_name);
             let mut base_address = 0u64;
-            if let Some((_, loaded_base, loaded_path)) = loaded_mods.remove(&file_key) {
+            let hit = match loaded_mods.remove(&file_key) {
+                Some(hit) => Some(hit),
+                None => loaded_mods.remove(&svc_sys_key),
+            };
+            if let Some((_, loaded_base, loaded_path)) = hit {
                 base_address = loaded_base;
                 if path.is_empty() {
                     path = loaded_path;
-                }
-            } else {
-                let svc_sys_key = format!("{}.sys", service_name.to_ascii_lowercase());
-                if let Some((_, loaded_base, loaded_path)) = loaded_mods.remove(&svc_sys_key) {
-                    base_address = loaded_base;
-                    if path.is_empty() {
-                        path = loaded_path;
-                    }
                 }
             }
 
@@ -982,7 +1077,10 @@ pub fn list_kernel_drivers() -> Result<Vec<KernelDriver>> {
     }
 
     out.sort_by_key(|a| a.name.to_ascii_lowercase());
-    Ok(out)
+    Ok(KernelDriverList {
+        drivers: out,
+        base_addresses_known,
+    })
 }
 
 #[cfg(test)]
@@ -1011,6 +1109,157 @@ mod tests {
         assert_eq!(
             normalize_driver_path(r"System32\DRIVERS\ACPI.sys", win),
             r"C:\Windows\System32\DRIVERS\ACPI.sys"
+        );
+    }
+
+    #[test]
+    fn module_keys_match_the_image_path_then_the_service_name() {
+        // The normal case: the SCM ImagePath names the same file the module
+        // list reports, so the file-name key matches directly.
+        assert_eq!(
+            driver_module_keys(r"C:\Windows\System32\drivers\ACPI.sys", "ACPI"),
+            ["acpi.sys".to_string(), "acpi.sys".to_string()]
+        );
+        // A missing ImagePath leaves only the service-name fallback, which is
+        // the key that finds `<service>.sys` in the module list.
+        assert_eq!(
+            driver_module_keys("", "Disk"),
+            [String::new(), "disk.sys".to_string()]
+        );
+        // An ImagePath that disagrees with the module's file name still finds
+        // it under the service name, and the file-name key never does.
+        assert_eq!(
+            driver_module_keys(r"C:\Vendor\Other Name.sys", "Vendor Driver"),
+            [
+                "other name.sys".to_string(),
+                "vendor driver.sys".to_string()
+            ]
+        );
+        // Forward-slash paths must not defeat the file-name split.
+        assert_eq!(
+            driver_module_keys("C:/Windows/System32/drivers/rdbss.sys", "rdbss")[0],
+            "rdbss.sys"
+        );
+    }
+
+    /// The kernel list is the source both the elevated GUI and the broker read:
+    /// it must name every entry and never repeat a module.
+    #[test]
+    fn loaded_kernel_modules_are_named_and_unique() {
+        let modules = loaded_kernel_modules();
+        assert!(
+            !modules.is_empty(),
+            "SystemModuleInformation returned no modules"
+        );
+        let mut seen = std::collections::HashSet::new();
+        for module in &modules {
+            assert!(!module.name.is_empty(), "unnamed module: {module:?}");
+            assert!(!module.path.is_empty(), "pathless module: {module:?}");
+            assert!(
+                seen.insert(module.name.to_ascii_lowercase()),
+                "duplicate module: {module:?}"
+            );
+        }
+        assert!(
+            modules
+                .iter()
+                .any(|module| module.name.eq_ignore_ascii_case("ntoskrnl.exe")),
+            "the kernel itself is missing from {modules:?}"
+        );
+    }
+
+    /// The join is the whole point of the brokered path: a module map read by a
+    /// privileged caller turns into base addresses on the SCM rows that own
+    /// those modules, while this process never sees an address of its own.
+    #[test]
+    fn a_supplied_module_map_fills_the_base_addresses() {
+        // What the broker sends: the kernel's list, with real addresses.
+        let privileged: Vec<LoadedKernelModule> = loaded_kernel_modules()
+            .into_iter()
+            .enumerate()
+            .map(|(index, module)| LoadedKernelModule {
+                base_address: 0xFFFF_F800_0000_0000 + (index as u64 * 0x1000),
+                ..module
+            })
+            .collect();
+        let list = list_kernel_drivers_with_bases(Some(&privileged)).expect("driver list");
+        assert!(
+            list.base_addresses_known,
+            "a supplied module map is a disclosed answer"
+        );
+        assert!(
+            list.drivers.iter().any(|driver| driver.base_address != 0),
+            "no SCM row picked up a supplied base address"
+        );
+        // Only rows whose module is in the supplied map may carry an address,
+        // and the module list keys them by file name.
+        for driver in list
+            .drivers
+            .iter()
+            .filter(|driver| driver.base_address != 0)
+        {
+            let file_name = driver
+                .path
+                .rsplit('\\')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let service_module = format!("{}.sys", driver.service_name);
+            assert!(
+                privileged
+                    .iter()
+                    .any(|module| module.name.eq_ignore_ascii_case(&file_name)
+                        || module.name.eq_ignore_ascii_case(&service_module)),
+                "row {} carries a base address no supplied module matches",
+                driver.name
+            );
+        }
+        // Rows that exist only as loaded modules come straight from that map, so
+        // they always carry an address — the kernel itself is one of them.
+        assert!(
+            list.drivers
+                .iter()
+                .filter(|driver| driver.service_name.is_empty())
+                .all(|driver| driver.base_address != 0),
+            "an appended module row lost its base address"
+        );
+        assert!(
+            list.drivers
+                .iter()
+                .any(|driver| driver.name.eq_ignore_ascii_case("ntoskrnl.exe")),
+            "the kernel itself is missing from the driver list"
+        );
+    }
+
+    /// The regression this page was reported for twice: Windows 11 24H2 zeroes
+    /// every `ImageBase` unless `SeDebugPrivilege` is enabled, so a map can come
+    /// back complete and still carry no addresses. That must read as "unknown",
+    /// never as "no driver is loaded" — and no row may keep a stale address.
+    #[test]
+    fn an_undisclosed_module_map_leaves_the_addresses_unknown() {
+        let withheld: Vec<LoadedKernelModule> = loaded_kernel_modules()
+            .into_iter()
+            .map(|module| LoadedKernelModule {
+                base_address: 0,
+                ..module
+            })
+            .collect();
+        assert!(!withheld.is_empty(), "no modules to withhold");
+        let list = list_kernel_drivers_with_bases(Some(&withheld)).expect("driver list");
+        assert!(
+            !list.base_addresses_known,
+            "an all-zero module map must not count as disclosed"
+        );
+        assert!(
+            list.drivers.iter().all(|driver| driver.base_address == 0),
+            "an undisclosed map must not leave an address behind"
+        );
+        // The rows themselves are untouched: the column is unknown, not the list.
+        assert!(
+            list.drivers
+                .iter()
+                .any(|driver| driver.name.eq_ignore_ascii_case("ntoskrnl.exe")),
+            "the kernel itself is still enumerated"
         );
     }
 

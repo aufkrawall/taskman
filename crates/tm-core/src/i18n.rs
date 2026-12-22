@@ -1457,6 +1457,18 @@ keys! {
         "Hinweis: Die Abfrage von Kernel-Treibern kann bei manchen Spielen Anti-Cheat-Schutz (z. B. EAC, BattlEye) auslösen.",
         "Note: Enumerating kernel drivers may trigger anti-cheat protection in some games (e.g. EAC, BattlEye)."
     ],
+    DriversBaseAddressesUnavailable => [
+        "Basisadressen nicht verfügbar: Dieses Fenster läuft ohne erhöhte Rechte, und der TaskMan-Dienst kann die Abfrage nicht beantworten.",
+        "Base addresses unavailable: this window is not elevated and the TaskMan service cannot answer."
+    ],
+    DriversBaseNotMapped => [
+        "Nicht im Kernel geladen — ein nicht geladener Treiber hat keine Basisadresse.",
+        "Not loaded in the kernel — a driver that is not loaded has no base address."
+    ],
+    DriversBaseUnavailable => [
+        "Basisadresse nicht verfügbar (nicht abgefragt).",
+        "Base address unavailable (not disclosed)."
+    ],
     ColSignature => ["Signatur", "Signature"],
     ColDriverPath => ["Pfad", "Path"],
     DriversSummary => [

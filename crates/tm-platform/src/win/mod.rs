@@ -937,7 +937,7 @@ impl PlatformActions for WinActions {
     fn supports_kernel_drivers(&self) -> bool {
         true
     }
-    fn list_kernel_drivers(&self) -> Result<Vec<crate::actions::KernelDriver>> {
+    fn list_kernel_drivers(&self) -> Result<crate::actions::KernelDriverList> {
         drivers::list_kernel_drivers()
     }
 

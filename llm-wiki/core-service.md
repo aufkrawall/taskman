@@ -148,7 +148,8 @@ affinity, efficiency mode, UAC virtualization, guarded module unload, service
 control, user-session control, Task Manager replacement integration, and narrow
 read-only queries for network counters, process hardening state, token
 identity, exact PID+creation-time-bound module inventory and sampled module
-execution, and exact PID+creation-time-bound thread evidence. Module inventory
+execution, exact PID+creation-time-bound thread evidence, and the target-less
+kernel module map. Module inventory
 exists specifically so the pinned GUI can inspect SYSTEM/service and protected
 processes without elevating the whole UI; it is capped by module count,
 aggregate text bytes, and the 512 KiB response frame. The sampled-module read
@@ -237,7 +238,27 @@ against the service's own idea of which PIDs are live, are capped per
 response, and stop their trace on an idle watchdog once the GUI stops polling.
 These reads are allowed for the same pinned GUI that already has stronger
 process-control capabilities, and they remain narrow rather than becoming a
-generic cross-session query interface. The original network decision was
+generic cross-session query interface. Protocol v16 adds
+`KernelModuleBases`, the target-less kernel module map (`name`, `path`,
+`base_address`) needed by the Drivers tab: Windows 11 24H2 and later zero
+`ImageBase` in `SystemModuleInformation` and in `EnumDeviceDrivers` unless
+`SeDebugPrivilege` is ENABLED in the calling token, so the default unelevated
+window could not fill that column at all. Elevation alone is not the gate — an
+administrator token holds the privilege disabled, which is why the enumeration
+takes `acquire_debug_privilege()` (the scoped guard the service already uses
+for intrusive targets) around its own read, in both the GUI and the broker
+path. The broker's LocalSystem token can always enable it; an ordinary token
+cannot, and then the answer is a complete module list with zero addresses. It is
+the one endpoint whose value is disclosure rather than capability, and that was
+a deliberate decision, not an oversight: the pipe restricts itself to the
+pinned, hash-verified GUI image, and the same broker already lets that client
+stop a running kernel driver — strictly more powerful than reading the address
+it was loaded at. It stays bounded (1024 entries plus an encoded-size check
+under the 512 KiB frame) and is served from the service's own
+`SystemModuleInformation` read, never from a client-supplied list. A driver
+that is not mapped keeps rendering "—", and an absent or older service leaves
+the whole column "—" with the page saying so, because unknown must never look
+like "not loaded". The original network decision was
 based on:
 
 - Per-process network bytes come from an ETW session, which Windows grants only

@@ -405,6 +405,19 @@ pub struct KernelDriver {
     pub is_core: bool,
 }
 
+/// The kernel driver list plus whether its base addresses are real.
+///
+/// Windows reports the mapped module list to every caller but zeroes the
+/// addresses for one without administrator rights (24H2 and later). A zero
+/// `base_address` therefore means "not currently mapped" ONLY when
+/// `base_addresses_known` holds; otherwise the address is unknown and must
+/// render as unavailable, never as "not loaded".
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KernelDriverList {
+    pub drivers: Vec<KernelDriver>,
+    pub base_addresses_known: bool,
+}
+
 /// One file a process has an open handle to and/or has read or written since
 /// per-file accounting began.
 ///
@@ -948,7 +961,7 @@ pub trait PlatformActions: Send + Sync {
     fn supports_kernel_drivers(&self) -> bool {
         false
     }
-    fn list_kernel_drivers(&self) -> Result<Vec<KernelDriver>> {
+    fn list_kernel_drivers(&self) -> Result<KernelDriverList> {
         Err(tm_core::TmError::Unsupported("kernel drivers"))
     }
 

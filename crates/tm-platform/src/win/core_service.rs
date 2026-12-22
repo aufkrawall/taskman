@@ -79,7 +79,11 @@ pub const SERVICE_LOG_FILE_PREFIX: &str = "taskman-service.log";
 // row's idle time since its last measured transfer (`ProcessFileIo::idle_ms`).
 // v15 adds `SyncFileIoTracking` so the GUI can hold a `WhileRunning` session
 // lease or persist boot-time `Always` per-file I/O tracking on the broker.
-pub const PROTOCOL_VERSION: u16 = 15;
+// v16 adds `KernelModuleBases`, the read-only module map (path plus base
+// address) that Windows stops disclosing to an unelevated caller; without it
+// the Drivers tab's base-address column could only ever fill for an elevated
+// GUI.
+pub const PROTOCOL_VERSION: u16 = 16;
 
 const PIPE_NAME: &str = r"\\.\pipe\Taskman.Core.v1";
 const FRAME_MAGIC: [u8; 4] = *b"TMB1";
@@ -92,6 +96,11 @@ const MAX_REQUEST_BYTES: usize = 64 * 1024;
 // room for normal large processes without silently truncating it.
 const MAX_RESPONSE_BYTES: usize = 512 * 1024;
 const MAX_MODULES_PER_RESPONSE: usize = 1024;
+/// The kernel module map is a fixed boot-time set: a normal desktop maps a few
+/// hundred modules including ntoskrnl, HAL and every filter driver. The entry
+/// cap matches the per-process inventory; the encoded-size check in the
+/// handler is what actually protects the frame when paths are long.
+const MAX_KERNEL_MODULES_PER_RESPONSE: usize = 1024;
 const MAX_THREAD_DETAILS_PER_RESPONSE: usize = 4096;
 const MAX_FILES_PER_RESPONSE: usize = 1024;
 const PIPE_BUFFER_BYTES: u32 = 64 * 1024;
@@ -240,6 +249,12 @@ enum BrokerRequest {
     ProcessNetworkCounters,
     /// Read-only per-process disk activity (see [`ProcessDiskSample`]).
     ProcessDiskCounters,
+    /// Read-only, target-less module map: every module the kernel has mapped and
+    /// the base address it was loaded at. Windows reports the list to everyone
+    /// but zeroes the addresses for callers without administrator rights, so this
+    /// is the only way the default, unelevated GUI can fill that column. It takes
+    /// no target and can change nothing.
+    KernelModuleBases,
     /// Synchronize the broker's per-file I/O tracer lifecycle with the user's
     /// tracking mode (`on_demand`, `while_running` lease, `always` persisted
     /// boot policy, or `release_lease` on clean GUI exit).
@@ -373,6 +388,9 @@ enum BrokerValue {
     ProcessModuleCodeSamples(Option<ProcessModuleCodeWindow>),
     ProcessThreadDetails(Vec<ProcessThreadDetail>),
     ProcessFileIo(crate::actions::ProcessFileIoSnapshot),
+    /// Answer to `KernelModuleBases`: the mapped kernel module map, as the
+    /// LocalSystem service sees it.
+    KernelModuleBases(Vec<super::drivers::LoadedKernelModule>),
     /// Result of `UnloadModule`. `released` is retained only for compatibility
     /// with the earlier v2 wire shape; it now means successful remote
     /// FreeLibrary calls, not an observable loader-reference count. `verified`
@@ -1773,8 +1791,50 @@ impl PlatformActions for BrokeredActions {
         self.local.supports_kernel_drivers()
     }
 
-    fn list_kernel_drivers(&self) -> Result<Vec<crate::actions::KernelDriver>> {
-        self.local.list_kernel_drivers()
+    /// An elevated window normally reads the bases itself and skips the round
+    /// trip; the default unelevated window gets the module map from the
+    /// service, whose LocalSystem token can enable `SeDebugPrivilege` and
+    /// therefore sees the addresses Windows withholds from everyone else.
+    /// Everything else about the answer — the SCM rows, statuses, paths,
+    /// signatures — is enumerated locally either way, and without a usable
+    /// service the base addresses stay "—" instead of failing the whole list.
+    fn list_kernel_drivers(&self) -> Result<crate::actions::KernelDriverList> {
+        let local = || super::drivers::list_kernel_drivers();
+        // Staying local is an optimization, not an assumption: an elevation
+        // state can still come with the privilege stripped by policy, in which
+        // case Windows withholds the addresses and the broker is the next
+        // answer that can actually contain them.
+        if self.local.is_elevated() {
+            let drivers = local()?;
+            if drivers.base_addresses_known {
+                return Ok(drivers);
+            }
+        }
+        match self.client.call(BrokerRequest::KernelModuleBases) {
+            Ok(BrokerValue::KernelModuleBases(modules)) => {
+                super::drivers::list_kernel_drivers_with_bases(Some(&modules))
+            }
+            Ok(_) => Err(TmError::platform(
+                "core service",
+                "unexpected kernel-module response type",
+            )),
+            // An absent, unreachable or refusing service only costs the base
+            // addresses: the unprivileged list is still the whole truth about
+            // what is registered, and unknown must render as "—", never as a
+            // fabricated zero.
+            Err(BrokerCallError::Unavailable(detail)) => {
+                tracing::debug!(%detail, "broker kernel modules unavailable");
+                local()
+            }
+            Err(BrokerCallError::NoAnswer(detail)) => {
+                tracing::debug!(%detail, "broker kernel modules lost");
+                local()
+            }
+            Err(BrokerCallError::Rejected(detail)) => {
+                tracing::debug!(%detail, "broker refused kernel modules");
+                local()
+            }
+        }
     }
 
     fn backend_name(&self) -> &'static str {
@@ -3294,6 +3354,28 @@ fn dispatch(
         }
         // Likewise read-only, target-less and unable to change anything.
         BrokerRequest::ProcessDiskCounters => Ok(BrokerValue::ProcessDisk(process_disk_sample())),
+        // Read-only and target-less: the mapped module map is the same answer
+        // for every caller, and it is the only source of kernel base addresses
+        // an unelevated GUI has.
+        BrokerRequest::KernelModuleBases => {
+            let modules = super::drivers::loaded_kernel_modules();
+            if modules.len() > MAX_KERNEL_MODULES_PER_RESPONSE {
+                return Err(TmError::platform(
+                    "broker kernel modules",
+                    "kernel module inventory exceeds the bounded broker entry limit",
+                ));
+            }
+            let encoded_len = serde_json::to_vec(&modules)
+                .map_err(|error| TmError::platform("broker kernel modules", error.to_string()))?
+                .len();
+            if encoded_len > MAX_RESPONSE_BYTES.saturating_sub(1024) {
+                return Err(TmError::platform(
+                    "broker kernel modules",
+                    "kernel module inventory exceeds the bounded broker response limit",
+                ));
+            }
+            Ok(BrokerValue::KernelModuleBases(modules))
+        }
         BrokerRequest::ProcessSecurityInfo {
             pid,
             expected_start_epoch_s,
@@ -5414,6 +5496,84 @@ mod tests {
             encoded.len() <= MAX_RESPONSE_BYTES,
             "{} > {MAX_RESPONSE_BYTES}",
             encoded.len()
+        );
+    }
+
+    /// `FullPathName` is a 256-byte buffer and normalization only ever lengthens
+    /// a bare file name into `C:\Windows\System32\drivers\<name>`, so this path
+    /// is longer than anything the enumeration can produce.
+    #[test]
+    fn a_capped_kernel_module_response_fits_the_frame_limit() {
+        let path = format!(r"C:\Windows\System32\drivers\{}.sys", "d".repeat(280));
+        let modules: Vec<super::super::drivers::LoadedKernelModule> = (0
+            ..MAX_KERNEL_MODULES_PER_RESPONSE)
+            .map(|index| super::super::drivers::LoadedKernelModule {
+                name: format!("module{index}.sys"),
+                path: path.clone(),
+                base_address: u64::MAX - index as u64,
+            })
+            .collect();
+        let response = BrokerResponse {
+            protocol_version: PROTOCOL_VERSION,
+            value: Ok(BrokerValue::KernelModuleBases(modules)),
+        };
+        let encoded = serde_json::to_vec(&response).unwrap();
+        assert!(
+            encoded.len() <= MAX_RESPONSE_BYTES,
+            "{} > {MAX_RESPONSE_BYTES}",
+            encoded.len()
+        );
+    }
+
+    /// The module read carries no target, so a client cannot aim it at a
+    /// process or shape its answer.
+    #[test]
+    fn the_kernel_module_read_is_a_tagged_targetless_request() {
+        let encoded = serde_json::to_string(&BrokerRequest::KernelModuleBases).unwrap();
+        assert_eq!(encoded, r#"{"operation":"kernel_module_bases"}"#);
+        let decoded: BrokerRequest = serde_json::from_str(&encoded).unwrap();
+        assert!(matches!(decoded, BrokerRequest::KernelModuleBases));
+        // An internally tagged unit variant drops extra fields instead of
+        // reading them, so a crafted request cannot reach past the tag.
+        let crafted: BrokerRequest =
+            serde_json::from_str(r#"{"operation":"kernel_module_bases","pid":4}"#).unwrap();
+        assert!(matches!(crafted, BrokerRequest::KernelModuleBases));
+        // An unrecognized operation is refused outright.
+        assert!(
+            serde_json::from_str::<BrokerRequest>(r#"{"operation":"kernel_modules"}"#).is_err(),
+            "an unknown operation must be refused"
+        );
+    }
+
+    /// The service answers with the kernel's own module map. The addresses are
+    /// zero unless this process is elevated, so the assertion is about the list
+    /// the unelevated GUI cannot assemble a base for at all.
+    #[test]
+    fn the_kernel_module_read_answers_the_mapped_module_list() {
+        let value = dispatch(
+            &crate::win::WinActions,
+            BrokerRequest::KernelModuleBases,
+            500,
+        )
+        .expect("the kernel module map is readable by the service");
+        let BrokerValue::KernelModuleBases(modules) = value else {
+            panic!("unexpected kernel-module response: {value:?}");
+        };
+        assert!(!modules.is_empty(), "no kernel modules answered");
+        assert!(
+            modules.len() <= MAX_KERNEL_MODULES_PER_RESPONSE,
+            "{} > {MAX_KERNEL_MODULES_PER_RESPONSE}",
+            modules.len()
+        );
+        assert!(
+            modules
+                .iter()
+                .any(|module| module.name.eq_ignore_ascii_case("ntoskrnl.exe")),
+            "the kernel itself is missing from the answer"
+        );
+        assert!(
+            modules.iter().all(|module| !module.path.is_empty()),
+            "a module without a path"
         );
     }
 

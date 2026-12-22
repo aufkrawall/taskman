@@ -1,3 +1,51 @@
+## 2026-12-22 - Driver base addresses over broker protocol v16
+
+- Reported: the Drivers tab's **Base address** column was empty for every row while the elevation
+  service was running. Probes on the dev box (Windows 11 build 26300, unelevated) showed
+  `NtQuerySystemInformation(SystemModuleInformation)` returning all 214 modules with
+  `ImageBase = MappedBase = 0` and `EnumDeviceDrivers` equally zeroed, while `ImageSize` and the
+  paths came through intact: since 24H2 both APIs withhold kernel image bases from callers without
+  administrator rights. The tab enumerated drivers in-process (`BrokeredActions::list_kernel_drivers`
+  -> `self.local`), so the service was never asked — the column could only fill for an elevated GUI,
+  which the changelog had scoped as "when elevated" since the tab landed.
+- Fix: protocol v16 `KernelModuleBases`, a target-less read-only request answered from the service's
+  own `SystemModuleInformation` read (1024-entry cap plus an encoded-size check under the 512 KiB
+  frame). `LoadedKernelModule` is the wire and local shape; `loaded_kernel_modules()` dedupes by
+  module name and both paths feed the same merge, so an elevated GUI and the brokered GUI produce
+  identical rows. `KernelDriverList { drivers, base_addresses_known }` carries the one fact a row
+  cannot: whether a zero base means "not mapped" or "not disclosed". The merge key rules moved into
+  `driver_module_keys` (image file name, then `<service>.sys`, now splitting on `/` as well, which
+  the old inline code missed).
+- Deliberate trade-off, worth remembering next time this is questioned: this is the only endpoint
+  whose payload is disclosure rather than capability. It is gated like every other read (protected
+  DACL, kernel-reported client PID, protected install path, SHA-256 manifest pins), and the broker
+  already lets that client stop a running kernel driver — more powerful than reading the address it
+  was loaded at. Recorded in `core-service.md` so a future audit sees the reasoning.
+- Coverage: `a_capped_kernel_module_response_fits_the_frame_limit`,
+  `the_kernel_module_read_is_a_tagged_targetless_request`,
+  `the_kernel_module_read_answers_the_mapped_module_list`,
+  `a_supplied_module_map_fills_the_base_addresses`, `loaded_kernel_modules_are_named_and_unique`,
+  `module_keys_match_the_image_path_then_the_service_name`. The last one caught that the old merge
+  missed forward-slash `ImagePath` values, and the merge test caught that SCM state and mapping are
+  independent (`MsRpc` is mapped while the SCM reports it stopped) — a stopped row is not proof of
+  "not loaded", which is why the page reports availability separately.
+- GUI-only, unverified end to end here: the hint row, the two hover texts, and the populated column.
+  Confirm from `target/release/taskman.exe` after updating the service; against the installed v15
+  service the column must stay "—" with the hint shown.
+- **Correction after the first report ("still empty, also elevated"):** elevation was never the
+  gate. 24H2 zeroes `ImageBase` unless `SeDebugPrivilege` is *enabled* in the calling token; an
+  administrator token only holds it disabled, and the service keeps it disabled while idle. So the
+  v16 endpoint answered a complete module list full of zeros, and the elevated GUI read zeros
+  locally. `loaded_kernel_modules()` now takes `process_ops::acquire_debug_privilege()` itself, the
+  local path routes through it, and "addresses known" is derived from the map (a running kernel is
+  never mapped at 0) instead of from `is_elevated()` — the elevated shortcut in
+  `BrokeredActions::list_kernel_drivers` now only skips the round trip when its own read produced
+  addresses. `an_undisclosed_module_map_leaves_the_addresses_unknown` pins the withheld map, and
+  the enumeration logs a debug line when Windows withholds the bases.
+- Environment note from the same report: the 11:57 install left no `TaskmanCore` service at all
+  (the setup's service option was off), so "with the elevation service" could not have worked
+  either. Both halves must be in place to see a filled column.
+
 ## 2026-12-21 - App-wide keyboard-only audit
 
 - Method: a headless harness over the real `TaskManApp` (`_new_kittest`, fake

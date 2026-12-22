@@ -2315,3 +2315,41 @@ fn the_presentation_gate_keeps_a_shown_window_cloaked_until_release() {
         let _ = DestroyWindow(hwnd);
     }
 }
+
+/// The default, unelevated configuration must get the kernel module map through
+/// the installed service, and must keep a complete driver list when it cannot.
+/// Live: skips on a machine without the service.
+#[test]
+fn kernel_driver_base_addresses_follow_the_service() {
+    use tm_platform::actions::CoreServiceState;
+
+    let actions = tm_platform::create_actions();
+    if matches!(
+        actions.core_service_state(),
+        CoreServiceState::Unsupported | CoreServiceState::NotInstalled
+    ) {
+        eprintln!("core service not installed; skipping");
+        return;
+    }
+    let list = actions
+        .list_kernel_drivers()
+        .expect("the driver list must never fail on missing privileges");
+    assert!(!list.drivers.is_empty(), "no drivers enumerated");
+    let kernel = list
+        .drivers
+        .iter()
+        .find(|driver| driver.name.eq_ignore_ascii_case("ntoskrnl.exe"))
+        .expect("the kernel itself must be in the list");
+    if list.base_addresses_known {
+        // The kernel is always mapped, so a disclosed map always has its base.
+        assert_ne!(
+            kernel.base_address, 0,
+            "a disclosed module map must carry the kernel base"
+        );
+    } else {
+        assert!(
+            list.drivers.iter().all(|driver| driver.base_address == 0),
+            "an undisclosed module map must not carry addresses"
+        );
+    }
+}
