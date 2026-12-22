@@ -40,6 +40,14 @@ class ForkTests(unittest.TestCase):
         for name, source in sources.items():
             self.assertTrue(source.startswith(f"git+{url}?tag={tag}#"), f"{name}: {source}")
 
+    def test_the_apps_use_the_system_clipboard(self):
+        """Without the feature egui fakes a clipboard, and everything still builds and passes."""
+        for name, table in (("tm-app", None), ("tm-installer", "cfg(windows)")):
+            manifest = tomllib.loads((ROOT / f"crates/{name}/Cargo.toml").read_text(encoding="utf-8"))
+            if table:
+                manifest = manifest["target"][table]
+            self.assertIn("clipboard", manifest["dependencies"]["eframe"]["features"], name)
+
 
 if __name__ == "__main__":
     unittest.main()

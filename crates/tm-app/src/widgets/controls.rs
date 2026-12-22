@@ -153,7 +153,7 @@ pub fn checkbox_enabled(
 
     resp.widget_info(|| {
         egui::WidgetInfo::selected(
-            egui::WidgetType::Checkbox,
+            egui::Role::CheckBox,
             enabled && ui.is_enabled(),
             *checked,
             text,
@@ -180,7 +180,7 @@ pub fn icon_button(
     };
     let (rect, _) = ui.allocate_exact_size(egui::vec2(22.0, 20.0), Sense::hover());
     let resp = ui.interact(rect, id, sense);
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
     let active = enabled && resp.hovered();
     if active {
         ui.painter()

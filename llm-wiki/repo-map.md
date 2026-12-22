@@ -688,7 +688,7 @@ platform boundary (`tm-core` ← `tm-platform` ← `tm-app` / `tm-service`), and
 egui comes from our fork [egui-clearcpu](https://github.com/aufkrawall/egui-clearcpu), pinned by tag in the
 root `Cargo.toml` (`llm-wiki/build.md`, "The egui fork"). It exists for a few things that stock egui cannot do: sub-pixel (ClearType-like) text on both
 the native CPU renderer and capability-gated D3D12/Vulkan WGPU, a native CPU
-renderer, the keyboard Menu/Application key (`Key::ContextMenu`, fork
+renderer, popups that work from the keyboard (fork
 divergence #5), and genuinely modal `Window`s plus public accesskit
 reparenting (divergence #6 — the keyboard/screen-reader model depends on both).
 The smaller later divergences are the text-cursor blink restart (#7), text-selection

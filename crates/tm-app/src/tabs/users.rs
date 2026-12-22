@@ -1028,7 +1028,7 @@ fn user_row_ui(
     table.describe_row(ui, &resp, display, index);
 
     let expanded = app.processes_state.expanded_users.contains(&s.id);
-    let seed = egui::Id::new(("user-chev", s.id));
+    let seed = egui::Id::unique(("user-chev", s.id));
     let toggled = table.chevron(ui, rect, expanded, true, pal, seed);
     if toggled && !app.processes_state.expanded_users.remove(&s.id) {
         app.processes_state.expanded_users.insert(s.id);
@@ -1258,8 +1258,8 @@ pub fn session_logoff_dialog(app: &mut TaskManApp, ctx: &egui::Context, _pal: &t
     let Some((id, name)) = app.pending_session_logoff.clone() else {
         return;
     };
-    let focus_id = egui::Id::new("logoff-dialog-focus-primary");
-    let restore_id = egui::Id::new("logoff-dialog-restore-focus");
+    let focus_id = egui::Id::unique("logoff-dialog-focus-primary");
+    let restore_id = egui::Id::unique("logoff-dialog-restore-focus");
     let first_frame = ctx
         .data(|d| d.get_temp::<Option<egui::Id>>(restore_id))
         .is_none();

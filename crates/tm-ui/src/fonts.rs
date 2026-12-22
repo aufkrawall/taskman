@@ -31,10 +31,10 @@ const FAMILIES_READY_KEY: &str = "tm-fonts-families-ready";
 /// `ctx` before the first frame paints (before async system fonts finish loading,
 /// or in headless tests that skip `install_async`).
 pub fn ensure_named_families(ctx: &egui::Context) {
-    let ready = ctx.data(|d| d.get_temp::<bool>(egui::Id::new(FAMILIES_READY_KEY)));
+    let ready = ctx.data(|d| d.get_temp::<bool>(egui::Id::unique(FAMILIES_READY_KEY)));
     if ready != Some(true) {
         ctx.set_fonts(initial_definitions());
-        ctx.data_mut(|d| d.insert_temp(egui::Id::new(FAMILIES_READY_KEY), true));
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique(FAMILIES_READY_KEY), true));
     }
 }
 
@@ -68,7 +68,7 @@ pub fn install_async(ctx: egui::Context) {
     if spawned.is_err() {
         let defs = build_definitions();
         ctx.set_fonts(defs);
-        ctx.data_mut(|d| d.insert_temp(egui::Id::new(FAMILIES_READY_KEY), true));
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique(FAMILIES_READY_KEY), true));
     }
 }
 
@@ -80,7 +80,7 @@ pub fn install_async(ctx: egui::Context) {
 /// so re-applying never re-reads disk or duplicates the font files.
 pub fn reapply(ctx: &egui::Context) {
     ctx.set_fonts(build_definitions());
-    ctx.data_mut(|d| d.insert_temp(egui::Id::new(FAMILIES_READY_KEY), true));
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique(FAMILIES_READY_KEY), true));
 }
 
 /// Grid-fitting profile for the active smoothing choice and platform hinting preference.
@@ -157,7 +157,7 @@ pub fn poll_async_apply(ctx: &egui::Context) {
     if let Some(defs) = ready {
         tracing::info!("system fonts applied after first frame");
         ctx.set_fonts(defs);
-        ctx.data_mut(|d| d.insert_temp(egui::Id::new(FAMILIES_READY_KEY), true));
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique(FAMILIES_READY_KEY), true));
     }
 }
 

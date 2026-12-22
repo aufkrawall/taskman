@@ -885,6 +885,7 @@ pub fn show(
     ui.horizontal(|ui| {
         ui.add(
             egui::TextEdit::singleline(&mut state.filter)
+                .margin(crate::theme::FIELD_MARGIN)
                 .hint_text(i18n::tr(K::SearchHint))
                 .desired_width(300.0),
         );
@@ -1294,9 +1295,9 @@ pub fn unload_confirmation(
     pal: &theme::Palette,
 ) {
     let mut confirmed = None;
-    let confirm_restore_id = egui::Id::new("unload-confirm-restore-focus");
+    let confirm_restore_id = egui::Id::unique("unload-confirm-restore-focus");
     if let Some(module) = state.pending_unload.as_ref() {
-        let confirm_focus_id = egui::Id::new("unload-confirm-focus-primary");
+        let confirm_focus_id = egui::Id::unique("unload-confirm-focus-primary");
         let mut confirm_open = true;
         // Unloading can crash the target: the SAFE action owns the default,
         // so Escape and an unfocused Enter both cancel. This two-button
@@ -1378,7 +1379,7 @@ pub fn unload_confirmation(
 /// restore a stale widget instead of capturing its own opener.
 pub fn forget_confirmation(ctx: &egui::Context) {
     ctx.data_mut(|d| {
-        d.remove_temp::<Option<egui::Id>>(egui::Id::new("unload-confirm-restore-focus"))
+        d.remove_temp::<Option<egui::Id>>(egui::Id::unique("unload-confirm-restore-focus"))
     });
 }
 

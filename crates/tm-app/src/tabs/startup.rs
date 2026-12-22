@@ -646,7 +646,7 @@ fn exe_from_command(cmd: &str) -> Option<String> {
 }
 
 pub fn properties_dialog(app: &mut TaskManApp, ctx: &egui::Context, _pal: &theme::Palette) {
-    let restore_id = egui::Id::new("startup-props-restore-focus");
+    let restore_id = egui::Id::unique("startup-props-restore-focus");
     let first_frame = ctx
         .data(|d| d.get_temp::<Option<egui::Id>>(restore_id))
         .is_none();
@@ -661,7 +661,10 @@ pub fn properties_dialog(app: &mut TaskManApp, ctx: &egui::Context, _pal: &theme
     let keys = crate::app_ui::consume_dialog_keys_tab_through(ctx, false);
     let close_now = keys.escape || keys.enter;
     ctx.data_mut(|d| {
-        d.insert_temp(egui::Id::new("app-toast-queue"), app.shared.toasts.clone());
+        d.insert_temp(
+            egui::Id::unique("app-toast-queue"),
+            app.shared.toasts.clone(),
+        );
     });
     egui::Window::new(i18n::tr(K::Properties))
         .modal(true)
@@ -679,7 +682,7 @@ pub fn properties_dialog(app: &mut TaskManApp, ctx: &egui::Context, _pal: &theme
                 .num_columns(2)
                 .spacing([12.0, 6.0])
                 .show(ui, |ui| {
-                    crate::tabs::details::begin_values(ui.ctx(), egui::Id::new("startup-props"));
+                    crate::tabs::details::begin_values(ui.ctx(), egui::Id::unique("startup-props"));
                     let status = if item.enabled {
                         i18n::tr(K::EnabledWord)
                     } else {

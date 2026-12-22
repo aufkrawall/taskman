@@ -1368,7 +1368,7 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
                         let indented_cell =
                             cell.translate(egui::vec2(row.depth as f32 * TREE_INDENT, 0.0));
                         let expanded = app.details_state.is_expanded(row.pid);
-                        let seed = egui::Id::new((
+                        let seed = egui::Id::unique((
                             "details-chev",
                             row.pid,
                             row.start_epoch_s.unwrap_or(0),
@@ -1538,8 +1538,7 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
     let header_menu_key = !dialog_open
         && !ui.ctx().any_popup_open()
         && ui.ctx().input(|i| {
-            i.key_pressed(egui::Key::ContextMenu)
-                || (i.key_pressed(egui::Key::F10) && i.modifiers.shift)
+            i.key_pressed(egui::Key::Menu) || (i.key_pressed(egui::Key::F10) && i.modifiers.shift)
         })
         && tablekit::header_has_focus(ui.ctx(), "details");
     if header_secondary || header_menu_key {
@@ -1827,7 +1826,7 @@ fn select_columns_dialog(app: &mut TaskManApp, ctx: &egui::Context, pal: &theme:
     // and a focused checkbox must toggle, never close the dialog out from
     // under itself. Esc closes as before, and the arrows are consumed so they
     // cannot walk the table behind the dialog through egui's spatial focus.
-    let restore_id = egui::Id::new("select-columns-restore-focus");
+    let restore_id = egui::Id::unique("select-columns-restore-focus");
     let first_frame = ctx
         .data(|d| d.get_temp::<Option<egui::Id>>(restore_id))
         .is_none();
@@ -1897,7 +1896,7 @@ fn select_columns_dialog(app: &mut TaskManApp, ctx: &egui::Context, pal: &theme:
                                         ui.add_space(4.0);
                                         let down = crate::widgets::controls::icon_button(
                                             ui,
-                                            egui::Id::new(("detail-column-move", cid, "down")),
+                                            egui::Id::unique(("detail-column-move", cid, "down")),
                                             crate::icons::Icon::ChevronDown,
                                             i18n::tr(K::MoveColumnDown),
                                             can_down,
@@ -1913,7 +1912,7 @@ fn select_columns_dialog(app: &mut TaskManApp, ctx: &egui::Context, pal: &theme:
                                         }
                                         let up = crate::widgets::controls::icon_button(
                                             ui,
-                                            egui::Id::new(("detail-column-move", cid, "up")),
+                                            egui::Id::unique(("detail-column-move", cid, "up")),
                                             crate::icons::Icon::ChevronUp,
                                             i18n::tr(K::MoveColumnUp),
                                             can_up,
@@ -2969,8 +2968,8 @@ pub fn uac_virtualization_dialog(app: &mut TaskManApp, ctx: &egui::Context) {
     let Some(pending) = app.pending_uac_virtualization.clone() else {
         return;
     };
-    let focus_id = egui::Id::new("uac-dialog-focus-primary");
-    let restore_id = egui::Id::new("uac-dialog-restore-focus");
+    let focus_id = egui::Id::unique("uac-dialog-focus-primary");
+    let restore_id = egui::Id::unique("uac-dialog-restore-focus");
     let first_frame = ctx
         .data(|d| d.get_temp::<Option<egui::Id>>(restore_id))
         .is_none();
@@ -3523,7 +3522,7 @@ pub fn dump_progress_dialog(
     // arrived. Hand keyboard focus back to what held it before the dialog
     // took it, then close.
     if tm_core::sync::lock(&active.outcome).is_some() {
-        let restore_id = egui::Id::new("dump-progress-restore-focus");
+        let restore_id = egui::Id::unique("dump-progress-restore-focus");
         let saved = ctx
             .data(|d| d.get_temp::<Option<egui::Id>>(restore_id))
             .flatten();
@@ -3534,7 +3533,7 @@ pub fn dump_progress_dialog(
     }
     // First frame pre-show: remember what held focus before the progress
     // dialog took it over.
-    let restore_id = egui::Id::new("dump-progress-restore-focus");
+    let restore_id = egui::Id::unique("dump-progress-restore-focus");
     if ctx
         .data(|d| d.get_temp::<Option<egui::Id>>(restore_id))
         .is_none()
@@ -3572,7 +3571,7 @@ pub fn dump_progress_dialog(
 
     egui::Window::new(title)
         .modal(true)
-        .id(egui::Id::new("dump-progress-dialog"))
+        .id(egui::Id::unique("dump-progress-dialog"))
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
@@ -3829,7 +3828,7 @@ fn selectable_text_context_menu(resp: &egui::Response, fallback_text: &str) {
                 ui.ctx().copy_text(fallback_text.to_owned());
             }
             if let Some(queue) = ui.ctx().data(|d| {
-                d.get_temp::<Arc<crate::app::ToastQueue>>(egui::Id::new("app-toast-queue"))
+                d.get_temp::<Arc<crate::app::ToastQueue>>(egui::Id::unique("app-toast-queue"))
             }) {
                 crate::app::toast_from(&queue, i18n::tr(K::Copied));
             }
@@ -3864,7 +3863,7 @@ struct ValueCursor {
 }
 
 fn value_cursor_key() -> egui::Id {
-    egui::Id::new("tm-value-cursor")
+    egui::Id::unique("tm-value-cursor")
 }
 
 /// Start a frame of copyable values. `scope` names the page: another one starts
@@ -3891,7 +3890,7 @@ pub(crate) fn begin_values(ctx: &egui::Context, scope: egui::Id) {
 fn copy_value(ctx: &egui::Context, value: &str) {
     ctx.copy_text(value.to_owned());
     if let Some(queue) =
-        ctx.data(|d| d.get_temp::<Arc<crate::app::ToastQueue>>(egui::Id::new("app-toast-queue")))
+        ctx.data(|d| d.get_temp::<Arc<crate::app::ToastQueue>>(egui::Id::unique("app-toast-queue")))
     {
         crate::app::toast_from(&queue, i18n::tr(K::Copied));
     }
@@ -3913,11 +3912,11 @@ pub(crate) fn keyboard_value(
     if index == state.row {
         let cursor = ui.interact(
             response.rect,
-            egui::Id::new("tm-value-cursor-stop"),
+            egui::Id::unique("tm-value-cursor-stop"),
             egui::Sense::focusable_noninteractive(),
         );
         cursor.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Other, true, format!("{name}: {value}"))
+            egui::WidgetInfo::labeled(egui::Role::Unknown, true, format!("{name}: {value}"))
         });
         if std::mem::take(&mut state.reveal) {
             response.scroll_to_me(None);
@@ -5202,7 +5201,10 @@ pub fn process_properties_dialog(app: &mut TaskManApp, ctx: &egui::Context) {
         return;
     };
     ctx.data_mut(|d| {
-        d.insert_temp(egui::Id::new("app-toast-queue"), app.shared.toasts.clone());
+        d.insert_temp(
+            egui::Id::unique("app-toast-queue"),
+            app.shared.toasts.clone(),
+        );
     });
     // F5 refreshes the page on screen: the dialog's counterpart of the main
     // window's "Refresh now", and the only refresh while updates are paused.
@@ -5382,7 +5384,7 @@ pub fn process_properties_dialog(app: &mut TaskManApp, ctx: &egui::Context) {
     // into a click for whatever holds focus, and closing a properties
     // inspector out from under a focused button is a surprise. The arrows are
     // consumed so they cannot walk the table behind the dialog.
-    let restore_id = egui::Id::new("process-properties-restore-focus");
+    let restore_id = egui::Id::unique("process-properties-restore-focus");
     let first_frame = ctx
         .data(|d| d.get_temp::<Option<egui::Id>>(restore_id))
         .is_none();
@@ -5570,7 +5572,7 @@ pub fn process_properties_dialog(app: &mut TaskManApp, ctx: &egui::Context) {
                         .max_width(body_width)
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
-                            begin_values(ctx, egui::Id::new(("properties", dialog.tab as u8)));
+                            begin_values(ctx, egui::Id::unique(("properties", dialog.tab as u8)));
                             match dialog.tab {
                                 ProcessPropertiesTab::Statistics => {
                                     process_properties_statistics(ui, process)
@@ -5659,7 +5661,7 @@ pub fn process_properties_dialog(app: &mut TaskManApp, ctx: &egui::Context) {
         app.proc_props = Some(dialog);
     } else {
         ctx.data_mut(|d| {
-            d.remove_temp::<std::sync::Arc<crate::app::ToastQueue>>(egui::Id::new(
+            d.remove_temp::<std::sync::Arc<crate::app::ToastQueue>>(egui::Id::unique(
                 "app-toast-queue",
             ))
         });
@@ -5700,8 +5702,8 @@ pub fn affinity_dialog(app: &mut TaskManApp, ctx: &egui::Context, pal: &theme::P
     let mut apply = false;
     let mut cancel = false;
     let apply_enabled = dialog.mask.is_some_and(|mask| mask != 0) && dialog.error.is_none();
-    let focus_id = egui::Id::new("affinity-dialog-focus-primary");
-    let restore_id = egui::Id::new("affinity-dialog-restore-focus");
+    let focus_id = egui::Id::unique("affinity-dialog-focus-primary");
+    let restore_id = egui::Id::unique("affinity-dialog-restore-focus");
     let first_frame = ctx
         .data(|d| d.get_temp::<Option<egui::Id>>(restore_id))
         .is_none();
@@ -6901,7 +6903,7 @@ mod tests {
         let ctx = egui::Context::default();
         let toasts: std::sync::Arc<crate::app::ToastQueue> = Default::default();
         ctx.data_mut(|d| {
-            d.insert_temp(egui::Id::new("app-toast-queue"), toasts.clone());
+            d.insert_temp(egui::Id::unique("app-toast-queue"), toasts.clone());
         });
 
         let val_rect = std::cell::Cell::new(egui::Rect::NOTHING);

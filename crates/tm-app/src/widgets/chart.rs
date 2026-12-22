@@ -337,7 +337,7 @@ fn readout(ui: &egui::Ui, at: Pos2, head: &str, rows: &[ReadoutRow]) {
 
     let painter = ui.ctx().layer_painter(egui::LayerId::new(
         egui::Order::Tooltip,
-        egui::Id::new("perf-chart-readout"),
+        egui::Id::unique("perf-chart-readout"),
     ));
     // A soft drop shadow so the box reads as floating above the chart it
     // overlaps; the panel colour alone is too close to the card fill.
@@ -1075,12 +1075,12 @@ const LAST_GRAPH: &str = "tm-last-graph";
 /// Record a graph's focus target as it is drawn: the last one of a frame is
 /// where Shift+Tab enters the page from the front.
 pub(crate) fn note_focusable(ctx: &egui::Context, id: egui::Id) {
-    ctx.data_mut(|data| data.insert_temp(egui::Id::new(LAST_GRAPH), id));
+    ctx.data_mut(|data| data.insert_temp(egui::Id::unique(LAST_GRAPH), id));
 }
 
 /// See [`note_focusable`]; `None` when that graph is no longer on screen.
 pub(crate) fn last_focusable(ctx: &egui::Context) -> Option<egui::Id> {
-    ctx.data(|data| data.get_temp::<egui::Id>(egui::Id::new(LAST_GRAPH)))
+    ctx.data(|data| data.get_temp::<egui::Id>(egui::Id::unique(LAST_GRAPH)))
         .filter(|id| ctx.read_response(*id).is_some())
 }
 
@@ -1263,7 +1263,7 @@ fn core_chart_impl(
     if !grouped {
         note_focusable(ui.ctx(), response.id);
     }
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Other, true, label));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Unknown, true, label));
     ui.ctx().accesskit_node_builder(response.id, |node| {
         node.set_role(egui::accesskit::Role::Image);
         node.set_label(label);
@@ -1492,7 +1492,7 @@ pub fn chart_multi_with_bg(
         .map(|item| item.label.as_str())
         .find(|label| !label.is_empty())
         .unwrap_or("Chart");
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Other, true, label));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Unknown, true, label));
     ui.ctx().accesskit_node_builder(response.id, |node| {
         node.set_role(egui::accesskit::Role::Image);
         node.set_label(label);
@@ -1990,7 +1990,7 @@ mod tests {
     #[test]
     fn a_still_pointer_keeps_naming_the_sample_it_locked_onto() {
         let ctx = egui::Context::default();
-        let id = egui::Id::new("rolling-chart");
+        let id = egui::Id::unique("rolling-chart");
         let at = Pos2::new(120.0, 40.0);
         let window = |t0: u64| -> Vec<u64> { (0..10).map(|i| t0 + i * 1_000).collect() };
 
@@ -2019,7 +2019,7 @@ mod tests {
     #[test]
     fn a_pin_is_released_once_its_sample_leaves_the_window() {
         let ctx = egui::Context::default();
-        let id = egui::Id::new("rolling-chart");
+        let id = egui::Id::unique("rolling-chart");
         let at = Pos2::new(120.0, 40.0);
         let window = |t0: u64| -> Vec<u64> { (0..10).map(|i| t0 + i * 1_000).collect() };
 
@@ -2030,11 +2030,11 @@ mod tests {
         assert_eq!(pin(&ctx, id, &window(20_000), at, 6), 6);
 
         assert_eq!(
-            pinned_sample(&ctx, egui::Id::new("no-ts"), None, None, at, 4),
+            pinned_sample(&ctx, egui::Id::unique("no-ts"), None, None, at, 4),
             4
         );
         // Fewer timestamps than samples keeps the even-spacing fallback.
-        assert_eq!(pin(&ctx, egui::Id::new("short"), &[1, 2], at, 7), 7);
+        assert_eq!(pin(&ctx, egui::Id::unique("short"), &[1, 2], at, 7), 7);
     }
 
     /// Leaving the chart drops the lock, so coming back re-reads the graph
@@ -2042,7 +2042,7 @@ mod tests {
     #[test]
     fn leaving_the_chart_drops_the_lock() {
         let ctx = egui::Context::default();
-        let id = egui::Id::new("rolling-chart");
+        let id = egui::Id::unique("rolling-chart");
         let at = Pos2::new(120.0, 40.0);
         let ts: Vec<u64> = (0..10).map(|i| 1_000 + i * 1_000).collect();
         assert_eq!(pin(&ctx, id, &ts, at, 7), 7);

@@ -363,7 +363,7 @@ impl SetupApp {
 /// Chrome band on top: product icon, name, accent-colored version - the
 /// green-curve layout, in task man's palette.
 fn header_band(ui: &mut egui::Ui, pal: &theme::Palette, app: &SetupApp) {
-    egui::Panel::top(egui::Id::new("setup-header"))
+    egui::Panel::top(egui::Id::unique("setup-header"))
         .resizable(false)
         .frame(
             egui::Frame::NONE
@@ -410,7 +410,7 @@ fn footer_band(ui: &mut egui::Ui, pal: &theme::Palette, app: &mut SetupApp) -> V
         records.push((label, response.rect, response.enabled()));
         response
     };
-    egui::Panel::bottom(egui::Id::new("setup-footer"))
+    egui::Panel::bottom(egui::Id::unique("setup-footer"))
         .resizable(false)
         .frame(
             egui::Frame::NONE

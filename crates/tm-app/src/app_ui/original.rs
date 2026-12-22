@@ -47,7 +47,7 @@ pub fn top_search_panel(app: &mut TaskManApp, ui_root: &mut egui::Ui, pal: &Pale
     let bar_h = if integrated { 42.0 } else { 34.0 };
     let v_margin = if integrated { 0 } else { 6 };
 
-    egui::Panel::top(egui::Id::new("topsearch"))
+    egui::Panel::top(egui::Id::unique("topsearch"))
         .resizable(false)
         .frame(
             egui::Frame::NONE
@@ -216,7 +216,7 @@ pub fn top_search_panel(app: &mut TaskManApp, ui_root: &mut egui::Ui, pal: &Pale
                     [("top-drag-left", left_drag), ("top-drag-right", right_drag)]
                 {
                     if drag_rect.width() > 0.0 {
-                        titlebar_drag_region(ui, egui::Id::new(id), drag_rect);
+                        titlebar_drag_region(ui, egui::Id::unique(id), drag_rect);
                     }
                 }
             }
@@ -267,7 +267,7 @@ pub fn top_search_panel(app: &mut TaskManApp, ui_root: &mut egui::Ui, pal: &Pale
             );
             // Down Arrow enters the result list. Tab follows the ordinary
             // control order regardless of whether a query is present.
-            let search_id = egui::Id::new("global-search");
+            let search_id = egui::Id::unique("global-search");
             commit_search_on_down(ui.ctx(), search_id, app.modal_open(), || {
                 app.commit_search_selection(ui.ctx());
             });
@@ -298,7 +298,7 @@ pub fn top_search_panel(app: &mut TaskManApp, ui_root: &mut egui::Ui, pal: &Pale
                     ui.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab));
                 } else {
                     ui.ctx().memory_mut(|mem| {
-                        mem.request_focus(egui::Id::new("tm-sidebar-toggle"));
+                        mem.request_focus(egui::Id::unique("tm-sidebar-toggle"));
                         mem.move_focus(egui::FocusDirection::None);
                     });
                     ui.input_mut(|i| i.consume_key(Default::default(), egui::Key::Tab));
@@ -344,16 +344,12 @@ pub fn top_search_panel(app: &mut TaskManApp, ui_root: &mut egui::Ui, pal: &Pale
                 let resp = ui
                     .interact(
                         clear_rect,
-                        egui::Id::new("global-search-clear"),
+                        egui::Id::unique("global-search-clear"),
                         Sense::CLICK,
                     )
                     .on_hover_text(i18n::tr(K::ClearSearch));
                 resp.widget_info(|| {
-                    egui::WidgetInfo::labeled(
-                        egui::WidgetType::Button,
-                        true,
-                        i18n::tr(K::ClearSearch),
-                    )
+                    egui::WidgetInfo::labeled(egui::Role::Button, true, i18n::tr(K::ClearSearch))
                 });
                 if resp.hovered() {
                     ui.painter()
@@ -375,7 +371,7 @@ pub fn top_search_panel(app: &mut TaskManApp, ui_root: &mut egui::Ui, pal: &Pale
                 if resp.clicked() {
                     app.search.clear();
                     resp.ctx
-                        .memory_mut(|mem| mem.request_focus(egui::Id::new("global-search")));
+                        .memory_mut(|mem| mem.request_focus(egui::Id::unique("global-search")));
                 }
             }
 
@@ -477,7 +473,7 @@ fn register_toolbar_item(ui: &egui::Ui, response: &egui::Response) {
         return;
     }
     ui.ctx().data_mut(|data| {
-        let key = egui::Id::new(TOOLBAR_FOCUS_ITEMS);
+        let key = egui::Id::unique(TOOLBAR_FOCUS_ITEMS);
         let mut items = data
             .get_temp::<Vec<(egui::Id, f32)>>(key)
             .unwrap_or_default();
@@ -491,7 +487,7 @@ fn register_toolbar_item(ui: &egui::Ui, response: &egui::Response) {
 }
 
 fn page_controls_key(tab: crate::app::Tab) -> egui::Id {
-    egui::Id::new(("tm-page-controls", tab.key()))
+    egui::Id::unique(("tm-page-controls", tab.key()))
 }
 
 fn page_controls(ctx: &egui::Context, tab: crate::app::Tab) -> Vec<egui::Id> {
@@ -511,7 +507,7 @@ fn after_toolbar(ctx: &egui::Context, tab: crate::app::Tab) -> egui::Id {
 /// Performance page, a list still loading and an unsupported one have none, and
 /// a focus request for a widget that does not exist lands nowhere.
 fn table_header_or_content(ctx: &egui::Context, tab: crate::app::Tab) -> egui::Id {
-    let header = egui::Id::new(("tm-header-focus", tab.key()));
+    let header = egui::Id::unique(("tm-header-focus", tab.key()));
     if ctx.read_response(header).is_some() {
         header
     } else {
@@ -553,12 +549,12 @@ pub fn finish_page_controls(ui: &egui::Ui, tab: crate::app::Tab, controls: &[egu
     let target = if reverse {
         index.checked_sub(1).map(|i| ids[i]).unwrap_or_else(|| {
             let items = ctx
-                .data(|d| d.get_temp::<Vec<(egui::Id, f32)>>(egui::Id::new(TOOLBAR_FOCUS_ITEMS)))
+                .data(|d| d.get_temp::<Vec<(egui::Id, f32)>>(egui::Id::unique(TOOLBAR_FOCUS_ITEMS)))
                 .unwrap_or_default();
             items
                 .iter()
                 .max_by(|a, b| a.1.total_cmp(&b.1))
-                .map_or_else(|| egui::Id::new("tm-sidebar-settings"), |item| item.0)
+                .map_or_else(|| egui::Id::unique("tm-sidebar-settings"), |item| item.0)
         })
     } else {
         ids.get(index + 1)
@@ -577,20 +573,20 @@ pub fn finish_page_controls(ui: &egui::Ui, tab: crate::app::Tab, controls: &[egu
 
 pub fn finish_toolbar_focus(ctx: &egui::Context, tab: crate::app::Tab) {
     let mut items = ctx.data(|data| {
-        data.get_temp::<Vec<(egui::Id, f32)>>(egui::Id::new(TOOLBAR_FOCUS_ITEMS))
+        data.get_temp::<Vec<(egui::Id, f32)>>(egui::Id::unique(TOOLBAR_FOCUS_ITEMS))
             .unwrap_or_default()
     });
     items.sort_by(|left, right| left.1.total_cmp(&right.1));
     items.dedup_by(|a, b| a.0 == b.0);
     ctx.data_mut(|data| {
-        data.insert_temp(egui::Id::new("tm-toolbar-owner"), tab.key());
+        data.insert_temp(egui::Id::unique("tm-toolbar-owner"), tab.key());
         data.insert_temp(
-            egui::Id::new("tm-first-toolbar-button"),
+            egui::Id::unique("tm-first-toolbar-button"),
             items.first().map(|item| item.0),
         )
     });
     if let Some(pending) = ctx.data_mut(|data| {
-        data.remove_temp::<&'static str>(egui::Id::new("tm-pending-toolbar-focus"))
+        data.remove_temp::<&'static str>(egui::Id::unique("tm-pending-toolbar-focus"))
     }) && pending == tab.key()
         && let Some((id, _)) = items.first()
     {
@@ -638,15 +634,16 @@ pub fn finish_toolbar_focus(ctx: &egui::Context, tab: crate::app::Tab) {
             index
                 .checked_sub(1)
                 .and_then(|index| items.get(index).map(|item| item.0))
-                .or(Some(egui::Id::new("tm-sidebar-settings")))
+                .or(Some(egui::Id::unique("tm-sidebar-settings")))
         } else {
             items
                 .get(index + 1)
                 .map(|item| item.0)
                 .or_else(|| Some(after_toolbar(ctx, tab)))
         }
-    } else if (ctx.memory(|memory| memory.has_focus(egui::Id::new("tm-sidebar-settings")))
-        || ctx.memory(|memory| memory.had_focus_last_frame(egui::Id::new("tm-sidebar-settings"))))
+    } else if (ctx.memory(|memory| memory.has_focus(egui::Id::unique("tm-sidebar-settings")))
+        || ctx
+            .memory(|memory| memory.had_focus_last_frame(egui::Id::unique("tm-sidebar-settings"))))
         && !reverse
     {
         items
@@ -654,16 +651,16 @@ pub fn finish_toolbar_focus(ctx: &egui::Context, tab: crate::app::Tab) {
             .map(|item| item.0)
             .or_else(|| Some(after_toolbar(ctx, tab)))
     } else if reverse
-        && (ctx.memory(|memory| memory.has_focus(egui::Id::new(("tm-header-focus", tab.key()))))
+        && (ctx.memory(|memory| memory.has_focus(egui::Id::unique(("tm-header-focus", tab.key()))))
             || ctx.memory(|memory| {
-                memory.had_focus_last_frame(egui::Id::new(("tm-header-focus", tab.key())))
+                memory.had_focus_last_frame(egui::Id::unique(("tm-header-focus", tab.key())))
             }))
     {
         page_controls(ctx, tab)
             .last()
             .copied()
             .or_else(|| items.last().map(|item| item.0))
-            .or(Some(egui::Id::new("tm-sidebar-settings")))
+            .or(Some(egui::Id::unique("tm-sidebar-settings")))
     } else if reverse
         && tab == crate::app::Tab::Performance
         && (ctx.memory(|memory| memory.has_focus(crate::search::content_focus_id(tab.key())))
@@ -674,7 +671,7 @@ pub fn finish_toolbar_focus(ctx: &egui::Context, tab: crate::app::Tab) {
         items
             .last()
             .map(|item| item.0)
-            .or(Some(egui::Id::new("tm-sidebar-settings")))
+            .or(Some(egui::Id::unique("tm-sidebar-settings")))
     } else {
         None
     };
@@ -699,7 +696,7 @@ pub fn sidebar(app: &mut TaskManApp, ui_root: &mut egui::Ui, pal: &Palette) {
     } else {
         SIDEBAR_W
     };
-    egui::Panel::left(egui::Id::new("nav"))
+    egui::Panel::left(egui::Id::unique("nav"))
         .resizable(false)
         .min_size(w)
         .max_size(w)
@@ -715,8 +712,9 @@ pub fn sidebar(app: &mut TaskManApp, ui_root: &mut egui::Ui, pal: &Palette) {
         )
         .show(ui_root, |ui| {
             if let Some(focused) = crate::app::Tab::ALL.iter().copied().find(|tab| {
-                ui.ctx()
-                    .memory(|memory| memory.has_focus(egui::Id::new(("tm-sidebar-tab", tab.key()))))
+                ui.ctx().memory(|memory| {
+                    memory.has_focus(egui::Id::unique(("tm-sidebar-tab", tab.key())))
+                })
             }) {
                 let direction = ui.input(|input| {
                     if input.modifiers.any() {
@@ -737,7 +735,7 @@ pub fn sidebar(app: &mut TaskManApp, ui_root: &mut egui::Ui, pal: &Palette) {
                     let target = current + direction;
                     if target < 0 {
                         ui.ctx().memory_mut(|memory| {
-                            memory.request_focus(egui::Id::new("tm-sidebar-toggle"));
+                            memory.request_focus(egui::Id::unique("tm-sidebar-toggle"));
                             memory.move_focus(egui::FocusDirection::None);
                         });
                         ui.input_mut(|input| {
@@ -745,7 +743,7 @@ pub fn sidebar(app: &mut TaskManApp, ui_root: &mut egui::Ui, pal: &Palette) {
                         });
                     } else if target >= crate::app::Tab::ALL.len() as isize {
                         ui.ctx().memory_mut(|memory| {
-                            memory.request_focus(egui::Id::new("tm-sidebar-settings"));
+                            memory.request_focus(egui::Id::unique("tm-sidebar-settings"));
                             memory.move_focus(egui::FocusDirection::None);
                         });
                         ui.input_mut(|input| {
@@ -755,7 +753,8 @@ pub fn sidebar(app: &mut TaskManApp, ui_root: &mut egui::Ui, pal: &Palette) {
                         let next = target as usize;
                         app.tab = crate::app::Tab::ALL[next];
                         ui.ctx().memory_mut(|memory| {
-                            memory.request_focus(egui::Id::new(("tm-sidebar-tab", app.tab.key())));
+                            memory
+                                .request_focus(egui::Id::unique(("tm-sidebar-tab", app.tab.key())));
                             memory.move_focus(egui::FocusDirection::None);
                         });
                         ui.input_mut(|input| {
@@ -773,7 +772,7 @@ pub fn sidebar(app: &mut TaskManApp, ui_root: &mut egui::Ui, pal: &Palette) {
                 if tab_pressed {
                     if reverse {
                         ui.ctx().memory_mut(|memory| {
-                            memory.request_focus(egui::Id::new("tm-sidebar-toggle"));
+                            memory.request_focus(egui::Id::unique("tm-sidebar-toggle"));
                             memory.move_focus(egui::FocusDirection::None);
                         });
                         ui.input_mut(|input| {
@@ -781,7 +780,7 @@ pub fn sidebar(app: &mut TaskManApp, ui_root: &mut egui::Ui, pal: &Palette) {
                         });
                     } else {
                         ui.ctx().memory_mut(|memory| {
-                            memory.request_focus(egui::Id::new("tm-sidebar-settings"));
+                            memory.request_focus(egui::Id::unique("tm-sidebar-settings"));
                             memory.move_focus(egui::FocusDirection::None);
                         });
                         ui.input_mut(|input| input.consume_key(Default::default(), egui::Key::Tab));
@@ -794,7 +793,7 @@ pub fn sidebar(app: &mut TaskManApp, ui_root: &mut egui::Ui, pal: &Palette) {
             }
             ui.add_space(8.0);
 
-            let settings_id = egui::Id::new("tm-sidebar-settings");
+            let settings_id = egui::Id::unique("tm-sidebar-settings");
             if ui.ctx().memory(|m| m.has_focus(settings_id)) {
                 let up = ui
                     .input(|input| input.key_pressed(egui::Key::ArrowUp) && !input.modifiers.any());
@@ -802,7 +801,7 @@ pub fn sidebar(app: &mut TaskManApp, ui_root: &mut egui::Ui, pal: &Palette) {
                     let last_tab = crate::app::Tab::ALL[crate::app::Tab::ALL.len() - 1];
                     app.tab = last_tab;
                     ui.ctx().memory_mut(|memory| {
-                        memory.request_focus(egui::Id::new(("tm-sidebar-tab", last_tab.key())));
+                        memory.request_focus(egui::Id::unique(("tm-sidebar-tab", last_tab.key())));
                         memory.move_focus(egui::FocusDirection::None);
                     });
                     ui.input_mut(|input| input.consume_key(Default::default(), egui::Key::ArrowUp));
@@ -825,7 +824,7 @@ pub fn sidebar(app: &mut TaskManApp, ui_root: &mut egui::Ui, pal: &Palette) {
                 });
                 if shift_tab {
                     ui.ctx().memory_mut(|memory| {
-                        memory.request_focus(egui::Id::new(("tm-sidebar-tab", app.tab.key())));
+                        memory.request_focus(egui::Id::unique(("tm-sidebar-tab", app.tab.key())));
                         memory.move_focus(egui::FocusDirection::None);
                     });
                     ui.input_mut(|input| input.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab));
@@ -840,10 +839,10 @@ pub fn sidebar(app: &mut TaskManApp, ui_root: &mut egui::Ui, pal: &Palette) {
                     // The remembered command is the page's only while the
                     // page on screen is the one whose header registered it.
                     let first_toolbar = ui.ctx().data(|d| {
-                        (d.get_temp::<&'static str>(egui::Id::new("tm-toolbar-owner"))
+                        (d.get_temp::<&'static str>(egui::Id::unique("tm-toolbar-owner"))
                             == Some(app.tab.key()))
                         .then(|| {
-                            d.get_temp::<Option<egui::Id>>(egui::Id::new(
+                            d.get_temp::<Option<egui::Id>>(egui::Id::unique(
                                 "tm-last-first-toolbar-button",
                             ))
                             .flatten()
@@ -864,7 +863,7 @@ pub fn sidebar(app: &mut TaskManApp, ui_root: &mut egui::Ui, pal: &Palette) {
                 let resp = nav_item(
                     ui,
                     pal,
-                    egui::Id::new(("tm-sidebar-tab", tab.key())),
+                    egui::Id::unique(("tm-sidebar-tab", tab.key())),
                     tab.icon(),
                     tab.label(),
                     selected,
@@ -883,12 +882,12 @@ pub fn sidebar(app: &mut TaskManApp, ui_root: &mut egui::Ui, pal: &Palette) {
                 }
                 if selected {
                     ui.ctx().data_mut(|d| {
-                        d.insert_temp(egui::Id::new("tm-selected-sidebar-tab"), Some(resp.id));
+                        d.insert_temp(egui::Id::unique("tm-selected-sidebar-tab"), Some(resp.id));
                     });
                 }
                 if idx == 0 {
                     ui.ctx().data_mut(|d| {
-                        d.insert_temp(egui::Id::new("tm-first-sidebar-tab"), Some(resp.id));
+                        d.insert_temp(egui::Id::unique("tm-first-sidebar-tab"), Some(resp.id));
                     });
                 }
                 if collapsed && resp.hovered() {
@@ -900,7 +899,7 @@ pub fn sidebar(app: &mut TaskManApp, ui_root: &mut egui::Ui, pal: &Palette) {
             let resp = nav_item(
                 ui,
                 pal,
-                egui::Id::new("tm-sidebar-settings"),
+                egui::Id::unique("tm-sidebar-settings"),
                 Icon::Settings,
                 i18n::tr(K::Settings),
                 false,
@@ -962,11 +961,9 @@ fn nav_item(
         Sense::CLICK
     };
     let resp = ui.interact(rect, id, sense);
-    resp.widget_info(|| {
-        egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, label)
-    });
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, label));
     ui.ctx().accesskit_node_builder(resp.id, |node| {
-        node.set_role(if id == egui::Id::new("tm-sidebar-settings") {
+        node.set_role(if id == egui::Id::unique("tm-sidebar-settings") {
             egui::accesskit::Role::Button
         } else {
             egui::accesskit::Role::Tab
@@ -1034,7 +1031,7 @@ fn nav_item(
         if drop_to_content {
             if let Some(active) = ui
                 .ctx()
-                .data(|data| data.get_temp::<&'static str>(egui::Id::new("tm-active-content")))
+                .data(|data| data.get_temp::<&'static str>(egui::Id::unique("tm-active-content")))
             {
                 ui.ctx().memory_mut(|memory| {
                     memory.request_focus(crate::search::content_focus_id(active));
@@ -1063,9 +1060,9 @@ fn icon_button(
         size
     };
     let (rect, _) = ui.allocate_exact_size(egui::vec2(w, size), Sense::hover());
-    let resp = ui.interact(rect, egui::Id::new("tm-sidebar-toggle"), Sense::click());
+    let resp = ui.interact(rect, egui::Id::unique("tm-sidebar-toggle"), Sense::click());
     let label = i18n::tr(if center { K::Expand } else { K::Collapse });
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
     ui.ctx().accesskit_node_builder(resp.id, |node| {
         node.set_role(egui::accesskit::Role::Button);
         node.set_label(label);
@@ -1101,7 +1098,7 @@ fn icon_button(
                 let first_tab = crate::app::Tab::ALL[0];
                 app.tab = first_tab;
                 ui.ctx().memory_mut(|memory| {
-                    memory.request_focus(egui::Id::new(("tm-sidebar-tab", first_tab.key())));
+                    memory.request_focus(egui::Id::unique(("tm-sidebar-tab", first_tab.key())));
                     memory.move_focus(egui::FocusDirection::None);
                 });
                 ui.input_mut(|i| i.consume_key(Default::default(), egui::Key::ArrowDown));
@@ -1125,7 +1122,7 @@ fn icon_button(
                     crate::widgets::chart::last_focusable(ui.ctx())
                         .unwrap_or_else(|| crate::search::content_focus_id("performance"))
                 } else {
-                    egui::Id::new("global-search")
+                    egui::Id::unique("global-search")
                 };
                 ui.ctx().memory_mut(|memory| {
                     memory.request_focus(target);
@@ -1141,7 +1138,7 @@ fn icon_button(
             });
             if tab_forward {
                 ui.ctx().memory_mut(|memory| {
-                    memory.request_focus(egui::Id::new(("tm-sidebar-tab", app.tab.key())));
+                    memory.request_focus(egui::Id::unique(("tm-sidebar-tab", app.tab.key())));
                     memory.move_focus(egui::FocusDirection::None);
                 });
                 ui.input_mut(|i| i.consume_key(Default::default(), egui::Key::Tab));
@@ -1178,7 +1175,7 @@ fn icon_button(
         }
     }
     if icon == Icon::Hamburger {
-        let first_id_key = egui::Id::new("tm-first-sidebar-item");
+        let first_id_key = egui::Id::unique("tm-first-sidebar-item");
         ui.ctx()
             .data_mut(|d| d.insert_temp(first_id_key, Some(resp.id)));
     }
@@ -1270,7 +1267,7 @@ pub fn header_cmd_button(
 /// Widget ID for a header command button. The label is part of the widget
 /// identity so buttons sharing an icon never collide.
 fn cmd_button_id(ui: &egui::Ui, icon: Icon, label: &str) -> egui::Id {
-    ui.id().with(("cmd-button", icon as u32, label))
+    ui.scope_id().with(("cmd-button", icon as u32, label))
 }
 
 /// Header command button whose disabled state names its reason.
@@ -1344,9 +1341,9 @@ pub fn header_cmd_button_why(
     if enabled {
         register_toolbar_item(ui, &resp);
     }
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
     if enabled {
-        let first_id_key = egui::Id::new("tm-first-toolbar-button");
+        let first_id_key = egui::Id::unique("tm-first-toolbar-button");
         if ui
             .ctx()
             .data(|d| d.get_temp::<Option<egui::Id>>(first_id_key))
@@ -1408,7 +1405,7 @@ pub fn header_cmd_button_why(
         if drop_down {
             if let Some(active) = ui
                 .ctx()
-                .data(|data| data.get_temp::<&'static str>(egui::Id::new("tm-active-content")))
+                .data(|data| data.get_temp::<&'static str>(egui::Id::unique("tm-active-content")))
             {
                 ui.ctx().memory_mut(|memory| {
                     memory.request_focus(crate::search::content_focus_id(active));
@@ -1485,7 +1482,7 @@ fn commit_search_on_enter(
     }
     commit();
     if let Some(active) =
-        ctx.data(|data| data.get_temp::<&'static str>(egui::Id::new("tm-active-content")))
+        ctx.data(|data| data.get_temp::<&'static str>(egui::Id::unique("tm-active-content")))
     {
         ctx.memory_mut(|memory| memory.request_focus(crate::search::content_focus_id(active)));
     }
@@ -1534,7 +1531,7 @@ fn commit_search_on_down(
     ctx.input_mut(|i| i.consume_key(Default::default(), egui::Key::ArrowDown));
     commit();
     if let Some(active) =
-        ctx.data(|data| data.get_temp::<&'static str>(egui::Id::new("tm-active-content")))
+        ctx.data(|data| data.get_temp::<&'static str>(egui::Id::unique("tm-active-content")))
     {
         ctx.memory_mut(|memory| memory.request_focus(crate::search::content_focus_id(active)));
     }
@@ -1590,7 +1587,7 @@ pub fn settings_dialog(app: &mut TaskManApp, ctx: &egui::Context, _pal: &theme::
     // closes. Keys are consumed before the window so egui's built-in
     // focused-button activation cannot double-fire; Space stays ordinary text
     // so the keyboard still toggles focused checkboxes via egui.
-    let restore_id = egui::Id::new("settings-dialog-restore-focus");
+    let restore_id = egui::Id::unique("settings-dialog-restore-focus");
     let first_frame = ctx
         .data(|d| d.get_temp::<Option<egui::Id>>(restore_id))
         .is_none();
@@ -2511,8 +2508,8 @@ pub fn process_end_dialog(app: &mut TaskManApp, ctx: &egui::Context) {
         123.0 + (pending.targets.len() as f32 * 21.0).min(END_TASK_LIST_MAX_HEIGHT)
     };
     let mut open = true;
-    let focus_id = egui::Id::new("end_task_dialog_focus_end");
-    let restore_id = egui::Id::new("end-task-dialog-restore-focus");
+    let focus_id = egui::Id::unique("end_task_dialog_focus_end");
+    let restore_id = egui::Id::unique("end-task-dialog-restore-focus");
     // The SAFE action owns the default: focus starts on Cancel, so Enter and
     // Space confirm nothing until the user deliberately moves focus to the
     // End task button. The dialog exists to guard accidental kills; its
@@ -2542,7 +2539,7 @@ pub fn process_end_dialog(app: &mut TaskManApp, ctx: &egui::Context) {
     };
     egui::Window::new(action_label)
         .modal(true)
-        .id(egui::Id::new("end-task-dialog"))
+        .id(egui::Id::unique("end-task-dialog"))
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
@@ -2767,8 +2764,8 @@ pub fn run_task_dialog(app: &mut TaskManApp, ctx: &egui::Context, _pal: &theme::
     if !can_run_elevated {
         app.run_elevated = false;
     }
-    let focus_id = egui::Id::new("run-task-dialog-focus");
-    let restore_id = egui::Id::new("run-task-dialog-restore-focus");
+    let focus_id = egui::Id::unique("run-task-dialog-focus");
+    let restore_id = egui::Id::unique("run-task-dialog-restore-focus");
     let mut focus = ctx
         .data(|data| data.get_temp::<RunTaskDialogFocus>(focus_id))
         .unwrap_or_default();
@@ -2787,7 +2784,7 @@ pub fn run_task_dialog(app: &mut TaskManApp, ctx: &egui::Context, _pal: &theme::
 
     // Collect a finished "Browse..." pick (the system dialog runs on its own
     // thread; see the Browse action below).
-    let browse_id = egui::Id::new("run-task-dialog-browse");
+    let browse_id = egui::Id::unique("run-task-dialog-browse");
     let browse_slot: Option<BrowseSlot> = ctx.data(|data| data.get_temp(browse_id));
     let mut browse_open = browse_slot.is_some();
     if let Some(slot) = &browse_slot
@@ -2842,7 +2839,7 @@ pub fn run_task_dialog(app: &mut TaskManApp, ctx: &egui::Context, _pal: &theme::
     let mut open = true;
     egui::Window::new(i18n::tr(K::RunDialogTitle))
         .modal(true)
-        .id(egui::Id::new("run-task-dialog"))
+        .id(egui::Id::unique("run-task-dialog"))
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
@@ -2854,6 +2851,7 @@ pub fn run_task_dialog(app: &mut TaskManApp, ctx: &egui::Context, _pal: &theme::
             ui.add_space(4.0);
             let command = ui.add(
                 egui::TextEdit::singleline(&mut app.run_dialog_text)
+                    .margin(crate::theme::FIELD_MARGIN)
                     .hint_text(i18n::tr(run_hint))
                     .desired_width(f32::INFINITY),
             );
@@ -3044,7 +3042,7 @@ pub fn draw_toasts_queue(toasts_queue: &crate::app::ToastQueue, ctx: &egui::Cont
     let mut stops = Vec::new();
     for toast in toasts.iter() {
         let alpha = toast_alpha(toast.born.elapsed());
-        let id = egui::Id::new(("toast", toast.id));
+        let id = egui::Id::unique(("toast", toast.id));
         let response = egui::Area::new(id)
             .anchor(Align2::RIGHT_BOTTOM, [-12.0, -12.0 - y_offset])
             .order(egui::Order::Foreground)
@@ -3143,7 +3141,7 @@ fn scale_alpha(base: u8, alpha: f32) -> u8 {
 /// The "clear all" affordance above the toast stack. True on the frame it is
 /// clicked.
 fn clear_all_button(ctx: &egui::Context, y_offset: f32, stops: &mut Vec<egui::Id>) -> bool {
-    egui::Area::new(egui::Id::new("toast-clear-all"))
+    egui::Area::new(egui::Id::unique("toast-clear-all"))
         .anchor(Align2::RIGHT_BOTTOM, [-12.0, -12.0 - y_offset])
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
@@ -3183,13 +3181,13 @@ fn clear_all_button(ctx: &egui::Context, y_offset: f32, stops: &mut Vec<egui::Id
 const TOAST_STOPS: &str = "tm-toast-stops";
 
 fn publish_toast_stops(ctx: &egui::Context, stops: Vec<egui::Id>) {
-    ctx.data_mut(|data| data.insert_temp(egui::Id::new(TOAST_STOPS), stops));
+    ctx.data_mut(|data| data.insert_temp(egui::Id::unique(TOAST_STOPS), stops));
 }
 
 /// The buttons of the toasts on screen, oldest first. The table body's Tab and
 /// F6 lead there: nothing else in the shell's own Tab cycle reaches them.
 pub fn toast_stops(ctx: &egui::Context) -> Vec<egui::Id> {
-    ctx.data(|data| data.get_temp::<Vec<egui::Id>>(egui::Id::new(TOAST_STOPS)))
+    ctx.data(|data| data.get_temp::<Vec<egui::Id>>(egui::Id::unique(TOAST_STOPS)))
         .unwrap_or_default()
 }
 
@@ -3200,7 +3198,7 @@ fn focus_content_after_key_press(ctx: &egui::Context, button: &egui::Response) {
         return;
     }
     if let Some(active) =
-        ctx.data(|data| data.get_temp::<&'static str>(egui::Id::new("tm-active-content")))
+        ctx.data(|data| data.get_temp::<&'static str>(egui::Id::unique("tm-active-content")))
     {
         ctx.memory_mut(|memory| memory.request_focus(crate::search::content_focus_id(active)));
     }
@@ -3228,7 +3226,7 @@ fn return_focus_after_popup(ctx: &egui::Context, opener: &egui::Response) {
 /// A modal, keyboard-readable shortcut reference.
 pub fn help_overlay(ctx: &egui::Context, pal: &Palette) -> bool {
     let mut close_clicked = false;
-    let response = egui::Modal::new(egui::Id::new("shortcut-help"))
+    let response = egui::Modal::new(egui::Id::unique("shortcut-help"))
         .frame(
             egui::Frame::window(&ctx.global_style())
                 .fill(pal.card_bg)
@@ -3255,11 +3253,11 @@ pub fn help_overlay(ctx: &egui::Context, pal: &Palette) -> bool {
                 });
             let close = ui.button(i18n::tr(K::Close));
             let first = ctx.data(|data| {
-                data.get_temp::<bool>(egui::Id::new("tm-help-focus-init")) != Some(true)
+                data.get_temp::<bool>(egui::Id::unique("tm-help-focus-init")) != Some(true)
             });
             if first {
                 close.request_focus();
-                ctx.data_mut(|data| data.insert_temp(egui::Id::new("tm-help-focus-init"), true));
+                ctx.data_mut(|data| data.insert_temp(egui::Id::unique("tm-help-focus-init"), true));
             }
             close_clicked = close.clicked();
         });
@@ -3432,10 +3430,10 @@ pub fn dialog_key_decision(
 /// over rather than left to fire under the new dialog.
 pub fn capture_focus(ctx: &egui::Context) -> Option<egui::Id> {
     let pending = ctx
-        .data_mut(|d| d.remove_temp::<Option<egui::Id>>(egui::Id::new(PENDING_FOCUS_RESTORE)))
+        .data_mut(|d| d.remove_temp::<Option<egui::Id>>(egui::Id::unique(PENDING_FOCUS_RESTORE)))
         .flatten();
     let at_frame_start = ctx
-        .data(|d| d.get_temp::<Option<egui::Id>>(egui::Id::new(FOCUS_AT_FRAME_START)))
+        .data(|d| d.get_temp::<Option<egui::Id>>(egui::Id::unique(FOCUS_AT_FRAME_START)))
         .flatten();
     crate::widgets::menu::pending_return_focus(ctx)
         .or(pending)
@@ -3459,7 +3457,7 @@ const FOCUS_AT_FRAME_START: &str = "tm-focus-at-frame-start";
 /// the first frame in which the target may take focus.
 pub fn restore_focus(ctx: &egui::Context, saved: Option<egui::Id>) {
     if let Some(id) = saved {
-        ctx.data_mut(|d| d.insert_temp(egui::Id::new(PENDING_FOCUS_RESTORE), Some(id)));
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique(PENDING_FOCUS_RESTORE), Some(id)));
     }
 }
 
@@ -3470,11 +3468,11 @@ pub fn restore_focus(ctx: &egui::Context, saved: Option<egui::Id>) {
 pub fn begin_frame_focus(ctx: &egui::Context) {
     apply_pending_focus_restore(ctx);
     let focused = ctx.memory(|mem| mem.focused());
-    ctx.data_mut(|d| d.insert_temp(egui::Id::new(FOCUS_AT_FRAME_START), focused));
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique(FOCUS_AT_FRAME_START), focused));
 }
 
 fn apply_pending_focus_restore(ctx: &egui::Context) {
-    let key = egui::Id::new(PENDING_FOCUS_RESTORE);
+    let key = egui::Id::unique(PENDING_FOCUS_RESTORE);
     let Some(id) = ctx.data(|d| d.get_temp::<Option<egui::Id>>(key)).flatten() else {
         return;
     };
@@ -3703,9 +3701,9 @@ mod tests {
     fn a_dialog_opened_from_a_context_menu_returns_focus_to_the_list() {
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
-        let body_id = egui::Id::new("test-list-body");
+        let body_id = egui::Id::unique("test-list-body");
         let row_rect = Rect::from_min_size(egui::pos2(20.0, 40.0), egui::vec2(300.0, 20.0));
-        let entry_rect_key = egui::Id::new("test-entry-rect");
+        let entry_rect_key = egui::Id::unique("test-entry-rect");
         let frame = |events: Vec<egui::Event>| -> Option<Option<egui::Id>> {
             let mut captured = None;
             let mut out = ctx.run_ui(
@@ -3724,7 +3722,7 @@ mod tests {
                     );
                     let row = ui.interact(
                         row_rect,
-                        egui::Id::new("test-row"),
+                        egui::Id::unique("test-row"),
                         Sense::CLICK.union(Sense::hover()),
                     );
                     if row.secondary_clicked() {
@@ -3790,7 +3788,7 @@ mod tests {
     fn closing_a_modal_dialog_gives_the_list_its_focus_back() {
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
-        let body_id = egui::Id::new("test-list-body");
+        let body_id = egui::Id::unique("test-list-body");
         // `dialog`: None = no dialog, Some(false) = shown, Some(true) =
         // shown for the last time (its Close was pressed this frame).
         let frame = |dialog: Option<bool>, saved: &mut Option<Option<egui::Id>>| {
@@ -3870,14 +3868,14 @@ mod tests {
     fn tab_walks_from_the_header_commands_through_page_controls_to_the_table() {
         let tab = crate::app::Tab::Drivers;
         let ctx = egui::Context::default();
-        let header = egui::Id::new(("tm-header-focus", tab.key()));
-        let first_command = egui::Id::new("tm-first-toolbar-button");
+        let header = egui::Id::unique(("tm-header-focus", tab.key()));
+        let first_command = egui::Id::unique("tm-first-toolbar-button");
         // One frame of a page: header commands, two page controls, the table
         // header. Returns the focused widget and [command, chip, chip].
         let frame = |events: Vec<egui::Event>| {
             ctx.data_mut(|d| {
                 d.remove_temp::<Option<egui::Id>>(first_command);
-                d.remove_temp::<Vec<(egui::Id, f32)>>(egui::Id::new(TOOLBAR_FOCUS_ITEMS));
+                d.remove_temp::<Vec<(egui::Id, f32)>>(egui::Id::unique(TOOLBAR_FOCUS_ITEMS));
             });
             let raw = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 500.0))),
@@ -4148,7 +4146,7 @@ mod tests {
             };
             let mut committed = false;
             let mut out = ctx.run_ui(raw, |ui| {
-                let edit_id = egui::Id::new("test-search-id");
+                let edit_id = egui::Id::unique("test-search-id");
                 crate::search::set_active_content(ui.ctx(), "processes");
                 let ran = commit_search_on_down(ui.ctx(), edit_id, dialog_open, || {
                     committed = true;
@@ -4168,7 +4166,7 @@ mod tests {
             ..Default::default()
         };
         let mut out = ctx.run_ui(raw.clone(), |ui| {
-            ui.add(egui::TextEdit::singleline(&mut text).id(egui::Id::new("test-search-id")))
+            ui.add(egui::TextEdit::singleline(&mut text).id(egui::Id::unique("test-search-id")))
                 .request_focus();
         });
         out.textures_delta.clear();
@@ -4179,7 +4177,7 @@ mod tests {
 
         // Park focus again.
         let mut out = ctx.run_ui(raw.clone(), |ui| {
-            ui.add(egui::TextEdit::singleline(&mut text).id(egui::Id::new("test-search-id")))
+            ui.add(egui::TextEdit::singleline(&mut text).id(egui::Id::unique("test-search-id")))
                 .request_focus();
         });
         out.textures_delta.clear();
@@ -4201,7 +4199,7 @@ mod tests {
 
         // Park focus again.
         let mut out = ctx.run_ui(raw.clone(), |ui| {
-            ui.add(egui::TextEdit::singleline(&mut text).id(egui::Id::new("test-search-id")))
+            ui.add(egui::TextEdit::singleline(&mut text).id(egui::Id::unique("test-search-id")))
                 .request_focus();
         });
         out.textures_delta.clear();
@@ -4217,8 +4215,10 @@ mod tests {
         // Frame 6: when search field has no text, Tab does not commit and passes through.
         let mut empty_text = String::new();
         let mut out = ctx.run_ui(raw.clone(), |ui| {
-            ui.add(egui::TextEdit::singleline(&mut empty_text).id(egui::Id::new("test-search-id")))
-                .request_focus();
+            ui.add(
+                egui::TextEdit::singleline(&mut empty_text).id(egui::Id::unique("test-search-id")),
+            )
+            .request_focus();
         });
         out.textures_delta.clear();
         let committed = tab_frame(&ctx, egui::Key::Tab, false, false, &mut empty_text);
@@ -4229,8 +4229,10 @@ mod tests {
 
         // Frame 7: when search field has no text, Down Arrow still drops into content.
         let mut out = ctx.run_ui(raw.clone(), |ui| {
-            ui.add(egui::TextEdit::singleline(&mut empty_text).id(egui::Id::new("test-search-id")))
-                .request_focus();
+            ui.add(
+                egui::TextEdit::singleline(&mut empty_text).id(egui::Id::unique("test-search-id")),
+            )
+            .request_focus();
         });
         out.textures_delta.clear();
         let committed = tab_frame(&ctx, egui::Key::ArrowDown, false, false, &mut empty_text);
@@ -4468,7 +4470,7 @@ mod tests {
     #[test]
     fn test_end_task_dialog_focus_persistence_in_context() {
         let ctx = egui::Context::default();
-        let focus_id = egui::Id::new("end_task_dialog_focus_end");
+        let focus_id = egui::Id::unique("end_task_dialog_focus_end");
 
         // Frame 1: Initial dialog opening defaults to Cancel (false), the
         // safe action — Enter must not confirm the kill.
@@ -4752,7 +4754,7 @@ mod tests {
         );
 
         // A vanished target is dropped and takes focus from nobody.
-        restore_focus(&ctx, Some(egui::Id::new("vanished-widget")));
+        restore_focus(&ctx, Some(egui::Id::unique("vanished-widget")));
         frame(false);
         frame(false);
         assert!(ctx.memory(|m| m.has_focus(target)));
@@ -4850,7 +4852,7 @@ mod tests {
     #[test]
     fn clear_all_appears_for_a_stack_and_empties_it() {
         use std::sync::Mutex;
-        let clear_all_id = egui::Id::new("toast-clear-all");
+        let clear_all_id = egui::Id::unique("toast-clear-all");
         let ctx = egui::Context::default();
         let screen_rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
         let frame = |ctx: &egui::Context, toasts: &crate::app::ToastQueue, events| {
@@ -5030,7 +5032,7 @@ mod tests {
                 let resp = nav_item(
                     ui,
                     &pal,
-                    egui::Id::new("test-processes"),
+                    egui::Id::unique("test-processes"),
                     Icon::Processes,
                     "Processes",
                     true,
@@ -5062,7 +5064,7 @@ mod tests {
                 let _resp = nav_item(
                     ui,
                     &pal,
-                    egui::Id::new("test-processes"),
+                    egui::Id::unique("test-processes"),
                     Icon::Processes,
                     "Processes",
                     true,
@@ -5135,7 +5137,7 @@ mod tests {
     fn header_row(ui: &mut egui::Ui, id: &str, width: f32) -> egui::Ui {
         ui.new_child(
             egui::UiBuilder::new()
-                .id(egui::Id::new(id))
+                .scope_id(egui::Id::unique(id))
                 .max_rect(Rect::from_min_size(
                     Pos2::ZERO,
                     egui::vec2(width, HEADER_ROW_H),
@@ -5384,7 +5386,7 @@ mod tests {
             let resp = nav_item(
                 ui,
                 &pal,
-                egui::Id::new("test-performance"),
+                egui::Id::unique("test-performance"),
                 Icon::Performance,
                 "Performance",
                 false,
@@ -5410,7 +5412,7 @@ mod tests {
             let resp = nav_item(
                 ui,
                 &pal,
-                egui::Id::new("test-performance"),
+                egui::Id::unique("test-performance"),
                 Icon::Performance,
                 "Performance",
                 false,
@@ -5447,7 +5449,7 @@ mod tests {
             let resp = nav_item(
                 ui,
                 &pal,
-                egui::Id::new("test-processes"),
+                egui::Id::unique("test-processes"),
                 Icon::Processes,
                 "Processes",
                 true,
@@ -5476,7 +5478,7 @@ mod tests {
             let resp = nav_item(
                 ui,
                 &pal,
-                egui::Id::new("test-processes"),
+                egui::Id::unique("test-processes"),
                 Icon::Processes,
                 "Processes",
                 true,
@@ -5517,7 +5519,7 @@ mod tests {
             |ui| {
                 ui.interact(
                     screen,
-                    egui::Id::new(("tm-header-focus", "processes")),
+                    egui::Id::unique(("tm-header-focus", "processes")),
                     Sense::focusable_noninteractive(),
                 );
             },
@@ -5535,14 +5537,14 @@ mod tests {
             focused: true,
             ..Default::default()
         };
-        ctx.memory_mut(|m| m.request_focus(egui::Id::new("tm-sidebar-settings")));
+        ctx.memory_mut(|m| m.request_focus(egui::Id::unique("tm-sidebar-settings")));
         let mut out1 = ctx.run_ui(raw1, |ui| {
             finish_toolbar_focus(ui.ctx(), crate::app::Tab::Processes);
         });
         out1.textures_delta.clear();
         assert_eq!(
             ctx.memory(|m| m.focused()),
-            Some(egui::Id::new(("tm-header-focus", "processes")))
+            Some(egui::Id::unique(("tm-header-focus", "processes")))
         );
 
         // 2. Forward Tab from tm-sidebar-settings on Performance tab (no table header):
@@ -5559,7 +5561,7 @@ mod tests {
             focused: true,
             ..Default::default()
         };
-        ctx.memory_mut(|m| m.request_focus(egui::Id::new("tm-sidebar-settings")));
+        ctx.memory_mut(|m| m.request_focus(egui::Id::unique("tm-sidebar-settings")));
         let mut out2 = ctx.run_ui(raw2, |ui| {
             finish_toolbar_focus(ui.ctx(), crate::app::Tab::Performance);
         });
@@ -5586,14 +5588,14 @@ mod tests {
             focused: true,
             ..Default::default()
         };
-        ctx.memory_mut(|m| m.request_focus(egui::Id::new(("tm-header-focus", "processes"))));
+        ctx.memory_mut(|m| m.request_focus(egui::Id::unique(("tm-header-focus", "processes"))));
         let mut out3 = ctx.run_ui(raw3, |ui| {
             finish_toolbar_focus(ui.ctx(), crate::app::Tab::Processes);
         });
         out3.textures_delta.clear();
         assert_eq!(
             ctx.memory(|m| m.focused()),
-            Some(egui::Id::new("tm-sidebar-settings"))
+            Some(egui::Id::unique("tm-sidebar-settings"))
         );
 
         // 4. Reverse Shift+Tab from Performance content with no toolbar buttons:
@@ -5620,7 +5622,7 @@ mod tests {
         out4.textures_delta.clear();
         assert_eq!(
             ctx.memory(|m| m.focused()),
-            Some(egui::Id::new("tm-sidebar-settings"))
+            Some(egui::Id::unique("tm-sidebar-settings"))
         );
     }
 
@@ -5629,8 +5631,8 @@ mod tests {
         let pal = theme::DARK;
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
-        let id1 = egui::Id::new("test-item-1");
-        let id2 = egui::Id::new("test-item-2");
+        let id1 = egui::Id::unique("test-item-1");
+        let id2 = egui::Id::unique("test-item-2");
 
         // Frame 1: render id1 with focus and set focus lock filter
         let raw1 = egui::RawInput {
@@ -5750,7 +5752,7 @@ mod tests {
     fn set_focus_lock_filter_sticks_on_first_focused_frame() {
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
-        let id1 = egui::Id::new("first-frame-filter");
+        let id1 = egui::Id::unique("first-frame-filter");
 
         // Frame 1: Widget requests focus AND sets filter in the same frame.
         let raw1 = egui::RawInput {
@@ -5812,7 +5814,7 @@ mod tests {
     fn arrows_keep_focus_in_the_search_field() {
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
-        let search_id = egui::Id::new("global-search");
+        let search_id = egui::Id::unique("global-search");
         let mut text = String::from("fg_flow");
         let key = |key| egui::Event::Key {
             key,
@@ -5839,7 +5841,7 @@ mod tests {
                     ] {
                         ui.interact(
                             Rect::from_min_size(at, egui::vec2(40.0, 20.0)),
-                            egui::Id::new(name),
+                            egui::Id::unique(name),
                             Sense::click(),
                         );
                     }
@@ -5888,7 +5890,7 @@ mod tests {
     fn search_caret_shows_as_soon_as_the_field_gets_the_keyboard() {
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
-        let search_id = egui::Id::new("global-search");
+        let search_id = egui::Id::unique("global-search");
         let mut text = String::from("abc");
         let caret_painted = |time: f64, window_focused: bool, text: &mut String| {
             let mut out = ctx.run_ui(
@@ -5945,7 +5947,7 @@ mod tests {
         // Frame 1: initial render, focus first toolbar button
         run_frame(&ctx, vec![]);
         let first_id = ctx.data(|d| {
-            d.get_temp::<Option<egui::Id>>(egui::Id::new("tm-first-toolbar-button"))
+            d.get_temp::<Option<egui::Id>>(egui::Id::unique("tm-first-toolbar-button"))
                 .flatten()
         });
         assert!(first_id.is_some(), "first toolbar button registered");
@@ -6030,7 +6032,7 @@ mod tests {
     fn search_field_recovers_focus_indicator_when_desynced() {
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
-        let search_id = egui::Id::new("global-search");
+        let search_id = egui::Id::unique("global-search");
         let mut text = String::from("abc");
 
         // The search bar has widget focus in egui memory.

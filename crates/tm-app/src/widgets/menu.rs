@@ -68,7 +68,7 @@ pub fn dropdown_menu(resp: &Response, add: impl FnOnce(&mut Ui)) {
     if resp.clicked() || resp.secondary_clicked() {
         let owner = resp.ctx.memory(|memory| memory.focused()).or(Some(resp.id));
         resp.ctx
-            .data_mut(|data| data.insert_temp(egui::Id::new(MENU_RETURN_FOCUS), owner));
+            .data_mut(|data| data.insert_temp(egui::Id::unique(MENU_RETURN_FOCUS), owner));
     }
     focus_first_entry_if_keyboard_opened(resp);
     let popup = egui::Popup::menu(resp);
@@ -98,7 +98,7 @@ pub fn dropdown_menu(resp: &Response, add: impl FnOnce(&mut Ui)) {
 pub fn keyboard_menu_requested(ctx: &egui::Context) -> bool {
     !ctx.text_edit_focused()
         && ctx.input(|input| {
-            input.key_pressed(egui::Key::ContextMenu)
+            input.key_pressed(egui::Key::Menu)
                 || (input.key_pressed(egui::Key::F10) && input.modifiers.shift)
         })
 }
@@ -116,7 +116,7 @@ const MENU_RETURN_FOCUS: &str = "tm-menu-return-focus";
 /// back to: the owner recorded when it opened. A dialog opened from the menu
 /// returns focus there too (see `app_ui::capture_focus`).
 pub fn pending_return_focus(ctx: &egui::Context) -> Option<egui::Id> {
-    ctx.data(|data| data.get_temp::<Option<egui::Id>>(egui::Id::new(MENU_RETURN_FOCUS)))
+    ctx.data(|data| data.get_temp::<Option<egui::Id>>(egui::Id::unique(MENU_RETURN_FOCUS)))
         .flatten()
 }
 
@@ -124,8 +124,8 @@ pub fn restore_closed_menu_focus(ctx: &egui::Context, dialog_open: bool) {
     if egui::Popup::is_any_open(ctx) {
         return;
     }
-    let owner =
-        ctx.data_mut(|data| data.remove_temp::<Option<egui::Id>>(egui::Id::new(MENU_RETURN_FOCUS)));
+    let owner = ctx
+        .data_mut(|data| data.remove_temp::<Option<egui::Id>>(egui::Id::unique(MENU_RETURN_FOCUS)));
     let Some(Some(owner)) = owner else {
         return;
     };
@@ -144,7 +144,7 @@ pub fn restore_closed_menu_focus(ctx: &egui::Context, dialog_open: bool) {
 /// The temp-data key of a pending first-entry focus handoff (see
 /// [`KB_INITIAL_FOCUS`]).
 fn kb_initial_focus_key() -> egui::Id {
-    egui::Id::new(KB_INITIAL_FOCUS)
+    egui::Id::unique(KB_INITIAL_FOCUS)
 }
 
 #[derive(Clone, Default)]
@@ -155,7 +155,7 @@ struct MenuEntries {
 
 fn handle_menu_layer_navigation(ui: &mut Ui) {
     let layer_id = ui.layer_id().id;
-    let entries_key = egui::Id::new("tm-menu-layer-entries").with(layer_id);
+    let entries_key = egui::Id::unique("tm-menu-layer-entries").with(layer_id);
     let items = ui.ctx().data(|d| {
         d.get_temp::<MenuEntries>(entries_key)
             .map(|s| s.items)
@@ -260,11 +260,11 @@ pub fn context_menu_kb(resp: &Response, keyboard_open: bool, add: impl FnOnce(&m
     if keyboard_open || resp.secondary_clicked() {
         let owner = resp.ctx.memory(|memory| memory.focused()).or(Some(resp.id));
         resp.ctx
-            .data_mut(|data| data.insert_temp(egui::Id::new(MENU_RETURN_FOCUS), owner));
+            .data_mut(|data| data.insert_temp(egui::Id::unique(MENU_RETURN_FOCUS), owner));
     }
     let popup = if keyboard_open {
         resp.ctx
-            .data_mut(|d| d.insert_temp(egui::Id::new(KB_INITIAL_FOCUS), popup_id));
+            .data_mut(|d| d.insert_temp(egui::Id::unique(KB_INITIAL_FOCUS), popup_id));
         popup
             .open_memory(egui::containers::SetOpenCommand::Bool(true))
             .at_position(resp.rect.left_bottom())
@@ -300,14 +300,14 @@ pub fn area_menu(
         let owner = ctx.memory(|memory| memory.focused());
         ctx.data_mut(|data| {
             data.insert_temp(anchor_id, pos);
-            data.insert_temp(egui::Id::new(MENU_RETURN_FOCUS), owner);
+            data.insert_temp(egui::Id::unique(MENU_RETURN_FOCUS), owner);
         });
     }
     let Some(pos) = ctx.data(|data| data.get_temp::<egui::Pos2>(anchor_id)) else {
         return;
     };
     if keyboard {
-        ctx.data_mut(|data| data.insert_temp(egui::Id::new(KB_INITIAL_FOCUS), id));
+        ctx.data_mut(|data| data.insert_temp(egui::Id::unique(KB_INITIAL_FOCUS), id));
     }
     let shown = egui::Popup::new(id, ctx.clone(), egui::PopupAnchor::Position(pos), layer)
         .kind(egui::PopupKind::Menu)
@@ -343,7 +343,7 @@ pub fn menu_button(
             .memory(|memory| memory.focused())
             .or(Some(response.id));
         ui.ctx()
-            .data_mut(|data| data.insert_temp(egui::Id::new(MENU_RETURN_FOCUS), owner));
+            .data_mut(|data| data.insert_temp(egui::Id::unique(MENU_RETURN_FOCUS), owner));
     }
     focus_first_entry_if_keyboard_opened(&response);
     // Same stale-handoff hygiene as the row context menus.
@@ -419,7 +419,7 @@ fn entry(ui: &mut Ui, text: &str, marks: Marks) -> Response {
         }
 
         let layer_id = ui.layer_id().id;
-        let entries_key = egui::Id::new("tm-menu-layer-entries").with(layer_id);
+        let entries_key = egui::Id::unique("tm-menu-layer-entries").with(layer_id);
         let pass_nr = ui.ctx().cumulative_pass_nr();
         ui.ctx().data_mut(|d| {
             let mut state = d.get_temp::<MenuEntries>(entries_key).unwrap_or_default();
@@ -504,9 +504,9 @@ fn entry(ui: &mut Ui, text: &str, marks: Marks) -> Response {
     let label = text.to_owned();
     resp.widget_info(|| {
         if marks.checked {
-            egui::WidgetInfo::selected(egui::WidgetType::Button, enabled, true, label.clone())
+            egui::WidgetInfo::selected(egui::Role::Button, enabled, true, label.clone())
         } else {
-            egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label.clone())
+            egui::WidgetInfo::labeled(egui::Role::Button, enabled, label.clone())
         }
     });
     resp
@@ -970,7 +970,7 @@ mod tests {
         // 1. ContextMenu key triggers
         let raw = egui::RawInput {
             events: vec![egui::Event::Key {
-                key: egui::Key::ContextMenu,
+                key: egui::Key::Menu,
                 physical_key: None,
                 pressed: true,
                 repeat: false,
@@ -1049,7 +1049,7 @@ mod tests {
         };
         let menu_key = || {
             vec![egui::Event::Key {
-                key: egui::Key::ContextMenu,
+                key: egui::Key::Menu,
                 physical_key: None,
                 pressed: true,
                 repeat: false,

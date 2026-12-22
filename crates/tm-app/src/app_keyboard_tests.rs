@@ -802,7 +802,7 @@ fn toast_buttons_show_focus_and_hand_it_back() {
     harness.press(Key::F6);
     assert_eq!(harness.focused(), first);
     harness.press(Key::F6);
-    assert_eq!(harness.focused(), Some(egui::Id::new("global-search")));
+    assert_eq!(harness.focused(), Some(egui::Id::unique("global-search")));
     harness.press_with(Key::F6, Modifiers::SHIFT);
     assert_eq!(harness.focused(), first);
     harness.press_with(Key::F6, Modifiers::SHIFT);

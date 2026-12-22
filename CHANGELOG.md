@@ -12,6 +12,7 @@
 ### Changed
 
 - **egui fork in its own repository:** the modified egui that TaskMan draws with now lives in [egui-clearcpu](https://github.com/aufkrawall/egui-clearcpu) instead of `vendor/egui`. Its `FORK.md` lists every difference from upstream egui. Building TaskMan from source now downloads it from GitHub.
+- **egui update:** the fork moved from egui 0.36.1 to upstream's state of 2026-12-17 (0.38.1 and newer). TaskMan keeps its look; egui's new rounder and taller controls are not adopted. Selectable text can now also be selected word by word or line by line, by double- or triple-clicking and dragging.
 - **Release-bump CI:** metadata-only version-bump commits now carry GitHub's `[skip ci]` and are pushed only after the exact release tree passes the full local gate, avoiding a redundant workflow run on the new SHA. Normal code changes and pull requests still run CI.
 
 ## 0.1.44 - 2026-12-21

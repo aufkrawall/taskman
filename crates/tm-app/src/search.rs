@@ -16,15 +16,16 @@ use tm_core::model::ProcessEntry;
 /// One stable keyboard stop for a table body or the Performance card list.
 /// Rows stay pointer targets; the collection owns keyboard focus.
 pub fn content_focus_id(id: &'static str) -> egui::Id {
-    egui::Id::new(("tm-content-focus", id))
+    egui::Id::unique(("tm-content-focus", id))
 }
 
 pub fn set_active_content(ctx: &egui::Context, id: &'static str) {
-    ctx.data_mut(|data| data.insert_temp(egui::Id::new("tm-active-content"), id));
+    ctx.data_mut(|data| data.insert_temp(egui::Id::unique("tm-active-content"), id));
 }
 
 pub fn content_has_focus(ctx: &egui::Context) -> bool {
-    let active = ctx.data(|data| data.get_temp::<&'static str>(egui::Id::new("tm-active-content")));
+    let active =
+        ctx.data(|data| data.get_temp::<&'static str>(egui::Id::unique("tm-active-content")));
     active.is_some_and(|id| ctx.memory(|memory| memory.has_focus(content_focus_id(id))))
 }
 
@@ -189,7 +190,7 @@ pub fn list_type_ahead(
         return None;
     }
     let now = ctx.input(|i| i.time);
-    let key = egui::Id::new(("tm-typeahead", id));
+    let key = egui::Id::unique(("tm-typeahead", id));
     let previous = ctx.data(|d| d.get_temp::<(String, f64)>(key));
     let mut buffer = match previous {
         Some((buffer, last)) if now - last <= TYPE_AHEAD_TIMEOUT_S => buffer,

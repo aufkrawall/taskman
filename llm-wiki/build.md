@@ -341,9 +341,18 @@ egui comes from our fork [github.com/aufkrawall/egui-clearcpu](https://github.co
 notice a moved tag. `tools/tests/test_build_fork.py` checks that all egui crates use the same
 tag.
 
-**Update:** change the tag in both files, then `cargo update -p eframe -p egui_software` and
-the full gate. `cargo tree -d` must not list an egui crate twice. The fork's `FORK-CHANGELOG.md`
-lists behaviour and API changes.
+**Update:** change the tag in both files and the `=x.y.z` versions in `crates/tm-app`,
+`crates/tm-ui` and `crates/tm-installer`, then `cargo update -p eframe -p egui_software` and the
+full gate. `cargo tree -d` must not list an egui crate twice. The fork's `FORK-CHANGELOG.md` and
+upstream's `CHANGELOG.md` list behaviour and API changes. A new egui version can also change
+things that still build and pass every test. Check:
+
+- **Features:** compare `cargo tree -p tm-app -e features -i egui-winit --depth 1` before and
+  after. In 0.37 `clipboard` became optional, and without it egui only fakes a clipboard.
+- **Fonts:** 0.37 stopped bundling the symbol fonts by default; `tm-ui` turns them on.
+- **Default style:** `theme::install_visuals` pins what TaskMan relies on (corner radii, control
+  height, button greys, no bouncing lists, `FIELD_MARGIN` for text fields). Compare
+  `TASKMAN_RENDER_SNAPSHOT` images from before and after.
 
 **Work on both at once:** build against a local checkout with one flag instead of editing
 `Cargo.toml`. The checkout must have the same egui version:

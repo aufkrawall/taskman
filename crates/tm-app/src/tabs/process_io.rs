@@ -1106,6 +1106,7 @@ pub fn show(
         ui.add_space(16.0);
         ui.add(
             egui::TextEdit::singleline(&mut state.file_filter)
+                .margin(crate::theme::FIELD_MARGIN)
                 .hint_text(i18n::tr(K::PropIoSearchPlaceholder))
                 .desired_width(160.0),
         );
@@ -1485,7 +1486,7 @@ pub fn show(
         egui::Sense::focusable_noninteractive(),
     );
     list.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Other, true, i18n::tr(K::PropIoFiles))
+        egui::WidgetInfo::labeled(egui::Role::Unknown, true, i18n::tr(K::PropIoFiles))
     });
     if list.has_focus() {
         ctx.memory_mut(|memory| {
@@ -1617,7 +1618,7 @@ fn show_file_header_cell(
     sort_change: &mut Option<FileSortColumn>,
 ) {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 18.0), egui::Sense::click());
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
     let is_sorted = active_col == col;
     let text_color = if resp.hovered() {
         pal.text

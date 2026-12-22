@@ -178,7 +178,7 @@ fn build_frame_with_input(
             ..Default::default()
         },
         |root| {
-            egui::Panel::left(egui::Id::new("sidebar"))
+            egui::Panel::left(egui::Id::unique("sidebar"))
                 .resizable(false)
                 .min_size(48.0)
                 .max_size(48.0)
@@ -371,8 +371,8 @@ fn render_with(subpixel: egui::epaint::text::SubpixelMode) -> Vec<u32> {
     let shape_ctx = ShapeContext {
         pixels_per_point: output.pixels_per_point,
         options: ctx.tessellation_options(|o| *o),
-        font_tex_size: ctx.fonts(|f| f.font_image_size()),
-        prepared_discs: ctx.fonts(|f| f.fonts.texture_atlas().prepared_discs()),
+        font_tex_size: ctx.fonts(|f| f.font_image_resolution()),
+        prepared_discs: ctx.fonts(|f| f.texture_atlas().prepared_discs()),
     };
 
     let mut buf = vec![0u32; (WIDTH * HEIGHT) as usize];
@@ -646,8 +646,8 @@ mod tests {
         let shape_ctx_a = ShapeContext {
             pixels_per_point: out_a.pixels_per_point,
             options: ctx_dmg.tessellation_options(|o| *o),
-            font_tex_size: ctx_dmg.fonts(|f| f.font_image_size()),
-            prepared_discs: ctx_dmg.fonts(|f| f.fonts.texture_atlas().prepared_discs()),
+            font_tex_size: ctx_dmg.fonts(|f| f.font_image_resolution()),
+            prepared_discs: ctx_dmg.fonts(|f| f.texture_atlas().prepared_discs()),
         };
 
         let bg = theme::DARK.window_bg;
@@ -671,8 +671,8 @@ mod tests {
         let shape_ctx_b = ShapeContext {
             pixels_per_point: out_b.pixels_per_point,
             options: ctx_dmg.tessellation_options(|o| *o),
-            font_tex_size: ctx_dmg.fonts(|f| f.font_image_size()),
-            prepared_discs: ctx_dmg.fonts(|f| f.fonts.texture_atlas().prepared_discs()),
+            font_tex_size: ctx_dmg.fonts(|f| f.font_image_resolution()),
+            prepared_discs: ctx_dmg.fonts(|f| f.texture_atlas().prepared_discs()),
         };
         let shapes_b_for_full = out_b.shapes.clone();
         {
@@ -757,8 +757,8 @@ mod tests {
         let shape_ctx = ShapeContext {
             pixels_per_point: out.pixels_per_point,
             options: ctx.tessellation_options(|o| *o),
-            font_tex_size: ctx.fonts(|f| f.font_image_size()),
-            prepared_discs: ctx.fonts(|f| f.fonts.texture_atlas().prepared_discs()),
+            font_tex_size: ctx.fonts(|f| f.font_image_resolution()),
+            prepared_discs: ctx.fonts(|f| f.texture_atlas().prepared_discs()),
         };
 
         let mut buf = vec![0u32; (BW * BH) as usize];
@@ -930,8 +930,8 @@ mod tests {
             ShapeContext {
                 pixels_per_point: self.pixels_per_point,
                 options: self.ctx.tessellation_options(|o| *o),
-                font_tex_size: self.ctx.fonts(|f| f.font_image_size()),
-                prepared_discs: self.ctx.fonts(|f| f.fonts.texture_atlas().prepared_discs()),
+                font_tex_size: self.ctx.fonts(|f| f.font_image_resolution()),
+                prepared_discs: self.ctx.fonts(|f| f.texture_atlas().prepared_discs()),
             }
         }
 

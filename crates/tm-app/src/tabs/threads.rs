@@ -750,6 +750,7 @@ pub fn show(
     ui.horizontal(|ui| {
         ui.add(
             egui::TextEdit::singleline(&mut state.filter)
+                .margin(crate::theme::FIELD_MARGIN)
                 .hint_text(i18n::tr(K::SearchHint))
                 .desired_width(300.0),
         );

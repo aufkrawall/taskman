@@ -25,8 +25,10 @@ tm-platform = { workspace = true, features = ["dbus"] }
 # the exact same Windows 11 look. tm-app re-exports it as `crate::theme` /
 # `crate::fonts`.
 tm-ui = { workspace = true }
-eframe = { version = "=0.36.1", default-features = false, features = [
+eframe = { version = "=0.38.1", default-features = false, features = [
   "accesskit",
+  # Without it egui only simulates a clipboard inside the app.
+  "clipboard",
   "default_fonts",
   "wayland",
   "x11",
@@ -38,7 +40,7 @@ rfd = "0.15"
 # that keeps at-pointer hover visuals repainting while the fork's egui-winit
 # coalesces cursor-move repaints (fork divergence #10).
 # Default features stay off; eframe already enables the winit features it needs.
-egui-winit = { version = "=0.36.1", default-features = false }
+egui-winit = { version = "=0.38.1", default-features = false }
 
 [package.metadata.notes]
 renderer = "CPU default; D3D12 on Windows, Vulkan on Linux, Metal on macOS"
@@ -84,7 +86,7 @@ wgpu = { version = "30", default-features = false, features = ["metal"], optiona
 # Headless CPU rendering of the real widgets (src/render_snapshot.rs). `egui_software`
 # is our CPU painter in the egui fork; it is not on crates.io, so it is named directly
 # rather than through [patch.crates-io]. Keep the tag equal to the one there.
-egui_software = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.36.1-clearcpu.1" }
+egui_software = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.38.1-clearcpu.1" }
 png = "0.18"
 
 [target.'cfg(windows)'.dev-dependencies]

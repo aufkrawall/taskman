@@ -104,12 +104,12 @@ fn resolve_row_icon_path(
 const SELECTION_KEY: &str = "tm-apphistory-selection";
 
 pub(crate) fn selected_name(ctx: &egui::Context) -> Option<String> {
-    ctx.data(|d| d.get_temp::<Option<String>>(egui::Id::new(SELECTION_KEY)))
+    ctx.data(|d| d.get_temp::<Option<String>>(egui::Id::unique(SELECTION_KEY)))
         .unwrap_or(None)
 }
 
 pub(crate) fn set_selected_name(ctx: &egui::Context, name: Option<String>) {
-    ctx.data_mut(|d| d.insert_temp(egui::Id::new(SELECTION_KEY), name));
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique(SELECTION_KEY), name));
 }
 
 fn first_search_match_in_rows(
@@ -439,7 +439,7 @@ pub fn clear_history_dialog(app: &mut TaskManApp, ctx: &egui::Context, pal: &the
     if !app.pending_app_history_clear {
         return;
     }
-    let restore_id = egui::Id::new("apphistory-clear-restore-focus");
+    let restore_id = egui::Id::unique("apphistory-clear-restore-focus");
     let first_frame = ctx
         .data(|d| d.get_temp::<Option<egui::Id>>(restore_id))
         .is_none();
@@ -449,7 +449,7 @@ pub fn clear_history_dialog(app: &mut TaskManApp, ctx: &egui::Context, pal: &the
         let captured = crate::app_ui::capture_focus(ctx);
         ctx.data_mut(|d| d.insert_temp(restore_id, captured));
     }
-    let focus_id = egui::Id::new("apphistory-clear-focus-primary");
+    let focus_id = egui::Id::unique("apphistory-clear-focus-primary");
     let mut open = true;
     let keys = crate::app_ui::consume_dialog_keys(ctx, true);
     let mut focused: bool = ctx.data(|d| d.get_temp(focus_id)).unwrap_or(false);
@@ -464,7 +464,7 @@ pub fn clear_history_dialog(app: &mut TaskManApp, ctx: &egui::Context, pal: &the
     let mut clicked = crate::app_ui::DialogButtonClick::None;
     egui::Window::new(i18n::tr(K::ClearHistoryLink))
         .modal(true)
-        .id(egui::Id::new("app-history-clear-dialog"))
+        .id(egui::Id::unique("app-history-clear-dialog"))
         .open(&mut open)
         .collapsible(false)
         .resizable(false)

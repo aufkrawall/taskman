@@ -277,6 +277,10 @@ pub const LIGHT: Palette = Palette {
     warn_orange: Color32::from_rgb(0xb4, 0x6b, 0x00),
 };
 
+/// Inner margin of framed text fields. egui would derive it from the button
+/// padding, which makes the filter boxes taller than the rows around them.
+pub const FIELD_MARGIN: egui::Margin = egui::Margin::symmetric(4, 2);
+
 /// Active palette derived from egui's dark-mode flag.
 pub fn palette(ui: &egui::Ui) -> Palette {
     if ui.visuals().dark_mode { DARK } else { LIGHT }
@@ -322,13 +326,13 @@ pub fn ensure_visuals(ctx: &egui::Context) {
         text_aa_state(egui::Theme::Light),
     );
     let applied = ctx.data(|d| {
-        d.get_temp::<(bool, egui::epaint::TextOptions, egui::epaint::TextOptions)>(egui::Id::new(
-            "tm-visuals-dark",
-        ))
+        d.get_temp::<(bool, egui::epaint::TextOptions, egui::epaint::TextOptions)>(
+            egui::Id::unique("tm-visuals-dark"),
+        )
     });
     if applied != Some(state) {
         install_visuals(ctx);
-        ctx.data_mut(|d| d.insert_temp(egui::Id::new("tm-visuals-dark"), state));
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("tm-visuals-dark"), state));
     }
 }
 
@@ -365,6 +369,7 @@ pub fn install_visuals(ctx: &egui::Context) {
             style.interaction.show_tooltips_only_when_still = false;
             style.spacing.item_spacing = egui::vec2(8.0, 6.0);
             style.spacing.button_padding = egui::vec2(10.0, 4.0);
+            style.spacing.interact_size = egui::vec2(40.0, 18.0);
             // Win11-style scroll bars: a thin idle handle that expands on
             // hover — but with their full lane RESERVED, never painted over
             // the content.
@@ -406,6 +411,12 @@ pub fn install_visuals(ctx: &egui::Context) {
                 // Manager's lists have hard edges; so do these.
                 fade: egui::style::ScrollFadeStyle {
                     strength: 0.0,
+                    ..Default::default()
+                },
+                // Lists stop at their edge instead of bouncing past it, like
+                // Task Manager's.
+                kinetic: egui::style::KineticScrollStyle {
+                    rubber_band: false,
                     ..Default::default()
                 },
                 ..Default::default()
@@ -636,6 +647,10 @@ pub fn dark_visuals() -> Visuals {
     v.widgets.active.bg_fill = Color32::from_rgb(0x40, 0x40, 0x40);
     v.widgets.active.bg_stroke = egui::Stroke::new(1.0, DARK.accent);
     v.widgets.active.fg_stroke = egui::Stroke::new(1.6, Color32::WHITE);
+    v.widgets.inactive.weak_bg_fill = Color32::from_gray(60);
+    v.widgets.hovered.weak_bg_fill = Color32::from_gray(70);
+    v.widgets.active.weak_bg_fill = Color32::from_gray(55);
+    set_widget_corners(&mut v);
     v.override_text_color = Some(DARK.text);
     v
 }
@@ -659,8 +674,24 @@ pub fn light_visuals() -> Visuals {
     v.widgets.active.bg_fill = Color32::from_rgb(0xe2, 0xee, 0xfa);
     v.widgets.active.bg_stroke = egui::Stroke::new(1.0, LIGHT.accent);
     v.widgets.active.fg_stroke = egui::Stroke::new(1.6, Color32::BLACK);
+    set_widget_corners(&mut v);
     v.override_text_color = Some(LIGHT.text);
     v
+}
+
+/// Nearly square controls, like the dense tables around them. egui's own
+/// defaults are rounder and change between releases.
+fn set_widget_corners(v: &mut Visuals) {
+    let w = &mut v.widgets;
+    for state in [
+        &mut w.noninteractive,
+        &mut w.inactive,
+        &mut w.active,
+        &mut w.open,
+    ] {
+        state.corner_radius = CornerRadius::same(2);
+    }
+    w.hovered.corner_radius = CornerRadius::same(3);
 }
 
 /// Map a normalized per-column intensity `[0..=1]` to the blue heat gradient
@@ -961,6 +992,17 @@ mod tests {
                 font_semibold(15.5)
             );
             assert_eq!(style.text_styles[&egui::TextStyle::Small], font_small(11.0));
+            // egui changes these defaults between releases; the look must not follow.
+            assert_eq!(style.spacing.interact_size, egui::vec2(40.0, 18.0));
+            assert_eq!(
+                style.visuals.widgets.inactive.corner_radius,
+                CornerRadius::same(2)
+            );
+            assert_eq!(
+                style.visuals.widgets.hovered.corner_radius,
+                CornerRadius::same(3)
+            );
+            assert!(!style.spacing.scroll.kinetic.rubber_band);
         }
         assert_eq!(light_visuals().override_text_color, Some(LIGHT.text));
         assert_eq!(dark_visuals().override_text_color, Some(DARK.text));

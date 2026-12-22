@@ -32,14 +32,15 @@ flate2 = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 tm-platform = { workspace = true }
-egui = { version = "=0.36.1" }
+egui = { version = "=0.38.1" }
 # The setup wizard (`ui.rs`, Windows-only) renders through the same egui stack
 # as the app so it can mirror the app's theming exactly. Software (CPU)
 # rendering only: the wizard is a short-lived window, and this backend supports
 # sub-pixel text.
 tm-ui = { workspace = true }
-eframe = { version = "=0.36.1", default-features = false, features = [
+eframe = { version = "=0.38.1", default-features = false, features = [
   "software",
+  "clipboard",
   "default_fonts",
 ] }
 raw-window-handle = "0.6.2"

@@ -1,3 +1,19 @@
+## 2026-12-22 - egui 0.36.1 -> 0.38.1 (fork tag 0.38.1-clearcpu.1)
+
+- The fork was rebased onto upstream `main` of 2026-12-17 (`74e4dac7a`). Its `FORK-CHANGELOG.md` and
+  `llm-wiki/log/recent.md` say which patches became redundant.
+- API renames here: `Id::new` -> `Id::unique`, `WidgetType` -> `Role`, `Key::ContextMenu` ->
+  `Key::Menu`, `scroll_area::State::offset` -> `clamped_offset()`, `font_image_size` ->
+  `font_image_resolution`, `Ui::id` -> `scope_id`, `Event::MouseWheel` has a `source`.
+- Three changes that no compiler error or test showed: the `clipboard` feature is opt-in now, the
+  symbol fonts are no longer bundled (`○`, `ℹ`), and the default style is rounder and taller. Handled in
+  the manifests and in `theme.rs`; the checklist is in `build.md`, "The egui fork".
+- Compared headless renderings from before and after: tables and charts are pixel-identical, also
+  with sub-pixel text. Standard controls move by at most a pixel.
+- egui-winit now cloaks a window briefly while it maximizes it hidden. That happens before the
+  presentation gate is installed, so the two do not interfere.
+- Not checked: the running GUI on Windows and Linux.
+
 ## 2026-12-22 - egui fork moved to its own repository
 
 - `vendor/egui` is gone. egui now comes from https://github.com/aufkrawall/egui-clearcpu

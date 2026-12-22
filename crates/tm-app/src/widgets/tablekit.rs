@@ -142,7 +142,7 @@ const BODY_PAD_BOTTOM: i8 = 4;
 /// horizontal offset but would clamp it at different maxima, and the header
 /// would run on into the vertical bar's lane.
 fn bar_use_id(id: &'static str) -> egui::Id {
-    egui::Id::new(("tm-rowsbar", id))
+    egui::Id::unique(("tm-rowsbar", id))
 }
 
 /// Space the body's scroll bars reserved on the previous frame, as
@@ -198,10 +198,10 @@ pub fn scrolled_table(
     rows: impl FnOnce(&mut egui::Ui, &TmTable, f32, f32),
 ) -> Option<usize> {
     let content_w = table.total_width();
-    let hdr_id = egui::Id::new(("tm-hdrscroll", id));
+    let hdr_id = egui::Id::unique(("tm-hdrscroll", id));
     let rows_prev_x = ui
         .ctx()
-        .data(|d| d.get_temp::<f32>(egui::Id::new(("tm-rowsx", id))))
+        .data(|d| d.get_temp::<f32>(egui::Id::unique(("tm-rowsx", id))))
         .unwrap_or(0.0);
     ui.spacing_mut().item_spacing.y = 0.0;
     let bar_use = prev_bar_use(ui, id);
@@ -221,7 +221,7 @@ pub fn scrolled_table(
 
     let body_outer = ui.available_size_before_wrap();
     let body = egui::ScrollArea::both()
-        .id_salt(egui::Id::new(("tm-rowscroll", id)))
+        .id_salt(egui::Id::unique(("tm-rowscroll", id)))
         .auto_shrink(false)
         .content_margin(egui::Margin {
             left: 0,
@@ -229,12 +229,16 @@ pub fn scrolled_table(
             top: 0,
             bottom: BODY_PAD_BOTTOM,
         })
-        .horizontal_scroll_offset(hdr.state.offset.x)
+        .horizontal_scroll_offset(hdr.state.clamped_offset().x)
         .show(ui, |ui| rows(ui, table, avail, avail.max(content_w)));
 
     store_bar_use(ui, id, body_outer, body.inner_rect);
-    ui.ctx()
-        .data_mut(|d| d.insert_temp(egui::Id::new(("tm-rowsx", id)), body.state.offset.x));
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(
+            egui::Id::unique(("tm-rowsx", id)),
+            body.state.clamped_offset().x,
+        )
+    });
     hdr.inner
 }
 
@@ -426,14 +430,14 @@ pub fn scrolled_rows(
             node.set_column_count(table.cols.len());
         });
     let content_w = table.total_width();
-    let hdr_id = egui::Id::new(("tm-hdrscroll", id));
+    let hdr_id = egui::Id::unique(("tm-hdrscroll", id));
     let rows_prev_x = ui
         .ctx()
-        .data(|d| d.get_temp::<f32>(egui::Id::new(("tm-rowsx", id))))
+        .data(|d| d.get_temp::<f32>(egui::Id::unique(("tm-rowsx", id))))
         .unwrap_or(0.0);
     let rows_prev_y = ui
         .ctx()
-        .data(|d| d.get_temp::<f32>(egui::Id::new(("tm-rowsy", id))))
+        .data(|d| d.get_temp::<f32>(egui::Id::unique(("tm-rowsy", id))))
         .unwrap_or(0.0);
     ui.spacing_mut().item_spacing.y = 0.0;
     let bar_use = prev_bar_use(ui, id);
@@ -461,7 +465,7 @@ pub fn scrolled_rows(
     // What the page-level keyboard layer needs for PageUp/PageDown: the row
     // span this table actually shows (see [`page_rows`]).
     ui.ctx()
-        .data_mut(|d| d.insert_temp(egui::Id::new(("tm-rowsvh", id)), viewport_h));
+        .data_mut(|d| d.insert_temp(egui::Id::unique(("tm-rowsvh", id)), viewport_h));
     let focus_offset = focus_row.map(|row| {
         let row_top = row as f32 * row_h;
         let row_bottom = row_top + row_h;
@@ -481,7 +485,7 @@ pub fn scrolled_rows(
     // position, so insertions/removals above the viewport cannot shift the
     // content. Skipped while a focus request is pending: that gesture asked
     // for a specific row and must not be overruled.
-    let anchor_id = egui::Id::new(("tm-rowanchor", id));
+    let anchor_id = egui::Id::unique(("tm-rowanchor", id));
     let vertical_offset = match (focus_offset, anchor) {
         (Some(focus), _) => Some(focus),
         (None, Some(anchor)) if anchor.model_changed => {
@@ -528,7 +532,7 @@ pub fn scrolled_rows(
         if tab_pressed {
             if reverse {
                 ui.ctx().memory_mut(|memory| {
-                    memory.request_focus(egui::Id::new(("tm-header-focus", id)));
+                    memory.request_focus(egui::Id::unique(("tm-header-focus", id)));
                     memory.move_focus(egui::FocusDirection::None);
                 });
                 ui.input_mut(|input| input.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab));
@@ -537,7 +541,7 @@ pub fn scrolled_rows(
                 let next = crate::app_ui::toast_stops(ui.ctx())
                     .first()
                     .copied()
-                    .unwrap_or_else(|| egui::Id::new("global-search"));
+                    .unwrap_or_else(|| egui::Id::unique("global-search"));
                 ui.ctx().memory_mut(|memory| {
                     memory.request_focus(next);
                     memory.move_focus(egui::FocusDirection::None);
@@ -547,9 +551,9 @@ pub fn scrolled_rows(
         }
     }
     ui.ctx().data_mut(|data| {
-        data.insert_temp(egui::Id::new("tm-content-present"), id);
+        data.insert_temp(egui::Id::unique("tm-content-present"), id);
     });
-    body_focus.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Other, true, id));
+    body_focus.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Unknown, true, id));
     ui.ctx().accesskit_node_builder(body_focus.id, |node| {
         node.set_role(egui::accesskit::Role::Table);
         node.set_label(id);
@@ -558,7 +562,7 @@ pub fn scrolled_rows(
     });
     let body = {
         let area = egui::ScrollArea::both()
-            .id_salt(egui::Id::new(("tm-rowscroll", id)))
+            .id_salt(egui::Id::unique(("tm-rowscroll", id)))
             .auto_shrink(false)
             .content_margin(egui::Margin {
                 left: 0,
@@ -566,7 +570,7 @@ pub fn scrolled_rows(
                 top: 0,
                 bottom: BODY_PAD_BOTTOM,
             })
-            .horizontal_scroll_offset(hdr.state.offset.x);
+            .horizontal_scroll_offset(hdr.state.clamped_offset().x);
         let area = match vertical_offset {
             Some(y) => area.vertical_scroll_offset(y),
             None => area,
@@ -602,17 +606,25 @@ pub fn scrolled_rows(
     }
 
     store_bar_use(ui, id, body_outer, body.inner_rect);
-    ui.ctx()
-        .data_mut(|d| d.insert_temp(egui::Id::new(("tm-rowsx", id)), body.state.offset.x));
-    ui.ctx()
-        .data_mut(|d| d.insert_temp(egui::Id::new(("tm-rowsy", id)), body.state.offset.y));
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(
+            egui::Id::unique(("tm-rowsx", id)),
+            body.state.clamped_offset().x,
+        )
+    });
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(
+            egui::Id::unique(("tm-rowsy", id)),
+            body.state.clamped_offset().y,
+        )
+    });
 
     // Remember what was on screen for the next model rebuild. The stored list
     // covers the viewport plus one row, so a removed top row can fall back to
     // the next surviving one instead of giving up on anchoring.
     if let Some(anchor) = anchor {
         let viewport_h = (body_outer.y - bar_use.y).max(row_h);
-        let offset_y = body.state.offset.y.max(0.0);
+        let offset_y = body.state.clamped_offset().y.max(0.0);
         let base_index = ((offset_y / row_h).floor() as usize).min(row_count.saturating_sub(1));
         let base_rel = base_index as f32 * row_h - offset_y;
         let count =
@@ -1007,10 +1019,10 @@ impl TmTable {
             HEADER_H1
         };
         self.layout.borrow_mut().take();
-        let table_id = egui::Id::new(("tmtable", self.id));
+        let table_id = egui::Id::unique(("tmtable", self.id));
         let total_w = self.total_width();
         let (rect, _) = ui.allocate_exact_size(egui::vec2(total_w, h), Sense::hover());
-        let header_id = egui::Id::new(("tm-header-focus", self.id));
+        let header_id = egui::Id::unique(("tm-header-focus", self.id));
         ui.ctx()
             .register_accesskit_parent(header_id, crate::search::content_focus_id(self.id));
         let header_resp = ui.interact(rect, header_id, Sense::focusable_noninteractive());
@@ -1020,7 +1032,7 @@ impl TmTable {
         let mut clicked = None;
         self.dirty = false;
         let header_focused = header_resp.has_focus();
-        let active_key = egui::Id::new(("tm-header-active", self.id));
+        let active_key = egui::Id::unique(("tm-header-active", self.id));
         let previous = ui
             .ctx()
             .data(|data| data.get_temp::<&'static str>(active_key));
@@ -1065,14 +1077,15 @@ impl TmTable {
                 ui.input_mut(|input| input.consume_key(Default::default(), egui::Key::Tab));
             } else if tab_pressed && reverse {
                 let last_toolbar = ui.ctx().data(|d| {
-                    d.get_temp::<Vec<(egui::Id, f32)>>(egui::Id::new("tm-toolbar-focus-items"))
+                    d.get_temp::<Vec<(egui::Id, f32)>>(egui::Id::unique("tm-toolbar-focus-items"))
                         .and_then(|items| {
                             let mut sorted = items;
                             sorted.sort_by(|l, r| l.1.total_cmp(&r.1));
                             sorted.last().map(|item| item.0)
                         })
                 });
-                let target = last_toolbar.unwrap_or_else(|| egui::Id::new("tm-sidebar-settings"));
+                let target =
+                    last_toolbar.unwrap_or_else(|| egui::Id::unique("tm-sidebar-settings"));
                 ui.memory_mut(|memory| {
                     memory.request_focus(target);
                     memory.move_focus(egui::FocusDirection::None);
@@ -1127,9 +1140,8 @@ impl TmTable {
         if let Some(column) = self.cols.get(active) {
             ui.ctx()
                 .data_mut(|data| data.insert_temp(active_key, column.id));
-            header_resp.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::WidgetType::Other, true, column.label)
-            });
+            header_resp
+                .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Unknown, true, column.label));
             ui.ctx().accesskit_node_builder(header_resp.id, |node| {
                 node.set_role(egui::accesskit::Role::ColumnHeader);
                 node.set_label(column.label);
@@ -1375,7 +1387,7 @@ impl TmTable {
 
         let focused_now = ui.memory(|memory| memory.has_focus(header_resp.id));
         ui.ctx()
-            .data_mut(|d| d.insert_temp(egui::Id::new(("tm-hdrfocus", self.id)), focused_now));
+            .data_mut(|d| d.insert_temp(egui::Id::unique(("tm-hdrfocus", self.id)), focused_now));
 
         clicked
     }
@@ -1418,7 +1430,7 @@ impl TmTable {
         let (rect, _) = ui.allocate_exact_size(egui::vec2(total_w, self.row_h), Sense::hover());
         let resp = ui.interact(
             rect,
-            egui::Id::new(self.id).with(key),
+            egui::Id::unique(self.id).with(key),
             Sense::CLICK.union(Sense::hover()),
         );
         ui.ctx()
@@ -1511,7 +1523,7 @@ impl TmTable {
     /// Name and one-based position of a visible row. The row key is deliberately
     /// separate: it identifies ownership, while this label is what a reader says.
     pub fn describe_row(&self, ui: &egui::Ui, response: &egui::Response, name: &str, index: usize) {
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Other, true, name));
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Unknown, true, name));
         ui.ctx().accesskit_node_builder(response.id, |node| {
             node.set_role(egui::accesskit::Role::Row);
             node.set_label(name);
@@ -1807,13 +1819,13 @@ pub fn track_keyboard_focus(ctx: &egui::Context) {
         )
     });
     if keyboard || pointer {
-        ctx.data_mut(|data| data.insert_temp(egui::Id::new(KEYBOARD_FOCUS_SHOWN), keyboard));
+        ctx.data_mut(|data| data.insert_temp(egui::Id::unique(KEYBOARD_FOCUS_SHOWN), keyboard));
     }
 }
 
 /// See [`track_keyboard_focus`].
 pub fn keyboard_focus_shown(ctx: &egui::Context) -> bool {
-    ctx.data(|data| data.get_temp::<bool>(egui::Id::new(KEYBOARD_FOCUS_SHOWN)))
+    ctx.data(|data| data.get_temp::<bool>(egui::Id::unique(KEYBOARD_FOCUS_SHOWN)))
         .unwrap_or(false)
 }
 
@@ -1823,7 +1835,7 @@ pub fn keyboard_focus_shown(ctx: &egui::Context) -> bool {
 /// focus navigation already moves between header widgets, and both firing
 /// would double every keypress.
 pub fn header_has_focus(ctx: &egui::Context, id: &'static str) -> bool {
-    ctx.data(|d| d.get_temp::<bool>(egui::Id::new(("tm-hdrfocus", id))))
+    ctx.data(|d| d.get_temp::<bool>(egui::Id::unique(("tm-hdrfocus", id))))
         .unwrap_or(false)
 }
 
@@ -1833,13 +1845,13 @@ pub fn header_has_focus(ctx: &egui::Context, id: &'static str) -> bool {
 /// the selection — so it stores the identity and the table resolves it to a
 /// flat row index per frame.
 pub fn request_row_scroll(ctx: &egui::Context, table: &'static str, key: u64) {
-    ctx.data_mut(|d| d.insert_temp(egui::Id::new(("tm-rowscrollreq", table)), key));
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique(("tm-rowscrollreq", table)), key));
 }
 
 /// Take the pending one-shot scroll request stored by [`request_row_scroll`],
 /// if any.
 pub fn take_row_scroll(ctx: &egui::Context, table: &'static str) -> Option<u64> {
-    let key = egui::Id::new(("tm-rowscrollreq", table));
+    let key = egui::Id::unique(("tm-rowscrollreq", table));
     let value = ctx.data(|d| d.get_temp::<u64>(key));
     if value.is_some() {
         ctx.data_mut(|d| d.remove::<u64>(key));
@@ -1853,7 +1865,7 @@ pub fn take_row_scroll(ctx: &egui::Context, table: &'static str) -> Option<u64> 
 /// window content height, which adds the header, the toolbar and a page of
 /// overshoot.
 pub fn body_viewport_h(ctx: &egui::Context, id: &'static str) -> Option<f32> {
-    ctx.data(|d| d.get_temp::<f32>(egui::Id::new(("tm-rowsvh", id))))
+    ctx.data(|d| d.get_temp::<f32>(egui::Id::unique(("tm-rowsvh", id))))
         .filter(|h| *h > 0.0)
 }
 
@@ -2150,13 +2162,13 @@ mod tests {
                 .expect("accessible node")
         };
         let body = get(crate::search::content_focus_id("t"));
-        let selected_id = egui::Id::new("t").with(1usize);
+        let selected_id = egui::Id::unique("t").with(1usize);
         assert_eq!(body.role(), egui::accesskit::Role::Table);
         assert_eq!(body.active_descendant(), Some(selected_id.accesskit_id()));
         assert!(body.children().contains(&selected_id.accesskit_id()));
         assert!(
             body.children()
-                .contains(&egui::Id::new(("tm-header-focus", "t")).accesskit_id())
+                .contains(&egui::Id::unique(("tm-header-focus", "t")).accesskit_id())
         );
         let selected = get(selected_id);
         assert_eq!(selected.role(), egui::accesskit::Role::Row);
@@ -3052,7 +3064,7 @@ mod tests {
         // Force both scroll areas fully right via the stored body offset that
         // `scrolled_rows` feeds back into the header each frame; egui clamps
         // it to the content maximum.
-        ctx.data_mut(|d| d.insert_temp(egui::Id::new(("tm-rowsx", "t-last")), 10_000.0f32));
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique(("tm-rowsx", "t-last")), 10_000.0f32));
         frame(&mut t, 0.016, vec![]); // header applies the clamped offset
 
         // The last boundary (right edge of column "b") is now at
@@ -3154,7 +3166,7 @@ mod tests {
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(520.0, 300.0));
         let y_of = |offset: f32| {
             ctx.data(|d| {
-                d.get_temp::<f32>(egui::Id::new(("tm-rowsy", "t-focus")))
+                d.get_temp::<f32>(egui::Id::unique(("tm-rowsy", "t-focus")))
                     .unwrap_or(offset)
             })
         };
@@ -3212,7 +3224,7 @@ mod tests {
         );
         assert_eq!(
             ctx.data(|d| d
-                .get_temp::<f32>(egui::Id::new(("tm-rowsx", "t-focus")))
+                .get_temp::<f32>(egui::Id::unique(("tm-rowsx", "t-focus")))
                 .unwrap_or(0.0)),
             0.0,
             "horizontal offset must not move on a vertical focus request"
@@ -3285,7 +3297,7 @@ mod tests {
 
     fn anchored_offset(ctx: &egui::Context) -> f32 {
         ctx.data(|d| {
-            d.get_temp::<f32>(egui::Id::new(("tm-rowsy", "t-anchor")))
+            d.get_temp::<f32>(egui::Id::unique(("tm-rowsy", "t-anchor")))
                 .unwrap_or(0.0)
         })
     }
@@ -3601,7 +3613,7 @@ mod tests {
         header_frame(&ctx, &mut t, screen, 0.000, vec![]);
         assert!(!header_has_focus(&ctx, "t"));
 
-        let cell_id = egui::Id::new(("tm-header-focus", "t"));
+        let cell_id = egui::Id::unique(("tm-header-focus", "t"));
         ctx.memory_mut(|m| m.request_focus(cell_id));
         header_frame(&ctx, &mut t, screen, 0.016, vec![]);
         assert!(header_has_focus(&ctx, "t"));
@@ -3618,8 +3630,8 @@ mod tests {
         let mut t = table();
         header_frame(&ctx, &mut t, screen, 0.000, vec![]);
 
-        let handle_id = egui::Id::new(("tm-header-focus", "t"));
-        ctx.data_mut(|data| data.insert_temp(egui::Id::new(("tm-header-active", "t")), "a"));
+        let handle_id = egui::Id::unique(("tm-header-focus", "t"));
+        ctx.data_mut(|data| data.insert_temp(egui::Id::unique(("tm-header-active", "t")), "a"));
         ctx.memory_mut(|m| m.request_focus(handle_id));
         // Focus lands; the frame after it also installs the focus-lock
         // filter, so from here on the arrows belong to the handle.
@@ -3682,7 +3694,7 @@ mod tests {
         let mut t = table();
         header_frame(&ctx, &mut t, screen, 0.000, vec![]);
 
-        let cell_id = egui::Id::new(("tm-header-focus", "t"));
+        let cell_id = egui::Id::unique(("tm-header-focus", "t"));
 
         ctx.memory_mut(|m| m.request_focus(cell_id));
         header_frame(&ctx, &mut t, screen, 0.016, vec![]);
@@ -3729,7 +3741,7 @@ mod tests {
         let mut t = table();
         header_frame(&ctx, &mut t, screen, 0.000, vec![]);
 
-        let handle_id = egui::Id::new(("tm-header-focus", "t"));
+        let handle_id = egui::Id::unique(("tm-header-focus", "t"));
         ctx.memory_mut(|m| m.request_focus(handle_id));
         header_frame(&ctx, &mut t, screen, 0.016, vec![]);
         assert!(header_has_focus(&ctx, "t"));
@@ -3885,15 +3897,15 @@ mod tests {
         let mut t = table();
         header_frame(&ctx, &mut t, screen, 0.000, vec![]);
 
-        let toolbar_id = egui::Id::new("mock-toolbar-button");
+        let toolbar_id = egui::Id::unique("mock-toolbar-button");
         ctx.data_mut(|d| {
             d.insert_temp(
-                egui::Id::new("tm-toolbar-focus-items"),
+                egui::Id::unique("tm-toolbar-focus-items"),
                 vec![(toolbar_id, 100.0f32)],
             );
         });
 
-        let header_id = egui::Id::new(("tm-header-focus", "t"));
+        let header_id = egui::Id::unique(("tm-header-focus", "t"));
         ctx.memory_mut(|m| m.request_focus(header_id));
         header_frame(&ctx, &mut t, screen, 0.016, vec![]);
         assert!(header_has_focus(&ctx, "t"));
@@ -3985,7 +3997,7 @@ mod tests {
         run_frame(
             &ctx,
             vec![egui::Event::Key {
-                key: egui::Key::ContextMenu,
+                key: egui::Key::Menu,
                 physical_key: None,
                 pressed: true,
                 repeat: false,
@@ -4016,7 +4028,7 @@ mod tests {
         assert_ne!(item_last, body_id, "focus must not escape to table body");
         assert_ne!(
             item_last,
-            egui::Id::new(("tm-header-focus", "t")),
+            egui::Id::unique(("tm-header-focus", "t")),
             "focus must not escape to table header"
         );
 
@@ -4100,14 +4112,14 @@ mod tests {
                         Rect::from_min_size(Pos2::new(0.0, 0.0), egui::vec2(400.0, 24.0));
                     let resp = ui.interact(
                         row_rect,
-                        egui::Id::new("fixed-tip-row"),
+                        egui::Id::unique("fixed-tip-row"),
                         egui::Sense::click().union(egui::Sense::hover()),
                     );
                     let _ = hover_text_at_fixed_pointer(resp, tip);
                 },
             );
             out.textures_delta.clear();
-            let tip_id = egui::Tooltip::tooltip_id(egui::Id::new("fixed-tip-row"), 0);
+            let tip_id = egui::Tooltip::tooltip_id(egui::Id::unique("fixed-tip-row"), 0);
             ctx.memory(|m| m.area_rect(tip_id))
         };
 

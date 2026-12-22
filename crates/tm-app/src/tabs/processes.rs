@@ -849,8 +849,7 @@ fn header_menu(app: &mut TaskManApp, ui: &egui::Ui, header_rect: egui::Rect, dia
     let keyboard_open = !dialog_open
         && !ctx.any_popup_open()
         && ctx.input(|i| {
-            i.key_pressed(egui::Key::ContextMenu)
-                || (i.key_pressed(egui::Key::F10) && i.modifiers.shift)
+            i.key_pressed(egui::Key::Menu) || (i.key_pressed(egui::Key::F10) && i.modifiers.shift)
         })
         && tablekit::header_has_focus(&ctx, "processes");
     let open_at = if pointer_open && !dialog_open {
@@ -863,7 +862,7 @@ fn header_menu(app: &mut TaskManApp, ui: &egui::Ui, header_rect: egui::Rect, dia
     let mut changed = false;
     menu::area_menu(
         &ctx,
-        egui::Id::new("processes-header-menu"),
+        egui::Id::unique("processes-header-menu"),
         ui.layer_id(),
         open_at,
         keyboard_open,
@@ -1506,7 +1505,7 @@ fn row_ui<'a>(
     table.describe_row(ui, &resp, &row.name, index);
 
     // Chevron + icon + name.
-    let seed = egui::Id::new(("proc-chev", row.pid, row.start_epoch_s.unwrap_or(0)));
+    let seed = egui::Id::unique(("proc-chev", row.pid, row.start_epoch_s.unwrap_or(0)));
     let toggled = row.children && table.chevron(ui, rect, expanded, true, pal, seed);
     if toggled {
         app.processes_state.toggle_expanded(row.pid);

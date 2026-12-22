@@ -1209,15 +1209,17 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
             if tab_pressed {
                 if reverse {
                     let last_toolbar = ui.ctx().data(|d| {
-                        d.get_temp::<Vec<(egui::Id, f32)>>(egui::Id::new("tm-toolbar-focus-items"))
-                            .and_then(|items| {
-                                let mut sorted = items;
-                                sorted.sort_by(|l, r| l.1.total_cmp(&r.1));
-                                sorted.last().map(|item| item.0)
-                            })
+                        d.get_temp::<Vec<(egui::Id, f32)>>(egui::Id::unique(
+                            "tm-toolbar-focus-items",
+                        ))
+                        .and_then(|items| {
+                            let mut sorted = items;
+                            sorted.sort_by(|l, r| l.1.total_cmp(&r.1));
+                            sorted.last().map(|item| item.0)
+                        })
                     });
                     let target =
-                        last_toolbar.unwrap_or_else(|| egui::Id::new("tm-sidebar-settings"));
+                        last_toolbar.unwrap_or_else(|| egui::Id::unique("tm-sidebar-settings"));
                     ui.ctx().memory_mut(|memory| {
                         memory.request_focus(target);
                         memory.move_focus(egui::FocusDirection::None);
@@ -1226,18 +1228,18 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
                 } else {
                     // On to the splitter; egui walks the graphs from there.
                     ui.ctx().memory_mut(|memory| {
-                        memory.request_focus(egui::Id::new(CARD_SPLITTER_ID));
+                        memory.request_focus(egui::Id::unique(CARD_SPLITTER_ID));
                         memory.move_focus(egui::FocusDirection::None);
                     });
                     ui.input_mut(|input| input.consume_key(Default::default(), egui::Key::Tab));
                 }
             }
         }
-        ui.ctx()
-            .data_mut(|data| data.insert_temp(egui::Id::new("tm-content-present"), "performance"));
-        cards_focus.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Other, true, app.tab.label())
+        ui.ctx().data_mut(|data| {
+            data.insert_temp(egui::Id::unique("tm-content-present"), "performance")
         });
+        cards_focus
+            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Unknown, true, app.tab.label()));
         ui.ctx().accesskit_node_builder(cards_focus.id, |node| {
             node.set_role(egui::accesskit::Role::List);
             node.set_label(app.tab.label());
@@ -1280,11 +1282,11 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
         let (srect, _) = ui.allocate_exact_size(egui::vec2(10.0, split_h), egui::Sense::hover());
         let sresp = ui.interact(
             srect,
-            egui::Id::new(CARD_SPLITTER_ID),
+            egui::Id::unique(CARD_SPLITTER_ID),
             egui::Sense::click_and_drag(),
         );
         sresp.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Other, true, i18n::tr(K::PerfCardsWidth))
+            egui::WidgetInfo::labeled(egui::Role::Unknown, true, i18n::tr(K::PerfCardsWidth))
         });
         ui.ctx().accesskit_node_builder(sresp.id, |node| {
             node.set_role(egui::accesskit::Role::Splitter);
@@ -1399,7 +1401,7 @@ fn card_ui(
     let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
     let resp = ui.interact(
         rect,
-        egui::Id::new(("performance-card", e.kind as u8, e.key.as_str())),
+        egui::Id::unique(("performance-card", e.kind as u8, e.key.as_str())),
         egui::Sense::CLICK,
     );
     let list_id = search::content_focus_id("performance");
@@ -1706,7 +1708,7 @@ fn page_chart(
             .inner
         })
         .inner;
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Other, true, label));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Unknown, true, label));
     ui.ctx()
         .accesskit_node_builder(response.id, |node| node.set_label(label));
     response
@@ -2145,9 +2147,13 @@ fn caption_dropdown_impl(
         Pos2::new(marker_x + s + 6.0, rect.bottom()),
     );
     let arrow_resp = ui
-        .interact(dropdown_rect, ui.id().with(id_salt), egui::Sense::click())
+        .interact(
+            dropdown_rect,
+            ui.scope_id().with(id_salt),
+            egui::Sense::click(),
+        )
         .on_hover_cursor(CursorIcon::PointingHand);
-    arrow_resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, title));
+    arrow_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, title));
     if arrow_resp.has_focus() {
         painter.rect_stroke(
             dropdown_rect,
@@ -2631,16 +2637,12 @@ fn cpu_page(app: &mut TaskManApp, ui: &mut egui::Ui, pal: &Palette) {
             );
             let group = ui.interact(
                 grid_rect,
-                egui::Id::new("cpu-logical-chart-group"),
+                egui::Id::unique("cpu-logical-chart-group"),
                 egui::Sense::focusable_noninteractive(),
             );
             crate::widgets::chart::note_focusable(ui.ctx(), group.id);
             group.widget_info(|| {
-                egui::WidgetInfo::labeled(
-                    egui::WidgetType::Other,
-                    true,
-                    i18n::tr(K::CpuGraphLogical),
-                )
+                egui::WidgetInfo::labeled(egui::Role::Unknown, true, i18n::tr(K::CpuGraphLogical))
             });
             ui.ctx().accesskit_node_builder(group.id, |node| {
                 node.set_role(egui::accesskit::Role::Group);
@@ -3879,11 +3881,7 @@ fn gpu_page(app: &mut TaskManApp, ui: &mut egui::Ui, pal: &Palette, entry: &Reso
                                 })
                                 .inner;
                             chart.widget_info(|| {
-                                egui::WidgetInfo::labeled(
-                                    egui::WidgetType::Other,
-                                    true,
-                                    &spec.title,
-                                )
+                                egui::WidgetInfo::labeled(egui::Role::Unknown, true, &spec.title)
                             });
                             ui.ctx().accesskit_node_builder(chart.id, |node| {
                                 node.set_label(spec.title.as_str());

@@ -677,7 +677,7 @@ pub fn control_confirm_dialog(app: &mut TaskManApp, ctx: &egui::Context, pal: &t
         tm_platform::actions::ServiceAction::Start => String::new(),
     };
 
-    let restore_id = egui::Id::new("svc-confirm-restore-focus");
+    let restore_id = egui::Id::unique("svc-confirm-restore-focus");
     let first_frame = ctx
         .data(|d| d.get_temp::<Option<egui::Id>>(restore_id))
         .is_none();
@@ -687,7 +687,7 @@ pub fn control_confirm_dialog(app: &mut TaskManApp, ctx: &egui::Context, pal: &t
         let captured = crate::app_ui::capture_focus(ctx);
         ctx.data_mut(|d| d.insert_temp(restore_id, captured));
     }
-    let focus_id = egui::Id::new("svc-confirm-focus-primary");
+    let focus_id = egui::Id::unique("svc-confirm-focus-primary");
     let mut open = true;
     let keys = crate::app_ui::consume_dialog_keys(ctx, true);
     let mut focused: bool = ctx.data(|d| d.get_temp(focus_id)).unwrap_or(false);

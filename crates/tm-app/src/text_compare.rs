@@ -317,8 +317,8 @@ fn render_cfg(bytes: &[u8], cfg: Cfg) -> Vec<u32> {
     let shape_ctx = ShapeContext {
         pixels_per_point: out.pixels_per_point,
         options: ctx.tessellation_options(|o| *o),
-        font_tex_size: ctx.fonts(|f| f.font_image_size()),
-        prepared_discs: ctx.fonts(|f| f.fonts.texture_atlas().prepared_discs()),
+        font_tex_size: ctx.fonts(|f| f.font_image_resolution()),
+        prepared_discs: ctx.fonts(|f| f.texture_atlas().prepared_discs()),
     };
 
     let mut buf = vec![0u32; (W * H) as usize];

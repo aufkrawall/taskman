@@ -775,6 +775,7 @@ impl ScrollProbe {
                 unit: egui::MouseWheelUnit::Point,
                 delta: egui::vec2(0.0, if down { -step } else { step }),
                 phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
                 modifiers: egui::Modifiers::NONE,
             });
         }
@@ -2253,12 +2254,12 @@ enum FocusRegion {
 
 fn region_target(ctx: &egui::Context, tab: Tab, region: FocusRegion) -> Option<egui::Id> {
     match region {
-        FocusRegion::Search => (tab != Tab::Performance).then(|| egui::Id::new("global-search")),
-        FocusRegion::Sidebar => Some(egui::Id::new(("tm-sidebar-tab", tab.key()))),
+        FocusRegion::Search => (tab != Tab::Performance).then(|| egui::Id::unique("global-search")),
+        FocusRegion::Sidebar => Some(egui::Id::unique(("tm-sidebar-tab", tab.key()))),
         FocusRegion::Commands => ctx.data(|data| {
-            (data.get_temp::<&'static str>(egui::Id::new("tm-toolbar-owner")) == Some(tab.key()))
+            (data.get_temp::<&'static str>(egui::Id::unique("tm-toolbar-owner")) == Some(tab.key()))
                 .then(|| {
-                    data.get_temp::<Option<egui::Id>>(egui::Id::new("tm-first-toolbar-button"))
+                    data.get_temp::<Option<egui::Id>>(egui::Id::unique("tm-first-toolbar-button"))
                         .flatten()
                 })
                 .flatten()
@@ -2271,7 +2272,7 @@ fn region_target(ctx: &egui::Context, tab: Tab, region: FocusRegion) -> Option<e
 fn current_region(ctx: &egui::Context, tab: Tab) -> Option<FocusRegion> {
     let focused = ctx.memory(|memory| memory.focused())?;
     if ctx.data(|data| {
-        data.get_temp::<Vec<(egui::Id, f32)>>(egui::Id::new("tm-toolbar-focus-items"))
+        data.get_temp::<Vec<(egui::Id, f32)>>(egui::Id::unique("tm-toolbar-focus-items"))
             .is_some_and(|items| items.iter().any(|item| item.0 == focused))
     }) {
         return Some(FocusRegion::Commands);
@@ -2329,9 +2330,9 @@ fn route_global_keyboard(app: &mut TaskManApp, ctx: &egui::Context) {
     if app.show_help && pressed(egui::Key::F1) {
         consume(egui::Key::F1);
         app.show_help = false;
-        ctx.data_mut(|data| data.remove_temp::<bool>(egui::Id::new("tm-help-focus-init")));
+        ctx.data_mut(|data| data.remove_temp::<bool>(egui::Id::unique("tm-help-focus-init")));
         if let Some(saved) = ctx.data_mut(|data| {
-            data.remove_temp::<Option<egui::Id>>(egui::Id::new("tm-help-return-focus"))
+            data.remove_temp::<Option<egui::Id>>(egui::Id::unique("tm-help-return-focus"))
         }) {
             crate::app_ui::restore_focus(ctx, saved);
         }
@@ -2367,7 +2368,7 @@ fn route_global_keyboard(app: &mut TaskManApp, ctx: &egui::Context) {
         app.tab = target;
         if old_region == FocusRegion::Commands {
             ctx.data_mut(|data| {
-                data.insert_temp(egui::Id::new("tm-pending-toolbar-focus"), target.key())
+                data.insert_temp(egui::Id::unique("tm-pending-toolbar-focus"), target.key())
             });
         }
         let focus = if old_region == FocusRegion::Commands {
@@ -2404,13 +2405,15 @@ fn route_global_keyboard(app: &mut TaskManApp, ctx: &egui::Context) {
     }
     if app.tab != Tab::Performance && (modifiers.ctrl || modifiers.alt) && pressed(egui::Key::F) {
         consume(egui::Key::F);
-        ctx.memory_mut(|memory| memory.request_focus(egui::Id::new("global-search")));
+        ctx.memory_mut(|memory| memory.request_focus(egui::Id::unique("global-search")));
         return;
     }
     if pressed(egui::Key::F1) {
         consume(egui::Key::F1);
         let return_focus = ctx.memory(|memory| memory.focused());
-        ctx.data_mut(|data| data.insert_temp(egui::Id::new("tm-help-return-focus"), return_focus));
+        ctx.data_mut(|data| {
+            data.insert_temp(egui::Id::unique("tm-help-return-focus"), return_focus)
+        });
         app.show_help = true;
         return;
     }
@@ -2592,22 +2595,26 @@ impl eframe::App for TaskManApp {
         // widgets that paint sub-widget pointer-dependent visuals re-set it
         // below if the pointer is over them this frame.
         egui_winit::clear_pointer_stable_rect(&ctx);
-        ctx.data_mut(|data| data.remove_temp::<&'static str>(egui::Id::new("tm-content-present")));
+        ctx.data_mut(|data| {
+            data.remove_temp::<&'static str>(egui::Id::unique("tm-content-present"))
+        });
         let first_keyboard_frame = ctx.data(|data| {
-            data.get_temp::<bool>(egui::Id::new("tm-keyboard-initialized")) != Some(true)
+            data.get_temp::<bool>(egui::Id::unique("tm-keyboard-initialized")) != Some(true)
         });
         if first_keyboard_frame {
             ctx.memory_mut(|memory| {
                 memory.request_focus(crate::search::content_focus_id(self.tab.key()))
             });
-            ctx.data_mut(|data| data.insert_temp(egui::Id::new("tm-keyboard-initialized"), true));
+            ctx.data_mut(|data| {
+                data.insert_temp(egui::Id::unique("tm-keyboard-initialized"), true)
+            });
         }
 
         crate::widgets::tablekit::track_keyboard_focus(&ctx);
         route_global_keyboard(self, &ctx);
-        let last_tab = ctx.data(|d| d.get_temp::<Tab>(egui::Id::new("tm-last-active-tab")));
+        let last_tab = ctx.data(|d| d.get_temp::<Tab>(egui::Id::unique("tm-last-active-tab")));
         if last_tab != Some(self.tab) {
-            ctx.data_mut(|d| d.insert_temp(egui::Id::new("tm-last-active-tab"), self.tab));
+            ctx.data_mut(|d| d.insert_temp(egui::Id::unique("tm-last-active-tab"), self.tab));
             self.scroll_to_current_selection(&ctx);
         }
         crate::search::set_active_content(&ctx, self.tab.key());
@@ -2617,12 +2624,12 @@ impl eframe::App for TaskManApp {
         }
         ctx.data_mut(|d| {
             let first = d
-                .remove_temp::<Option<egui::Id>>(egui::Id::new("tm-first-toolbar-button"))
+                .remove_temp::<Option<egui::Id>>(egui::Id::unique("tm-first-toolbar-button"))
                 .flatten();
             // The sidebar is drawn before the header rebuilds its command list,
             // so its Tab from Settings goes by the previous frame's first one.
-            d.insert_temp(egui::Id::new("tm-last-first-toolbar-button"), first);
-            d.remove_temp::<Vec<(egui::Id, f32)>>(egui::Id::new("tm-toolbar-focus-items"));
+            d.insert_temp(egui::Id::unique("tm-last-first-toolbar-button"), first);
+            d.remove_temp::<Vec<(egui::Id, f32)>>(egui::Id::unique("tm-toolbar-focus-items"));
         });
 
         // ------------------------------------------------ top-level panels
@@ -2646,7 +2653,7 @@ impl eframe::App for TaskManApp {
                 // Keep the content target alive while the first sample loads
                 // or a page has no rows yet.
                 if ctx.data(|data| {
-                    data.get_temp::<&'static str>(egui::Id::new("tm-content-present"))
+                    data.get_temp::<&'static str>(egui::Id::unique("tm-content-present"))
                         != Some(self.tab.key())
                 }) {
                     let response = ui.interact(
@@ -2655,7 +2662,7 @@ impl eframe::App for TaskManApp {
                         egui::Sense::focusable_noninteractive(),
                     );
                     response.widget_info(|| {
-                        egui::WidgetInfo::labeled(egui::WidgetType::Panel, true, self.tab.label())
+                        egui::WidgetInfo::labeled(egui::Role::Pane, true, self.tab.label())
                     });
                 }
             });
@@ -2703,9 +2710,9 @@ impl eframe::App for TaskManApp {
         // F1 help is a modal window with its own focus and close button.
         if self.show_help && crate::app_ui::help_overlay(&ctx, &pal) {
             self.show_help = false;
-            ctx.data_mut(|data| data.remove_temp::<bool>(egui::Id::new("tm-help-focus-init")));
+            ctx.data_mut(|data| data.remove_temp::<bool>(egui::Id::unique("tm-help-focus-init")));
             if let Some(saved) = ctx.data_mut(|data| {
-                data.remove_temp::<Option<egui::Id>>(egui::Id::new("tm-help-return-focus"))
+                data.remove_temp::<Option<egui::Id>>(egui::Id::unique("tm-help-return-focus"))
             }) {
                 crate::app_ui::restore_focus(&ctx, saved);
             }
@@ -3664,7 +3671,7 @@ impl TaskManApp {
         } else {
             format!("… fps · {hz} Hz")
         };
-        egui::Area::new(egui::Id::new("tm_fps_overlay"))
+        egui::Area::new(egui::Id::unique("tm_fps_overlay"))
             .anchor(egui::Align2::RIGHT_TOP, [-8.0, 26.0])
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
@@ -4323,11 +4330,11 @@ mod tests {
         });
         assert_eq!(
             next_region(&ctx, Tab::Performance, false),
-            egui::Id::new(("tm-sidebar-tab", "performance"))
+            egui::Id::unique(("tm-sidebar-tab", "performance"))
         );
         assert_eq!(
             next_region(&ctx, Tab::Performance, true),
-            egui::Id::new(("tm-sidebar-tab", "performance"))
+            egui::Id::unique(("tm-sidebar-tab", "performance"))
         );
     }
 

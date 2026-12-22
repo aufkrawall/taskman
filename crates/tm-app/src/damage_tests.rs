@@ -100,8 +100,8 @@ impl Rig {
         ShapeContext {
             pixels_per_point: ppp,
             options: self.ctx.tessellation_options(|o| *o),
-            font_tex_size: self.ctx.fonts(|f| f.font_image_size()),
-            prepared_discs: self.ctx.fonts(|f| f.fonts.texture_atlas().prepared_discs()),
+            font_tex_size: self.ctx.fonts(|f| f.font_image_resolution()),
+            prepared_discs: self.ctx.fonts(|f| f.texture_atlas().prepared_discs()),
         }
     }
 
@@ -226,6 +226,7 @@ fn wheel(dy: f32) -> egui::Event {
         unit: egui::MouseWheelUnit::Point,
         delta: egui::vec2(0.0, dy),
         phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
         modifiers: Modifiers::default(),
     }
 }
