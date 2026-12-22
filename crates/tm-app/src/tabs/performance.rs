@@ -49,1020 +49,6 @@ pub fn window_label(seconds: u32) -> String {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn pt(t_ms: u64) -> HistoryPoint {
-        HistoryPoint {
-            t_ms,
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn graph_window_is_time_based_at_high_normal_low_intervals() {
-        // 500 ms sampling, 60 s window.
-        let fast: Vec<HistoryPoint> = (0..=120).map(|i| pt(i * 500)).collect();
-        assert_eq!(visible_slice(&fast, 60).len(), 121);
-
-        // 1 s sampling.
-        let normal: Vec<HistoryPoint> = (0..=60).map(|i| pt(i * 1000)).collect();
-        assert_eq!(visible_slice(&normal, 60).len(), 61);
-
-        // 4 s sampling: only points within the last 60 s survive even though
-        // the buffer holds far fewer samples than a count-based window would.
-        let slow: Vec<HistoryPoint> = (0..=15).map(|i| pt(i * 4000)).collect();
-        let slice = visible_slice(&slow, 60);
-        let span_ms = slice.last().unwrap().t_ms - slice.first().unwrap().t_ms;
-        assert!((56_000..=60_000).contains(&span_ms), "span {span_ms}");
-    }
-
-    #[test]
-    fn graph_window_handles_irregular_timestamps() {
-        // A delayed sample must plot by its true time, not shift everything:
-        // points at 0s, 2s, 40s(delay), 41s → 60 s window keeps all four.
-        let irr: Vec<HistoryPoint> = [0u64, 2000, 40_000, 41_000]
-            .iter()
-            .map(|t| pt(*t))
-            .collect();
-        assert_eq!(visible_slice(&irr, 60).len(), 4);
-        // Window of 10 s keeps the last two plus the straddling sample the
-        // charts need to paint their left edge.
-        assert_eq!(visible_slice(&irr, 10).len(), 3);
-    }
-
-    /// Regression: the graphs left an unpainted wedge at their left edge.
-    ///
-    /// The axis opens at `newest - window`, but samples land where the
-    /// sampler ticked; whenever the spacing does not divide the window the
-    /// oldest sample INSIDE it is short of that edge, and with nothing older
-    /// to draw from the series simply started late. The wedge is a fraction
-    /// of the axis, so it is invisible on a card sparkline and several pixels
-    /// wide on a maximized Performance page.
-    #[test]
-    fn the_window_carries_the_sample_before_the_left_edge() {
-        // 1.3 s spacing against a 10 s window: newest at 10 400 ms, so the
-        // axis opens at 400 ms and the oldest in-window sample is at 1 300.
-        let hist: Vec<HistoryPoint> = (0..=8).map(|i| pt(i * 1300)).collect();
-        let axis_start = hist.last().unwrap().t_ms - 10_000;
-        let win = visible_slice(&hist, 10);
-        assert!(
-            win.first().is_some_and(|p| p.t_ms < axis_start),
-            "nothing to paint the edge with: window starts at {:?}, axis at {axis_start}",
-            win.first().map(|p| p.t_ms)
-        );
-        // Exactly one: further points would only add clipped-away geometry.
-        assert_eq!(win.iter().filter(|p| p.t_ms < axis_start).count(), 1);
-    }
-
-    /// Regression: a wall-clock step BACKWARD (e.g. NTP correction after
-    /// resume) leaves older points with larger timestamps than the newest
-    /// ones. The slice must still keep the newest samples in view — a
-    /// binary search over the temporarily-unsorted buffer could not
-    /// guarantee that, and the charts degraded with it.
-    #[test]
-    fn visible_slice_keeps_newest_point_after_backward_clock_step() {
-        let mut hist: Vec<HistoryPoint> = (0..120u64).map(|i| pt(i * 1000)).collect();
-        // Clock jumps back 30 s; new samples append with smaller timestamps.
-        hist.push(pt(90_000));
-        hist.push(pt(91_000));
-        let win = visible_slice(&hist, 60);
-        assert_eq!(
-            win.last().unwrap().t_ms,
-            91_000,
-            "newest point must stay in view"
-        );
-        assert_eq!(
-            win.first().unwrap().t_ms,
-            90_000,
-            "pre-jump points must not mix into the post-jump window"
-        );
-        assert!(win.len() >= 2, "window must still hold plottable data");
-    }
-
-    #[test]
-    fn window_label_formats_seconds_and_minutes() {
-        assert!(window_label(30).contains('3'));
-        assert!(window_label(60).contains('1'));
-        assert!(window_label(120).contains('2'));
-    }
-
-    #[test]
-    fn logical_grid_adapts_to_core_count_and_width() {
-        let (cols_16, width_16, height_16) = logical_grid_layout(800.0, 16);
-        assert_eq!(cols_16, 4);
-        assert!(width_16 > height_16);
-
-        let (cols_64, _, _) = logical_grid_layout(800.0, 64);
-        assert!(cols_64 >= 8, "64 threads should not become a 16-row strip");
-
-        let (narrow, _, _) = logical_grid_layout(360.0, 16);
-        assert!(narrow < cols_16);
-    }
-
-    /// Regression: the memory header read "13.6 GB/0 B (0.0 %)" when the
-    /// platform reported no total — a byte pair and a share it never
-    /// measured. Unreported is the whole line "\u{2014}"; a measured machine
-    /// still states its used/total and share, zero included.
-    #[test]
-    fn the_memory_header_states_unavailable_until_a_total_is_reported() {
-        assert_eq!(
-            memory_usage_text(&tm_core::model::MemoryInfo::default()),
-            "\u{2014}"
-        );
-
-        let measured = tm_core::model::MemoryInfo {
-            total_bytes: 16 * 1024 * 1024 * 1024,
-            used_bytes: 4 * 1024 * 1024 * 1024,
-            ..Default::default()
-        };
-        assert_eq!(
-            memory_usage_text(&measured),
-            format!(
-                "{}/{} ({})",
-                format::format_bytes_loc(measured.used_bytes),
-                format::format_bytes_loc(measured.total_bytes),
-                format::format_pct_hdr(25.0)
-            )
-        );
-
-        let idle = tm_core::model::MemoryInfo {
-            total_bytes: 16 * 1024 * 1024 * 1024,
-            used_bytes: 0,
-            ..Default::default()
-        };
-        assert_eq!(
-            memory_usage_text(&idle),
-            format!(
-                "{}/{} ({})",
-                format::format_bytes_loc(0),
-                format::format_bytes_loc(idle.total_bytes),
-                format::format_pct_hdr(0.0)
-            ),
-            "a measured zero is a number, not a missing reading"
-        );
-    }
-
-    /// Regression: the caption under the memory title printed a byte total
-    /// under a title that had already given up. "0 B" underneath "Memory
-    /// \u{2014}" states a total nobody measured; a caption without one reads
-    /// the same dash the header does.
-    #[test]
-    fn an_unreported_total_reads_as_unavailable_in_the_caption() {
-        assert_eq!(bytes_or_dash(0), "\u{2014}");
-        assert_eq!(
-            bytes_or_dash(16 * 1024 * 1024 * 1024),
-            format::format_bytes_loc(16 * 1024 * 1024 * 1024)
-        );
-    }
-
-    /// Regression: the Committed / Commit limit / Cached / Paged / Non-paged
-    /// rows used to be built from figures only Windows reports. On a macOS
-    /// machine every one of those fields is 0, so the page stated five
-    /// measurements nobody took. Each row is gated on the predicate that
-    /// answers "did the platform report this at all"; without the seam no test
-    /// could see the decision, which is why the rows are pinned here.
-    #[test]
-    fn the_memory_page_drops_unreported_commit_and_pool_rows() {
-        let gib = 1024 * 1024 * 1024;
-        // macOS shape: real total/used/available, nothing for the Windows set.
-        let darwin = tm_core::model::MemoryInfo {
-            total_bytes: 16 * gib,
-            used_bytes: 4 * gib,
-            available_bytes: 12 * gib,
-            ..Default::default()
-        };
-        assert!(!commit_reported(&darwin), "Committed and Commit limit");
-        assert!(
-            !pools_reported(&darwin),
-            "the Cached / Paged / Non-paged group"
-        );
-        assert!(!cached_reported(&darwin), "Cached");
-        assert!(!paged_pool_reported(&darwin), "Paged pool");
-        assert!(!non_paged_pool_reported(&darwin), "Non-paged pool");
-
-        // Windows: the same rows carry readings and are shown again.
-        let windows = tm_core::model::MemoryInfo {
-            commit_total_bytes: 20 * gib,
-            commit_used_bytes: 5 * gib,
-            cached_bytes: 2 * gib,
-            paged_pool_bytes: 300 * 1024 * 1024,
-            non_paged_pool_bytes: 100 * 1024 * 1024,
-            ..darwin.clone()
-        };
-        assert!(commit_reported(&windows), "Committed and Commit limit");
-        assert!(pools_reported(&windows));
-        assert!(cached_reported(&windows), "Cached");
-        assert!(paged_pool_reported(&windows), "Paged pool");
-        assert!(non_paged_pool_reported(&windows), "Non-paged pool");
-
-        // The gating is "0 = unreported" for exactly those five rows, not a
-        // rule that hides every zero: In use keeps stating a measured 0 B
-        // underneath a real total, and Total/Available have no gate at all.
-        let idle = tm_core::model::MemoryInfo {
-            used_bytes: 0,
-            ..darwin.clone()
-        };
-        assert!(!commit_reported(&idle));
-        assert!(!pools_reported(&idle));
-        assert_eq!(
-            memory_usage_text(&idle),
-            format!(
-                "{}/{} ({})",
-                format::format_bytes_loc(0),
-                format::format_bytes_loc(idle.total_bytes),
-                format::format_pct_hdr(0.0)
-            ),
-            "a zero on an ungated row is a number, not a missing reading"
-        );
-    }
-
-    /// Regression: the memory card's sparkline plotted a measured-looking 0 %
-    /// on a tick that reported no total — the card's text line had already
-    /// given up and read "\u{2014}", so the graph below it contradicted it.
-    /// A share is derived from a total; without one there is no sample.
-    #[test]
-    fn the_memory_card_sparkline_gaps_an_unreported_total() {
-        let gib = 1024 * 1024 * 1024;
-        let mut measured = pt(1_000);
-        measured.mem_total_bytes = 16 * gib;
-        measured.mem_used_bytes = 4 * gib;
-        let mut unmeasured = pt(2_000);
-        unmeasured.mem_total_bytes = 0;
-        unmeasured.mem_used_bytes = 0;
-
-        assert_eq!(
-            memory_share_series(&[measured.clone(), unmeasured, measured.clone()]),
-            vec![Some(25.0), None, Some(25.0)],
-            "an unreported total is a gap, not an idle 0 %"
-        );
-
-        // A measured total with nothing used stays a real 0 % reading.
-        let mut idle = pt(3_000);
-        idle.mem_total_bytes = 16 * gib;
-        assert_eq!(pct_of(0, 16 * gib), Some(0.0));
-        assert_eq!(memory_share_series(&[idle]), vec![Some(0.0)]);
-    }
-
-    /// Regression: with `total_bytes == 0` — the model's "nothing reported"
-    /// signal — the title already read "\u{2014}" while the stats block stated
-    /// "In use 0 B"/"Total 0 B" and the read/write cards stated "0 MB/s" for a
-    /// disk whose counter source was asleep. A measured zero must still be a
-    /// number in both cases, so the predicates take the answer, not the value.
-    #[test]
-    fn unreported_figures_read_unavailable_but_a_measured_zero_does_not() {
-        assert_eq!(mem_bytes_or_dash(false, 0), "\u{2014}");
-        assert_eq!(mem_bytes_or_dash(false, 8 * 1024 * 1024), "\u{2014}");
-        assert_eq!(mem_bytes_or_dash(true, 0), format::format_bytes_loc(0));
-        assert_eq!(rate_or_dash(false, 0.0), "\u{2014}");
-        assert_eq!(rate_or_dash(true, 0.0), format::format_rate_mb(0.0));
-    }
-
-    /// Regression: the Committed chart built its series with `series(..)` and
-    /// `MultiSeries::new`, so a platform that reports no commit charge plotted
-    /// a measured-looking flat 0 GiB line with a "0 B" hover readout — under a
-    /// caption that reads "\u{2014}" for the same missing measurement. An
-    /// unreported limit is a gap; a reported one still plots its reading.
-    #[test]
-    fn the_committed_chart_gaps_an_unreported_commit_limit() {
-        let gib = 1024 * 1024 * 1024;
-        let mut measured = pt(1_000);
-        measured.commit_limit_bytes = 20 * gib;
-        measured.commit_used_bytes = 5 * gib;
-        let mut unmeasured = pt(2_000);
-        unmeasured.commit_limit_bytes = 0;
-        unmeasured.commit_used_bytes = 0;
-
-        assert_eq!(
-            commit_series(&[measured.clone(), unmeasured, measured.clone()]),
-            vec![Some(5.0), None, Some(5.0)],
-            "an unreported commit limit is a gap, not an idle 0 GiB charge"
-        );
-
-        // A reported limit with nothing committed stays a real 0 GiB sample.
-        let mut idle = pt(3_000);
-        idle.commit_limit_bytes = 20 * gib;
-        assert_eq!(commit_series(&[idle]), vec![Some(0.0)]);
-    }
-
-    /// The card series answers `Option` for every resource, so a tick without
-    /// a GPU measurement is a gap here too — not `Some(NaN)` that each painter
-    /// has to remember to filter.
-    #[test]
-    fn the_gpu_card_sparkline_states_a_missing_sample_as_a_gap() {
-        let mut blind = pt(1_000);
-        blind.gpus = vec![crate::app::GpuHistoryPoint {
-            id: 0,
-            util_pct_available: false,
-            ..Default::default()
-        }];
-        let mut measured = pt(2_000);
-        measured.gpus = vec![crate::app::GpuHistoryPoint {
-            id: 0,
-            util_pct_available: true,
-            util_pct: 42.0,
-            ..Default::default()
-        }];
-
-        assert_eq!(
-            gpu_util_series(&[blind, measured, pt(3_000)], "0"),
-            vec![None, Some(42.0), None]
-        );
-    }
-
-    /// Regression: the series extractors used to SKIP window points without
-    /// the requested device (and net_series even dropped zero-traffic
-    /// samples). The shortened series then desynchronized from the shared
-    /// timestamp vector, plotting samples at wrong x positions.
-    ///
-    /// A point without the device is still one sample — a GAP — so the length
-    /// contract survives the gap-aware series.
-    #[test]
-    fn series_extractors_stay_aligned_with_window() {
-        let mut hit = pt(500);
-        hit.nets = vec![("eth".into(), 10.0, 20.0)];
-        hit.disks = vec![("C:".into(), Some(50.0), 1.0, 2.0, true)];
-        let win = vec![pt(0), hit, pt(1000)];
-
-        let net = net_series(&win, "eth", 1);
-        assert_eq!(
-            net,
-            vec![None, Some(10.0), None],
-            "len must equal window len"
-        );
-        let sent = net_series(&win, "eth", 2);
-        assert_eq!(sent, vec![None, Some(20.0), None]);
-        let disk = disk_activity_series(&win, "C:");
-        assert_eq!(disk, vec![None, Some(50.0), None]);
-        let read = disk_series(&win, "C:", |d| d.2);
-        assert_eq!(read, vec![None, Some(1.0), None]);
-        let gpu = gpu_series(&win, "0", GpuField::Util);
-        assert!(gpu.iter().all(|value| value.is_nan()));
-    }
-
-    #[test]
-    fn disk_activity_history_distinguishes_missing_from_measured_idle() {
-        let mut missing = pt(1_000);
-        missing.disks = vec![("C:".into(), None, 0.0, 0.0, false)];
-        let mut idle = pt(2_000);
-        idle.disks = vec![("C:".into(), Some(0.0), 0.0, 0.0, true)];
-        assert_eq!(
-            disk_activity_series(&[pt(0), missing.clone(), idle.clone()], "C:"),
-            vec![None, None, Some(0.0)]
-        );
-        // The transfer series gaps where the tick says its rates are
-        // placeholders (`rates_measured: false` — no counter source on Windows,
-        // no interval yet on Linux), so a `Some(0.0)` here would print "0 B/s"
-        // for a drive nobody measured. A measured idle stays a real zero.
-        assert_eq!(
-            disk_series(&[pt(0), missing, idle], "C:", |d| d.2),
-            vec![None, None, Some(0.0)]
-        );
-        assert_eq!(
-            disk_series(&[pt(0), pt(1_000)], "C:", |d| d.2),
-            vec![None, None]
-        );
-        assert_eq!(
-            disk_activity_series(&[pt(0), pt(1_000)], "C:"),
-            vec![None, None]
-        );
-    }
-
-    /// A measured rate does not need a busy-time percentage.
-    ///
-    /// Regression: the transfer series gapped on `active_pct.is_none()`, and
-    /// macOS leaves that at `None` for its whole life (it reports
-    /// `IOBlockStorageDriver` bytes and has no per-disk busy-time source), so
-    /// real throughput was hidden behind a permanent gap and two "—" cards —
-    /// the mirror image of the fabricated zero the gap was added to remove.
-    #[test]
-    fn a_measured_rate_charts_without_an_activity_percentage() {
-        let mut macos = pt(1_000);
-        macos.disks = vec![("disk1s1".into(), None, 2_048.0, 1_024.0, true)];
-        let mut windows_waiting = pt(2_000);
-        windows_waiting.disks = vec![("C:".into(), None, 0.0, 0.0, false)];
-
-        assert_eq!(
-            disk_activity_series(&[macos.clone(), windows_waiting.clone()], "disk1s1"),
-            vec![None, None],
-            "no busy-time source is still no percentage"
-        );
-        assert_eq!(
-            disk_series(&[macos.clone()], "disk1s1", |d| d.2),
-            vec![Some(2_048.0)],
-            "measured bytes must chart without an activity percentage"
-        );
-        assert_eq!(
-            disk_series(&[macos], "disk1s1", |d| d.3),
-            vec![Some(1_024.0)]
-        );
-        assert_eq!(
-            disk_series(&[windows_waiting], "C:", |d| d.2),
-            vec![None],
-            "a placeholder rate is a gap, not 0 B/s"
-        );
-    }
-
-    /// Regression: a tick without per-core data flipped the whole CPU page to
-    /// the aggregate chart.
-    ///
-    /// Both platform backends can publish a CPU snapshot whose per-core vector
-    /// is empty (Windows when its two-sample load delta is missing, Linux when
-    /// `/proc/stat` could not be read). Sizing the grid from
-    /// `snap.cpu.per_core_pct.len()` made that tick report zero cores, so the
-    /// logical-processor tiles vanished and came back one tick later. The count
-    /// is a property of the machine: it now comes from the newest per-core
-    /// MEASUREMENT, and the tick that has none is unavailable in every tile.
-    #[test]
-    fn the_logical_grid_keeps_its_tiles_while_per_core_data_is_unavailable() {
-        let mut measured = pt(1_000);
-        measured.per_core = vec![10.0, 20.0, 30.0, 40.0];
-        measured.per_core_kernel = vec![1.0, 2.0, 3.0, 4.0];
-        let blind_tick = pt(2_000);
-        let win = [measured, blind_tick];
-
-        // The snapshot behind `blind_tick` carries no per-core data at all.
-        let cores = grid_core_count(&win, 0);
-        assert_eq!(cores, 4, "the grid must keep the 4 tiles it measured");
-
-        let hist = per_core_series(&win, cores, |point| Some(point.per_core.as_slice()));
-        assert_eq!(hist.len(), cores, "one series per tile");
-        assert_eq!(hist[0], vec![Some(10.0), None]);
-        assert_eq!(hist[3], vec![Some(40.0), None]);
-        assert!(
-            hist.iter().all(|tile| tile[1].is_none()),
-            "the blind tick is unavailable in every tile, never 0 %"
-        );
-
-        // The painter's convention is NaN for exactly those samples.
-        let tile = tile_samples(&hist[1]);
-        assert_eq!(tile[0], 20.0);
-        assert!(tile[1].is_nan(), "a gap must reach the tile as NaN");
-
-        // Nothing measured anywhere yet: the snapshot's own count is the only
-        // thing left to go on.
-        assert_eq!(grid_core_count(&[pt(0)], 16), 16);
-        assert_eq!(grid_core_count(&[], 0), 0);
-    }
-
-    /// A topology change (a VM grows or shrinks its vCPU count, a core is
-    /// offlined) makes the older per-core vectors describe a DIFFERENT grid:
-    /// they are gaps, not a value for whatever core happens to sit at that
-    /// index. The newest measurement decides how many tiles there are.
-    #[test]
-    fn a_topology_change_gaps_the_tiles_instead_of_mapping_cores_by_index() {
-        let mut eight = pt(1_000);
-        eight.per_core = vec![5.0; 8];
-        eight.per_core_kernel = vec![0.5; 8];
-        let mut sixteen = pt(2_000);
-        sixteen.per_core = vec![7.0; 16];
-        sixteen.per_core_kernel = vec![0.7; 16];
-        let win = [eight.clone(), sixteen.clone()];
-
-        let cores = grid_core_count(&win, 0);
-        assert_eq!(cores, 16, "the newest measurement owns the topology");
-        let hist = per_core_series(&win, cores, |point| Some(point.per_core.as_slice()));
-        assert_eq!(hist.len(), 16);
-        assert!(
-            hist.iter().all(|tile| tile[0].is_none()),
-            "an 8-core tick says nothing about a 16-tile grid"
-        );
-        assert!(hist.iter().all(|tile| tile[1] == Some(7.0)));
-
-        // Shrinking back is the same rule in the other direction: the 16-core
-        // tick is not squeezed into 8 tiles by index.
-        let mut back = pt(3_000);
-        back.per_core = vec![3.0; 8];
-        let win = [eight, sixteen, back];
-        let cores = grid_core_count(&win, 0);
-        assert_eq!(cores, 8);
-        let hist = per_core_series(&win, cores, |point| Some(point.per_core.as_slice()));
-        assert!(hist.iter().all(|tile| tile[1].is_none()));
-        assert!(hist.iter().all(|tile| tile[2] == Some(3.0)));
-    }
-
-    /// A mount or adapter that is MISSING at that instant is a gap; a drive
-    /// that is present and idle is a measured 0.
-    ///
-    /// `disk_series`/`net_series` used `map_or(0.0, ..)`, so an unmounted
-    /// volume or an adapter that had dropped out of the snapshot charted as
-    /// real 0 B/s readings — a fabricated value, and a hard vertical jump
-    /// next to the ticks that DID measure.
-    #[test]
-    fn an_absent_disk_or_adapter_is_a_gap_while_a_measured_idle_one_is_zero() {
-        let mut absent = pt(1_000);
-        absent.disks = vec![("D:".into(), None, 0.0, 0.0, false)];
-        absent.nets = vec![("wlan".into(), 0.0, 0.0)];
-        let mut idle = pt(2_000);
-        idle.disks = vec![("C:".into(), Some(0.0), 0.0, 0.0, true)];
-        idle.nets = vec![("eth".into(), 0.0, 0.0)];
-        let win = vec![pt(0), idle.clone(), absent, pt(3_000)];
-
-        assert_eq!(
-            disk_series(&win, "C:", |d| d.2),
-            vec![None, Some(0.0), None, None],
-            "len must equal window len"
-        );
-        assert_eq!(
-            disk_series(&win, "C:", |d| d.3),
-            vec![None, Some(0.0), None, None]
-        );
-        assert_eq!(
-            net_series(&win, "eth", 1),
-            vec![None, Some(0.0), None, None],
-            "an absent adapter is not 0 B/s"
-        );
-        assert_eq!(
-            net_series(&win, "eth", 2),
-            vec![None, Some(0.0), None, None]
-        );
-        // The device that IS in the snapshot keeps reporting its own value.
-        assert_eq!(
-            net_series(&win, "wlan", 1),
-            vec![None, None, Some(0.0), None]
-        );
-
-        // Real traffic passes through unchanged on both direction slots.
-        let mut busy = pt(4_000);
-        busy.disks = vec![("C:".into(), Some(50.0), 1_000.0, 500.0, true)];
-        busy.nets = vec![("eth".into(), 2_000.0, 300.0)];
-        let win = vec![idle, busy];
-        assert_eq!(
-            disk_series(&win, "C:", |d| d.2),
-            vec![Some(0.0), Some(1_000.0)]
-        );
-        assert_eq!(
-            disk_series(&win, "C:", |d| d.3),
-            vec![Some(0.0), Some(500.0)]
-        );
-        assert_eq!(net_series(&win, "eth", 1), vec![Some(0.0), Some(2_000.0)]);
-        assert_eq!(net_series(&win, "eth", 2), vec![Some(0.0), Some(300.0)]);
-
-        // The chart scale ignores gaps instead of counting them as zero.
-        let peaks: [Option<f64>; 4] = [Some(4.0), None, Some(9.0), None];
-        assert_eq!(peak_measured(peaks.iter()), 9.0);
-        let all_gaps: [Option<f64>; 2] = [None, None];
-        assert_eq!(peak_measured(all_gaps.iter()), 0.0);
-    }
-
-    /// The aggregate kernel band and the per-core kernel tiles must agree on
-    /// WHICH ticks have a kernel sample.
-    ///
-    /// A truncated or stale `per_core_kernel` (a backend that dropped a core
-    /// between the two vectors) cannot be vouched for: charting `cpu_kernel`
-    /// beside it, or tile `i` of a shorter vector, paints a band that describes
-    /// a core set the values do not come from.
-    #[test]
-    fn the_kernel_band_is_only_charted_where_it_matches_the_per_core_values() {
-        let mut matched = pt(1_000);
-        matched.cpu_available = true;
-        matched.cpu_kernel = 12.0;
-        matched.per_core = vec![10.0, 20.0, 30.0, 40.0];
-        matched.per_core_kernel = vec![1.0, 2.0, 3.0, 4.0];
-        let mut truncated = pt(2_000);
-        truncated.cpu_available = true;
-        truncated.cpu_kernel = 9.0;
-        truncated.per_core = vec![10.0, 20.0, 30.0, 40.0];
-        truncated.per_core_kernel = vec![1.0, 2.0];
-        let mut no_window = pt(3_000);
-        no_window.cpu_kernel = 5.0;
-        no_window.per_core = vec![10.0, 20.0, 30.0, 40.0];
-        no_window.per_core_kernel = vec![1.0, 2.0, 3.0, 4.0];
-        let win = [matched, truncated, no_window];
-
-        assert_eq!(
-            cpu_kernel_series(&win),
-            vec![Some(12.0), None, None],
-            "no CPU window, or a kernel vector that does not describe the cores"
-        );
-        let cores = grid_core_count(&win, 0);
-        assert_eq!(cores, 4);
-        let kern = per_core_series(&win, cores, |point| {
-            if kernel_sample_usable(point) {
-                Some(point.per_core_kernel.as_slice())
-            } else {
-                None
-            }
-        });
-        // Same ticks, tile by tile: 1 and 2 are gaps in every tile, so no tile
-        // charts a kernel band the aggregate band would not. Tile `i` carries
-        // its OWN core's kernel share (the vectors are zipped in order, not
-        // broadcast), so the first tick is 1, 2, 3, 4.
-        assert_eq!(
-            kern.iter().map(|tile| tile[0]).collect::<Vec<_>>(),
-            vec![Some(1.0), Some(2.0), Some(3.0), Some(4.0)]
-        );
-        assert!(
-            kern.iter()
-                .all(|tile| tile[1].is_none() && tile[2].is_none()),
-            "an unusable kernel vector must not be charted per core either"
-        );
-    }
-
-    /// The adapter's own utilization is the BUSIEST engine, so charting one
-    /// specific engine has to read the per-engine samples — otherwise "Video
-    /// Encode" would silently plot the 3D load.
-    #[test]
-    fn a_gpu_engine_series_follows_that_engine_only() {
-        let mut busy = pt(500);
-        busy.gpus = vec![
-            crate::app::GpuHistoryPoint {
-                id: 0,
-                util_pct_available: true,
-                util_pct: 90.0,
-                ..Default::default()
-            },
-            crate::app::GpuHistoryPoint {
-                id: 1,
-                util_pct_available: true,
-                util_pct: 5.0,
-                ..Default::default()
-            },
-        ];
-        busy.gpu_engines = vec![
-            (0, "3D".into(), 90.0),
-            (0, "VideoEncode".into(), 12.0),
-            (1, "3D".into(), 5.0),
-        ];
-        let win = vec![pt(0), busy.clone(), pt(1000)];
-
-        let video = gpu_engine_series(&win, "0", "VideoEncode");
-        assert!(video[0].is_nan());
-        assert_eq!(video[1], 12.0);
-        assert!(video[2].is_nan());
-        let three_d = gpu_engine_series(&win, "0", "3D");
-        assert!(three_d[0].is_nan());
-        assert_eq!(three_d[1], 90.0);
-        assert!(three_d[2].is_nan());
-        // Another adapter's engine of the same name must not bleed in.
-        let other = gpu_engine_series(&win, "1", "3D");
-        assert!(other[0].is_nan());
-        assert_eq!(other[1], 5.0);
-        assert!(other[2].is_nan());
-
-        // An engine the adapter reported and then omitted for a tick is a
-        // measured idle zero on that tick: it is hardware the platform does
-        // measure, and nothing was scheduled on it.
-        let mut with_copy = busy.clone();
-        with_copy.gpu_engines = vec![(0, "3D".into(), 90.0), (0, "Copy".into(), 4.0)];
-        let mut copy_idle = pt(1_500);
-        copy_idle.gpus = busy.gpus.clone();
-        copy_idle.gpu_engines = vec![(0, "3D".into(), 90.0)];
-        assert_eq!(
-            gpu_engine_series(&[with_copy, copy_idle], "0", "Copy"),
-            vec![4.0, 0.0],
-            "a measured idle tick stays a real zero"
-        );
-
-        // Regression: an engine this adapter never reported ANYWHERE in the
-        // window is not idle, it is unmeasured - the proprietary NVIDIA driver
-        // on Linux publishes no copy-engine counter at all, and a flat 0 % line
-        // claimed hardware the platform cannot see. PDH's fixed engine
-        // enumeration is the one place where a missing instance really does
-        // mean nothing was scheduled.
-        let copy = gpu_engine_series(&win, "0", "Copy");
-        assert!(copy[0].is_nan());
-        assert!(copy[2].is_nan());
-        if unreported_engine_is_idle() {
-            assert_eq!(copy[1], 0.0);
-        } else {
-            assert!(
-                copy[1].is_nan(),
-                "an engine the adapter never reported must gap, not chart 0 %: {copy:?}"
-            );
-        }
-
-        // A present adapter whose engine sample failed is unknown, not a
-        // fabricated zero.
-        let mut unavailable = pt(1_500);
-        unavailable.gpus = vec![crate::app::GpuHistoryPoint {
-            id: 0,
-            util_pct_available: false,
-            ..Default::default()
-        }];
-        let win = vec![busy, unavailable];
-        let unavailable = gpu_engine_series(&win, "0", "3D");
-        assert_eq!(unavailable[0], 90.0);
-        assert!(unavailable[1].is_nan());
-    }
-
-    /// An engine that has gone idle drops out of the snapshot's truncated,
-    /// utilization-sorted list — but it must stay in the menu, because
-    /// "what was the encoder doing" is asked after the encoding stops.
-    #[test]
-    fn the_engine_menu_remembers_engines_seen_in_the_window() {
-        let mut earlier = pt(0);
-        earlier.gpu_engines = vec![(0, "CustomSecurity".into(), 40.0)];
-        let win = vec![earlier, pt(1000)];
-        let snapshot = [tm_core::model::GpuEngine {
-            name: "3D".into(),
-            util_pct: 7.0,
-        }];
-
-        let names = gpu_engine_names(&win, &snapshot, "0");
-        assert!(names.contains(&"3D".to_string()));
-        assert!(names.contains(&"VideoEncode".to_string()));
-        assert!(names.contains(&"CustomSecurity".to_string()));
-        // Ordering is by role, not by the order they were discovered in.
-        let mut reversed = names.clone();
-        reversed.reverse();
-        assert_eq!(gpu_engine_names(&win, &snapshot, "0"), names);
-        assert_ne!(reversed, names);
-    }
-
-    #[test]
-    fn engine_labels_are_spelled_the_way_people_read_them() {
-        assert_eq!(engine_label("VideoEncode"), "Video Encode");
-        assert_eq!(engine_label("VideoDecode"), "Video Decode");
-        assert_eq!(engine_label("3D"), "3D");
-        assert_eq!(engine_label("Compute"), "Compute");
-    }
-
-    /// The substituted caption is the only place the page says why a slot shows
-    /// another graph, so both languages must carry both facts: the engine is not
-    /// reported, and the graph is the overall view.
-    #[test]
-    fn the_substituted_engine_caption_states_the_engine_and_the_view() {
-        let en = i18n::tr_in(i18n::Lang::En, K::GpuEngineNotReported);
-        assert!(
-            en.contains("not reported") && en.contains("overall"),
-            "English caption does not say both facts: {en:?}"
-        );
-        let de = i18n::tr_in(i18n::Lang::De, K::GpuEngineNotReported);
-        assert!(
-            de.contains("nicht gemeldet") && de.contains("Gesamtauslastung"),
-            "German caption does not say both facts: {de:?}"
-        );
-        for lang in [i18n::Lang::De, i18n::Lang::En] {
-            assert!(
-                i18n::tr_in(lang, K::GpuEngineNotReported).starts_with("{} —"),
-                "{lang:?} caption must lead with the engine name"
-            );
-        }
-    }
-
-    #[test]
-    fn gpu_shared_memory_series_follows_adapter_and_aligns_with_window() {
-        let mut p1 = pt(500);
-        p1.gpus = vec![
-            crate::app::GpuHistoryPoint {
-                id: 0,
-                shared_mem_available: true,
-                dedicated_used_bytes: 1_000,
-                shared_used_bytes: 2_000,
-                ..Default::default()
-            },
-            crate::app::GpuHistoryPoint {
-                id: 1,
-                shared_mem_available: true,
-                dedicated_used_bytes: 5_000,
-                shared_used_bytes: 9_000,
-                ..Default::default()
-            },
-        ];
-        let win = vec![pt(0), p1, pt(1000)];
-        let gpu0 = gpu_series(&win, "0", GpuField::Shared);
-        assert!(gpu0[0].is_nan());
-        assert_eq!(gpu0[1], 2000.0);
-        assert!(gpu0[2].is_nan());
-        let gpu1 = gpu_series(&win, "1", GpuField::Shared);
-        assert!(gpu1[0].is_nan());
-        assert_eq!(gpu1[1], 9000.0);
-        assert!(gpu1[2].is_nan());
-    }
-
-    #[test]
-    fn gpu_grid_layout_uses_two_columns_and_collapses_when_narrow() {
-        let (cols_wide, w_wide, h_wide) = gpu_grid_layout(700.0);
-        assert_eq!(cols_wide, 2);
-        assert!((w_wide - 345.0).abs() < 0.01);
-        assert!(h_wide > 90.0);
-
-        let (cols_narrow, w_narrow, _) = gpu_grid_layout(360.0);
-        assert_eq!(cols_narrow, 1);
-        assert!((w_narrow - 360.0).abs() < 0.01);
-    }
-
-    #[test]
-    fn gpu_engine_chart_spec_resolves_engines_and_falls_back_cleanly() {
-        let mut p1 = pt(500);
-        p1.gpus = vec![crate::app::GpuHistoryPoint {
-            id: 0,
-            util_pct_available: true,
-            util_pct: 42.0,
-            ..Default::default()
-        }];
-        p1.gpu_engines = vec![(0, "3D".into(), 42.0), (0, "VideoEncode".into(), 18.0)];
-        let win = vec![pt(0), p1];
-        let gpu = tm_core::model::GpuInfo {
-            id: 0,
-            util_pct_available: true,
-            util_pct: 42.0,
-            engines: vec![
-                tm_core::model::GpuEngine {
-                    name: "3D".into(),
-                    util_pct: 42.0,
-                },
-                tm_core::model::GpuEngine {
-                    name: "VideoEncode".into(),
-                    util_pct: 18.0,
-                },
-            ],
-            ..Default::default()
-        };
-        let pal = crate::theme::DARK;
-        let engines = gpu_engine_names(&win, &gpu.engines, "0");
-
-        let enc = gpu_engine_chart_spec(&win, &gpu, "0", "VideoEncode", &engines, &pal);
-        assert_eq!(enc.resolved_mode, "VideoEncode");
-        assert_eq!(enc.title, "Video Encode");
-        assert_eq!(enc.right_pct, format::format_pct_hdr(18.0));
-
-        // Unknown engine on this adapter falls back to overall instead of a flat
-        // zero - and says so: the caption names the engine it stands in for and
-        // the view it shows instead.
-        let missing = gpu_engine_chart_spec(&win, &gpu, "0", "UnknownVendorEngine", &engines, &pal);
-        assert_eq!(missing.resolved_mode, "overall");
-        assert_eq!(missing.right_pct, format::format_pct_hdr(42.0));
-        assert_eq!(
-            missing.title,
-            i18n::trf(
-                K::GpuEngineNotReported,
-                &[&engine_label("UnknownVendorEngine")]
-            ),
-            "a substituted slot must explain the graph it shows"
-        );
-
-        // The header states the engine's own sample, and a reported idle engine
-        // is a real 0 % rather than a missing reading.
-        let idle = tm_core::model::GpuInfo {
-            engines: vec![tm_core::model::GpuEngine {
-                name: "VideoEncode".into(),
-                util_pct: 0.0,
-            }],
-            ..gpu.clone()
-        };
-        let idle_enc = gpu_engine_chart_spec(&win, &idle, "0", "VideoEncode", &engines, &pal);
-        assert_eq!(idle_enc.resolved_mode, "VideoEncode");
-        assert_eq!(idle_enc.title, "Video Encode");
-        assert_eq!(idle_enc.right_pct, format::format_pct_hdr(0.0));
-
-        // The window holds a VideoEncode sample but the newest snapshot does
-        // not: the slot is a real engine slot, and its header has no current
-        // reading - the dash, not a fabricated 0 %.
-        let stale = tm_core::model::GpuInfo {
-            engines: vec![tm_core::model::GpuEngine {
-                name: "3D".into(),
-                util_pct: 42.0,
-            }],
-            ..gpu.clone()
-        };
-        let stale_enc = gpu_engine_chart_spec(&win, &stale, "0", "VideoEncode", &engines, &pal);
-        assert_eq!(stale_enc.resolved_mode, "VideoEncode");
-        assert_eq!(stale_enc.title, "Video Encode");
-        assert_eq!(
-            stale_enc.right_pct, "\u{2014}",
-            "an engine with no current sample is unavailable, not 0 %"
-        );
-    }
-
-    /// The reported defect: four slots configured (overall, Copy, Video Encode,
-    /// Video Decode) on an adapter that reports only 3D and Video Encode drew
-    /// the overall graph in every slot, so the page showed the same Utilization
-    /// chart four times with no explanation.
-    ///
-    /// A Linux driver that publishes no counter for an engine (the proprietary
-    /// NVIDIA driver has no copy-engine counter at all) puts the slot on the
-    /// overall view WITH its reason in the caption. PDH's engine enumeration is
-    /// fixed, so an idle Copy really is a reading of its own there: the slot
-    /// keeps its title and graphs PDH's zero.
-    #[test]
-    fn a_slot_for_an_engine_this_adapter_cannot_measure_says_so() {
-        let mut p1 = pt(500);
-        p1.gpus = vec![crate::app::GpuHistoryPoint {
-            id: 0,
-            util_pct_available: true,
-            util_pct: 42.0,
-            ..Default::default()
-        }];
-        p1.gpu_engines = vec![(0, "3D".into(), 42.0), (0, "VideoEncode".into(), 18.0)];
-        let win = vec![pt(0), p1];
-        let gpu = tm_core::model::GpuInfo {
-            id: 0,
-            util_pct_available: true,
-            util_pct: 42.0,
-            engines: vec![
-                tm_core::model::GpuEngine {
-                    name: "3D".into(),
-                    util_pct: 42.0,
-                },
-                tm_core::model::GpuEngine {
-                    name: "VideoEncode".into(),
-                    util_pct: 18.0,
-                },
-            ],
-            ..Default::default()
-        };
-        let pal = crate::theme::DARK;
-        // The menu list offers every standard engine as soon as the adapter
-        // reports any engine data, so "Copy" is selectable without ever having
-        // been measured here.
-        let engines = gpu_engine_names(&win, &gpu.engines, "0");
-        assert!(engines.iter().any(|e| e == "Copy"));
-
-        let copy = gpu_engine_chart_spec(&win, &gpu, "0", "Copy", &engines, &pal);
-        if unreported_engine_is_idle() {
-            assert_eq!(copy.resolved_mode, "Copy");
-            assert_eq!(copy.title, "Copy");
-            assert_eq!(copy.right_pct, "\u{2014}");
-        } else {
-            assert_eq!(copy.resolved_mode, "overall");
-            assert_eq!(
-                copy.title,
-                i18n::trf(K::GpuEngineNotReported, &[&engine_label("Copy")])
-            );
-            assert_eq!(copy.right_pct, format::format_pct_hdr(42.0));
-            assert_eq!(
-                copy.series[0].samples[1],
-                Some(42.0),
-                "the substituted slot charts the overall view, not a zero line"
-            );
-        }
-    }
-
-    #[test]
-    fn unavailable_gpu_utilization_is_not_rendered_as_idle_zero() {
-        let gpu = tm_core::model::GpuInfo {
-            id: 0,
-            util_pct_available: false,
-            util_pct: 0.0,
-            ..Default::default()
-        };
-        assert_eq!(gpu_util_text(&gpu), "\u{2014}");
-        assert_eq!(gpu_total_mem_value(&gpu), "\u{2014}");
-
-        let measured_idle = tm_core::model::GpuInfo {
-            util_pct_available: true,
-            ..gpu
-        };
-        assert_eq!(gpu_util_text(&measured_idle), format::format_pct_hdr(0.0));
-    }
-
-    #[test]
-    fn unavailable_cpu_utilization_is_not_rendered_as_idle_zero() {
-        let mut cpu = tm_core::model::CpuInfo::default();
-        assert_eq!(cpu_util_text(&cpu), "\u{2014}");
-
-        cpu.utilization_pct_available = true;
-        assert_eq!(cpu_util_text(&cpu), format::format_pct_hdr(0.0));
-    }
-
-    #[test]
-    fn gpu_total_mem_omits_capacity_unless_both_capacities_are_known() {
-        let known = tm_core::model::GpuInfo {
-            dedicated_mem_available: true,
-            shared_mem_available: true,
-            dedicated_used_bytes: 2 * 1024 * 1024 * 1024,
-            shared_used_bytes: 1024 * 1024 * 1024,
-            mem_total_bytes: 12 * 1024 * 1024 * 1024,
-            shared_total_bytes: 16 * 1024 * 1024 * 1024,
-            ..Default::default()
-        };
-        let ratio = gpu_total_mem_value(&known);
-        assert!(ratio.contains('/'), "expected used/total, got {ratio}");
-
-        // When shared capacity is unknown (0), do not divide dedicated+shared
-        // against dedicated-only capacity.
-        let unknown_shared_cap = tm_core::model::GpuInfo {
-            shared_total_bytes: 0,
-            ..known
-        };
-        assert_eq!(gpu_total_mem_value(&unknown_shared_cap), "\u{2014}");
-    }
-
-    #[test]
-    fn memory_composition_used_does_not_zero_out_with_standby_cache() {
-        let mem = tm_core::model::MemoryInfo {
-            total_bytes: 32 * 1024 * 1024 * 1024,
-            used_bytes: 8 * 1024 * 1024 * 1024,
-            available_bytes: 24 * 1024 * 1024 * 1024,
-            cached_bytes: 14 * 1024 * 1024 * 1024,
-            modified_bytes: 100 * 1024 * 1024,
-            standby_bytes: 14 * 1024 * 1024 * 1024,
-            free_bytes: 10 * 1024 * 1024 * 1024,
-            ..Default::default()
-        };
-        let used = memory_composition_used(&mem);
-        // Previously, `used_bytes.saturating_sub(modified).saturating_sub(standby)`
-        // resulted in 8 GB - 0.1 GB - 14 GB = 0 B.
-        assert!(used > 0, "used memory must not be 0 B: got {used}");
-        let expected = (32 * 1024 * 1024 * 1024u64)
-            - (100 * 1024 * 1024 + 14 * 1024 * 1024 * 1024 + 10 * 1024 * 1024 * 1024);
-        assert_eq!(used, expected);
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResourceKind {
     Cpu,
@@ -3173,7 +2159,7 @@ fn memory_page(app: &mut TaskManApp, ui: &mut egui::Ui, pal: &Palette) {
     let used: Vec<Option<f64>> = gap_series(win, |h| {
         // Same predicate as the header: no RAM total reported is no reading,
         // so the plot breaks instead of drawing a flat 0 GiB line.
-        (h.mem_total_bytes > 0).then(|| h.mem_used_bytes as f64 / 1024.0 / 1024.0 / 1024.0)
+        (h.mem_total_bytes > 0).then_some(h.mem_used_bytes as f64 / 1024.0 / 1024.0 / 1024.0)
     });
     let in_use_chart = page_chart(
         ui,
@@ -4078,4 +3064,1018 @@ fn gpu_page(app: &mut TaskManApp, ui: &mut egui::Ui, pal: &Palette, entry: &Reso
         time_window_context_menu(app, shared_chart);
     }
     ui.add_space(16.0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pt(t_ms: u64) -> HistoryPoint {
+        HistoryPoint {
+            t_ms,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn graph_window_is_time_based_at_high_normal_low_intervals() {
+        // 500 ms sampling, 60 s window.
+        let fast: Vec<HistoryPoint> = (0..=120).map(|i| pt(i * 500)).collect();
+        assert_eq!(visible_slice(&fast, 60).len(), 121);
+
+        // 1 s sampling.
+        let normal: Vec<HistoryPoint> = (0..=60).map(|i| pt(i * 1000)).collect();
+        assert_eq!(visible_slice(&normal, 60).len(), 61);
+
+        // 4 s sampling: only points within the last 60 s survive even though
+        // the buffer holds far fewer samples than a count-based window would.
+        let slow: Vec<HistoryPoint> = (0..=15).map(|i| pt(i * 4000)).collect();
+        let slice = visible_slice(&slow, 60);
+        let span_ms = slice.last().unwrap().t_ms - slice.first().unwrap().t_ms;
+        assert!((56_000..=60_000).contains(&span_ms), "span {span_ms}");
+    }
+
+    #[test]
+    fn graph_window_handles_irregular_timestamps() {
+        // A delayed sample must plot by its true time, not shift everything:
+        // points at 0s, 2s, 40s(delay), 41s → 60 s window keeps all four.
+        let irr: Vec<HistoryPoint> = [0u64, 2000, 40_000, 41_000]
+            .iter()
+            .map(|t| pt(*t))
+            .collect();
+        assert_eq!(visible_slice(&irr, 60).len(), 4);
+        // Window of 10 s keeps the last two plus the straddling sample the
+        // charts need to paint their left edge.
+        assert_eq!(visible_slice(&irr, 10).len(), 3);
+    }
+
+    /// Regression: the graphs left an unpainted wedge at their left edge.
+    ///
+    /// The axis opens at `newest - window`, but samples land where the
+    /// sampler ticked; whenever the spacing does not divide the window the
+    /// oldest sample INSIDE it is short of that edge, and with nothing older
+    /// to draw from the series simply started late. The wedge is a fraction
+    /// of the axis, so it is invisible on a card sparkline and several pixels
+    /// wide on a maximized Performance page.
+    #[test]
+    fn the_window_carries_the_sample_before_the_left_edge() {
+        // 1.3 s spacing against a 10 s window: newest at 10 400 ms, so the
+        // axis opens at 400 ms and the oldest in-window sample is at 1 300.
+        let hist: Vec<HistoryPoint> = (0..=8).map(|i| pt(i * 1300)).collect();
+        let axis_start = hist.last().unwrap().t_ms - 10_000;
+        let win = visible_slice(&hist, 10);
+        assert!(
+            win.first().is_some_and(|p| p.t_ms < axis_start),
+            "nothing to paint the edge with: window starts at {:?}, axis at {axis_start}",
+            win.first().map(|p| p.t_ms)
+        );
+        // Exactly one: further points would only add clipped-away geometry.
+        assert_eq!(win.iter().filter(|p| p.t_ms < axis_start).count(), 1);
+    }
+
+    /// Regression: a wall-clock step BACKWARD (e.g. NTP correction after
+    /// resume) leaves older points with larger timestamps than the newest
+    /// ones. The slice must still keep the newest samples in view — a
+    /// binary search over the temporarily-unsorted buffer could not
+    /// guarantee that, and the charts degraded with it.
+    #[test]
+    fn visible_slice_keeps_newest_point_after_backward_clock_step() {
+        let mut hist: Vec<HistoryPoint> = (0..120u64).map(|i| pt(i * 1000)).collect();
+        // Clock jumps back 30 s; new samples append with smaller timestamps.
+        hist.push(pt(90_000));
+        hist.push(pt(91_000));
+        let win = visible_slice(&hist, 60);
+        assert_eq!(
+            win.last().unwrap().t_ms,
+            91_000,
+            "newest point must stay in view"
+        );
+        assert_eq!(
+            win.first().unwrap().t_ms,
+            90_000,
+            "pre-jump points must not mix into the post-jump window"
+        );
+        assert!(win.len() >= 2, "window must still hold plottable data");
+    }
+
+    #[test]
+    fn window_label_formats_seconds_and_minutes() {
+        assert!(window_label(30).contains('3'));
+        assert!(window_label(60).contains('1'));
+        assert!(window_label(120).contains('2'));
+    }
+
+    #[test]
+    fn logical_grid_adapts_to_core_count_and_width() {
+        let (cols_16, width_16, height_16) = logical_grid_layout(800.0, 16);
+        assert_eq!(cols_16, 4);
+        assert!(width_16 > height_16);
+
+        let (cols_64, _, _) = logical_grid_layout(800.0, 64);
+        assert!(cols_64 >= 8, "64 threads should not become a 16-row strip");
+
+        let (narrow, _, _) = logical_grid_layout(360.0, 16);
+        assert!(narrow < cols_16);
+    }
+
+    /// Regression: the memory header read "13.6 GB/0 B (0.0 %)" when the
+    /// platform reported no total — a byte pair and a share it never
+    /// measured. Unreported is the whole line "\u{2014}"; a measured machine
+    /// still states its used/total and share, zero included.
+    #[test]
+    fn the_memory_header_states_unavailable_until_a_total_is_reported() {
+        assert_eq!(
+            memory_usage_text(&tm_core::model::MemoryInfo::default()),
+            "\u{2014}"
+        );
+
+        let measured = tm_core::model::MemoryInfo {
+            total_bytes: 16 * 1024 * 1024 * 1024,
+            used_bytes: 4 * 1024 * 1024 * 1024,
+            ..Default::default()
+        };
+        assert_eq!(
+            memory_usage_text(&measured),
+            format!(
+                "{}/{} ({})",
+                format::format_bytes_loc(measured.used_bytes),
+                format::format_bytes_loc(measured.total_bytes),
+                format::format_pct_hdr(25.0)
+            )
+        );
+
+        let idle = tm_core::model::MemoryInfo {
+            total_bytes: 16 * 1024 * 1024 * 1024,
+            used_bytes: 0,
+            ..Default::default()
+        };
+        assert_eq!(
+            memory_usage_text(&idle),
+            format!(
+                "{}/{} ({})",
+                format::format_bytes_loc(0),
+                format::format_bytes_loc(idle.total_bytes),
+                format::format_pct_hdr(0.0)
+            ),
+            "a measured zero is a number, not a missing reading"
+        );
+    }
+
+    /// Regression: the caption under the memory title printed a byte total
+    /// under a title that had already given up. "0 B" underneath "Memory
+    /// \u{2014}" states a total nobody measured; a caption without one reads
+    /// the same dash the header does.
+    #[test]
+    fn an_unreported_total_reads_as_unavailable_in_the_caption() {
+        assert_eq!(bytes_or_dash(0), "\u{2014}");
+        assert_eq!(
+            bytes_or_dash(16 * 1024 * 1024 * 1024),
+            format::format_bytes_loc(16 * 1024 * 1024 * 1024)
+        );
+    }
+
+    /// Regression: the Committed / Commit limit / Cached / Paged / Non-paged
+    /// rows used to be built from figures only Windows reports. On a macOS
+    /// machine every one of those fields is 0, so the page stated five
+    /// measurements nobody took. Each row is gated on the predicate that
+    /// answers "did the platform report this at all"; without the seam no test
+    /// could see the decision, which is why the rows are pinned here.
+    #[test]
+    fn the_memory_page_drops_unreported_commit_and_pool_rows() {
+        let gib = 1024 * 1024 * 1024;
+        // macOS shape: real total/used/available, nothing for the Windows set.
+        let darwin = tm_core::model::MemoryInfo {
+            total_bytes: 16 * gib,
+            used_bytes: 4 * gib,
+            available_bytes: 12 * gib,
+            ..Default::default()
+        };
+        assert!(!commit_reported(&darwin), "Committed and Commit limit");
+        assert!(
+            !pools_reported(&darwin),
+            "the Cached / Paged / Non-paged group"
+        );
+        assert!(!cached_reported(&darwin), "Cached");
+        assert!(!paged_pool_reported(&darwin), "Paged pool");
+        assert!(!non_paged_pool_reported(&darwin), "Non-paged pool");
+
+        // Windows: the same rows carry readings and are shown again.
+        let windows = tm_core::model::MemoryInfo {
+            commit_total_bytes: 20 * gib,
+            commit_used_bytes: 5 * gib,
+            cached_bytes: 2 * gib,
+            paged_pool_bytes: 300 * 1024 * 1024,
+            non_paged_pool_bytes: 100 * 1024 * 1024,
+            ..darwin.clone()
+        };
+        assert!(commit_reported(&windows), "Committed and Commit limit");
+        assert!(pools_reported(&windows));
+        assert!(cached_reported(&windows), "Cached");
+        assert!(paged_pool_reported(&windows), "Paged pool");
+        assert!(non_paged_pool_reported(&windows), "Non-paged pool");
+
+        // The gating is "0 = unreported" for exactly those five rows, not a
+        // rule that hides every zero: In use keeps stating a measured 0 B
+        // underneath a real total, and Total/Available have no gate at all.
+        let idle = tm_core::model::MemoryInfo {
+            used_bytes: 0,
+            ..darwin.clone()
+        };
+        assert!(!commit_reported(&idle));
+        assert!(!pools_reported(&idle));
+        assert_eq!(
+            memory_usage_text(&idle),
+            format!(
+                "{}/{} ({})",
+                format::format_bytes_loc(0),
+                format::format_bytes_loc(idle.total_bytes),
+                format::format_pct_hdr(0.0)
+            ),
+            "a zero on an ungated row is a number, not a missing reading"
+        );
+    }
+
+    /// Regression: the memory card's sparkline plotted a measured-looking 0 %
+    /// on a tick that reported no total — the card's text line had already
+    /// given up and read "\u{2014}", so the graph below it contradicted it.
+    /// A share is derived from a total; without one there is no sample.
+    #[test]
+    fn the_memory_card_sparkline_gaps_an_unreported_total() {
+        let gib = 1024 * 1024 * 1024;
+        let mut measured = pt(1_000);
+        measured.mem_total_bytes = 16 * gib;
+        measured.mem_used_bytes = 4 * gib;
+        let mut unmeasured = pt(2_000);
+        unmeasured.mem_total_bytes = 0;
+        unmeasured.mem_used_bytes = 0;
+
+        assert_eq!(
+            memory_share_series(&[measured.clone(), unmeasured, measured.clone()]),
+            vec![Some(25.0), None, Some(25.0)],
+            "an unreported total is a gap, not an idle 0 %"
+        );
+
+        // A measured total with nothing used stays a real 0 % reading.
+        let mut idle = pt(3_000);
+        idle.mem_total_bytes = 16 * gib;
+        assert_eq!(pct_of(0, 16 * gib), Some(0.0));
+        assert_eq!(memory_share_series(&[idle]), vec![Some(0.0)]);
+    }
+
+    /// Regression: with `total_bytes == 0` — the model's "nothing reported"
+    /// signal — the title already read "\u{2014}" while the stats block stated
+    /// "In use 0 B"/"Total 0 B" and the read/write cards stated "0 MB/s" for a
+    /// disk whose counter source was asleep. A measured zero must still be a
+    /// number in both cases, so the predicates take the answer, not the value.
+    #[test]
+    fn unreported_figures_read_unavailable_but_a_measured_zero_does_not() {
+        assert_eq!(mem_bytes_or_dash(false, 0), "\u{2014}");
+        assert_eq!(mem_bytes_or_dash(false, 8 * 1024 * 1024), "\u{2014}");
+        assert_eq!(mem_bytes_or_dash(true, 0), format::format_bytes_loc(0));
+        assert_eq!(rate_or_dash(false, 0.0), "\u{2014}");
+        assert_eq!(rate_or_dash(true, 0.0), format::format_rate_mb(0.0));
+    }
+
+    /// Regression: the Committed chart built its series with `series(..)` and
+    /// `MultiSeries::new`, so a platform that reports no commit charge plotted
+    /// a measured-looking flat 0 GiB line with a "0 B" hover readout — under a
+    /// caption that reads "\u{2014}" for the same missing measurement. An
+    /// unreported limit is a gap; a reported one still plots its reading.
+    #[test]
+    fn the_committed_chart_gaps_an_unreported_commit_limit() {
+        let gib = 1024 * 1024 * 1024;
+        let mut measured = pt(1_000);
+        measured.commit_limit_bytes = 20 * gib;
+        measured.commit_used_bytes = 5 * gib;
+        let mut unmeasured = pt(2_000);
+        unmeasured.commit_limit_bytes = 0;
+        unmeasured.commit_used_bytes = 0;
+
+        assert_eq!(
+            commit_series(&[measured.clone(), unmeasured, measured.clone()]),
+            vec![Some(5.0), None, Some(5.0)],
+            "an unreported commit limit is a gap, not an idle 0 GiB charge"
+        );
+
+        // A reported limit with nothing committed stays a real 0 GiB sample.
+        let mut idle = pt(3_000);
+        idle.commit_limit_bytes = 20 * gib;
+        assert_eq!(commit_series(&[idle]), vec![Some(0.0)]);
+    }
+
+    /// The card series answers `Option` for every resource, so a tick without
+    /// a GPU measurement is a gap here too — not `Some(NaN)` that each painter
+    /// has to remember to filter.
+    #[test]
+    fn the_gpu_card_sparkline_states_a_missing_sample_as_a_gap() {
+        let mut blind = pt(1_000);
+        blind.gpus = vec![crate::app::GpuHistoryPoint {
+            id: 0,
+            util_pct_available: false,
+            ..Default::default()
+        }];
+        let mut measured = pt(2_000);
+        measured.gpus = vec![crate::app::GpuHistoryPoint {
+            id: 0,
+            util_pct_available: true,
+            util_pct: 42.0,
+            ..Default::default()
+        }];
+
+        assert_eq!(
+            gpu_util_series(&[blind, measured, pt(3_000)], "0"),
+            vec![None, Some(42.0), None]
+        );
+    }
+
+    /// Regression: the series extractors used to SKIP window points without
+    /// the requested device (and net_series even dropped zero-traffic
+    /// samples). The shortened series then desynchronized from the shared
+    /// timestamp vector, plotting samples at wrong x positions.
+    ///
+    /// A point without the device is still one sample — a GAP — so the length
+    /// contract survives the gap-aware series.
+    #[test]
+    fn series_extractors_stay_aligned_with_window() {
+        let mut hit = pt(500);
+        hit.nets = vec![("eth".into(), 10.0, 20.0)];
+        hit.disks = vec![("C:".into(), Some(50.0), 1.0, 2.0, true)];
+        let win = vec![pt(0), hit, pt(1000)];
+
+        let net = net_series(&win, "eth", 1);
+        assert_eq!(
+            net,
+            vec![None, Some(10.0), None],
+            "len must equal window len"
+        );
+        let sent = net_series(&win, "eth", 2);
+        assert_eq!(sent, vec![None, Some(20.0), None]);
+        let disk = disk_activity_series(&win, "C:");
+        assert_eq!(disk, vec![None, Some(50.0), None]);
+        let read = disk_series(&win, "C:", |d| d.2);
+        assert_eq!(read, vec![None, Some(1.0), None]);
+        let gpu = gpu_series(&win, "0", GpuField::Util);
+        assert!(gpu.iter().all(|value| value.is_nan()));
+    }
+
+    #[test]
+    fn disk_activity_history_distinguishes_missing_from_measured_idle() {
+        let mut missing = pt(1_000);
+        missing.disks = vec![("C:".into(), None, 0.0, 0.0, false)];
+        let mut idle = pt(2_000);
+        idle.disks = vec![("C:".into(), Some(0.0), 0.0, 0.0, true)];
+        assert_eq!(
+            disk_activity_series(&[pt(0), missing.clone(), idle.clone()], "C:"),
+            vec![None, None, Some(0.0)]
+        );
+        // The transfer series gaps where the tick says its rates are
+        // placeholders (`rates_measured: false` — no counter source on Windows,
+        // no interval yet on Linux), so a `Some(0.0)` here would print "0 B/s"
+        // for a drive nobody measured. A measured idle stays a real zero.
+        assert_eq!(
+            disk_series(&[pt(0), missing, idle], "C:", |d| d.2),
+            vec![None, None, Some(0.0)]
+        );
+        assert_eq!(
+            disk_series(&[pt(0), pt(1_000)], "C:", |d| d.2),
+            vec![None, None]
+        );
+        assert_eq!(
+            disk_activity_series(&[pt(0), pt(1_000)], "C:"),
+            vec![None, None]
+        );
+    }
+
+    /// A measured rate does not need a busy-time percentage.
+    ///
+    /// Regression: the transfer series gapped on `active_pct.is_none()`, and
+    /// macOS leaves that at `None` for its whole life (it reports
+    /// `IOBlockStorageDriver` bytes and has no per-disk busy-time source), so
+    /// real throughput was hidden behind a permanent gap and two "—" cards —
+    /// the mirror image of the fabricated zero the gap was added to remove.
+    #[test]
+    fn a_measured_rate_charts_without_an_activity_percentage() {
+        let mut macos = pt(1_000);
+        macos.disks = vec![("disk1s1".into(), None, 2_048.0, 1_024.0, true)];
+        let mut windows_waiting = pt(2_000);
+        windows_waiting.disks = vec![("C:".into(), None, 0.0, 0.0, false)];
+
+        assert_eq!(
+            disk_activity_series(&[macos.clone(), windows_waiting.clone()], "disk1s1"),
+            vec![None, None],
+            "no busy-time source is still no percentage"
+        );
+        assert_eq!(
+            disk_series(&[macos.clone()], "disk1s1", |d| d.2),
+            vec![Some(2_048.0)],
+            "measured bytes must chart without an activity percentage"
+        );
+        assert_eq!(
+            disk_series(&[macos], "disk1s1", |d| d.3),
+            vec![Some(1_024.0)]
+        );
+        assert_eq!(
+            disk_series(&[windows_waiting], "C:", |d| d.2),
+            vec![None],
+            "a placeholder rate is a gap, not 0 B/s"
+        );
+    }
+
+    /// Regression: a tick without per-core data flipped the whole CPU page to
+    /// the aggregate chart.
+    ///
+    /// Both platform backends can publish a CPU snapshot whose per-core vector
+    /// is empty (Windows when its two-sample load delta is missing, Linux when
+    /// `/proc/stat` could not be read). Sizing the grid from
+    /// `snap.cpu.per_core_pct.len()` made that tick report zero cores, so the
+    /// logical-processor tiles vanished and came back one tick later. The count
+    /// is a property of the machine: it now comes from the newest per-core
+    /// MEASUREMENT, and the tick that has none is unavailable in every tile.
+    #[test]
+    fn the_logical_grid_keeps_its_tiles_while_per_core_data_is_unavailable() {
+        let mut measured = pt(1_000);
+        measured.per_core = vec![10.0, 20.0, 30.0, 40.0];
+        measured.per_core_kernel = vec![1.0, 2.0, 3.0, 4.0];
+        let blind_tick = pt(2_000);
+        let win = [measured, blind_tick];
+
+        // The snapshot behind `blind_tick` carries no per-core data at all.
+        let cores = grid_core_count(&win, 0);
+        assert_eq!(cores, 4, "the grid must keep the 4 tiles it measured");
+
+        let hist = per_core_series(&win, cores, |point| Some(point.per_core.as_slice()));
+        assert_eq!(hist.len(), cores, "one series per tile");
+        assert_eq!(hist[0], vec![Some(10.0), None]);
+        assert_eq!(hist[3], vec![Some(40.0), None]);
+        assert!(
+            hist.iter().all(|tile| tile[1].is_none()),
+            "the blind tick is unavailable in every tile, never 0 %"
+        );
+
+        // The painter's convention is NaN for exactly those samples.
+        let tile = tile_samples(&hist[1]);
+        assert_eq!(tile[0], 20.0);
+        assert!(tile[1].is_nan(), "a gap must reach the tile as NaN");
+
+        // Nothing measured anywhere yet: the snapshot's own count is the only
+        // thing left to go on.
+        assert_eq!(grid_core_count(&[pt(0)], 16), 16);
+        assert_eq!(grid_core_count(&[], 0), 0);
+    }
+
+    /// A topology change (a VM grows or shrinks its vCPU count, a core is
+    /// offlined) makes the older per-core vectors describe a DIFFERENT grid:
+    /// they are gaps, not a value for whatever core happens to sit at that
+    /// index. The newest measurement decides how many tiles there are.
+    #[test]
+    fn a_topology_change_gaps_the_tiles_instead_of_mapping_cores_by_index() {
+        let mut eight = pt(1_000);
+        eight.per_core = vec![5.0; 8];
+        eight.per_core_kernel = vec![0.5; 8];
+        let mut sixteen = pt(2_000);
+        sixteen.per_core = vec![7.0; 16];
+        sixteen.per_core_kernel = vec![0.7; 16];
+        let win = [eight.clone(), sixteen.clone()];
+
+        let cores = grid_core_count(&win, 0);
+        assert_eq!(cores, 16, "the newest measurement owns the topology");
+        let hist = per_core_series(&win, cores, |point| Some(point.per_core.as_slice()));
+        assert_eq!(hist.len(), 16);
+        assert!(
+            hist.iter().all(|tile| tile[0].is_none()),
+            "an 8-core tick says nothing about a 16-tile grid"
+        );
+        assert!(hist.iter().all(|tile| tile[1] == Some(7.0)));
+
+        // Shrinking back is the same rule in the other direction: the 16-core
+        // tick is not squeezed into 8 tiles by index.
+        let mut back = pt(3_000);
+        back.per_core = vec![3.0; 8];
+        let win = [eight, sixteen, back];
+        let cores = grid_core_count(&win, 0);
+        assert_eq!(cores, 8);
+        let hist = per_core_series(&win, cores, |point| Some(point.per_core.as_slice()));
+        assert!(hist.iter().all(|tile| tile[1].is_none()));
+        assert!(hist.iter().all(|tile| tile[2] == Some(3.0)));
+    }
+
+    /// A mount or adapter that is MISSING at that instant is a gap; a drive
+    /// that is present and idle is a measured 0.
+    ///
+    /// `disk_series`/`net_series` used `map_or(0.0, ..)`, so an unmounted
+    /// volume or an adapter that had dropped out of the snapshot charted as
+    /// real 0 B/s readings — a fabricated value, and a hard vertical jump
+    /// next to the ticks that DID measure.
+    #[test]
+    fn an_absent_disk_or_adapter_is_a_gap_while_a_measured_idle_one_is_zero() {
+        let mut absent = pt(1_000);
+        absent.disks = vec![("D:".into(), None, 0.0, 0.0, false)];
+        absent.nets = vec![("wlan".into(), 0.0, 0.0)];
+        let mut idle = pt(2_000);
+        idle.disks = vec![("C:".into(), Some(0.0), 0.0, 0.0, true)];
+        idle.nets = vec![("eth".into(), 0.0, 0.0)];
+        let win = vec![pt(0), idle.clone(), absent, pt(3_000)];
+
+        assert_eq!(
+            disk_series(&win, "C:", |d| d.2),
+            vec![None, Some(0.0), None, None],
+            "len must equal window len"
+        );
+        assert_eq!(
+            disk_series(&win, "C:", |d| d.3),
+            vec![None, Some(0.0), None, None]
+        );
+        assert_eq!(
+            net_series(&win, "eth", 1),
+            vec![None, Some(0.0), None, None],
+            "an absent adapter is not 0 B/s"
+        );
+        assert_eq!(
+            net_series(&win, "eth", 2),
+            vec![None, Some(0.0), None, None]
+        );
+        // The device that IS in the snapshot keeps reporting its own value.
+        assert_eq!(
+            net_series(&win, "wlan", 1),
+            vec![None, None, Some(0.0), None]
+        );
+
+        // Real traffic passes through unchanged on both direction slots.
+        let mut busy = pt(4_000);
+        busy.disks = vec![("C:".into(), Some(50.0), 1_000.0, 500.0, true)];
+        busy.nets = vec![("eth".into(), 2_000.0, 300.0)];
+        let win = vec![idle, busy];
+        assert_eq!(
+            disk_series(&win, "C:", |d| d.2),
+            vec![Some(0.0), Some(1_000.0)]
+        );
+        assert_eq!(
+            disk_series(&win, "C:", |d| d.3),
+            vec![Some(0.0), Some(500.0)]
+        );
+        assert_eq!(net_series(&win, "eth", 1), vec![Some(0.0), Some(2_000.0)]);
+        assert_eq!(net_series(&win, "eth", 2), vec![Some(0.0), Some(300.0)]);
+
+        // The chart scale ignores gaps instead of counting them as zero.
+        let peaks: [Option<f64>; 4] = [Some(4.0), None, Some(9.0), None];
+        assert_eq!(peak_measured(peaks.iter()), 9.0);
+        let all_gaps: [Option<f64>; 2] = [None, None];
+        assert_eq!(peak_measured(all_gaps.iter()), 0.0);
+    }
+
+    /// The aggregate kernel band and the per-core kernel tiles must agree on
+    /// WHICH ticks have a kernel sample.
+    ///
+    /// A truncated or stale `per_core_kernel` (a backend that dropped a core
+    /// between the two vectors) cannot be vouched for: charting `cpu_kernel`
+    /// beside it, or tile `i` of a shorter vector, paints a band that describes
+    /// a core set the values do not come from.
+    #[test]
+    fn the_kernel_band_is_only_charted_where_it_matches_the_per_core_values() {
+        let mut matched = pt(1_000);
+        matched.cpu_available = true;
+        matched.cpu_kernel = 12.0;
+        matched.per_core = vec![10.0, 20.0, 30.0, 40.0];
+        matched.per_core_kernel = vec![1.0, 2.0, 3.0, 4.0];
+        let mut truncated = pt(2_000);
+        truncated.cpu_available = true;
+        truncated.cpu_kernel = 9.0;
+        truncated.per_core = vec![10.0, 20.0, 30.0, 40.0];
+        truncated.per_core_kernel = vec![1.0, 2.0];
+        let mut no_window = pt(3_000);
+        no_window.cpu_kernel = 5.0;
+        no_window.per_core = vec![10.0, 20.0, 30.0, 40.0];
+        no_window.per_core_kernel = vec![1.0, 2.0, 3.0, 4.0];
+        let win = [matched, truncated, no_window];
+
+        assert_eq!(
+            cpu_kernel_series(&win),
+            vec![Some(12.0), None, None],
+            "no CPU window, or a kernel vector that does not describe the cores"
+        );
+        let cores = grid_core_count(&win, 0);
+        assert_eq!(cores, 4);
+        let kern = per_core_series(&win, cores, |point| {
+            if kernel_sample_usable(point) {
+                Some(point.per_core_kernel.as_slice())
+            } else {
+                None
+            }
+        });
+        // Same ticks, tile by tile: 1 and 2 are gaps in every tile, so no tile
+        // charts a kernel band the aggregate band would not. Tile `i` carries
+        // its OWN core's kernel share (the vectors are zipped in order, not
+        // broadcast), so the first tick is 1, 2, 3, 4.
+        assert_eq!(
+            kern.iter().map(|tile| tile[0]).collect::<Vec<_>>(),
+            vec![Some(1.0), Some(2.0), Some(3.0), Some(4.0)]
+        );
+        assert!(
+            kern.iter()
+                .all(|tile| tile[1].is_none() && tile[2].is_none()),
+            "an unusable kernel vector must not be charted per core either"
+        );
+    }
+
+    /// The adapter's own utilization is the BUSIEST engine, so charting one
+    /// specific engine has to read the per-engine samples — otherwise "Video
+    /// Encode" would silently plot the 3D load.
+    #[test]
+    fn a_gpu_engine_series_follows_that_engine_only() {
+        let mut busy = pt(500);
+        busy.gpus = vec![
+            crate::app::GpuHistoryPoint {
+                id: 0,
+                util_pct_available: true,
+                util_pct: 90.0,
+                ..Default::default()
+            },
+            crate::app::GpuHistoryPoint {
+                id: 1,
+                util_pct_available: true,
+                util_pct: 5.0,
+                ..Default::default()
+            },
+        ];
+        busy.gpu_engines = vec![
+            (0, "3D".into(), 90.0),
+            (0, "VideoEncode".into(), 12.0),
+            (1, "3D".into(), 5.0),
+        ];
+        let win = vec![pt(0), busy.clone(), pt(1000)];
+
+        let video = gpu_engine_series(&win, "0", "VideoEncode");
+        assert!(video[0].is_nan());
+        assert_eq!(video[1], 12.0);
+        assert!(video[2].is_nan());
+        let three_d = gpu_engine_series(&win, "0", "3D");
+        assert!(three_d[0].is_nan());
+        assert_eq!(three_d[1], 90.0);
+        assert!(three_d[2].is_nan());
+        // Another adapter's engine of the same name must not bleed in.
+        let other = gpu_engine_series(&win, "1", "3D");
+        assert!(other[0].is_nan());
+        assert_eq!(other[1], 5.0);
+        assert!(other[2].is_nan());
+
+        // An engine the adapter reported and then omitted for a tick is a
+        // measured idle zero on that tick: it is hardware the platform does
+        // measure, and nothing was scheduled on it.
+        let mut with_copy = busy.clone();
+        with_copy.gpu_engines = vec![(0, "3D".into(), 90.0), (0, "Copy".into(), 4.0)];
+        let mut copy_idle = pt(1_500);
+        copy_idle.gpus = busy.gpus.clone();
+        copy_idle.gpu_engines = vec![(0, "3D".into(), 90.0)];
+        assert_eq!(
+            gpu_engine_series(&[with_copy, copy_idle], "0", "Copy"),
+            vec![4.0, 0.0],
+            "a measured idle tick stays a real zero"
+        );
+
+        // Regression: an engine this adapter never reported ANYWHERE in the
+        // window is not idle, it is unmeasured - the proprietary NVIDIA driver
+        // on Linux publishes no copy-engine counter at all, and a flat 0 % line
+        // claimed hardware the platform cannot see. PDH's fixed engine
+        // enumeration is the one place where a missing instance really does
+        // mean nothing was scheduled.
+        let copy = gpu_engine_series(&win, "0", "Copy");
+        assert!(copy[0].is_nan());
+        assert!(copy[2].is_nan());
+        if unreported_engine_is_idle() {
+            assert_eq!(copy[1], 0.0);
+        } else {
+            assert!(
+                copy[1].is_nan(),
+                "an engine the adapter never reported must gap, not chart 0 %: {copy:?}"
+            );
+        }
+
+        // A present adapter whose engine sample failed is unknown, not a
+        // fabricated zero.
+        let mut unavailable = pt(1_500);
+        unavailable.gpus = vec![crate::app::GpuHistoryPoint {
+            id: 0,
+            util_pct_available: false,
+            ..Default::default()
+        }];
+        let win = vec![busy, unavailable];
+        let unavailable = gpu_engine_series(&win, "0", "3D");
+        assert_eq!(unavailable[0], 90.0);
+        assert!(unavailable[1].is_nan());
+    }
+
+    /// An engine that has gone idle drops out of the snapshot's truncated,
+    /// utilization-sorted list — but it must stay in the menu, because
+    /// "what was the encoder doing" is asked after the encoding stops.
+    #[test]
+    fn the_engine_menu_remembers_engines_seen_in_the_window() {
+        let mut earlier = pt(0);
+        earlier.gpu_engines = vec![(0, "CustomSecurity".into(), 40.0)];
+        let win = vec![earlier, pt(1000)];
+        let snapshot = [tm_core::model::GpuEngine {
+            name: "3D".into(),
+            util_pct: 7.0,
+        }];
+
+        let names = gpu_engine_names(&win, &snapshot, "0");
+        assert!(names.iter().any(|i| i == "3D"));
+        assert!(names.iter().any(|i| i == "VideoEncode"));
+        assert!(names.iter().any(|i| i == "CustomSecurity"));
+        // Ordering is by role, not by the order they were discovered in.
+        let mut reversed = names.clone();
+        reversed.reverse();
+        assert_eq!(gpu_engine_names(&win, &snapshot, "0"), names);
+        assert_ne!(reversed, names);
+    }
+
+    #[test]
+    fn engine_labels_are_spelled_the_way_people_read_them() {
+        assert_eq!(engine_label("VideoEncode"), "Video Encode");
+        assert_eq!(engine_label("VideoDecode"), "Video Decode");
+        assert_eq!(engine_label("3D"), "3D");
+        assert_eq!(engine_label("Compute"), "Compute");
+    }
+
+    /// The substituted caption is the only place the page says why a slot shows
+    /// another graph, so both languages must carry both facts: the engine is not
+    /// reported, and the graph is the overall view.
+    #[test]
+    fn the_substituted_engine_caption_states_the_engine_and_the_view() {
+        let en = i18n::tr_in(i18n::Lang::En, K::GpuEngineNotReported);
+        assert!(
+            en.contains("not reported") && en.contains("overall"),
+            "English caption does not say both facts: {en:?}"
+        );
+        let de = i18n::tr_in(i18n::Lang::De, K::GpuEngineNotReported);
+        assert!(
+            de.contains("nicht gemeldet") && de.contains("Gesamtauslastung"),
+            "German caption does not say both facts: {de:?}"
+        );
+        for lang in [i18n::Lang::De, i18n::Lang::En] {
+            assert!(
+                i18n::tr_in(lang, K::GpuEngineNotReported).starts_with("{} —"),
+                "{lang:?} caption must lead with the engine name"
+            );
+        }
+    }
+
+    #[test]
+    fn gpu_shared_memory_series_follows_adapter_and_aligns_with_window() {
+        let mut p1 = pt(500);
+        p1.gpus = vec![
+            crate::app::GpuHistoryPoint {
+                id: 0,
+                shared_mem_available: true,
+                dedicated_used_bytes: 1_000,
+                shared_used_bytes: 2_000,
+                ..Default::default()
+            },
+            crate::app::GpuHistoryPoint {
+                id: 1,
+                shared_mem_available: true,
+                dedicated_used_bytes: 5_000,
+                shared_used_bytes: 9_000,
+                ..Default::default()
+            },
+        ];
+        let win = vec![pt(0), p1, pt(1000)];
+        let gpu0 = gpu_series(&win, "0", GpuField::Shared);
+        assert!(gpu0[0].is_nan());
+        assert_eq!(gpu0[1], 2000.0);
+        assert!(gpu0[2].is_nan());
+        let gpu1 = gpu_series(&win, "1", GpuField::Shared);
+        assert!(gpu1[0].is_nan());
+        assert_eq!(gpu1[1], 9000.0);
+        assert!(gpu1[2].is_nan());
+    }
+
+    #[test]
+    fn gpu_grid_layout_uses_two_columns_and_collapses_when_narrow() {
+        let (cols_wide, w_wide, h_wide) = gpu_grid_layout(700.0);
+        assert_eq!(cols_wide, 2);
+        assert!((w_wide - 345.0).abs() < 0.01);
+        assert!(h_wide > 90.0);
+
+        let (cols_narrow, w_narrow, _) = gpu_grid_layout(360.0);
+        assert_eq!(cols_narrow, 1);
+        assert!((w_narrow - 360.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn gpu_engine_chart_spec_resolves_engines_and_falls_back_cleanly() {
+        let mut p1 = pt(500);
+        p1.gpus = vec![crate::app::GpuHistoryPoint {
+            id: 0,
+            util_pct_available: true,
+            util_pct: 42.0,
+            ..Default::default()
+        }];
+        p1.gpu_engines = vec![(0, "3D".into(), 42.0), (0, "VideoEncode".into(), 18.0)];
+        let win = vec![pt(0), p1];
+        let gpu = tm_core::model::GpuInfo {
+            id: 0,
+            util_pct_available: true,
+            util_pct: 42.0,
+            engines: vec![
+                tm_core::model::GpuEngine {
+                    name: "3D".into(),
+                    util_pct: 42.0,
+                },
+                tm_core::model::GpuEngine {
+                    name: "VideoEncode".into(),
+                    util_pct: 18.0,
+                },
+            ],
+            ..Default::default()
+        };
+        let pal = crate::theme::DARK;
+        let engines = gpu_engine_names(&win, &gpu.engines, "0");
+
+        let enc = gpu_engine_chart_spec(&win, &gpu, "0", "VideoEncode", &engines, &pal);
+        assert_eq!(enc.resolved_mode, "VideoEncode");
+        assert_eq!(enc.title, "Video Encode");
+        assert_eq!(enc.right_pct, format::format_pct_hdr(18.0));
+
+        // Unknown engine on this adapter falls back to overall instead of a flat
+        // zero - and says so: the caption names the engine it stands in for and
+        // the view it shows instead.
+        let missing = gpu_engine_chart_spec(&win, &gpu, "0", "UnknownVendorEngine", &engines, &pal);
+        assert_eq!(missing.resolved_mode, "overall");
+        assert_eq!(missing.right_pct, format::format_pct_hdr(42.0));
+        assert_eq!(
+            missing.title,
+            i18n::trf(
+                K::GpuEngineNotReported,
+                &[&engine_label("UnknownVendorEngine")]
+            ),
+            "a substituted slot must explain the graph it shows"
+        );
+
+        // The header states the engine's own sample, and a reported idle engine
+        // is a real 0 % rather than a missing reading.
+        let idle = tm_core::model::GpuInfo {
+            engines: vec![tm_core::model::GpuEngine {
+                name: "VideoEncode".into(),
+                util_pct: 0.0,
+            }],
+            ..gpu.clone()
+        };
+        let idle_enc = gpu_engine_chart_spec(&win, &idle, "0", "VideoEncode", &engines, &pal);
+        assert_eq!(idle_enc.resolved_mode, "VideoEncode");
+        assert_eq!(idle_enc.title, "Video Encode");
+        assert_eq!(idle_enc.right_pct, format::format_pct_hdr(0.0));
+
+        // The window holds a VideoEncode sample but the newest snapshot does
+        // not: the slot is a real engine slot, and its header has no current
+        // reading - the dash, not a fabricated 0 %.
+        let stale = tm_core::model::GpuInfo {
+            engines: vec![tm_core::model::GpuEngine {
+                name: "3D".into(),
+                util_pct: 42.0,
+            }],
+            ..gpu.clone()
+        };
+        let stale_enc = gpu_engine_chart_spec(&win, &stale, "0", "VideoEncode", &engines, &pal);
+        assert_eq!(stale_enc.resolved_mode, "VideoEncode");
+        assert_eq!(stale_enc.title, "Video Encode");
+        assert_eq!(
+            stale_enc.right_pct, "\u{2014}",
+            "an engine with no current sample is unavailable, not 0 %"
+        );
+    }
+
+    /// The reported defect: four slots configured (overall, Copy, Video Encode,
+    /// Video Decode) on an adapter that reports only 3D and Video Encode drew
+    /// the overall graph in every slot, so the page showed the same Utilization
+    /// chart four times with no explanation.
+    ///
+    /// A Linux driver that publishes no counter for an engine (the proprietary
+    /// NVIDIA driver has no copy-engine counter at all) puts the slot on the
+    /// overall view WITH its reason in the caption. PDH's engine enumeration is
+    /// fixed, so an idle Copy really is a reading of its own there: the slot
+    /// keeps its title and graphs PDH's zero.
+    #[test]
+    fn a_slot_for_an_engine_this_adapter_cannot_measure_says_so() {
+        let mut p1 = pt(500);
+        p1.gpus = vec![crate::app::GpuHistoryPoint {
+            id: 0,
+            util_pct_available: true,
+            util_pct: 42.0,
+            ..Default::default()
+        }];
+        p1.gpu_engines = vec![(0, "3D".into(), 42.0), (0, "VideoEncode".into(), 18.0)];
+        let win = vec![pt(0), p1];
+        let gpu = tm_core::model::GpuInfo {
+            id: 0,
+            util_pct_available: true,
+            util_pct: 42.0,
+            engines: vec![
+                tm_core::model::GpuEngine {
+                    name: "3D".into(),
+                    util_pct: 42.0,
+                },
+                tm_core::model::GpuEngine {
+                    name: "VideoEncode".into(),
+                    util_pct: 18.0,
+                },
+            ],
+            ..Default::default()
+        };
+        let pal = crate::theme::DARK;
+        // The menu list offers every standard engine as soon as the adapter
+        // reports any engine data, so "Copy" is selectable without ever having
+        // been measured here.
+        let engines = gpu_engine_names(&win, &gpu.engines, "0");
+        assert!(engines.iter().any(|e| e == "Copy"));
+
+        let copy = gpu_engine_chart_spec(&win, &gpu, "0", "Copy", &engines, &pal);
+        if unreported_engine_is_idle() {
+            assert_eq!(copy.resolved_mode, "Copy");
+            assert_eq!(copy.title, "Copy");
+            assert_eq!(copy.right_pct, "\u{2014}");
+        } else {
+            assert_eq!(copy.resolved_mode, "overall");
+            assert_eq!(
+                copy.title,
+                i18n::trf(K::GpuEngineNotReported, &[&engine_label("Copy")])
+            );
+            assert_eq!(copy.right_pct, format::format_pct_hdr(42.0));
+            assert_eq!(
+                copy.series[0].samples[1],
+                Some(42.0),
+                "the substituted slot charts the overall view, not a zero line"
+            );
+        }
+    }
+
+    #[test]
+    fn unavailable_gpu_utilization_is_not_rendered_as_idle_zero() {
+        let gpu = tm_core::model::GpuInfo {
+            id: 0,
+            util_pct_available: false,
+            util_pct: 0.0,
+            ..Default::default()
+        };
+        assert_eq!(gpu_util_text(&gpu), "\u{2014}");
+        assert_eq!(gpu_total_mem_value(&gpu), "\u{2014}");
+
+        let measured_idle = tm_core::model::GpuInfo {
+            util_pct_available: true,
+            ..gpu
+        };
+        assert_eq!(gpu_util_text(&measured_idle), format::format_pct_hdr(0.0));
+    }
+
+    #[test]
+    fn unavailable_cpu_utilization_is_not_rendered_as_idle_zero() {
+        let mut cpu = tm_core::model::CpuInfo::default();
+        assert_eq!(cpu_util_text(&cpu), "\u{2014}");
+
+        cpu.utilization_pct_available = true;
+        assert_eq!(cpu_util_text(&cpu), format::format_pct_hdr(0.0));
+    }
+
+    #[test]
+    fn gpu_total_mem_omits_capacity_unless_both_capacities_are_known() {
+        let known = tm_core::model::GpuInfo {
+            dedicated_mem_available: true,
+            shared_mem_available: true,
+            dedicated_used_bytes: 2 * 1024 * 1024 * 1024,
+            shared_used_bytes: 1024 * 1024 * 1024,
+            mem_total_bytes: 12 * 1024 * 1024 * 1024,
+            shared_total_bytes: 16 * 1024 * 1024 * 1024,
+            ..Default::default()
+        };
+        let ratio = gpu_total_mem_value(&known);
+        assert!(ratio.contains('/'), "expected used/total, got {ratio}");
+
+        // When shared capacity is unknown (0), do not divide dedicated+shared
+        // against dedicated-only capacity.
+        let unknown_shared_cap = tm_core::model::GpuInfo {
+            shared_total_bytes: 0,
+            ..known
+        };
+        assert_eq!(gpu_total_mem_value(&unknown_shared_cap), "\u{2014}");
+    }
+
+    #[test]
+    fn memory_composition_used_does_not_zero_out_with_standby_cache() {
+        let mem = tm_core::model::MemoryInfo {
+            total_bytes: 32 * 1024 * 1024 * 1024,
+            used_bytes: 8 * 1024 * 1024 * 1024,
+            available_bytes: 24 * 1024 * 1024 * 1024,
+            cached_bytes: 14 * 1024 * 1024 * 1024,
+            modified_bytes: 100 * 1024 * 1024,
+            standby_bytes: 14 * 1024 * 1024 * 1024,
+            free_bytes: 10 * 1024 * 1024 * 1024,
+            ..Default::default()
+        };
+        let used = memory_composition_used(&mem);
+        // Previously, `used_bytes.saturating_sub(modified).saturating_sub(standby)`
+        // resulted in 8 GB - 0.1 GB - 14 GB = 0 B.
+        assert!(used > 0, "used memory must not be 0 B: got {used}");
+        let expected = (32 * 1024 * 1024 * 1024u64)
+            - (100 * 1024 * 1024 + 14 * 1024 * 1024 * 1024 + 10 * 1024 * 1024 * 1024);
+        assert_eq!(used, expected);
+    }
 }

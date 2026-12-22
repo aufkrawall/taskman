@@ -2415,7 +2415,7 @@ mod tests {
         );
 
         state.hide_closed = true;
-        assert!(!names(&state).contains(&"closed-recent.tmp".to_string()));
+        assert!(names(&state).iter().all(|name| name != "closed-recent.tmp"));
         assert_eq!(state.files.len(), 4, "hidden, not dropped");
         assert_eq!(
             measured_sum(state.files.iter().map(|file| file.read_bytes)),

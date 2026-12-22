@@ -176,8 +176,8 @@ mod tests {
         let candidates = candidate_codepages(&[(0x0407, 0x04b0)], 0x0407);
         assert_eq!(candidates[0], "040704b0");
         // ...and the legacy blocks still answer for files without a table.
-        assert!(candidates.contains(&"040904b0".to_string()));
-        assert!(candidates.contains(&"000004b0".to_string()));
+        assert!(candidates.iter().any(|page| page == "040904b0"));
+        assert!(candidates.iter().any(|page| page == "000004b0"));
     }
 
     /// Explorer and Task Manager show the user's UI language when the file

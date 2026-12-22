@@ -376,7 +376,7 @@ fn disk_shares(disk: &disk_etw::PidDisk, window: &disk_etw::DiskWindow) -> Vec<(
         .iter()
         .filter_map(|time| {
             let total = window.disk_total(time.disk);
-            (total > 0).then(|| (time.disk, time.service_time as f64 / total as f64))
+            (total > 0).then_some((time.disk, time.service_time as f64 / total as f64))
         })
         .collect()
 }

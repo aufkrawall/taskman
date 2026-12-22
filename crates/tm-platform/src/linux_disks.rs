@@ -209,7 +209,7 @@ pub fn group_volumes(
 /// completed reads and writes (iostat's `await`). `None` without a completed
 /// I/O — an idle window has no response time, not a zero one.
 pub fn average_response_ms(io_ms_delta: u64, ios_delta: u64) -> Option<f64> {
-    (ios_delta > 0).then(|| io_ms_delta as f64 / ios_delta as f64)
+    (ios_delta > 0).then_some(io_ms_delta as f64 / ios_delta as f64)
 }
 
 /// `nvme10n1` sorts after `nvme2n1`: digit runs compare numerically.
