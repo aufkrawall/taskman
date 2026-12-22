@@ -185,9 +185,9 @@ that changes the suspended bit clears winit's pending frame-callback throttle, s
 is not lost when an invisible compositor stops delivering frame callbacks. Compositors that do
 not advertise that hint remain a platform limitation.
 
-Visible WGPU sessions use `wgpu::MemoryHints::MemoryUsage`, cap D3D12's eager non-sampler
-descriptor heap at 8,192 bindings, and shrink historical vertex/index buffers after sustained
-low use. These settings lower allocation floors; they do not remove the LCD pipeline or change
+Visible WGPU sessions use `wgpu::MemoryHints::MemoryUsage` and cap D3D12's eager non-sampler
+descriptor heap at 8,192 bindings (`small_gpu_footprint` in `tm-app/src/main.rs`; it used to be a
+fork patch). These settings lower allocation floors; they do not remove the LCD pipeline or change
 rendering. Device-loss recovery and custom callback/`WgpuSetup::Existing` resources remain
 outside the managed restore guarantee.
 
@@ -260,25 +260,17 @@ window at all. Two costs sat in that gap.
 - **The reveal waited for the pipelines.** `Painter::set_window` built the
   adapter, the device and every pipeline, the first frame painted, and only
   then did `post_rendering` reveal; the CPU renderer has no comparable init.
-  `egui-wgpu` now builds the device and the surface only, and
+  `egui-wgpu` now compiles the pipelines when the renderer first needs them, and
   `Painter::present_clear` presents one frame cleared to `App::clear_color`
-  with no pipeline involved. eframe reveals on that frame — gated on
-  `is_first_frame && reveal_first_frame && needs_primer(ROOT)` and on
-  `present_clear` returning `true`, i.e. only when the frame really reached the
-  screen (a zero-sized, occluded, outdated or lost surface presents nothing and
-  keeps the primer owed) — so the primer runs once before the first reveal and a
-  restore of an already-visible window paints the real ui in its own frame.
+  before that. eframe reveals on that frame, but only if `present_clear` returned
+  `true`, i.e. if the frame really reached the screen. It runs once, before the
+  first reveal; a restore of an already-visible window paints the real ui in its
+  own frame.
   Residual: the *fallback* reveal later in the same pass (`post_rendering` after
-  `paint_and_update_textures`) is unconditional, and the paint has the same
-  non-presenting arms, so a pass that skips both still reveals an unpainted
-  frame and no later pass asks for the primer again. On the shipped
-  Windows/D3D12 path `acquire_texture` cannot return `Outdated`/`Lost`, so
-  `Ok(false)` is reachable there only from a zero-sized first frame, which a
-  `Resized` heals; the Vulkan/Metal shapes are the ones that stay open.
-  `Renderer` is created lazily inside the
-  first `paint_and_update_textures`, and `RenderState.renderer` is a
-  clone-shared `Arc<OnceLock<..>>` because the `CreationContext` copy is made
-  before that paint (a `None` snapshot there silences `PaintCallback`).
+  `paint_and_update_textures`) is unconditional, so a pass in which neither frame
+  could be presented still reveals an unpainted window. On the shipped
+  Windows/D3D12 path that takes a zero-sized first frame, which a `Resized`
+  heals; the Vulkan/Metal shapes are the ones that stay open.
 - **A restore replayed the whole init.** The Windows minimize signal
   (`Resized(0x0)`) made the frame function call `Painter::suspend()`, which
   dropped device, renderer, managed textures and surfaces. Restoring therefore
@@ -298,17 +290,18 @@ window at all. Two costs sat in that gap.
   and `Adapter::open` reuses that probe device. `Painter::suspend` now keeps
   the selected `wgpu::Adapter` (`retained_adapter`, `CreateNew` only, never the
   enumerated list) and `add_surface` re-opens it through
-  `RenderState::create_on_adapter`, falling back to the full path when the
+  `Painter::reopen_device`, falling back to the full path when the
   adapter cannot present to the surface or its device is gone. The attempt owns
   the adapter so a removed device is released before the enumeration: D3D12
   hands back the same per-adapter device while anything holds it. Every
-  re-create logs `wgpu device re-created in <n> ms from the <source>`.
+  device creation logs `Created the wgpu device in <n> ms from <source>`, and the
+  renderer logs `Compiled the egui pipelines in <n> ms`.
   Stale-risk: the hidden-state GPU-memory counters for a held empty adapter
   device were not measured here (the user tests GUI restores manually).
 
 Consequence worth knowing before touching either: the gate's `painted` flag is
-still what decides the reveal, so the primer only moves *when* the gate gets its
-first frame. Do not shorten the primer away, and do not expect a change here to
+still what decides the reveal, so the cleared frame only moves *when* the gate gets
+its first frame. Do not remove that frame, and do not expect a change here to
 lower `REVEAL_MIN_TICKS`.
 
 ## Sub-pixel rendering, concretely

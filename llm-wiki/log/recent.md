@@ -1,3 +1,15 @@
+## 2026-12-22 - smaller egui patches (fork tag 0.38.1-clearcpu.2)
+
+- Every fork patch was reviewed. Upstream's own files get 3,539 added lines instead of 8,446; what
+  changed is in the fork's `FORK-CHANGELOG.md`.
+- The GPU memory limits moved from the fork to `small_gpu_footprint` in `tm-app/src/main.rs`, because
+  egui lets an app set them. The shrinking of vertex and index buffers is gone; it saved a few MB.
+- `RenderState::supports_subpixel_text` is now `Renderer::supports_subpixel_text(&device)`.
+- Log lines: `Created the wgpu device in ...` and `Compiled the egui pipelines in ...` replace the wgpu
+  start-up summary, `wgpu device re-created in ...` and `Revealing the window ...`.
+- Checked: scrolling is the same in 72,000 simulated frames, and a D3D12 test window came back
+  pixel-identical after its device was released.
+
 ## 2026-12-22 - egui 0.36.1 -> 0.38.1 (fork tag 0.38.1-clearcpu.1)
 
 - The fork was rebased onto upstream `main` of 2026-12-17 (`74e4dac7a`). Its `FORK-CHANGELOG.md` and
@@ -12,7 +24,8 @@
   with sub-pixel text. Standard controls move by at most a pixel.
 - egui-winit now cloaks a window briefly while it maximizes it hidden. That happens before the
   presentation gate is installed, so the two do not interfere.
-- Not checked: the running GUI on Windows and Linux.
+- The user tested the installed Windows build of `3f5bbd07` and found no regressions. Not checked: the
+  running GUI on Linux.
 
 ## 2026-12-22 - egui fork moved to its own repository
 

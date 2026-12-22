@@ -363,7 +363,7 @@ pass. The durable outcomes that outlive the individual fixes:
   text on the default blit path) and the two clip-rect toggles are applied at the end of
   `tessellate_shapes` (reached by underline strokes). See `render-pipeline.md`.
 - **GL device requests are validated against the adapter, not against the target.**
-  `gui_device_limits` requests `min(8192, adapter.max_texture_dimension_{1,2}d)`; an
+  `small_gpu_footprint` requests `min(8192, adapter.max_texture_dimension_{1,2}d)`; an
   unconditional requirement fails `request_device` outright and leaves the app with no
   window, which is worse than a smaller working surface.
 - **Win32 teardown order is clear-while-alive, destroy, then free.** Clearing

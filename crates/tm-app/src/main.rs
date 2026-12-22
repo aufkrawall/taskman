@@ -599,6 +599,10 @@ fn run_gui(mock: bool, args: &[String]) {
                         )
                     })
             }));
+            let default_device = std::sync::Arc::clone(&setup.device_descriptor);
+            setup.device_descriptor = std::sync::Arc::new(move |adapter| {
+                small_gpu_footprint(default_device(adapter), &adapter.limits())
+            });
             opts.wgpu_options = config;
             opts
         };
@@ -682,14 +686,12 @@ fn run_gui(mock: bool, args: &[String]) {
             // `renderer.has_subpixel_pipeline()`: pipelines are compiled on the
             // first paint, and this runs in the creator, before that. The
             // capability predicate fails closed (device feature AND the LCD
-            // shader validating), so it can only claim a pipeline that
-            // `Renderer::new` will actually be able to build. A backend that
-            // still refuses it is logged once by `Painter::ensure_renderer`.
+            // shader validating). If the backend still refuses the pipeline, the
+            // renderer logs it and draws grayscale text.
             #[cfg(feature = "wgpu")]
-            let wgpu_dual_source = cc
-                .wgpu_render_state
-                .as_ref()
-                .is_some_and(|state| state.supports_subpixel_text());
+            let wgpu_dual_source = cc.wgpu_render_state.as_ref().is_some_and(|state| {
+                eframe::egui_wgpu::Renderer::supports_subpixel_text(&state.device)
+            });
             #[cfg(not(feature = "wgpu"))]
             let wgpu_dual_source = false;
             let subpixel_capable = renderer_supports_subpixel(renderer, wgpu_dual_source);
@@ -938,6 +940,29 @@ fn hardware_adapter_rank(
         DeviceType::VirtualGpu => Some(2),
         DeviceType::Cpu | DeviceType::Other => None,
     }
+}
+
+/// Make a GPU device reserve little memory: this 2D monitor uploads small
+/// amounts, and rarely.
+#[cfg(feature = "wgpu")]
+fn small_gpu_footprint(
+    mut device: eframe::wgpu::DeviceDescriptor<'static>,
+    adapter: &eframe::wgpu::Limits,
+) -> eframe::wgpu::DeviceDescriptor<'static> {
+    // Start with blocks of 8 MiB on the GPU and 4 MiB in RAM, not 128 and 64.
+    device.memory_hints = eframe::wgpu::MemoryHints::MemoryUsage;
+    let limits = &mut device.required_limits;
+    // D3D12 allocates a descriptor heap for this many bindings up front. The
+    // default is a million; we have a few hundred icons.
+    limits.max_non_sampler_bindings = limits.max_non_sampler_bindings.min(8192);
+    // A request above the adapter's limits fails, and then there is no window.
+    limits.max_texture_dimension_1d = limits
+        .max_texture_dimension_1d
+        .min(adapter.max_texture_dimension_1d);
+    limits.max_texture_dimension_2d = limits
+        .max_texture_dimension_2d
+        .min(adapter.max_texture_dimension_2d);
+    device
 }
 
 /// `TASKMAN_PRESENT=fifo|immediate|mailbox|autovsync` (diagnostics).
@@ -2561,6 +2586,32 @@ mod tests {
             let list = preferred_renderers(mode, None);
             assert_eq!(mode_for_renderer(list[0]), mode);
             assert_eq!(list, preferred_renderers(mode, Some("  ")));
+        }
+    }
+
+    #[cfg(feature = "wgpu")]
+    #[test]
+    fn gpu_device_reserves_little_memory_and_asks_for_nothing_the_adapter_lacks() {
+        use eframe::wgpu::{DeviceDescriptor, Limits, MemoryHints};
+        for (adapter_max, expected) in [(2048, 2048), (8192, 8192), (16384, 8192)] {
+            let adapter = Limits {
+                max_texture_dimension_1d: adapter_max,
+                max_texture_dimension_2d: adapter_max,
+                ..Limits::default()
+            };
+            let default = DeviceDescriptor {
+                required_limits: Limits {
+                    max_texture_dimension_2d: 8192,
+                    ..Limits::default()
+                },
+                ..Default::default()
+            };
+            let device = small_gpu_footprint(default, &adapter);
+            assert!(matches!(device.memory_hints, MemoryHints::MemoryUsage));
+            let limits = device.required_limits;
+            assert_eq!(limits.max_non_sampler_bindings, 8192);
+            assert_eq!(limits.max_texture_dimension_1d, expected);
+            assert_eq!(limits.max_texture_dimension_2d, expected);
         }
     }
 

@@ -590,7 +590,8 @@ bytes. The final service/tray/reliability build is 13,873,664 bytes versus the
 the new features. The separate always-running service is 1,378,816 bytes. See
 `debug-tools.md` for overrides.
 
-The WGPU device requests `MemoryHints::MemoryUsage`, because this 2D monitor UI has
+The WGPU device (`small_gpu_footprint` in `tm-app/src/main.rs`) requests
+`MemoryHints::MemoryUsage`, because this 2D monitor UI has
 small, infrequent uploads and does not benefit from wgpu's performance-sized
 suballocation blocks. D3D12's `max_non_sampler_bindings` is capped at 8,192,
 which still leaves ample room for the bounded icon cache plus custom UI bind
