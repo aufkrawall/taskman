@@ -164,6 +164,8 @@ platform boundary (`tm-core` ← `tm-platform` ← `tm-app` / `tm-service`), and
     and a cloaked top-level `CoreWindow` counts only when an on-screen frame
     with the same application user model id claims it — the minimized-app
     case),
+    `titlebar.rs` (the title bar the app draws itself: hit tests, caption hover,
+    maximized client area), `drivers.rs` (kernel driver list, signatures),
     `window_chrome.rs` (DWM caption colour / dark mode / backdrop / cloaking,
     `force_foreground` (never merges input queues; safe from any thread) and
     `force_foreground_attached` (`AttachThreadInput` with the foreground thread

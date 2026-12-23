@@ -30,29 +30,43 @@
 //!   exists to repair, and it ignores a popup the window owns). The subclass
 //!   records it and wakes the app on a change, so the title greys out as soon
 //!   as another window takes over.
+//!
+//! The app's dialogs and menus can reach into the title bar in a small window.
+//! The app publishes where they do ([`update_overlays`]), and those spots are
+//! ordinary client area: whatever is painted on top gets the click.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, ScreenToClient,
+};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent,
 };
-use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+use windows::Win32::UI::Shell::{
+    ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETAUTOHIDEBAREX, ABM_GETSTATE, ABS_AUTOHIDE,
+    APPBARDATA, DefSubclassProc, RemoveWindowSubclass, SHAppBarMessage, SetWindowSubclass,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetCursorPos, GetForegroundWindow, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
     HTCAPTION, HTCLIENT, HTCLOSE, HTLEFT, HTMAXBUTTON, HTMINBUTTON, HTRIGHT, HTTOP, HTTOPLEFT,
     HTTOPRIGHT, IsIconic, IsWindowVisible, IsZoomed, NCCALCSIZE_PARAMS, PostMessageW, SM_CXFRAME,
-    SM_CXPADDEDBORDER, SM_CYFRAME, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, ShowWindow, WM_ACTIVATE,
-    WM_CLOSE, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN,
-    WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_SHOWWINDOW, WM_SIZE,
+    SM_CXPADDEDBORDER, SM_CYFRAME, SPI_SETWORKAREA, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+    ShowWindow, WM_ACTIVATE, WM_CLOSE, WM_DISPLAYCHANGE, WM_NCACTIVATE, WM_NCCALCSIZE,
+    WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE,
+    WM_SETTINGCHANGE, WM_SHOWWINDOW, WM_SIZE,
 };
 use windows::core::{s, w};
 
 const SUBCLASS_ID: usize = 0x544D_5442; // "TMTB"
+
+/// What a maximized window leaves free along an auto-hide taskbar, in pixels:
+/// the width of the strip the hidden taskbar keeps on screen.
+const AUTO_HIDE_STRIP: i32 = 2;
 
 /// Called whenever the caption hover changes.
 ///
@@ -94,6 +108,8 @@ struct State {
     /// The geometry the app published on its last frame; `None` until then,
     /// when no caption button can be hit yet.
     layout: Option<TitlebarLayout>,
+    /// Where dialogs and menus cover the title bar, as in [`TitlebarLayout`].
+    overlays: Vec<[f32; 4]>,
     /// The caption button the last resolve found under the cursor — that is,
     /// what the app painted, and therefore what a change is measured against.
     hovered: u8,
@@ -113,6 +129,7 @@ impl State {
             hwnd: 0,
             wake: None,
             layout: None,
+            overlays: Vec::new(),
             hovered: 0,
             pressed: 0,
             leave_tracked: false,
@@ -181,6 +198,12 @@ pub fn update_layout(layout: TitlebarLayout) {
     tm_core::sync::lock(&STATE).layout = Some(layout);
 }
 
+/// Publish the dialogs and menus that reach into the title bar, as
+/// `[min_x, min_y, max_x, max_y]` in egui points.
+pub fn update_overlays(overlays: Vec<[f32; 4]>) {
+    tm_core::sync::lock(&STATE).overlays = overlays;
+}
+
 /// The caption button the cursor is over right now.
 ///
 /// Resolved from the cursor instead of read back from the last
@@ -239,6 +262,11 @@ pub fn install(hwnd_raw: isize, wake: Wake) {
         }
     }
 
+    recalculate_frame(hwnd);
+}
+
+/// Make Windows ask for the client area again (`WM_NCCALCSIZE`).
+fn recalculate_frame(hwnd: HWND) {
     unsafe {
         let _ = SetWindowPos(
             hwnd,
@@ -249,6 +277,50 @@ pub fn install(hwnd_raw: isize, wake: Wake) {
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE,
         );
+    }
+}
+
+/// The screen edges with an auto-hide taskbar on the monitor of `window`, as
+/// `[left, top, right, bottom]`.
+fn auto_hide_edges(window: &RECT) -> [bool; 4] {
+    let mut data = APPBARDATA {
+        cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+        ..Default::default()
+    };
+    // Synchronous messages to Explorer: without auto-hide it stays at one.
+    if unsafe { SHAppBarMessage(ABM_GETSTATE, &mut data) } as u32 & ABS_AUTOHIDE == 0 {
+        return [false; 4];
+    }
+    let mut monitor = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let handle = unsafe { MonitorFromRect(window, MONITOR_DEFAULTTONEAREST) };
+    if !unsafe { GetMonitorInfoW(handle, &mut monitor) }.as_bool() {
+        return [false; 4];
+    }
+    [ABE_LEFT, ABE_TOP, ABE_RIGHT, ABE_BOTTOM].map(|edge| {
+        data.uEdge = edge;
+        data.rc = monitor.rcMonitor;
+        unsafe { SHAppBarMessage(ABM_GETAUTOHIDEBAREX, &mut data) != 0 }
+    })
+}
+
+/// The client area of a maximized window whose frame hangs over the work area
+/// by `frame`.
+///
+/// With an auto-hide taskbar the work area is the whole monitor. Windows takes
+/// a window without a native caption that covers all of it for a full-screen
+/// one and keeps the taskbar behind it, so the taskbar never slides out.
+/// Leaving a strip free at its edge prevents that.
+fn maximized_client(window: RECT, frame: [i32; 2], auto_hide: [bool; 4]) -> RECT {
+    let [left, top, right, bottom] =
+        auto_hide.map(|hidden| if hidden { AUTO_HIDE_STRIP } else { 0 });
+    RECT {
+        left: window.left + frame[0] + left,
+        top: window.top + frame[1] + top,
+        right: window.right - frame[0] - right,
+        bottom: window.bottom - frame[1] - bottom,
     }
 }
 
@@ -278,7 +350,7 @@ fn btn_from_hit(hit: isize) -> u8 {
 }
 
 /// The caption button covering `point`, given the client area, both in egui
-/// points.
+/// points. A button under one of the `overlays` cannot be reached.
 ///
 /// Pure on purpose: the hover must ask the question `WM_NCHITTEST` answers, or
 /// the app paints a highlight on a spot Windows hands to the caption. A point
@@ -288,11 +360,12 @@ fn btn_from_hit(hit: isize) -> u8 {
 /// is nowhere near.
 fn caption_button_at(
     layout: &TitlebarLayout,
+    overlays: &[[f32; 4]],
     client: [f32; 2],
     point: [f32; 2],
 ) -> Option<CaptionButton> {
     let inside = point[0] >= 0.0 && point[1] >= 0.0 && point[0] < client[0] && point[1] < client[1];
-    if !inside {
+    if !inside || is_covered(overlays, point) {
         return None;
     }
     if hit_rect(layout.close_btn, point[0], point[1]) {
@@ -305,6 +378,30 @@ fn caption_button_at(
         return Some(CaptionButton::Minimize);
     }
     None
+}
+
+fn is_covered(overlays: &[[f32; 4]], point: [f32; 2]) -> bool {
+    overlays
+        .iter()
+        .any(|rect| hit_rect(Some(*rect), point[0], point[1]))
+}
+
+/// What Windows is told is at `point` (`HT*`), inside the resize borders.
+fn client_hit(
+    layout: &TitlebarLayout,
+    overlays: &[[f32; 4]],
+    client: [f32; 2],
+    point: [f32; 2],
+) -> u32 {
+    if let Some(button) = caption_button_at(layout, overlays, client, point) {
+        return hit_code_of(button);
+    }
+    let on_bar = point[1] >= 0.0 && point[1] < layout.bar_height;
+    if on_bar && !is_covered(overlays, point) && !hit_rect(layout.search_rect, point[0], point[1]) {
+        HTCAPTION
+    } else {
+        HTCLIENT
+    }
 }
 
 /// Pixels per egui point, falling back to the window DPI while the app has not
@@ -325,7 +422,10 @@ fn client_points(client: RECT, scale: f32) -> [f32; 2] {
 /// The caption button under the cursor, resolved from where the cursor really
 /// is.
 fn resolve_hover(hwnd: HWND) -> Option<CaptionButton> {
-    let layout = tm_core::sync::lock(&STATE).layout?;
+    let (layout, overlays) = {
+        let state = tm_core::sync::lock(&STATE);
+        (state.layout?, state.overlays.clone())
+    };
     // A window the shell is not showing — hidden to the tray, minimized — has
     // nothing under the cursor, whatever the last mouse message claimed.
     if !unsafe { IsWindowVisible(hwnd) }.as_bool() || unsafe { IsIconic(hwnd) }.as_bool() {
@@ -345,6 +445,7 @@ fn resolve_hover(hwnd: HWND) -> Option<CaptionButton> {
     let scale = scale_for(hwnd, &layout);
     caption_button_at(
         &layout,
+        &overlays,
         client_points(client, scale),
         [point.x as f32 / scale, point.y as f32 / scale],
     )
@@ -467,10 +568,7 @@ unsafe extern "system" fn titlebar_subclass_proc(
 
             let r = &mut params.rgrc[0];
             if unsafe { IsZoomed(hwnd) }.as_bool() {
-                r.left += frame_x;
-                r.right -= frame_x;
-                r.top += frame_y;
-                r.bottom -= frame_y;
+                *r = maximized_client(*r, [frame_x, frame_y], auto_hide_edges(r));
             } else {
                 // Keep native left/right/bottom resize borders, drop the top caption.
                 r.left += frame_x;
@@ -501,7 +599,10 @@ unsafe extern "system" fn titlebar_subclass_proc(
 
             let mut client = RECT::default();
             let _ = unsafe { GetClientRect(hwnd, &mut client) };
-            let layout = tm_core::sync::lock(&STATE).layout.unwrap_or_default();
+            let (layout, overlays) = {
+                let state = tm_core::sync::lock(&STATE);
+                (state.layout.unwrap_or_default(), state.overlays.clone())
+            };
             let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
             let scale = scale_for(hwnd, &layout);
             let lx = pt.x as f32 / scale;
@@ -523,17 +624,18 @@ unsafe extern "system" fn titlebar_subclass_proc(
                 return LRESULT(HTTOP as isize);
             }
 
-            if let Some(button) = caption_button_at(&layout, client_points(client, scale), [lx, ly])
-            {
-                return LRESULT(hit_code_of(button) as isize);
-            }
-            if ly >= 0.0 && ly < layout.bar_height {
-                if hit_rect(layout.search_rect, lx, ly) {
-                    return LRESULT(HTCLIENT as isize);
-                }
-                return LRESULT(HTCAPTION as isize);
-            }
-            return LRESULT(HTCLIENT as isize);
+            let hit = client_hit(&layout, &overlays, client_points(client, scale), [lx, ly]);
+            return LRESULT(hit as isize);
+        }
+        WM_DISPLAYCHANGE | WM_SETTINGCHANGE
+            if (msg == WM_DISPLAYCHANGE || wparam.0 as u32 == SPI_SETWORKAREA.0)
+                && unsafe { IsZoomed(hwnd) }.as_bool() =>
+        {
+            // The taskbar may have started or stopped hiding itself, or moved
+            // to another edge, without the window changing its size.
+            let result = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+            recalculate_frame(hwnd);
+            return result;
         }
         WM_NCMOUSEMOVE => {
             // The message carries the button, the cursor is the truth.
@@ -622,15 +724,15 @@ mod tests {
     fn each_caption_button_hit_tests_to_itself() {
         let layout = layout();
         assert_eq!(
-            caption_button_at(&layout, CLIENT, [920.0, 21.0]),
+            caption_button_at(&layout, &[], CLIENT, [920.0, 21.0]),
             Some(CaptionButton::Minimize)
         );
         assert_eq!(
-            caption_button_at(&layout, CLIENT, [970.0, 21.0]),
+            caption_button_at(&layout, &[], CLIENT, [970.0, 21.0]),
             Some(CaptionButton::Maximize)
         );
         assert_eq!(
-            caption_button_at(&layout, CLIENT, [1010.0, 21.0]),
+            caption_button_at(&layout, &[], CLIENT, [1010.0, 21.0]),
             Some(CaptionButton::Close)
         );
     }
@@ -639,11 +741,59 @@ mod tests {
     fn the_caption_strip_and_the_search_box_are_not_buttons() {
         let layout = layout();
         // Drag region between the title and the buttons.
-        assert_eq!(caption_button_at(&layout, CLIENT, [200.0, 21.0]), None);
+        assert_eq!(caption_button_at(&layout, &[], CLIENT, [200.0, 21.0]), None);
         // Inside the search box, which is a client area.
-        assert_eq!(caption_button_at(&layout, CLIENT, [500.0, 21.0]), None);
+        assert_eq!(caption_button_at(&layout, &[], CLIENT, [500.0, 21.0]), None);
         // Below the bar.
-        assert_eq!(caption_button_at(&layout, CLIENT, [1000.0, 60.0]), None);
+        assert_eq!(
+            caption_button_at(&layout, &[], CLIENT, [1000.0, 60.0]),
+            None
+        );
+    }
+
+    /// Regression: in a small window a dialog reaches into the title bar. Its
+    /// close button dragged the window, or hit the app's own Close button.
+    #[test]
+    fn a_dialog_over_the_title_bar_gets_its_clicks() {
+        let layout = layout();
+        let dialog = [[100.0, 5.0, 1020.0, 700.0]];
+        for covered in [[200.0, 21.0], [500.0, 21.0], [1010.0, 21.0]] {
+            assert_eq!(client_hit(&layout, &dialog, CLIENT, covered), HTCLIENT);
+            assert_eq!(caption_button_at(&layout, &dialog, CLIENT, covered), None);
+        }
+        // Beside the dialog the title bar works as before.
+        for (point, hit) in [
+            ([50.0, 21.0], HTCAPTION),
+            ([200.0, 2.0], HTCAPTION),
+            ([1030.0, 21.0], HTCLOSE),
+            ([50.0, 60.0], HTCLIENT),
+        ] {
+            assert_eq!(client_hit(&layout, &dialog, CLIENT, point), hit);
+        }
+        assert_eq!(client_hit(&layout, &[], CLIENT, [200.0, 21.0]), HTCAPTION);
+        assert_eq!(client_hit(&layout, &[], CLIENT, [500.0, 21.0]), HTCLIENT);
+        assert_eq!(client_hit(&layout, &[], CLIENT, [1010.0, 21.0]), HTCLOSE);
+    }
+
+    /// A maximized window fills the work area, but leaves the edge of an
+    /// auto-hide taskbar free: covering the monitor would lock the taskbar out.
+    #[test]
+    fn a_maximized_window_leaves_the_edge_of_an_auto_hide_taskbar_free() {
+        let window = RECT {
+            left: -8,
+            top: -8,
+            right: 1928,
+            bottom: 1088,
+        };
+        let client = |edges| {
+            let r = maximized_client(window, [8, 8], edges);
+            [r.left, r.top, r.right, r.bottom]
+        };
+        assert_eq!(client([false; 4]), [0, 0, 1920, 1080]);
+        assert_eq!(client([false, false, false, true]), [0, 0, 1920, 1078]);
+        assert_eq!(client([true, false, false, false]), [2, 0, 1920, 1080]);
+        assert_eq!(client([false, true, false, false]), [0, 2, 1920, 1080]);
+        assert_eq!(client([false, false, true, false]), [0, 0, 1918, 1080]);
     }
 
     /// A mouse-leave registration is spent when it fires, and the way out of
@@ -761,14 +911,23 @@ mod tests {
     fn a_cursor_outside_the_client_area_hovers_nothing() {
         let layout = layout();
         // Over the taskbar, below the window.
-        assert_eq!(caption_button_at(&layout, CLIENT, [1010.0, 900.0]), None);
+        assert_eq!(
+            caption_button_at(&layout, &[], CLIENT, [1010.0, 900.0]),
+            None
+        );
         // Above the window.
-        assert_eq!(caption_button_at(&layout, CLIENT, [1010.0, -4.0]), None);
+        assert_eq!(
+            caption_button_at(&layout, &[], CLIENT, [1010.0, -4.0]),
+            None
+        );
         // Right of the window, where the old layout still has a close rect.
-        assert_eq!(caption_button_at(&layout, CLIENT, [1100.0, 21.0]), None);
+        assert_eq!(
+            caption_button_at(&layout, &[], CLIENT, [1100.0, 21.0]),
+            None
+        );
         // Exactly on the bottom edge, which is outside.
         assert_eq!(
-            caption_button_at(&layout, CLIENT, [1010.0, CLIENT[1]]),
+            caption_button_at(&layout, &[], CLIENT, [1010.0, CLIENT[1]]),
             None
         );
     }
@@ -779,7 +938,10 @@ mod tests {
     fn geometry_from_a_larger_window_cannot_hover_outside_the_current_one() {
         let layout = layout();
         let shrunk = [900.0, 800.0];
-        assert_eq!(caption_button_at(&layout, shrunk, [1010.0, 21.0]), None);
-        assert_eq!(caption_button_at(&layout, shrunk, [870.0, 21.0]), None);
+        assert_eq!(
+            caption_button_at(&layout, &[], shrunk, [1010.0, 21.0]),
+            None
+        );
+        assert_eq!(caption_button_at(&layout, &[], shrunk, [870.0, 21.0]), None);
     }
 }

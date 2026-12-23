@@ -24,6 +24,17 @@ use crate::widgets::tablekit::{self, TmColumn};
 /// Must equal `Tab::Drivers.key()`: the table takes keyboard focus under this
 /// id, and Tab, F6 and list navigation look for it under the tab's key.
 const TABLE_ID: &str = "drivers";
+/// The columns' ids in their logical order; the saved sort refers to them.
+pub(crate) const COLUMN_IDS: [&str; 8] = [
+    "name",
+    "status",
+    "startup",
+    "description",
+    "publisher",
+    "signature",
+    "base",
+    "path",
+];
 const REFRESH_FLOOR: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -65,6 +76,15 @@ impl Default for State {
 }
 
 impl State {
+    /// `sort` is the saved sort order, if there is one.
+    pub fn new(sort: Option<tablekit::SortState>) -> Self {
+        let default = Self::default();
+        Self {
+            sort: sort.unwrap_or(default.sort),
+            ..default
+        }
+    }
+
     pub fn request_refresh(&mut self) {
         self.poll.request();
     }
@@ -350,8 +370,7 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
                         Icon::StopSquare,
                         i18n::tr(K::StopService),
                         is_running && drv.can_stop,
-                        (!drv.can_stop)
-                            .then_some("This driver does not accept SERVICE_CONTROL_STOP requests"),
+                        (is_running && !drv.can_stop).then_some(i18n::tr(K::DriverNotStoppable)),
                     ) {
                         app.pending_service_control =
                             Some((drv.service_name.clone(), ServiceAction::Stop));
@@ -436,8 +455,14 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
                 Filter::All,
                 format!("{} ({total_count})", i18n::tr(K::FilterAll)),
             ),
-            (Filter::Running, format!("Running ({running_count})")),
-            (Filter::Stopped, format!("Stopped ({stopped_count})")),
+            (
+                Filter::Running,
+                format!("{} ({running_count})", i18n::tr(K::StRunning)),
+            ),
+            (
+                Filter::Stopped,
+                format!("{} ({stopped_count})", i18n::tr(K::StStopped)),
+            ),
             (
                 Filter::Microsoft,
                 format!("{} ({ms_count})", i18n::tr(K::FilterMicrosoft)),
@@ -740,6 +765,9 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
         } else {
             app.drivers.sort = tablekit::SortState::new(col, true);
         }
+        if let Some(id) = COLUMN_IDS.get(col) {
+            app.persist_sort(TABLE_ID, id, app.drivers.sort.ascending);
+        }
     }
     app.persist_table(&table);
 
@@ -860,6 +888,13 @@ mod tests {
             i.time = time;
             i.events = vec![event];
         });
+    }
+
+    /// The saved sort names a column by its id.
+    #[test]
+    fn the_saved_sort_ids_are_the_columns_in_order() {
+        let ids: Vec<&str> = columns().iter().map(|column| column.id).collect();
+        assert_eq!(ids, COLUMN_IDS);
     }
 
     #[test]

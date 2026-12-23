@@ -1,3 +1,18 @@
+## 2026-12-23 - review of the changes since 2026-12-19
+
+- Title bar: `WM_NCHITTEST` knew nothing of egui's dialogs and menus. `app_ui::titlebar_overlays`
+  publishes those that reach into the bar at the end of each frame; they are `HTCLIENT` there.
+- Auto-hide taskbar: a maximized window without a native caption that covers the monitor counts as
+  full screen, and the taskbar stays behind it. Firefox (bug 1950441) and Zed (#16806) had the same.
+  `maximized_client` leaves 2 px at that edge; `WM_DISPLAYCHANGE` and `SPI_SETWORKAREA` recalculate.
+  Open: not yet confirmed on a desktop with auto-hide turned on.
+- `WTD_CACHE_ONLY_URL_RETRIEVAL` was typed in as `0x4` (`WTD_NO_POLICY_USAGE_FLAG`). The WinTrust
+  constants come from the `windows` crate now. All 431 driver files here verify as before.
+- Several drivers can share one module (`wudfrd.sys`, `vmswitch.sys`, `tcpip.sys`): matching a row
+  must not use the module up.
+- Checked, no change needed: `CryptCATAdminAcquireContext` finds catalogs by SHA-1 only. All 171
+  catalog-signed drivers here are found; a catalog with only SHA-256 would read as "Unsigned".
+
 ## 2026-12-22 - renamed to TRusty Task Man, About section
 
 - Only the visible name changed (`tm_core::APP_NAME`). Install folder, `taskman.exe`, service

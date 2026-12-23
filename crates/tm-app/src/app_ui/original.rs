@@ -29,6 +29,30 @@ pub const SIDEBAR_W_COLLAPSED: f32 = 54.0;
 
 // ---------------------------------------------------------------- top search
 
+/// Height of the title bar the app draws itself, in points.
+const TITLEBAR_H: f32 = 42.0;
+
+/// The dialogs, menus and toasts on screen that reach into the title bar. Call
+/// at the end of a frame, when all of them are drawn.
+pub fn titlebar_overlays(ctx: &egui::Context) -> Vec<[f32; 4]> {
+    // The help's area includes its backdrop, which is the whole window; the
+    // title bar stays usable behind that.
+    let help = egui::Id::unique(HELP_OVERLAY_ID);
+    ctx.memory(|memory| {
+        memory
+            .layer_ids()
+            .filter(|layer| {
+                matches!(layer.order, egui::Order::Middle | egui::Order::Foreground)
+                    && layer.id != help
+                    && memory.areas().is_visible(layer)
+            })
+            .filter_map(|layer| memory.area_rect(layer.id))
+            .filter(|rect| rect.top() < TITLEBAR_H)
+            .map(|rect| [rect.left(), rect.top(), rect.right(), rect.bottom()])
+            .collect()
+    })
+}
+
 /// Centered search field spanning the top of the window. The blank strip on
 /// either side behaves as an additional native titlebar drag region while the
 /// search box remains a normal interactive text control.
@@ -44,7 +68,7 @@ pub fn top_search_panel(app: &mut TaskManApp, ui_root: &mut egui::Ui, pal: &Pale
     // jump when switching tabs.
     let searchable = app.tab != crate::app::Tab::Performance;
     let integrated = tm_platform::is_integrated_titlebar_active();
-    let bar_h = if integrated { 42.0 } else { 34.0 };
+    let bar_h = if integrated { TITLEBAR_H } else { 34.0 };
     let v_margin = if integrated { 0 } else { 6 };
 
     egui::Panel::top(egui::Id::unique("topsearch"))
@@ -1686,10 +1710,7 @@ pub fn settings_dialog(app: &mut TaskManApp, ctx: &egui::Context, _pal: &theme::
                         .clicked()
                     {
                         app.shared.settings.language = choice;
-                        i18n::set_lang(choice.resolve());
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Title(
-                            i18n::tr(K::WindowTitle).to_string(),
-                        ));
+                        app.apply_language(ctx, choice.resolve());
                         app.save_settings();
                     }
                 }
@@ -2133,23 +2154,27 @@ pub fn settings_dialog(app: &mut TaskManApp, ctx: &egui::Context, _pal: &theme::
                                         {
                                             new_selection = Some(Vec::new());
                                         }
-                                        for volume in &volumes {
-                                            let label = tm_platform::taskbar_monitor::volume_label(
-                                                &volume.mount,
-                                            );
-                                            let checked =
-                                                selected.iter().any(|known| known == &volume.mount);
+                                        for (mount, connected) in
+                                            taskbar_drive_choices(&volumes, &selected)
+                                        {
+                                            let mut label =
+                                                tm_platform::taskbar_monitor::volume_label(&mount);
+                                            if !connected {
+                                                let note =
+                                                    i18n::tr(K::TaskbarDiskTooltipUnavailable);
+                                                label = format!("{label} ({note})");
+                                            }
+                                            let checked = selected.contains(&mount);
                                             if crate::widgets::menu::check(ui, &label, checked)
                                                 .clicked()
                                             {
                                                 let mut updated = selected.clone();
-                                                if let Some(index) = updated
-                                                    .iter()
-                                                    .position(|known| known == &volume.mount)
+                                                if let Some(index) =
+                                                    updated.iter().position(|known| *known == mount)
                                                 {
                                                     updated.remove(index);
                                                 } else {
-                                                    updated.push(volume.mount.clone());
+                                                    updated.push(mount);
                                                 }
                                                 new_selection = Some(updated);
                                             }
@@ -2456,10 +2481,7 @@ pub fn settings_dialog(app: &mut TaskManApp, ctx: &egui::Context, _pal: &theme::
                     ctx.set_zoom_factor(defaults.ui_zoom);
                     app.engine.resume();
                     app.engine.set_interval(defaults.update_speed.interval());
-                    i18n::set_lang(defaults.language.resolve());
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Title(
-                        i18n::tr(K::WindowTitle).to_string(),
-                    ));
+                    app.apply_language(ctx, defaults.language.resolve());
                     let keep_autosave = app.shared.settings.save_config;
                     app.shared.settings = defaults;
                     app.shared.settings.save_config = keep_autosave;
@@ -2499,6 +2521,23 @@ pub fn settings_dialog(app: &mut TaskManApp, ctx: &egui::Context, _pal: &theme::
 
 const PROJECT_URL: &str = "https://github.com/aufkrawall/taskman";
 const LICENSE_TEXT: &str = include_str!("../../../../LICENSE");
+
+/// The drives the taskbar's menu offers, and whether each is connected. One that
+/// was selected and then unplugged stays listed: how else to deselect it?
+#[cfg(any(target_os = "windows", test))]
+fn taskbar_drive_choices(
+    connected: &[tm_core::model::VolumeInfo],
+    selected: &[String],
+) -> Vec<(String, bool)> {
+    let missing = selected
+        .iter()
+        .filter(|mount| connected.iter().all(|volume| volume.mount != **mount));
+    connected
+        .iter()
+        .map(|volume| (volume.mount.clone(), true))
+        .chain(missing.map(|mount| (mount.clone(), false)))
+        .collect()
+}
 
 /// Name, version and license at the end of the settings.
 fn about_section(app: &mut TaskManApp, ui: &mut egui::Ui, pal: &Palette) {
@@ -3277,10 +3316,12 @@ fn return_focus_after_popup(ctx: &egui::Context, opener: &egui::Response) {
 
 // ---------------------------------------------------------------- F1 help
 
+const HELP_OVERLAY_ID: &str = "shortcut-help";
+
 /// A modal, keyboard-readable shortcut reference.
 pub fn help_overlay(ctx: &egui::Context, pal: &Palette) -> bool {
     let mut close_clicked = false;
-    let response = egui::Modal::new(egui::Id::unique("shortcut-help"))
+    let response = egui::Modal::new(egui::Id::unique(HELP_OVERLAY_ID))
         .frame(
             egui::Frame::window(&ctx.global_style())
                 .fill(pal.card_bg)
@@ -3912,6 +3953,19 @@ mod tests {
             walk(&clipped.shape, &mut out);
         }
         out
+    }
+
+    /// Regression: the menu listed connected drives only, so a selected drive
+    /// that was unplugged could not be deselected.
+    #[test]
+    fn an_unplugged_drive_can_still_be_deselected() {
+        let connected = ["C:\\", "D:\\"].map(|mount| tm_core::model::VolumeInfo {
+            mount: mount.into(),
+            ..Default::default()
+        });
+        let choices = taskbar_drive_choices(&connected, &["E:\\".into(), "D:\\".into()]);
+        let choices: Vec<(&str, bool)> = choices.iter().map(|(m, c)| (m.as_str(), *c)).collect();
+        assert_eq!(choices, [("C:\\", true), ("D:\\", true), ("E:\\", false)]);
     }
 
     /// Regression: Tab went from the header commands straight to the table

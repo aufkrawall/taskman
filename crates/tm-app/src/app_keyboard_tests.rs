@@ -234,6 +234,7 @@ struct Harness {
     app: TaskManApp,
     frame: eframe::Frame,
     time: f64,
+    window: egui::Vec2,
 }
 
 impl Harness {
@@ -268,6 +269,7 @@ impl Harness {
             app,
             frame: eframe::Frame::_new_kittest(),
             time: 0.0,
+            window: egui::vec2(1400.0, 900.0),
         };
         harness.settle();
         harness.wait_for_page();
@@ -309,10 +311,7 @@ impl Harness {
     fn step(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
         self.time += 1.0;
         let raw = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(1400.0, 900.0),
-            )),
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.window)),
             time: Some(self.time),
             focused: true,
             events,
@@ -1107,4 +1106,43 @@ fn a_dialog_opened_from_a_row_menu_stays_open() {
         harness.press(Key::Enter);
         assert!(harness.app.modal_open(), "{}", tab.key());
     }
+}
+
+/// Regression: Windows treated the title bar as its own even where a dialog
+/// covered it, so the dialog's close button dragged the window in a small one.
+#[test]
+fn a_dialog_in_a_small_window_claims_its_part_of_the_title_bar() {
+    let mut harness = Harness::new(Tab::Performance);
+    let covered = |harness: &Harness| crate::app_ui::titlebar_overlays(&harness.ctx);
+    harness.window = egui::vec2(720.0, 480.0);
+    harness.settle();
+    assert!(covered(&harness).is_empty());
+
+    harness.app.show_settings = true;
+    let output = harness.settle();
+    let close = nodes(&output)
+        .find(|node| node.label() == Some("Close window"))
+        .and_then(|node| node.bounds())
+        .expect("the dialog's close button");
+    assert!(close.y1 < 42.0, "the case under test: {close:?}");
+    assert!(
+        covered(&harness).iter().any(|[left, top, right, bottom]| {
+            f64::from(*left) <= close.x0
+                && f64::from(*top) <= close.y0
+                && f64::from(*right) >= close.x1
+                && f64::from(*bottom) >= close.y1
+        }),
+        "{close:?} is not in {:?}",
+        covered(&harness)
+    );
+
+    harness.press(Key::Escape);
+    harness.settle();
+    assert!(!harness.app.show_settings);
+    assert!(covered(&harness).is_empty());
+
+    // The help dims the whole window, title bar included, but covers none of it.
+    harness.app.show_help = true;
+    harness.settle();
+    assert!(covered(&harness).is_empty());
 }

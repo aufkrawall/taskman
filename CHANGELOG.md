@@ -14,6 +14,14 @@
 
 ### Fixed
 
+- **Dialogs in a small window:** where a dialog reached into the title bar, clicks went to the title bar. The dialog's close button dragged the window instead, or hit the program's own Close button.
+- **Auto-hide taskbar:** the maximized window could keep a taskbar that hides itself from sliding out. It now leaves two pixels free at the taskbar's edge.
+- **Drivers that share a file:** a running driver could be called "Not loaded in the kernel" when another one uses the same `.sys` file. Now all of them show the base address.
+- **Driver signature checks stay offline:** opening the Drivers tab could make Windows look up certificates on the internet.
+- **Updated driver files:** a driver replaced while the program was running kept its old signature, description and publisher until a restart.
+- **Drivers tab:** the sort order is saved like in the other tables, the **Running** and **Stopped** filters are translated, and **Stop** no longer claims that an already stopped driver cannot be stopped.
+- **Unplugged drives in the taskbar monitor:** a selected drive that is no longer connected stays in the **Drive** menu, so it can be deselected.
+- **Language switch:** the startup types on the Services and Drivers pages change right away, even while updates are paused.
 - **Column headers in Process Properties:** **Left** and **Right** move between the column headers of its tables again. Before, only the first column of Threads, Modules and Network could be sorted or resized from the keyboard.
 - **Sort arrow:** in tables with a one-line header, the arrow of a sorted number column no longer covers the end of its label.
 - **Blank window areas on the CPU renderer:** after the window had been revealed or restored (start, tray restore, Ctrl+Shift+Esc, taskbar click), regions of it — typically the title strip and the sidebar — could stay blank in the app's background colour, recovering only where the cursor happened to hover. A reveal cycle can cost the window its composed content (a cloak suspends composition, and a cloaked window still receives WM_PAINT, whose background erase paints the app's background colour into the lost regions), but the CPU renderer cannot see a cloak — `IsWindowVisible` stays true — so its presents stayed damage-only and never re-blitted what was lost; on an event-driven idle window nothing ever healed it. Releasing the presentation gate now invalidates the whole client area (without erasing), so the next frame repaints everything from the retained frame buffer, and an uncloak nobody here performed (virtual-desktop switch, shell) is watched for and answered the same way. The 64×64 tile-damage painter itself was cleared by a new headless gate (`app::damage_tests`): it drives the real app through scrolling, sorting, hover sweeps and page switches and asserts the incremental repaint is bit-identical to a full repaint after every frame, at 100 % and 150 % display scaling.

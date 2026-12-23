@@ -5,15 +5,17 @@ use crate::actions::{DriverSignatureStatus, KernelDriver, KernelDriverList};
 use crate::win::services::map_status;
 use crate::win::version;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 use tm_core::error::{Result, TmError};
 use tm_core::i18n::{self, K};
 use tm_core::model::ServiceStatus;
 use windows::Wdk::System::SystemInformation::{NtQuerySystemInformation, SYSTEM_INFORMATION_CLASS};
-use windows::Win32::Foundation::{ERROR_SUCCESS, HANDLE, HWND, STATUS_INFO_LENGTH_MISMATCH};
+use windows::Win32::Foundation::{self, ERROR_SUCCESS, HANDLE, HWND, STATUS_INFO_LENGTH_MISMATCH};
+use windows::Win32::Security::WinTrust;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Services as scm;
 use windows::Win32::System::SystemInformation::GetWindowsDirectoryW;
@@ -70,21 +72,22 @@ struct WintrustData {
 
 type WinVerifyTrustFn = unsafe extern "system" fn(HWND, *const GUID, *mut c_void) -> i32;
 
-const WINTRUST_ACTION_GENERIC_VERIFY_V2: GUID =
-    GUID::from_u128(0x00aac56b_cd44_11d0_8cc2_00c04fc295ee);
-const WTD_UI_NONE: u32 = 2;
-const WTD_REVOKE_NONE: u32 = 0;
-const WTD_CHOICE_FILE: u32 = 1;
-const WTD_STATEACTION_VERIFY: u32 = 1;
-const WTD_STATEACTION_CLOSE: u32 = 2;
-const WTD_CACHE_ONLY_URL_RETRIEVAL: u32 = 0x0000_0004;
+// The values come from the `windows` crate: a mistyped flag still verifies, but
+// not the way its name says.
+const WINTRUST_ACTION_GENERIC_VERIFY_V2: GUID = WinTrust::WINTRUST_ACTION_GENERIC_VERIFY_V2;
+const WTD_UI_NONE: u32 = WinTrust::WTD_UI_NONE.0;
+const WTD_REVOKE_NONE: u32 = WinTrust::WTD_REVOKE_NONE.0;
+const WTD_CHOICE_FILE: u32 = WinTrust::WTD_CHOICE_FILE.0;
+const WTD_CHOICE_CATALOG: u32 = WinTrust::WTD_CHOICE_CATALOG.0;
+const WTD_STATEACTION_VERIFY: u32 = WinTrust::WTD_STATEACTION_VERIFY.0;
+const WTD_STATEACTION_CLOSE: u32 = WinTrust::WTD_STATEACTION_CLOSE.0;
+/// Never go online for a certificate; use what this PC already has.
+const WTD_CACHE_ONLY_URL_RETRIEVAL: u32 = WinTrust::WTD_CACHE_ONLY_URL_RETRIEVAL.0;
 
-// Hand-rolled HRESULTs: the pinned `windows` crate features don't include
-// WinTrust/Cryptography, and these values don't fit a positive i32.
-const TRUST_E_NOSIGNATURE: i32 = 0x800B_0100u32 as i32;
-const TRUST_E_BAD_DIGEST: i32 = 0x8009_6010u32 as i32;
-const CERT_E_REVOKED: i32 = 0x800B_010Cu32 as i32;
-const TRUST_E_EXPLICIT_DISTRUST: i32 = 0x800B_0111u32 as i32;
+const TRUST_E_NOSIGNATURE: i32 = Foundation::TRUST_E_NOSIGNATURE.0;
+const TRUST_E_BAD_DIGEST: i32 = Foundation::TRUST_E_BAD_DIGEST.0;
+const CERT_E_REVOKED: i32 = Foundation::CERT_E_REVOKED.0;
+const TRUST_E_EXPLICIT_DISTRUST: i32 = Foundation::TRUST_E_EXPLICIT_DISTRUST.0;
 
 fn win_verify_trust_fn() -> Option<WinVerifyTrustFn> {
     static FN: OnceLock<Option<WinVerifyTrustFn>> = OnceLock::new();
@@ -177,8 +180,6 @@ type CryptCATAdminEnumCatalogFromHashFn =
 type CryptCATAdminReleaseCatalogContextFn = unsafe extern "system" fn(isize, isize, u32) -> i32;
 type CryptCATCatalogInfoFromContextFn =
     unsafe extern "system" fn(isize, *mut CatalogInfo, u32) -> i32;
-
-const WTD_CHOICE_CATALOG: u32 = 2;
 
 struct CatApis {
     acquire: CryptCATAdminAcquireContextFn,
@@ -551,9 +552,8 @@ fn is_local_driver_path(path: &str) -> bool {
 }
 
 fn verify_authenticode_offline(path: &str) -> Option<VerifyOutcome> {
-    // The local-path guard lives at the single FS choke point
-    // (probe_meta/lookup_or_probe_meta), which covers every file access for
-    // this feature; here only the existence check remains.
+    // The local-path guard lives in `probe_meta`, the only caller; here only
+    // the existence check remains.
     if !std::path::Path::new(path).exists() {
         return None;
     }
@@ -633,13 +633,30 @@ struct CachedDriverMeta {
     signature: DriverSignatureStatus,
 }
 
-static META_CACHE: Mutex<Option<HashMap<String, CachedDriverMeta>>> = Mutex::new(None);
+/// Size and modification time: they change when an update replaces a file.
+type FileStamp = (u64, Option<SystemTime>);
+
+/// `None` for a missing file and for a non-local path, which is never touched
+/// (see [`probe_meta`]).
+fn file_stamp(path: &str) -> Option<FileStamp> {
+    if !is_local_driver_path(path) {
+        return None;
+    }
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()))
+}
+
+type MetaCache = HashMap<String, (Option<FileStamp>, CachedDriverMeta)>;
+
+static META_CACHE: Mutex<Option<MetaCache>> = Mutex::new(None);
 
 fn lookup_or_probe_meta(path: &str) -> CachedDriverMeta {
+    // Taken before the probe: a file replaced meanwhile is probed again.
+    let stamp = file_stamp(path);
     {
         let guard = tm_core::sync::lock(&META_CACHE);
-        if let Some(map) = guard.as_ref()
-            && let Some(cached) = map.get(path)
+        if let Some((cached_stamp, cached)) = guard.as_ref().and_then(|map| map.get(path))
+            && *cached_stamp == stamp
         {
             return cached.clone();
         }
@@ -649,21 +666,21 @@ fn lookup_or_probe_meta(path: &str) -> CachedDriverMeta {
 
     // Cache terminal outcomes (Verified/Unsigned/Invalid and non-local paths):
     // they are stable, so caching avoids re-hashing and re-verifying on every
-    // refresh and logs each trust failure only once per process. Transient
+    // refresh and logs each trust failure only once per file. Transient
     // API/IO failures (outer None) are deliberately not cached — they are
     // re-probed on the next cycle.
     if cacheable {
         let mut guard = tm_core::sync::lock(&META_CACHE);
         guard
             .get_or_insert_with(HashMap::new)
-            .insert(path.to_string(), meta.clone());
+            .insert(path.to_string(), (stamp, meta.clone()));
     }
     meta
 }
 
-/// Single FS-touching choke point for driver metadata: every file access for
-/// this feature (version query AND signature verification) happens here,
-/// behind the local-path guard, so a UNC ImagePath can never trigger an SMB
+/// Single choke point for reading driver files: apart from [`file_stamp`], every
+/// file access for this feature (version query AND signature verification)
+/// happens here, behind the same local-path guard, so a UNC ImagePath can never trigger an SMB
 /// probe. The path itself stays visible in the UI; only metadata is withheld.
 /// Returns the metadata plus whether it is cacheable: terminal outcomes
 /// (Verified/Unsigned/Invalid and non-local paths) are stable and cached;
@@ -913,7 +930,7 @@ pub fn list_kernel_drivers_with_bases(
         None => loaded_kernel_modules(),
     };
     let base_addresses_known = modules.iter().any(|module| module.base_address != 0);
-    let mut loaded_mods: HashMap<String, (String, u64, String)> = modules
+    let loaded_mods: HashMap<String, (String, u64, String)> = modules
         .into_iter()
         .map(|module| {
             (
@@ -922,6 +939,10 @@ pub fn list_kernel_drivers_with_bases(
             )
         })
         .collect();
+
+    // Modules that belong to a registered driver. Several drivers can share one
+    // file (`wudfrd.sys`, `vmswitch.sys`), so a match does not use a module up.
+    let mut registered: HashSet<String> = HashSet::new();
 
     let mgr = unsafe {
         scm::OpenSCManagerW(
@@ -1003,17 +1024,16 @@ pub fn list_kernel_drivers_with_bases(
                 query_service_config(mgr, PCWSTR(entry.lpServiceName.0));
             let mut path = clean_service_binary_path(&raw_bin_path, &win_dir);
 
-            let [file_key, svc_sys_key] = driver_module_keys(&path, &service_name);
             let mut base_address = 0u64;
-            let hit = match loaded_mods.remove(&file_key) {
-                Some(hit) => Some(hit),
-                None => loaded_mods.remove(&svc_sys_key),
-            };
-            if let Some((_, loaded_base, loaded_path)) = hit {
-                base_address = loaded_base;
+            let hit = driver_module_keys(&path, &service_name)
+                .into_iter()
+                .find_map(|key| loaded_mods.get(&key).map(|module| (key, module)));
+            if let Some((key, (_, loaded_base, loaded_path))) = hit {
+                base_address = *loaded_base;
                 if path.is_empty() {
-                    path = loaded_path;
+                    path = loaded_path.clone();
                 }
+                registered.insert(key);
             }
 
             let meta = if !path.is_empty() {
@@ -1054,7 +1074,10 @@ pub fn list_kernel_drivers_with_bases(
     }
 
     // Append loaded kernel modules not registered as SCM drivers (e.g. ntoskrnl.exe, hal.dll).
-    for (_, (name, base_address, path)) in loaded_mods {
+    for (key, (name, base_address, path)) in loaded_mods {
+        if registered.contains(&key) {
+            continue;
+        }
         let meta = lookup_or_probe_meta(&path);
         let is_core = is_core_module(&name);
         out.push(KernelDriver {
@@ -1191,6 +1214,26 @@ mod tests {
             list.drivers.iter().any(|driver| driver.base_address != 0),
             "no SCM row picked up a supplied base address"
         );
+        // Regression: drivers sharing one file (Tcpip and Tcpip6, for one) all
+        // have its address; only the first used to, and a running driver was
+        // then called "not loaded".
+        for driver in &list.drivers {
+            let [file_name, _] = driver_module_keys(&driver.path, &driver.service_name);
+            if let Some(module) = privileged
+                .iter()
+                .find(|module| module.name.eq_ignore_ascii_case(&file_name))
+            {
+                assert_eq!(driver.base_address, module.base_address, "{driver:?}");
+            }
+        }
+        // ... and each module without a service is listed once.
+        let mut unregistered = HashSet::new();
+        for driver in list.drivers.iter().filter(|d| d.service_name.is_empty()) {
+            assert!(
+                unregistered.insert(&driver.name),
+                "{driver:?} is listed twice"
+            );
+        }
         // Only rows whose module is in the supplied map may carry an address,
         // and the module list keys them by file name.
         for driver in list
@@ -1261,6 +1304,23 @@ mod tests {
                 .any(|driver| driver.name.eq_ignore_ascii_case("ntoskrnl.exe")),
             "the kernel itself is still enumerated"
         );
+    }
+
+    /// Regression: results were kept by path alone, so a driver replaced in
+    /// place kept the old file's signature until the app was restarted.
+    #[test]
+    fn a_replaced_file_is_verified_again() {
+        let path = std::env::temp_dir().join(format!("tm-driver-{}.sys", std::process::id()));
+        std::fs::copy(format!(r"{}\System32\ntdll.dll", windows_dir()), &path).unwrap();
+        let text = path.to_str().unwrap();
+        let signed = lookup_or_probe_meta(text).signature;
+        let again = lookup_or_probe_meta(text).signature;
+        std::fs::write(&path, b"not a driver").unwrap();
+        let replaced = lookup_or_probe_meta(text).signature;
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(signed, DriverSignatureStatus::Microsoft);
+        assert_eq!(again, signed);
+        assert_ne!(replaced, signed);
     }
 
     #[test]

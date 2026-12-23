@@ -451,7 +451,7 @@ pub struct TaskManApp {
     pub pending_dump_pick: Option<crate::tabs::details::PendingDumpPick>,
     // Services tab.
     pub services_selected_name: Option<String>,
-    // Kernel drivers tab (TCP View, Handle Finder & Window Picker temporarily deactivated — see plan.md).
+    // Kernel drivers tab.
     pub drivers: crate::tabs::drivers::State,
 
     /// Pending cross-tab navigation ("Go to details" with exact identity).
@@ -1200,6 +1200,11 @@ impl TaskManApp {
         let services_sort =
             restored_sort(&settings, "services", &crate::tabs::services::COLUMN_IDS)
                 .unwrap_or_else(|| crate::widgets::tablekit::SortState::new(0, true));
+        let drivers = crate::tabs::drivers::State::new(restored_sort(
+            &settings,
+            "drivers",
+            &crate::tabs::drivers::COLUMN_IDS,
+        ));
         // The id list is the page's own, in LOGICAL order — a hardcoded copy
         // silently stops persisting the sort of every column added after it.
         let users_sort = restored_sort(&settings, "users", &crate::tabs::users::column_ids())
@@ -1298,7 +1303,7 @@ impl TaskManApp {
             active_dump,
             pending_dump_pick: None,
             services_selected_name: None,
-            drivers: crate::tabs::drivers::State::default(),
+            drivers,
             pending_details_focus: None,
             scroll_to_pid: None,
             engine_started: false,
@@ -1937,6 +1942,17 @@ impl TaskManApp {
         // Display caches rebuild on the next snapshot/tick generation.
         self.processes_state.invalidate();
         self.details_state.invalidate();
+    }
+
+    /// Switch the UI language. The service and driver lists hold translated
+    /// startup types, so both are read again.
+    pub fn apply_language(&mut self, ctx: &egui::Context, lang: i18n::Lang) {
+        i18n::set_lang(lang);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(
+            i18n::tr(K::WindowTitle).to_string(),
+        ));
+        *tm_core::sync::lock(&self.shared.services_cache) = None;
+        self.drivers.request_refresh();
     }
 
     /// Queue a debounced autosave honoring the master switch.
@@ -2723,6 +2739,7 @@ impl eframe::App for TaskManApp {
         if self.fps_probe {
             self.update_fps_probe(&ctx);
         }
+        tm_platform::update_titlebar_overlays(crate::app_ui::titlebar_overlays(&ctx));
 
         if !self.modal_open()
             && !ctx.any_popup_open()
@@ -3673,7 +3690,9 @@ impl TaskManApp {
         };
         egui::Area::new(egui::Id::unique("tm_fps_overlay"))
             .anchor(egui::Align2::RIGHT_TOP, [-8.0, 26.0])
-            .order(egui::Order::Foreground)
+            // Only to look at: it must not take clicks from the title bar.
+            .order(egui::Order::Tooltip)
+            .interactable(false)
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
                     ui.monospace(line);

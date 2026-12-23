@@ -177,6 +177,17 @@ pub fn update_titlebar_layout(layout: TitlebarLayout) {
 #[cfg(not(target_os = "windows"))]
 pub fn update_titlebar_layout(_layout: TitlebarLayout) {}
 
+/// Publish the dialogs and menus that reach into the integrated title bar, as
+/// `[min_x, min_y, max_x, max_y]` in egui points. Windows then leaves the mouse
+/// to them there instead of dragging the window or pressing a caption button.
+#[cfg(target_os = "windows")]
+pub fn update_titlebar_overlays(overlays: Vec<[f32; 4]>) {
+    win::titlebar::update_overlays(overlays);
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn update_titlebar_overlays(_overlays: Vec<[f32; 4]>) {}
+
 #[cfg(target_os = "windows")]
 pub fn titlebar_hovered_button() -> Option<TitlebarButton> {
     win::titlebar::hovered_button().map(|b| match b {

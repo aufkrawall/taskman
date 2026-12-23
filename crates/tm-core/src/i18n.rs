@@ -1479,6 +1479,10 @@ keys! {
         "Basisadresse nicht verfügbar (nicht abgefragt).",
         "Base address unavailable (not disclosed)."
     ],
+    DriverNotStoppable => [
+        "Dieser Treiber lässt sich nicht anhalten.",
+        "This driver cannot be stopped."
+    ],
     ColSignature => ["Signatur", "Signature"],
     ColDriverPath => ["Pfad", "Path"],
     DriversSummary => [
