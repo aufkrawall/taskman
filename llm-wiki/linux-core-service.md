@@ -90,10 +90,13 @@ authorization decisions are unit-tested there.
   `PR_SET_DUMPABLE=0` processes are distinguished via `/proc/<pid>/status` and
   skipped rather than bypassed with `CAP_SYS_PTRACE`), `Action`,
   and `CreateProcessDump` (`SCM_RIGHTS` FD-passing for same-UID dumpable
-  ELF64 core dumps in v7).
+  ELF64 core dumps in v7). Owner and dumpable flag are checked again once every
+  thread is stopped: PID and start ticks survive the `exec` of a setuid program,
+  so an earlier check alone would let the service dump that program's memory.
 - Actions (`ActionRequest`): `kill` (optionally the descendant tree),
   `suspend`, `resume`, `set-priority`, `set-affinity`, `set-efficiency-mode`
-  (`SCHED_IDLE` + `IOPRIO_CLASS_IDLE`, v7), `service` (`start`, `stop`,
+  (`SCHED_IDLE` + `IOPRIO_CLASS_IDLE`, v7; through the raw system call, because
+  musl's `sched_setscheduler` is a stub that returns `ENOSYS`), `service` (`start`, `stop`,
   `restart`). Every process action carries `start_ticks`, the kernel creation
   identity, and the service re-reads `/proc/<pid>/stat` before acting so a
   recycled pid cannot address a different process.

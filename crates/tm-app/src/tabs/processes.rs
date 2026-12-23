@@ -2954,7 +2954,9 @@ fn derive_display_groups(all: &[&ProcessEntry]) -> DisplayGroups {
                     .ppid
                     .filter(|ppid| *ppid != p.pid)
                     .and_then(|ppid| by_pid.get(&ppid).copied())
-                    .is_some_and(|parent| parent.category == ProcCategory::App);
+                    .is_some_and(|parent| {
+                        parent.category == ProcCategory::App && is_plausible_parent(parent, p)
+                    });
                 if !parent_is_app {
                     app_roots.insert(p.pid);
                 }

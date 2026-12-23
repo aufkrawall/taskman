@@ -14,6 +14,16 @@
 
 ### Fixed
 
+- **Realtime priority:** choosing **Realtime** set **High** but reported success. The service now has the right to set it; without the service and without administrator rights, a message says that Windows refused. **Update the installed service** with the setup for this.
+- **Efficiency mode in the static Linux build:** switching it on or off always failed with "Function not implemented".
+- **Accounts ending in "$":** processes of managed service accounts, and of any account with such a name, were shown as SYSTEM and elevated.
+- **Drivers as start page:** the setting was forgotten at the next start.
+- **Services with special names:** services such as `MSSQL$SQLEXPRESS` could not be started, stopped or restarted while the TaskMan service was installed.
+- **Network spikes per process:** after a missed reading, a process could show several times its real network speed for a moment.
+- **Parent in Process Properties:** when the real parent had exited and Windows had reused its process ID, an unrelated process was named as the parent.
+- **File tracking and other tracing tools:** background file tracking could keep the Windows kernel logger occupied, which locks out other tracing tools. Now only an open **I/O** page uses it, and only if there is no other way.
+- **Autostart after uninstalling:** the setup now also removes the autostart entry of the installed program.
+- **Incomplete driver list:** if the list keeps changing while it is read, the Drivers tab reports an error instead of leaving drivers out.
 - **Dialogs in a small window:** where a dialog reached into the title bar, clicks went to the title bar. The dialog's close button dragged the window instead, or hit the program's own Close button.
 - **Auto-hide taskbar:** the maximized window could keep a taskbar that hides itself from sliding out. It now leaves two pixels free at the taskbar's edge.
 - **Drivers that share a file:** a running driver could be called "Not loaded in the kernel" when another one uses the same `.sys` file. Now all of them show the base address.
@@ -37,6 +47,10 @@
 - **Unknown uptime:** if the system does not report its uptime, the Performance page now shows "—" instead of a zero.
 - **Building from source:** needs Rust 1.95 or newer (was 1.88).
 - **Release-bump CI:** metadata-only version-bump commits now carry GitHub's `[skip ci]` and are pushed only after the exact release tree passes the full local gate, avoiding a redundant workflow run on the new SHA. Normal code changes and pull requests still run CI.
+
+### Security
+
+- **Linux process dumps:** the root service could be tricked into writing the memory of a root program into the user's dump file, if the chosen process started that program (such as `su`) at the right moment. It now checks the owner again after stopping the process.
 
 ## 0.1.44 - 2026-12-21
 

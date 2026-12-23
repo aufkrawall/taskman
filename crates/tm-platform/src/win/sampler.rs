@@ -531,6 +531,35 @@ fn fallback_user_for_known_role(
 struct ProcNetSample {
     start_epoch_s: Option<i64>,
     bytes: net_etw::PidBytes,
+    /// When the counters were read. Not always one tick ago: a tick without an
+    /// answer from the broker leaves the older reading in place.
+    at: Instant,
+}
+
+/// Received and sent bytes per second since the previous reading of the same
+/// process, over the time that really passed between the two.
+fn process_net_rates(
+    previous: Option<&ProcNetSample>,
+    start_epoch_s: Option<i64>,
+    bytes: net_etw::PidBytes,
+    now: Instant,
+) -> (f64, f64) {
+    let Some(prev) = previous.filter(|prev| prev.start_epoch_s == start_epoch_s) else {
+        // First observation of this process: totals are known, but a rate
+        // needs two points.
+        return (0.0, 0.0);
+    };
+    let seconds = now
+        .saturating_duration_since(prev.at)
+        .as_secs_f64()
+        .max(0.05);
+    // saturating_sub also covers the first tick after a pruned PID reappears,
+    // where the counter restarts at zero.
+    let rate = |now: u64, before: u64| now.saturating_sub(before) as f64 / seconds;
+    (
+        rate(bytes.received, prev.bytes.received),
+        rate(bytes.sent, prev.bytes.sent),
+    )
 }
 
 impl Sampler {
@@ -936,7 +965,7 @@ impl Sampler {
     /// Every process gets a value while the trace runs — an idle process
     /// really did move zero bytes — and every process keeps `None` while it
     /// does not, because "unknown" and "zero" are different answers.
-    fn apply_process_network(&mut self, processes: &mut [ProcessEntry], interval_s: f64) {
+    fn apply_process_network(&mut self, processes: &mut [ProcessEntry], now: Instant) {
         let live: HashSet<u32> = processes.iter().map(|p| p.pid).collect();
         let Some(totals) = self.net_totals(&live) else {
             return;
@@ -947,24 +976,12 @@ impl Sampler {
                 continue;
             }
             let bytes = totals.get(&process.pid).copied().unwrap_or_default();
-            let previous = self
-                .prev_proc_net
-                .get(&process.pid)
-                .filter(|prev| prev.start_epoch_s == process.start_epoch_s);
-            let rate = |now: u64, before: u64| {
-                // saturating_sub also covers the first tick after a pruned
-                // PID reappears, where the counter restarts at zero.
-                now.saturating_sub(before) as f64 / interval_s
-            };
-            let (recv_bps, sent_bps) = match previous {
-                Some(prev) => (
-                    rate(bytes.received, prev.bytes.received),
-                    rate(bytes.sent, prev.bytes.sent),
-                ),
-                // First observation of this process: totals are known, but a
-                // rate needs two points.
-                None => (0.0, 0.0),
-            };
+            let (recv_bps, sent_bps) = process_net_rates(
+                self.prev_proc_net.get(&process.pid),
+                process.start_epoch_s,
+                bytes,
+                now,
+            );
             process.net_recv_total = Some(bytes.received);
             process.net_sent_total = Some(bytes.sent);
             process.net_recv_bps = Some(recv_bps);
@@ -974,6 +991,7 @@ impl Sampler {
                 ProcNetSample {
                     start_epoch_s: process.start_epoch_s,
                     bytes,
+                    at: now,
                 },
             );
         }
@@ -1562,7 +1580,6 @@ impl Sampler {
             .last_tick
             .map_or(1.0, |t| started.duration_since(t).as_secs_f64())
             .clamp(0.05, 3600.0);
-        self.last_tick = Some(started);
 
         // ---- CPU load first ---------------------------------------------------
         // Sampled before everything else so its delta window stays tight and
@@ -1578,6 +1595,9 @@ impl Sampler {
                 "kernel process table query failed; refusing to publish a stale process list",
             ));
         }
+        // Only a tick that goes on to read the counters ends the interval; one
+        // that failed above leaves its time to the next.
+        self.last_tick = Some(started);
         let load = self.last_load.clone();
 
         // ---- refresh raw data --------------------------------------------------
@@ -1964,12 +1984,7 @@ impl Sampler {
                     fallback_user_for_known_role(stem, session, evidence)
                 };
             }
-            if let Some(u) = p.user.as_deref()
-                && u.ends_with('$')
-            {
-                p.user = Some("SYSTEM".to_string());
-                p.user_sid = Some("S-1-5-18".to_string());
-            }
+            canonicalize_machine_account(p, &self.static_hostname);
             // The SID column stays useful for session-0 hosts whose token
             // cannot be opened: the three well-known service accounts have
             // fixed SIDs.
@@ -2021,7 +2036,7 @@ impl Sampler {
         // ---- per-process network (ETW) --------------------------------------------
         // Runs after the process list is final so pruning sees exactly the
         // live PIDs, and after categories so synthetic rows can be skipped.
-        self.apply_process_network(&mut processes, interval_s);
+        self.apply_process_network(&mut processes, started);
         // The per-disk totals the Disk active time column is a share OF. Built
         // from the same perf records `collect_disks` turns into `snap.disks`
         // (one per physical disk), so no row can exceed its disk's active
@@ -2413,6 +2428,29 @@ fn kernel_pseudo_ownership(exe_path: Option<&std::path::Path>) -> Option<bool> {
     }
 }
 
+/// Show LocalSystem as "SYSTEM" where Windows names it by the machine account
+/// (`HOST$`), as it does for some logon sessions.
+///
+/// A trailing `$` alone proves nothing: group managed service accounts end in
+/// one, and an ordinary account can be given such a name to look like the
+/// system. The SID decides; without one, only this computer's own name does.
+fn canonicalize_machine_account(p: &mut ProcessEntry, computer: &str) {
+    let Some(name) = p.user.as_deref().and_then(|user| user.strip_suffix('$')) else {
+        return;
+    };
+    let is_system = match p.user_sid.as_deref() {
+        Some(sid) => sid == "S-1-5-18",
+        None => {
+            let account = name.rsplit('\\').next().unwrap_or(name);
+            !computer.is_empty() && account.eq_ignore_ascii_case(computer)
+        }
+    };
+    if is_system {
+        p.user = Some("SYSTEM".to_string());
+        p.user_sid = Some("S-1-5-18".to_string());
+    }
+}
+
 /// Infer elevation/UAC state from a KNOWN privileged account when the token
 /// itself cannot be queried. SYSTEM, the three service accounts, `NT SERVICE\`
 /// hosts and the DWM/UMFD session accounts all run full tokens without UAC
@@ -2431,8 +2469,7 @@ fn infer_elevation_from_account(p: &mut ProcessEntry) {
         || user.eq_ignore_ascii_case("NETWORK SERVICE")
         || upper.starts_with("NT SERVICE\\")
         || upper.starts_with("DWM-")
-        || upper.starts_with("UMFD-")
-        || upper.ends_with('$');
+        || upper.starts_with("UMFD-");
     if is_service_account {
         p.elevated = Some(true);
         if p.uac_virtualization.is_none() {
@@ -2813,12 +2850,6 @@ fn refine_categories_and_group_apps(processes: &mut [ProcessEntry], window_scan_
 pub(crate) fn canonical_account_name(sid_str: &str, raw_name: &str) -> String {
     if let Some(canonical) = process_ops::well_known_sid_name(sid_str) {
         canonical.to_string()
-    } else if raw_name.ends_with('$') {
-        if sid_str == "S-1-5-18" {
-            "SYSTEM".to_string()
-        } else {
-            process_ops::account_name_of_sid_string(sid_str).unwrap_or_else(|| "SYSTEM".to_string())
-        }
     } else {
         process_ops::account_name_of_sid_string(sid_str).unwrap_or_else(|| raw_name.to_string())
     }
@@ -3796,6 +3827,49 @@ mod tests {
         assert!(is_zombie(1234, None, None, NOW, || false, || false));
     }
 
+    /// Managed service accounts end in `$` too, and so can an ordinary account
+    /// that wants to pass for the system. Neither is SYSTEM, nor elevated.
+    #[test]
+    fn a_dollar_account_with_its_own_sid_keeps_its_name() {
+        let sid = "S-1-5-21-1-2-3-1105";
+        for (user, sid) in [
+            ("CORP\\svc-sql$", Some(sid)),
+            // Even this computer's own name does not outweigh a SID.
+            ("HOST$", Some(sid)),
+            ("CORP\\svc-sql$", None),
+        ] {
+            let mut p = ProcessEntry::new(6300, "sqlservr.exe");
+            p.user = Some(user.to_string());
+            p.user_sid = sid.map(str::to_string);
+            canonicalize_machine_account(&mut p, "HOST");
+            infer_elevation_from_account(&mut p);
+            assert_eq!(p.user.as_deref(), Some(user));
+            assert_eq!(p.user_sid.as_deref(), sid);
+            assert_eq!(p.elevated, None);
+        }
+    }
+
+    /// A tick without an answer must not squeeze two ticks of traffic into one.
+    #[test]
+    fn network_rate_covers_the_time_since_the_last_reading() {
+        let at = Instant::now();
+        let bytes = |received, sent| net_etw::PidBytes { received, sent };
+        let previous = ProcNetSample {
+            start_epoch_s: Some(7),
+            bytes: bytes(1_000, 500),
+            at,
+        };
+        let later = at + std::time::Duration::from_secs(4);
+        let rates = |start| process_net_rates(Some(&previous), start, bytes(9_000, 2_500), later);
+        assert_eq!(rates(Some(7)), (2_000.0, 500.0));
+        assert_eq!(rates(Some(8)), (0.0, 0.0), "another process");
+        assert_eq!(
+            process_net_rates(Some(&previous), Some(7), bytes(0, 0), later),
+            (0.0, 0.0),
+            "restarted counters"
+        );
+    }
+
     #[test]
     fn machine_account_from_sysinfo_is_canonicalized_to_system() {
         // CI failure simulation: In GitHub Actions Windows runners, sysinfo
@@ -3817,12 +3891,7 @@ mod tests {
         // A process entry with a machine account username is canonicalized to SYSTEM.
         let mut p = ProcessEntry::new(6200, "csrss.exe");
         p.user = Some("runnervmuzpk7$".to_string());
-        if let Some(u) = p.user.as_deref()
-            && u.ends_with('$')
-        {
-            p.user = Some("SYSTEM".to_string());
-            p.user_sid = Some("S-1-5-18".to_string());
-        }
+        canonicalize_machine_account(&mut p, "RUNNERVMUZPK7");
         infer_elevation_from_account(&mut p);
         assert_eq!(p.user.as_deref(), Some("SYSTEM"));
         assert_eq!(p.user_sid.as_deref(), Some("S-1-5-18"));

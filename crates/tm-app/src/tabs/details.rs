@@ -3767,6 +3767,43 @@ fn clean_label(s: Option<&str>) -> Option<&str> {
     s.map(str::trim).filter(|v| !v.is_empty())
 }
 
+/// What the snapshot and the names seen earlier say about a parent PID.
+struct KnownParent<'a> {
+    /// Image name and display name.
+    names: Option<(&'a str, &'a str)>,
+    alive: Option<bool>,
+}
+
+/// Look up the parent of `child`. Its PID may belong to an unrelated process by
+/// now, one that started after the child; the real parent has exited then, and
+/// nothing known about the PID describes it.
+fn known_parent<'a>(
+    snapshot: &'a tm_core::Snapshot,
+    history: &'a std::collections::HashMap<u32, (String, String)>,
+    child: &ProcessEntry,
+    pid: u32,
+) -> KnownParent<'a> {
+    match snapshot.process(pid) {
+        Some(parent) if is_plausible_parent(parent, child) => KnownParent {
+            names: Some((&parent.name, &parent.display)),
+            alive: Some(true),
+        },
+        Some(_) => KnownParent {
+            names: None,
+            alive: Some(false),
+        },
+        None => {
+            let names = history
+                .get(&pid)
+                .map(|(name, display)| (name.as_str(), display.as_str()));
+            KnownParent {
+                names,
+                alive: names.map(|_| false),
+            }
+        }
+    }
+}
+
 pub(crate) fn format_parent_process(
     parent_display: Option<&str>,
     parent_name: Option<&str>,
@@ -4828,18 +4865,15 @@ fn process_properties_general(
     let parent = {
         #[cfg(target_os = "windows")]
         let from_security = security.parent.as_ref().map(|info| {
-            let snap_proc = snapshot.process(info.pid);
-            let hist_proc = process_history.get(&info.pid);
+            let known = known_parent(snapshot, process_history, process, info.pid);
             let display = info
                 .display
                 .as_deref()
-                .or_else(|| snap_proc.map(|p| p.display.as_str()))
-                .or_else(|| hist_proc.map(|(_, d)| d.as_str()));
+                .or_else(|| known.names.map(|(_, display)| display));
             let name = info
                 .name
                 .as_deref()
-                .or_else(|| snap_proc.map(|p| p.name.as_str()))
-                .or_else(|| hist_proc.map(|(n, _)| n.as_str()));
+                .or_else(|| known.names.map(|(name, _)| name));
             format_parent_process(display, name, info.pid, Some(info.alive))
         });
         #[cfg(not(target_os = "windows"))]
@@ -4848,23 +4882,13 @@ fn process_properties_general(
         if let Some(formatted) = from_security {
             formatted
         } else if let Some(pid) = process.ppid {
-            if let Some(p) = snapshot.process(pid) {
-                format_parent_process(
-                    (!p.display.is_empty()).then_some(p.display.as_str()),
-                    (!p.name.is_empty()).then_some(p.name.as_str()),
-                    pid,
-                    Some(true),
-                )
-            } else if let Some((name, display)) = process_history.get(&pid) {
-                format_parent_process(
-                    (!display.is_empty()).then_some(display.as_str()),
-                    (!name.is_empty()).then_some(name.as_str()),
-                    pid,
-                    Some(false),
-                )
-            } else {
-                format_parent_process(None, None, pid, None)
-            }
+            let known = known_parent(snapshot, process_history, process, pid);
+            format_parent_process(
+                known.names.map(|(_, display)| display),
+                known.names.map(|(name, _)| name),
+                pid,
+                known.alive,
+            )
         } else {
             "—".into()
         }
@@ -5900,6 +5924,35 @@ fn search_commit_picks_the_first_display_order_match() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_recycled_parent_pid_does_not_name_the_new_process() {
+        let mut snapshot = tm_core::Snapshot::default();
+        let mut parent = ProcessEntry::new(700, "notepad.exe");
+        parent.start_epoch_s = Some(2_000);
+        snapshot.processes.push(parent);
+        let mut child = ProcessEntry::new(800, "explorer.exe");
+        child.ppid = Some(700);
+        let history = std::collections::HashMap::from([
+            (700, ("notepad.exe".to_string(), "Notepad".to_string())),
+            (900, ("userinit.exe".to_string(), "Userinit".to_string())),
+        ]);
+
+        child.start_epoch_s = Some(1_000);
+        let recycled = known_parent(&snapshot, &history, &child, 700);
+        assert_eq!((recycled.names, recycled.alive), (None, Some(false)));
+
+        child.start_epoch_s = Some(3_000);
+        let real = known_parent(&snapshot, &history, &child, 700);
+        assert_eq!(real.names.map(|(name, _)| name), Some("notepad.exe"));
+        assert_eq!(real.alive, Some(true));
+
+        let exited = known_parent(&snapshot, &history, &child, 900);
+        assert_eq!(exited.names, Some(("userinit.exe", "Userinit")));
+        assert_eq!(exited.alive, Some(false));
+        let unknown = known_parent(&snapshot, &history, &child, 901);
+        assert_eq!((unknown.names, unknown.alive), (None, None));
+    }
 
     #[test]
     fn format_parent_process_formats_display_and_binary_name() {

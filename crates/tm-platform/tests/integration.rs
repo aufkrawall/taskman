@@ -447,7 +447,10 @@ fn parent_process_resolution_for_live_and_system_processes() {
         .iter()
         .find(|p| p.name.eq_ignore_ascii_case("svchost.exe") && p.ppid.is_some())
     {
-        let parent_info = tm_platform::win::resolve_parent_process_info(svchost.ppid.unwrap());
+        let parent_info = tm_platform::win::resolve_parent_process_info(
+            svchost.ppid.unwrap(),
+            svchost.start_epoch_s,
+        );
         if parent_info.alive {
             assert!(
                 parent_info.name.is_some(),
@@ -524,8 +527,8 @@ fn explorer_parent_info_matches_the_live_snapshot() {
 fn kill_spawned_child() {
     let actions = tm_platform::create_actions();
 
-    let mut child = std::process::Command::new("cmd")
-        .args(["/C", "ping", "-n", "30", "127.0.0.1"])
+    let mut child = std::process::Command::new("ping")
+        .args(["-n", "30", "127.0.0.1"])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
@@ -552,8 +555,8 @@ fn kill_spawned_child() {
 fn terminated_process_is_immediately_omitted_and_evicted_from_collector() {
     let mut collector = tm_platform::create_collector();
 
-    let mut child = std::process::Command::new("cmd")
-        .args(["/C", "ping", "-n", "30", "127.0.0.1"])
+    let mut child = std::process::Command::new("ping")
+        .args(["-n", "30", "127.0.0.1"])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
@@ -615,8 +618,8 @@ fn terminated_process_is_immediately_omitted_and_evicted_from_collector() {
 #[test]
 fn suspend_resume_own_child() {
     let actions = tm_platform::create_actions();
-    let mut child = std::process::Command::new("cmd")
-        .args(["/C", "ping", "-n", "10", "127.0.0.1"])
+    let mut child = std::process::Command::new("ping")
+        .args(["-n", "10", "127.0.0.1"])
         .stdout(std::process::Stdio::null())
         .spawn()
         .expect("spawn");
@@ -632,8 +635,8 @@ fn suspend_resume_own_child() {
 #[cfg(target_os = "windows")]
 #[test]
 fn sampled_snapshot_carries_command_lines() {
-    let mut child = std::process::Command::new("cmd")
-        .args(["/C", "ping", "-n", "30", "127.0.0.1"])
+    let mut child = std::process::Command::new("ping")
+        .args(["-n", "30", "127.0.0.1"])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
@@ -650,7 +653,7 @@ fn sampled_snapshot_carries_command_lines() {
         .expect("child in snapshot");
     let cmdline = entry.command_line.as_deref().expect("command line set");
     assert!(
-        cmdline.to_ascii_lowercase().contains("ping -n 30"),
+        cmdline.to_ascii_lowercase().contains("-n 30 127.0.0.1"),
         "unexpected command line: {cmdline}"
     );
     let _ = child.kill();
@@ -718,8 +721,8 @@ fn efficiency_mode_state_is_known_for_own_process() {
     // because the sampler caches per-pid attributes for ATTR_REFRESH_TTL; the
     // test asserts the query, not the cache.
     let actions = tm_platform::create_actions();
-    let mut child = std::process::Command::new("cmd")
-        .args(["/C", "ping", "-n", "30", "127.0.0.1"])
+    let mut child = std::process::Command::new("ping")
+        .args(["-n", "30", "127.0.0.1"])
         .stdout(std::process::Stdio::null())
         .spawn()
         .expect("spawn");
@@ -942,8 +945,8 @@ fn module_unload_releases_one_reference_per_explicit_request() {
     // The LOCAL action surface: this test pins the unload implementation and
     // loader semantics rather than the installed broker generation.
     let actions = tm_platform::win::WinActions;
-    let mut child = std::process::Command::new("cmd")
-        .args(["/C", "ping", "-n", "30", "127.0.0.1"])
+    let mut child = std::process::Command::new("ping")
+        .args(["-n", "30", "127.0.0.1"])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()

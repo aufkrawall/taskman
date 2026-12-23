@@ -207,6 +207,12 @@ pub fn remove_task_manager_replacement_for_deleted_exe(exe: &std::path::Path) ->
     taskmgr_replacement::remove_for_deleted_exe(exe)
 }
 
+/// Uninstall cleanup of the per-user registry values that name `exe`, in the
+/// hive of the user `sid`. Returns how many were removed.
+pub fn remove_user_registration_for_deleted_exe(sid: &str, exe: &std::path::Path) -> Result<usize> {
+    autostart::remove_for_deleted_exe(sid, exe)
+}
+
 /// Entry point used only by the short-lived elevated helper that opens the
 /// built-in Task Manager while preserving TaskMan's IFEO replacement.
 pub fn launch_native_task_manager_direct() -> Result<()> {

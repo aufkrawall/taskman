@@ -1635,13 +1635,11 @@ impl TaskManApp {
             let queued_identity = identity.clone();
             let job = move || {
                 let outcome = (|| -> Result<(), tm_core::TmError> {
-                    if let Some(priority) = rule.priority {
-                        actions.set_priority_checked(
-                            identity.pid,
-                            identity.start_epoch_s,
-                            priority,
-                        )?;
-                    }
+                    // A refused priority must not cost the rule its affinity,
+                    // so it is reported at the end.
+                    let priority = rule.priority.map_or(Ok(()), |priority| {
+                        actions.set_priority_checked(identity.pid, identity.start_epoch_s, priority)
+                    });
                     if let Some(saved_mask) = rule.affinity_mask {
                         let system_mask = actions.system_affinity_mask()?;
                         let mask = saved_mask & system_mask;
@@ -1657,7 +1655,7 @@ impl TaskManApp {
                             mask,
                         )?;
                     }
-                    Ok(())
+                    priority
                 })();
                 tm_core::sync::lock(&results).push(ProcessRuleResult {
                     identity: completed_identity,
@@ -3889,6 +3887,17 @@ mod tests {
 
     /// Audit §10: history capacity derives from the configured graph window
     /// sampled at the fastest speed, clamped to sane bounds.
+    /// The settings offer every page as start page, so the loader has to accept
+    /// every one of them.
+    #[test]
+    fn every_page_survives_as_start_page() {
+        for tab in Tab::ALL {
+            let ini = format!("[general]\ndefault_start_page={}\n", tab.key());
+            let settings = Settings::from_ini_text(&ini);
+            assert_eq!(Tab::from_key(&settings.default_start_page), Some(tab));
+        }
+    }
+
     #[test]
     fn history_cap_matches_window_and_speed() {
         // 60 s at 0.5 s fastest interval = 120 points.

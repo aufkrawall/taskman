@@ -1029,7 +1029,12 @@ pub fn is_plausible_parent(parent: &ProcessEntry, child: &ProcessEntry) -> bool 
     if let (Some(parent), Some(child)) = (parent.boot_start_ticks, child.boot_start_ticks) {
         return parent <= child;
     }
-    match (parent.start_epoch_s, child.start_epoch_s) {
+    parent_start_is_plausible(parent.start_epoch_s, child.start_epoch_s)
+}
+
+/// [`is_plausible_parent`] for callers that only hold the two creation times.
+pub fn parent_start_is_plausible(parent_start: Option<i64>, child_start: Option<i64>) -> bool {
+    match (parent_start, child_start) {
         (Some(parent_start), Some(child_start)) => {
             if parent_start >= HIGH_RES_EPOCH_THRESHOLD && child_start >= HIGH_RES_EPOCH_THRESHOLD {
                 parent_start <= child_start

@@ -2065,6 +2065,8 @@ fn create_process_dump_response(
             "dump target must be a regular file owned by the caller",
         );
     }
+    // Early answer only; `write_core_dump` repeats the check on the stopped
+    // process, which is the one that counts.
     if let Err(error) = process_dump::check_same_uid_dumpable(pid, caller_uid) {
         return Response::error(Refusal::Rejected, error.to_string());
     }
@@ -2074,7 +2076,14 @@ fn create_process_dump_response(
         WireDumpType::Normal => DumpType::Normal,
         WireDumpType::Full => DumpType::Full,
     };
-    match process_dump::write_core_dump(pid, Some(start_ticks), dt, &mut file, None) {
+    match process_dump::write_core_dump(
+        pid,
+        Some(start_ticks),
+        Some(caller_uid),
+        dt,
+        &mut file,
+        None,
+    ) {
         Ok(()) => Response::Done,
         Err(error) => error_response(error),
     }

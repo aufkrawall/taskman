@@ -124,8 +124,8 @@ const PIPE_REARM_BACKOFF: std::time::Duration = std::time::Duration::from_millis
 const PIPE_BUSY_RETRY: std::time::Duration = std::time::Duration::from_millis(1000);
 const PIPE_BUSY_WAIT_MS: u32 = 250;
 const MANIFEST_SCHEMA: u32 = 1;
-const CLIENT_REGISTRY_KEY: &str = r"Software\TaskMan";
-const CLIENT_REGISTRY_VALUE: &str = "CoreServiceGui";
+pub(super) const CLIENT_REGISTRY_KEY: &str = r"Software\TaskMan";
+pub(super) const CLIENT_REGISTRY_VALUE: &str = "CoreServiceGui";
 
 /// The pipe access the installing user's ACE grants and the client requests:
 /// FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE.
@@ -2152,12 +2152,23 @@ fn checked_target(
     super::process_ops::refuse_critical_process(pid)
 }
 
+/// Whether `name` can name a service at all: the SCM's own rule, no stricter.
+/// Real names contain `$` (`MSSQL$SQLEXPRESS`), parentheses and more, and a
+/// rejection here is final for the client.
 fn valid_service_name(name: &str) -> bool {
     !name.is_empty()
-        && name.len() <= 256
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b' '))
+        && name.encode_utf16().count() <= 256
+        && !name
+            .chars()
+            .any(|c| matches!(c, '/' | '\\') || c.is_control())
+}
+
+/// Whether a client may have the broker control the service `name`. The broker
+/// itself is off limits, in any spelling a case-insensitive lookup could match.
+fn broker_may_control_service(name: &str) -> bool {
+    valid_service_name(name)
+        && name.to_lowercase() != SERVICE_NAME.to_lowercase()
+        && name.to_uppercase() != SERVICE_NAME.to_uppercase()
 }
 
 /// How long the broker keeps the network trace alive after the last request.
@@ -2193,15 +2204,29 @@ fn net_trace() -> &'static std::sync::Mutex<Option<NetTrace>> {
 /// caller, decides what is live: it is the one holding the cumulative map, and
 /// trusting a pid list from the client would let the client shape the answer.
 fn process_network_sample() -> ProcessNetworkSample {
+    process_network_sample_with(&|| {
+        super::net_etw::NetworkUsage::start(super::net_etw::TraceRole::Service)
+    })
+}
+
+/// [`process_network_sample`] with the session start injectable for tests.
+fn process_network_sample_with(
+    start: &dyn Fn() -> Option<super::net_etw::NetworkUsage>,
+) -> ProcessNetworkSample {
     let mut slot = match net_trace().lock() {
         Ok(slot) => slot,
         Err(poisoned) => poisoned.into_inner(),
     };
+    // Checked under the slot's lock: shutdown sets the flag before it takes the
+    // lock to stop the session, so none can be started behind its back.
+    if broker_is_stopping(FileTraceHost::Service) {
+        return ProcessNetworkSample::default();
+    }
     if slot.as_ref().is_some_and(|trace| !trace.usage.is_running()) {
         // Stopped underneath the broker: its totals are frozen. Replace the
         // session in place so the slot's one watchdog keeps covering it.
         tracing::warn!("broker network trace ended unexpectedly; restarting it");
-        match super::net_etw::NetworkUsage::start(super::net_etw::TraceRole::Service) {
+        match start() {
             Some(usage) => {
                 if let Some(trace) = slot.as_mut() {
                     trace.usage = usage;
@@ -2224,7 +2249,7 @@ fn process_network_sample() -> ProcessNetworkSample {
         }
     }
     if slot.is_none() {
-        match super::net_etw::NetworkUsage::start(super::net_etw::TraceRole::Service) {
+        match start() {
             Some(usage) => {
                 *slot = Some(NetTrace {
                     usage,
@@ -2389,16 +2414,27 @@ fn disk_trace() -> &'static std::sync::Mutex<Option<DiskTrace>> {
 /// since the previous request. As with the network counters, the service — not
 /// the caller — decides which processes are live.
 fn process_disk_sample() -> ProcessDiskSample {
+    process_disk_sample_with(&|| super::disk_etw::DiskUsage::start(super::etw::TraceRole::Service))
+}
+
+/// [`process_disk_sample`] with the session start injectable for tests.
+fn process_disk_sample_with(
+    start: &dyn Fn() -> Option<super::disk_etw::DiskUsage>,
+) -> ProcessDiskSample {
     let mut slot = match disk_trace().lock() {
         Ok(slot) => slot,
         Err(poisoned) => poisoned.into_inner(),
     };
+    // Under the lock for the same reason as in the network trace.
+    if broker_is_stopping(FileTraceHost::Service) {
+        return ProcessDiskSample::default();
+    }
     if slot.as_ref().is_some_and(|trace| !trace.usage.is_running()) {
         // Same as the network trace; the fresh session's first window is too
         // short to divide by, so this tick stays unknown either way.
         tracing::warn!("broker disk trace ended unexpectedly; restarting it");
         let now = std::time::Instant::now();
-        if let Some(usage) = super::disk_etw::DiskUsage::start(super::etw::TraceRole::Service)
+        if let Some(usage) = start()
             && let Some(trace) = slot.as_mut()
         {
             trace.usage = usage;
@@ -2411,7 +2447,7 @@ fn process_disk_sample() -> ProcessDiskSample {
         return ProcessDiskSample::default();
     }
     if slot.is_none() {
-        match super::disk_etw::DiskUsage::start(super::etw::TraceRole::Service) {
+        match start() {
             Some(usage) => {
                 *slot = Some(DiskTrace {
                     usage,
@@ -2615,11 +2651,35 @@ fn spawn_net_trace_watchdog() -> bool {
 /// * a running GUI renewed its `WhileRunning` lease within [`FILE_TRACE_IDLE`].
 ///
 /// Background starts (lease and boot-time) use ONLY the private `SystemFile`
-/// session and never claim the exclusive singleton `NT Kernel Logger`.
+/// session and never claim the exclusive singleton `NT Kernel Logger`. An open
+/// dialog may have to fall back to that logger; such a session serves the
+/// dialog only and neither a lease nor `Always` keeps it alive.
 struct FileTrace {
+    /// Which maintenance thread this trace belongs to. A thread that wakes up
+    /// to a slot holding another trace is a leftover and ends.
+    id: u64,
     usage: super::file_etw::FileEtw,
     last_sample: Option<std::time::Instant>,
     last_lease: Option<std::time::Instant>,
+}
+
+impl FileTrace {
+    fn next_id() -> u64 {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn should_stop(&self, host: FileTraceHost, now: std::time::Instant) -> bool {
+        let always_on = matches!(host, FileTraceHost::Service)
+            && SERVICE_FILE_TRACE_ALWAYS.load(std::sync::atomic::Ordering::Acquire);
+        file_trace_should_stop(
+            always_on,
+            self.usage.holds_kernel_logger(),
+            self.last_sample,
+            self.last_lease,
+            now,
+        )
+    }
 }
 
 /// How long an active per-file trace stays alive after the last `ProcessFileIo`
@@ -2634,17 +2694,20 @@ fn file_trace_is_idle(last_used: std::time::Instant, now: std::time::Instant) ->
     now.saturating_duration_since(last_used) >= FILE_TRACE_IDLE
 }
 
+/// `exclusive`: the session is the machine's one `NT Kernel Logger`, which only
+/// an open dialog may hold; background tracking must not lock out other tools.
 fn file_trace_should_stop(
     always_on: bool,
+    exclusive: bool,
     last_sample: Option<std::time::Instant>,
     last_lease: Option<std::time::Instant>,
     now: std::time::Instant,
 ) -> bool {
-    if always_on {
+    if always_on && !exclusive {
         return false;
     }
     let sample_active = last_sample.is_some_and(|at| !file_trace_is_idle(at, now));
-    let lease_active = last_lease.is_some_and(|at| !file_trace_is_idle(at, now));
+    let lease_active = !exclusive && last_lease.is_some_and(|at| !file_trace_is_idle(at, now));
     !sample_active && !lease_active
 }
 
@@ -2720,7 +2783,7 @@ fn broker_is_stopping(host: FileTraceHost) -> bool {
 /// Returns whether the thread was started: a session is only kept with its
 /// watchdog ([`keep_watched`]) so it is always stopped after
 /// [`FILE_TRACE_IDLE`] without a request.
-fn spawn_file_trace_maintenance(host: FileTraceHost) -> bool {
+fn spawn_file_trace_maintenance(host: FileTraceHost, id: u64) -> bool {
     std::thread::Builder::new()
         .name(host.watchdog_thread().into())
         .spawn(move || {
@@ -2743,18 +2806,12 @@ fn spawn_file_trace_maintenance(host: FileTraceHost) -> bool {
                     *slot = None;
                     return;
                 }
-                let Some(trace) = slot.as_mut() else {
+                let Some(trace) = slot.as_mut().filter(|trace| trace.id == id) else {
+                    // Stopped, or already replaced by a trace with a thread of
+                    // its own.
                     return;
                 };
-                let always_on = matches!(host, FileTraceHost::Service)
-                    && SERVICE_FILE_TRACE_ALWAYS.load(std::sync::atomic::Ordering::Acquire);
-                if file_trace_should_stop(
-                    always_on,
-                    trace.last_sample,
-                    trace.last_lease,
-                    std::time::Instant::now(),
-                ) || !trace.usage.is_running()
-                {
+                if trace.should_stop(host, std::time::Instant::now()) || !trace.usage.is_running() {
                     *slot = None;
                     return;
                 }
@@ -2799,14 +2856,16 @@ fn ensure_file_trace(host: FileTraceHost, as_lease: bool, start: &FileTraceStart
                 drop(usage);
                 return false;
             }
+            let id = FileTrace::next_id();
             let kept = keep_watched(
                 &mut slot,
                 FileTrace {
+                    id,
                     usage,
                     last_sample: None,
                     last_lease: as_lease.then_some(now),
                 },
-                || spawn_file_trace_maintenance(host),
+                || spawn_file_trace_maintenance(host, id),
             );
             if !kept {
                 tracing::error!(
@@ -2839,14 +2898,7 @@ fn release_file_trace_lease(host: FileTraceHost) {
         return;
     };
     trace.last_lease = None;
-    let always_on = matches!(host, FileTraceHost::Service)
-        && SERVICE_FILE_TRACE_ALWAYS.load(std::sync::atomic::Ordering::Acquire);
-    if file_trace_should_stop(
-        always_on,
-        trace.last_sample,
-        None,
-        std::time::Instant::now(),
-    ) {
+    if trace.should_stop(host, std::time::Instant::now()) {
         *slot = None;
     }
 }
@@ -3048,14 +3100,16 @@ fn file_trace_sample(
     if slot.is_none() {
         match start(host.role()) {
             Ok(usage) => {
+                let id = FileTrace::next_id();
                 let kept = keep_watched(
                     &mut slot,
                     FileTrace {
+                        id,
                         usage,
                         last_sample: Some(std::time::Instant::now()),
                         last_lease: None,
                     },
-                    || spawn_file_trace_maintenance(host),
+                    || spawn_file_trace_maintenance(host, id),
                 );
                 if !kept {
                     tracing::error!(
@@ -3662,7 +3716,7 @@ fn dispatch(
             })
         }
         BrokerRequest::ControlService { name, action } => {
-            if !valid_service_name(&name) || name.eq_ignore_ascii_case(SERVICE_NAME) {
+            if !broker_may_control_service(&name) {
                 return Err(TmError::platform("broker service", "invalid service name"));
             }
             actions.control_service(&name, action)?;
@@ -4787,7 +4841,13 @@ fn write_manifest(manifest: &BrokerManifest) -> Result<()> {
     set_path_security(&destination, SERVICE_DATA_SDDL)
 }
 
-const REQUIRED_SERVICE_PRIVILEGES: [&str; 2] = ["SeDebugPrivilege", "SeSystemProfilePrivilege"];
+/// `SeIncreaseBasePriorityPrivilege` is what the realtime priority class needs;
+/// without it Windows sets High instead.
+const REQUIRED_SERVICE_PRIVILEGES: [&str; 3] = [
+    "SeDebugPrivilege",
+    "SeSystemProfilePrivilege",
+    "SeIncreaseBasePriorityPrivilege",
+];
 
 fn required_service_privileges() -> Vec<u16> {
     let mut privileges = Vec::new();
@@ -5117,9 +5177,10 @@ mod tests {
     #[test]
     fn service_required_privileges_include_system_profile_as_multi_sz() {
         let actual = required_service_privileges();
-        let expected: Vec<u16> = "SeDebugPrivilege\0SeSystemProfilePrivilege\0\0"
-            .encode_utf16()
-            .collect();
+        let expected: Vec<u16> =
+            "SeDebugPrivilege\0SeSystemProfilePrivilege\0SeIncreaseBasePriorityPrivilege\0\0"
+                .encode_utf16()
+                .collect();
         assert_eq!(actual, expected);
     }
 
@@ -6209,6 +6270,32 @@ mod tests {
         assert!(!valid_service_name(""));
         assert!(!valid_service_name("bad\\name"));
         assert!(!valid_service_name("bad\nname"));
+        assert!(!valid_service_name("bad/name"));
+        assert!(!valid_service_name("bad\0name"));
+        assert!(valid_service_name(&"x".repeat(256)));
+        assert!(!valid_service_name(&"x".repeat(257)));
+    }
+
+    /// The broker's answer is final, so a name it wrongly refuses cannot be
+    /// controlled at all while the service is installed.
+    #[test]
+    fn real_service_names_are_controllable_but_the_broker_is_not() {
+        for name in [
+            "MSSQL$SQLEXPRESS",
+            "Intel(R) Capability Licensing Service",
+            "vendor@service+1",
+            "Dienst für Geräte",
+        ] {
+            assert!(broker_may_control_service(name), "refused {name}");
+        }
+        for own in [
+            SERVICE_NAME,
+            "taskmancore",
+            "TASKMANCORE",
+            "Tas\u{212A}manCore",
+        ] {
+            assert!(!broker_may_control_service(own), "accepted {own}");
+        }
     }
 
     #[test]
@@ -6572,6 +6659,10 @@ mod tests {
     /// to must differ, or one host reclaims the other's session.
     #[test]
     fn each_host_starts_its_own_session() {
+        // Other tests pretend that the broker is stopping, which refuses a start.
+        let _serial = TEST_OVERRIDE_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let asked = std::sync::Mutex::new(Vec::new());
         let record = |role: super::super::etw::TraceRole| {
             asked.lock().unwrap().push(role);
@@ -6877,6 +6968,31 @@ mod tests {
         );
     }
 
+    /// The network and disk traces follow the same shutdown rule: a request
+    /// still in flight must not leave a session behind.
+    #[test]
+    fn network_and_disk_requests_start_nothing_while_the_broker_is_stopping() {
+        let _serial = TEST_OVERRIDE_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let count = || {
+            calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        };
+        BROKER_STOPPING.store(true, std::sync::atomic::Ordering::Release);
+        let network = process_network_sample_with(&|| {
+            count();
+            None
+        });
+        let disk = process_disk_sample_with(&|| {
+            count();
+            None
+        });
+        BROKER_STOPPING.store(false, std::sync::atomic::Ordering::Release);
+        assert!(!network.active && !disk.active);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
     #[test]
     fn file_trace_idle_predicate_expires_after_idle_window() {
         let start = std::time::Instant::now();
@@ -6895,16 +7011,51 @@ mod tests {
         let expired = start + FILE_TRACE_IDLE;
 
         // Always-on keeps the trace alive even with no sample or lease.
-        assert!(!file_trace_should_stop(true, None, None, expired));
+        assert!(!file_trace_should_stop(true, false, None, None, expired));
         // Neither always-on, sample, nor lease -> stop immediately.
-        assert!(file_trace_should_stop(false, None, None, start));
+        assert!(file_trace_should_stop(false, false, None, None, start));
         // Fresh GUI lease keeps it alive; releasing lease stops immediately
         // when no dialog sample is fresh.
-        assert!(!file_trace_should_stop(false, None, Some(start), fresh));
-        assert!(file_trace_should_stop(false, None, Some(start), expired));
+        assert!(!file_trace_should_stop(
+            false,
+            false,
+            None,
+            Some(start),
+            fresh
+        ));
+        assert!(file_trace_should_stop(
+            false,
+            false,
+            None,
+            Some(start),
+            expired
+        ));
         // Fresh dialog sample keeps it alive even after GUI lease is released.
-        assert!(!file_trace_should_stop(false, Some(start), None, fresh));
-        assert!(file_trace_should_stop(false, Some(start), None, expired));
+        assert!(!file_trace_should_stop(
+            false,
+            false,
+            Some(start),
+            None,
+            fresh
+        ));
+        assert!(file_trace_should_stop(
+            false,
+            false,
+            Some(start),
+            None,
+            expired
+        ));
+
+        // The exclusive kernel logger belongs to an open dialog only: neither
+        // `Always` nor a lease may keep other tracing tools locked out.
+        assert!(!file_trace_should_stop(
+            true,
+            true,
+            Some(start),
+            Some(start),
+            fresh
+        ));
+        assert!(file_trace_should_stop(true, true, None, Some(start), fresh));
     }
 
     #[test]

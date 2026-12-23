@@ -1006,8 +1006,20 @@ pub fn list_kernel_drivers_with_bases(
         }
     }
 
+    if !ok {
+        // The list outgrew the buffer every time. Going on without it would
+        // show registered drivers as missing.
+        unsafe {
+            let _ = scm::CloseServiceHandle(mgr);
+        }
+        return Err(TmError::platform(
+            "EnumServicesStatusExW",
+            "the driver list kept changing while it was read",
+        ));
+    }
+
     let mut out = Vec::with_capacity(returned as usize + loaded_mods.len());
-    if ok && returned > 0 {
+    if returned > 0 {
         let entries = unsafe {
             std::slice::from_raw_parts(
                 buf.as_ptr().cast::<scm::ENUM_SERVICE_STATUS_PROCESSW>(),

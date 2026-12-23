@@ -134,11 +134,40 @@ struct PtraceGuard {
     seized_tids: Vec<libc::pid_t>,
 }
 
+/// Rounds of listing and stopping threads before a target that keeps creating
+/// new ones is given up on.
+const MAX_SEIZE_ROUNDS: usize = 256;
+
 impl PtraceGuard {
-    fn seize_all(tids: &[u32]) -> Result<Self> {
+    /// Stop every thread of `pid`, including those created while the others
+    /// were being stopped: one thread left running could still `exec` another
+    /// program into the process that is about to be read.
+    fn seize_all(pid: u32) -> Result<Self> {
         let mut guard = Self {
-            seized_tids: Vec::with_capacity(tids.len()),
+            seized_tids: Vec::new(),
         };
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..MAX_SEIZE_ROUNDS {
+            let mut fresh = super::process_tids(pid);
+            fresh.retain(|&tid| seen.insert(tid));
+            if fresh.is_empty() {
+                if guard.seized_tids.is_empty() {
+                    return Err(TmError::platform(
+                        "ptrace_seize",
+                        "no live threads could be seized",
+                    ));
+                }
+                return Ok(guard);
+            }
+            guard.seize(&fresh)?;
+        }
+        Err(TmError::platform(
+            "ptrace_seize",
+            "the process keeps creating threads",
+        ))
+    }
+
+    fn seize(&mut self, tids: &[u32]) -> Result<()> {
         for &tid in tids {
             let Ok(tid_t) = libc::pid_t::try_from(tid) else {
                 continue;
@@ -164,7 +193,7 @@ impl PtraceGuard {
                 }
                 return Err(TmError::platform("ptrace_seize", err.to_string()));
             }
-            guard.seized_tids.push(tid_t);
+            self.seized_tids.push(tid_t);
 
             let rc = unsafe {
                 libc::ptrace(
@@ -193,13 +222,7 @@ impl PtraceGuard {
                 break;
             }
         }
-        if guard.seized_tids.is_empty() {
-            return Err(TmError::platform(
-                "ptrace_seize",
-                "no live threads could be seized",
-            ));
-        }
-        Ok(guard)
+        Ok(())
     }
 }
 
@@ -239,9 +262,16 @@ impl Drop for PtraceGuard {
 }
 
 /// Write an ELF64 `ET_CORE` dump of `pid` to `out`.
+/// Write a core dump of `pid` to `out`.
+///
+/// `required_uid` is for a caller that may read more than the user it acts
+/// for: the target must pass [`check_same_uid_dumpable`] for that user while
+/// all its threads are stopped. A check made earlier proves nothing, because
+/// PID and start time survive an `exec` of a setuid program.
 pub(super) fn write_core_dump(
     pid: u32,
     expected_start_ticks: Option<i64>,
+    required_uid: Option<u32>,
     dump_type: DumpType,
     out: &mut File,
     progress: Option<&dyn Fn(u64, u64)>,
@@ -257,10 +287,8 @@ pub(super) fn write_core_dump(
     }
 
     super::verify_process_identity(pid, expected_start_ticks)?;
-    let tids = super::process_tids(pid);
+    let guard = PtraceGuard::seize_all(pid)?;
     super::verify_process_identity(pid, expected_start_ticks)?;
-
-    let guard = PtraceGuard::seize_all(&tids)?;
 
     let mut thread_regs = Vec::with_capacity(guard.seized_tids.len());
     let mut stack_pointers = Vec::with_capacity(guard.seized_tids.len());
@@ -271,6 +299,11 @@ pub(super) fn write_core_dump(
         }
         let fprs = read_regset(tid, NT_PRFPREG, FPREGSET_BYTES).ok();
         thread_regs.push((tid as u32, gprs, fprs));
+    }
+    // Every register read above succeeded, so every thread is still stopped and
+    // the process stays the program it is now. Nothing has been written yet.
+    if let Some(uid) = required_uid {
+        check_same_uid_dumpable(pid, uid)?;
     }
 
     let maps_text = std::fs::read_to_string(format!("/proc/{pid}/maps"))
@@ -722,8 +755,35 @@ ffffffffff600000-ffffffffff601000 --xp 00000000 00:00 0 [vsyscall]\n\
         let path = std::env::temp_dir().join(format!("tm-core-test-{pid}.core"));
         let mut file = File::create(&path).expect("create temp core file");
 
-        write_core_dump(pid, Some(start_ticks), DumpType::Minimal, &mut file, None)
-            .expect("write minimal core dump");
+        let uid = std::fs::metadata(format!("/proc/{pid}"))
+            .expect("child owner")
+            .uid();
+        // The broker's check has to hold for the stopped process, not only
+        // before: a target that changed hands must leave the file empty.
+        let refused = write_core_dump(
+            pid,
+            Some(start_ticks),
+            Some(uid + 1),
+            DumpType::Full,
+            &mut file,
+            None,
+        );
+        assert!(
+            matches!(&refused, Err(TmError::Io(error))
+                if error.kind() == std::io::ErrorKind::PermissionDenied),
+            "{refused:?}"
+        );
+        assert_eq!(file.metadata().expect("core file").len(), 0);
+
+        write_core_dump(
+            pid,
+            Some(start_ticks),
+            Some(uid),
+            DumpType::Minimal,
+            &mut file,
+            None,
+        )
+        .expect("write minimal core dump");
 
         let bytes = std::fs::read(&path).expect("read core dump");
         assert!(bytes.len() >= 64 + 56 * 2);

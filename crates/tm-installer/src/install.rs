@@ -100,6 +100,7 @@ pub fn uninstall_steps() -> Vec<&'static str> {
         "Stop running TRusty Task Man",
         "Remove background service",
         "Remove shortcuts",
+        "Remove autostart entry",
         "Remove program files",
         "Remove uninstaller from Settings",
     ]
@@ -460,6 +461,19 @@ pub fn uninstall(opts: &Options, emit: Sink<'_>) -> Result<()> {
             StepState::Done,
             format!("removed {removed} shortcut(s)"),
         );
+        at += 1;
+
+        // Best-effort like the shortcuts: a leftover entry starts nothing.
+        step(at, StepState::Running, "removing autostart entry".into());
+        let detail = match tm_platform::win::remove_user_registration_for_deleted_exe(
+            &sid,
+            &installed_gui,
+        ) {
+            Ok(0) => "no autostart entry".to_string(),
+            Ok(_) => "removed".to_string(),
+            Err(error) => format!("autostart entry kept: {error}"),
+        };
+        step(at, StepState::Done, detail);
         at += 1;
 
         // Files before ARP cleanup. Setup may live INSIDE the tree (the ARP

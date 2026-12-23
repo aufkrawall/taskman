@@ -442,20 +442,31 @@ pub fn process_security_info(
 /// Resolve parent process metadata (executable name, version description, path,
 /// and live status) for `parent_pid`. Works without elevation through NT query fallback,
 /// and when called by the LocalSystem broker has full access to query elevated and service processes.
-pub fn resolve_parent_process_info(parent_pid: u32) -> ProcessParentInfo {
+///
+/// `child_start` is the child's creation time. The process that holds
+/// `parent_pid` now can have received a PID the real parent gave up; it then
+/// started after the child, and the parent is reported as gone.
+pub fn resolve_parent_process_info(parent_pid: u32, child_start: Option<i64>) -> ProcessParentInfo {
+    let gone = || ProcessParentInfo {
+        pid: parent_pid,
+        name: None,
+        display: None,
+        path: None,
+        alive: false,
+    };
     if parent_pid == 0 {
-        return ProcessParentInfo {
-            pid: 0,
-            name: None,
-            display: None,
-            path: None,
-            alive: false,
-        };
+        return gone();
     }
 
     // Try opening parent process with PROCESS_QUERY_LIMITED_INFORMATION
     let parent_handle = open_process(parent_pid, th::PROCESS_QUERY_LIMITED_INFORMATION);
     if let Ok(ph) = parent_handle {
+        if !tm_core::model::parent_start_is_plausible(creation_epoch_from_handle(ph), child_start) {
+            unsafe {
+                let _ = CloseHandle(ph);
+            }
+            return gone();
+        }
         const STILL_ACTIVE: u32 = 259;
         let mut exit_code = 0u32;
         let alive = unsafe { th::GetExitCodeProcess(ph, &mut exit_code) }.is_ok()
@@ -526,7 +537,12 @@ pub fn resolve_parent_process_info(parent_pid: u32) -> ProcessParentInfo {
 
     // Handle could not be opened (e.g. elevated/SYSTEM process when caller is unelevated).
     // NtQuerySystemInformation(SystemProcessIdInformation) queries the image without a handle.
-    if let Some(path) = super::image_path::of_pid(parent_pid) {
+    if let Some(path) = super::image_path::of_pid(parent_pid)
+        && tm_core::model::parent_start_is_plausible(
+            super::cpu_load::current_creation_epoch(parent_pid),
+            child_start,
+        )
+    {
         let path_str = path.to_string_lossy().into_owned();
         let p = std::path::Path::new(&path_str);
         let name = p.file_name().map(|f| f.to_string_lossy().into_owned());
@@ -546,13 +562,7 @@ pub fn resolve_parent_process_info(parent_pid: u32) -> ProcessParentInfo {
     }
 
     // Process is no longer running (terminated / non-existent)
-    ProcessParentInfo {
-        pid: parent_pid,
-        name: None,
-        display: None,
-        path: None,
-        alive: false,
-    }
+    gone()
 }
 
 /// Query parent PID from an open process handle via `NtQueryInformationProcess(ProcessBasicInformation)`
@@ -580,7 +590,10 @@ pub(crate) fn query_process_parent_info(process: HANDLE) -> Option<ProcessParent
         return None;
     }
 
-    Some(resolve_parent_process_info(parent_pid))
+    Some(resolve_parent_process_info(
+        parent_pid,
+        creation_epoch_from_handle(process),
+    ))
 }
 
 /// Refuse operations that can destabilize the entire machine. The service
@@ -1850,32 +1863,52 @@ pub fn suspend_process_checked(
 /// used kept ticking the OLD priority, and an out-of-band refresh re-read the
 /// cache instead of the process. Recording the PID here makes the very next
 /// sample query it natively again.
-static CHANGED_ATTRS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
-/// Lock-free fast path: the sampler asks once per tick and almost always
-/// finds nothing.
-static CHANGED_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static CHANGED_ATTRS: ChangedAttrs = ChangedAttrs::new();
+
+struct ChangedAttrs {
+    pids: std::sync::Mutex<Vec<u32>>,
+    /// Lock-free fast path: the sampler asks once per tick and almost always
+    /// finds nothing.
+    any: std::sync::atomic::AtomicBool,
+}
+
+impl ChangedAttrs {
+    const fn new() -> Self {
+        Self {
+            pids: std::sync::Mutex::new(Vec::new()),
+            any: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn note(&self, pid: u32) {
+        if let Ok(mut pending) = self.pids.lock() {
+            if !pending.contains(&pid) {
+                pending.push(pid);
+            }
+            self.any.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    fn take(&self) -> Vec<u32> {
+        if !self.any.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            return Vec::new();
+        }
+        match self.pids.lock() {
+            Ok(mut pending) => std::mem::take(&mut *pending),
+            Err(_) => Vec::new(),
+        }
+    }
+}
 
 /// Record that `pid`'s cached attributes are stale. Cheap and infallible;
 /// a poisoned lock only means one refresh is skipped, never a failed action.
 pub fn note_attrs_changed(pid: u32) {
-    if let Ok(mut pending) = CHANGED_ATTRS.lock() {
-        if !pending.contains(&pid) {
-            pending.push(pid);
-        }
-        CHANGED_ANY.store(true, std::sync::atomic::Ordering::Release);
-    }
+    CHANGED_ATTRS.note(pid);
 }
 
 /// Take every PID recorded since the last call.
 pub fn take_changed_attrs() -> Vec<u32> {
-    use std::sync::atomic::Ordering;
-    if !CHANGED_ANY.swap(false, Ordering::AcqRel) {
-        return Vec::new();
-    }
-    match CHANGED_ATTRS.lock() {
-        Ok(mut pending) => std::mem::take(&mut *pending),
-        Err(_) => Vec::new(),
-    }
+    CHANGED_ATTRS.take()
 }
 
 // ------------------------------------------------------------------ priority / affinity
@@ -1902,14 +1935,35 @@ pub fn set_priority_checked(
             th::PROCESS_SET_INFORMATION,
             expected_start_epoch_s,
         )?;
-        let r = th::SetPriorityClass(h, unmap_priority(priority))
-            .map_err(|e| TmError::platform("SetPriorityClass", e.to_string()));
+        // Realtime needs a privilege of its own. Without it Windows sets High
+        // and still reports success, so the result is read back.
+        let r = {
+            let _realtime =
+                (priority == PriorityClass::Realtime).then(acquire_base_priority_privilege);
+            th::SetPriorityClass(h, unmap_priority(priority))
+        }
+        .map_err(|e| TmError::platform("SetPriorityClass", e.to_string()));
+        let actual = map_priority(th::GetPriorityClass(h));
         let _ = CloseHandle(h);
         if r.is_ok() {
             note_attrs_changed(pid);
         }
-        r
+        r.and_then(|()| confirm_priority(priority, actual))
     }
+}
+
+/// Fail when Windows granted a lower priority class than was asked for. An
+/// `Unknown` class is one that could not be read, not a difference.
+fn confirm_priority(requested: PriorityClass, actual: PriorityClass) -> Result<()> {
+    if requested == PriorityClass::Realtime
+        && !matches!(actual, PriorityClass::Realtime | PriorityClass::Unknown)
+    {
+        return Err(TmError::platform(
+            "SetPriorityClass",
+            format!("Windows set {actual:?} instead of Realtime, which needs administrator rights"),
+        ));
+    }
+    Ok(())
 }
 
 pub fn get_affinity(pid: u32) -> Result<u64> {
@@ -2385,9 +2439,6 @@ pub fn well_known_sid_name(sid: &str) -> Option<&'static str> {
 /// three SIDs are fixed by Windows, so this is identity, not a guess.
 pub fn well_known_sid_for_account(account: &str) -> Option<&'static str> {
     let normalized = account.trim().to_ascii_uppercase();
-    if normalized.ends_with('$') {
-        return Some("S-1-5-18");
-    }
     match normalized.as_str() {
         "SYSTEM" | "NT AUTHORITY\\SYSTEM" | "LOCAL SYSTEM" => Some("S-1-5-18"),
         "LOCAL SERVICE" | "NT AUTHORITY\\LOCAL SERVICE" => Some("S-1-5-19"),
@@ -2894,6 +2945,12 @@ pub fn create_dump_file_with_progress(
             let ctx = unsafe { &*(callback_param as *const CallbackContext) };
             let cb_type = unsafe { (*callback_input).CallbackType };
             if cb_type == CancelCallback.0 as u32 {
+                #[cfg(test)]
+                if CANCEL_FROM_DUMP_CALLBACK.get()
+                    && let Some(tracker) = &ctx.progress
+                {
+                    tracker.request_cancel();
+                }
                 let cancelled = ctx
                     .progress
                     .as_ref()
@@ -3006,6 +3063,13 @@ pub fn create_dump_file_with_progress(
     result
 }
 
+// Lets a test cancel a dump that is certainly being written: dbghelp calls back
+// on the thread that asked for the dump.
+#[cfg(test)]
+thread_local! {
+    static CANCEL_FROM_DUMP_CALLBACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 struct PrivilegeRefState {
     active: usize,
     enabled_by_us: bool,
@@ -3023,6 +3087,8 @@ impl PrivilegeRefState {
 static DEBUG_PRIV_STATE: std::sync::Mutex<PrivilegeRefState> =
     std::sync::Mutex::new(PrivilegeRefState::new());
 static SYSTEM_PROFILE_PRIV_STATE: std::sync::Mutex<PrivilegeRefState> =
+    std::sync::Mutex::new(PrivilegeRefState::new());
+static BASE_PRIORITY_PRIV_STATE: std::sync::Mutex<PrivilegeRefState> =
     std::sync::Mutex::new(PrivilegeRefState::new());
 
 /// Ref-counted RAII guard for a Windows token privilege.
@@ -3121,9 +3187,10 @@ fn adjust_process_privilege(privilege_name: PCWSTR, enable: bool) -> bool {
             .is_ok();
             let last_error = GetLastError();
             if enable && ok && last_error == ERROR_SUCCESS {
-                let was_enabled = previous.PrivilegeCount > 0
-                    && (previous.Privileges[0].Attributes.0 & SE_PRIVILEGE_ENABLED.0) != 0;
-                enabled_from_disabled = !was_enabled;
+                // Windows lists only what it changed: no entry means the
+                // privilege was enabled already and is not ours to disable.
+                enabled_from_disabled = previous.PrivilegeCount > 0
+                    && (previous.Privileges[0].Attributes.0 & SE_PRIVILEGE_ENABLED.0) == 0;
             }
         }
         let _ = CloseHandle(token);
@@ -3146,6 +3213,16 @@ pub fn acquire_debug_privilege() -> ScopedPrivilege {
 pub(crate) fn acquire_system_profile_privilege() -> ScopedPrivilege {
     use windows::core::w;
     acquire_scoped_privilege(&SYSTEM_PROFILE_PRIV_STATE, w!("SeSystemProfilePrivilege"))
+}
+
+/// Best-effort scoped `SeIncreaseBasePriorityPrivilege` guard, needed to set
+/// the realtime priority class.
+fn acquire_base_priority_privilege() -> ScopedPrivilege {
+    use windows::core::w;
+    acquire_scoped_privilege(
+        &BASE_PRIORITY_PRIV_STATE,
+        w!("SeIncreaseBasePriorityPrivilege"),
+    )
 }
 
 fn shell_execute(file: &str, params: Option<&str>, elevate: bool) -> Result<()> {
@@ -3412,8 +3489,10 @@ mod tests {
 
     fn spawn_dump_target() -> (std::process::Child, u32) {
         use std::io::BufRead;
-        let mut child = std::process::Command::new("cmd")
-            .args(["/C", "echo ready & ping -n 30 127.0.0.1 >nul"])
+        // Not through `cmd`: killing that would leave the ping behind, and its
+        // open output pipe keeps `cargo test` waiting.
+        let mut child = std::process::Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
             .spawn()
@@ -3486,19 +3565,13 @@ mod tests {
     }
 
     #[test]
-    fn create_dump_file_with_progress_cancels_immediately() {
+    fn create_dump_file_with_progress_cancels_while_writing() {
         let (mut child, target_pid) = spawn_dump_target();
         let temp_dir = std::env::temp_dir();
         let dump_path = temp_dir.join(format!("test_dump_cancel_mid_{target_pid}.dmp"));
         let tracker = std::sync::Arc::new(tm_core::model::DumpProgressTracker::new());
 
-        let tracker_bg = tracker.clone();
-        let cancel_thread = std::thread::spawn(move || {
-            // Cancel as soon as dump writing starts or immediately
-            std::thread::sleep(std::time::Duration::from_millis(2));
-            tracker_bg.request_cancel();
-        });
-
+        CANCEL_FROM_DUMP_CALLBACK.set(true);
         let res = create_dump_file_with_progress(
             target_pid,
             None,
@@ -3506,8 +3579,8 @@ mod tests {
             tm_core::model::DumpType::Full,
             Some(tracker),
         );
+        CANCEL_FROM_DUMP_CALLBACK.set(false);
 
-        let _ = cancel_thread.join();
         let _ = child.kill();
         let _ = child.wait();
 
@@ -3527,15 +3600,17 @@ mod tests {
     /// empty case must stay allocation-free — it runs on every sample tick.
     #[test]
     fn changed_attrs_are_recorded_once_and_drained_exactly_once() {
-        assert!(take_changed_attrs().is_empty(), "starts clean");
-        note_attrs_changed(4242);
-        note_attrs_changed(4242);
-        note_attrs_changed(99);
-        let mut taken = take_changed_attrs();
+        // A list of its own: parallel tests change processes and sample them.
+        let changed = ChangedAttrs::new();
+        assert!(changed.take().is_empty(), "starts clean");
+        changed.note(4242);
+        changed.note(4242);
+        changed.note(99);
+        let mut taken = changed.take();
         taken.sort_unstable();
         assert_eq!(taken, [99, 4242], "each pid recorded once");
         assert!(
-            take_changed_attrs().is_empty(),
+            changed.take().is_empty(),
             "a drained invalidation must not repeat"
         );
     }
@@ -3632,8 +3707,8 @@ mod tests {
 
     #[test]
     fn command_line_of_spawned_child_contains_arguments() {
-        let mut child = std::process::Command::new("cmd")
-            .args(["/C", "ping", "-n", "30", "127.0.0.1"])
+        let mut child = std::process::Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
@@ -3642,7 +3717,7 @@ mod tests {
         let cmdline = poll_for(|| command_line_of(pid), std::time::Duration::from_secs(10))
             .expect("command line retrievable");
         assert!(
-            cmdline.to_ascii_lowercase().contains("ping -n 30"),
+            cmdline.to_ascii_lowercase().contains("-n 30 127.0.0.1"),
             "unexpected: {cmdline}"
         );
         let _ = child.kill();
@@ -3791,33 +3866,87 @@ mod tests {
             account_name_of_sid_string("S-1-5-6").as_deref(),
             Some("SERVICE")
         );
-        assert_eq!(
-            well_known_sid_for_account("runnervmuzpk7$"),
-            Some("S-1-5-18")
-        );
+        // A trailing `$` says "machine or managed account", not "SYSTEM".
+        assert_eq!(well_known_sid_for_account("runnervmuzpk7$"), None);
         assert_eq!(well_known_sid_for_account("SYSTEM"), Some("S-1-5-18"));
     }
 
     #[test]
     fn resolve_parent_process_info_for_current_and_invalid_pids() {
         // PID 0 is Idle / no parent
-        let idle = resolve_parent_process_info(0);
+        let idle = resolve_parent_process_info(0, None);
         assert_eq!(idle.pid, 0);
         assert!(!idle.alive);
 
         // Invalid PID
-        let invalid = resolve_parent_process_info(u32::MAX - 8);
+        let invalid = resolve_parent_process_info(u32::MAX - 8, None);
         assert_eq!(invalid.pid, u32::MAX - 8);
         assert!(!invalid.alive);
         assert!(invalid.name.is_none());
 
         // Own process is live: resolving own PID must succeed and find its binary name
-        let own = resolve_parent_process_info(std::process::id());
+        let own = resolve_parent_process_info(std::process::id(), None);
         assert_eq!(own.pid, std::process::id());
         assert!(own.alive);
         assert!(own.name.is_some());
         let name = own.name.unwrap();
         assert!(name.ends_with(".exe") || !name.is_empty());
+
+        // A child older than the process that now holds its parent's PID: the
+        // PID was recycled, so this process must not be named as the parent.
+        let started = creation_epoch_of_pid(std::process::id()).expect("own creation time");
+        let same_instant = resolve_parent_process_info(std::process::id(), Some(started));
+        assert!(same_instant.alive);
+        let recycled = resolve_parent_process_info(std::process::id(), Some(started - 1));
+        assert_eq!(recycled.pid, std::process::id());
+        assert!(!recycled.alive);
+        assert!(recycled.name.is_none() && recycled.path.is_none());
+    }
+
+    /// Windows answers "success" when it sets High instead of Realtime.
+    #[test]
+    fn realtime_priority_is_set_or_reported_as_refused() {
+        assert!(confirm_priority(PriorityClass::Realtime, PriorityClass::High).is_err());
+        assert!(confirm_priority(PriorityClass::Realtime, PriorityClass::Realtime).is_ok());
+        assert!(confirm_priority(PriorityClass::Realtime, PriorityClass::Unknown).is_ok());
+        assert!(confirm_priority(PriorityClass::High, PriorityClass::High).is_ok());
+
+        let mut child = std::process::Command::new("ping.exe")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn child");
+        let result = set_priority_checked(child.id(), None, PriorityClass::Realtime);
+        let actual = open_process(child.id(), th::PROCESS_QUERY_LIMITED_INFORMATION).map(|h| {
+            let class = map_priority(unsafe { th::GetPriorityClass(h) });
+            let _ = unsafe { CloseHandle(h) };
+            class
+        });
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(
+            result.is_ok(),
+            actual.expect("child priority") == PriorityClass::Realtime,
+            "{result:?}"
+        );
+    }
+
+    /// Dropping the last guard must restore the privilege's own state, so one
+    /// that was enabled before stays enabled.
+    #[test]
+    fn enabling_an_enabled_privilege_is_not_a_change() {
+        use windows::core::w;
+        // Every token holds this one enabled.
+        assert!(!adjust_process_privilege(
+            w!("SeChangeNotifyPrivilege"),
+            true
+        ));
+        // Every token holds this one, normally disabled.
+        let name = w!("SeIncreaseWorkingSetPrivilege");
+        adjust_process_privilege(name, false);
+        assert!(adjust_process_privilege(name, true));
+        assert!(!adjust_process_privilege(name, true));
+        adjust_process_privilege(name, false);
     }
 
     #[test]

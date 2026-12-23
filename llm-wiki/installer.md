@@ -144,7 +144,9 @@ Deliberate constraints:
   malformed registrations fail before deletion. It waits for SCM Stopped even
   before using an older helper, then removes the service through the installed helper
   (`--core-service=uninstall`; a `windows-service`-based delete is the
-  fallback when `taskman.exe` is already gone), then shortcuts,
+  fallback when `taskman.exe` is already gone), then shortcuts, the desktop
+  user's autostart entry and redirect marker (through `HKEY_USERS\<SID>`, only
+  values naming the installed GUI; best-effort),
   `%ProgramData%\TaskMan` (best-effort) and the install tree. Per-user
   settings are preserved (they live in the user profile). Because the ARP
   entry runs the uninstaller FROM the install tree, a running image cannot

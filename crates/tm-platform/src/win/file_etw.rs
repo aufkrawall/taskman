@@ -2090,6 +2090,12 @@ impl FileEtw {
         self.source
     }
 
+    /// Whether this trace occupies the machine's one `NT Kernel Logger`, which
+    /// no other tracing tool can use meanwhile.
+    pub(super) fn holds_kernel_logger(&self) -> bool {
+        self.source.kind == LoggerKind::KernelFile
+    }
+
     /// Whether events are still arriving; see [`Session::is_running`].
     pub fn is_running(&self) -> bool {
         self.session.is_running()

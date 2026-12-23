@@ -38,7 +38,7 @@ contract.
 
 ## IPC and authorization
 
-- Protocol v15 uses `\\.\pipe\Taskman.Core.v1` with fixed 12-byte framed JSON.
+- Protocol v16 uses `\\.\pipe\Taskman.Core.v1` with fixed 12-byte framed JSON.
   Requests are capped at 64 KiB and responses at 512 KiB; unknown request
   fields are rejected. v12 makes the creation-time identity token explicit
   100-ns ticks; a GUI and service from different versions fail at the
@@ -224,12 +224,17 @@ including in the tray, and torn down immediately on `ReleaseLease` at clean
 exit), and `Always` (persisted in `service-policy.json` and started by the
 service at boot off the accept loop). Background starts (`WhileRunning` lease
 and `Always` boot start) use `FileEtw::try_start_private` (private `SystemFile`
-only) and never claim the exclusive singleton `NT Kernel Logger`. Watchdog
-thread `tm-file-maint` / `tm-file-app-maint` polls every 15 s while active. The
+only) and never claim the exclusive singleton `NT Kernel Logger`. A dialog that
+had to fall back to that logger holds it only while it polls: neither a lease nor
+`Always` extends such a session (`FileTrace::should_stop`). Watchdog
+thread `tm-file-maint` / `tm-file-app-maint` polls every 15 s while active and
+ends when the slot holds a trace with another id. The
 service and elevated GUI also keep
-`SeDebugPrivilege` and `SeSystemProfilePrivilege` disabled while idle,
+`SeDebugPrivilege`, `SeSystemProfilePrivilege` and
+`SeIncreaseBasePriorityPrivilege` disabled while idle,
 enabling them only inside ref-counted RAII guards (`acquire_debug_privilege` /
-`acquire_system_profile_privilege`) for operations that require them, and fail
+`acquire_system_profile_privilege` / `acquire_base_priority_privilege`) for
+operations that require them, and fail
 closed on Protected Process (PPL) targets using minimal
 `PROCESS_QUERY_LIMITED_INFORMATION` before requesting intrusive rights. The
 counter
@@ -331,8 +336,14 @@ UAC credentials).
 - SCM configuration is own-process, plain automatic start (the delayed flag is
   explicitly cleared on install because service-config updates never touch it),
   LocalSystem, unrestricted service SID, required privilege list limited to
-  `SeDebugPrivilege` and `SeSystemProfilePrivilege`, and restart failure
-  actions at 5/15/60 seconds.
+  `SeDebugPrivilege`, `SeSystemProfilePrivilege` and
+  `SeIncreaseBasePriorityPrivilege`, and restart failure
+  actions at 5/15/60 seconds. The last one is for the realtime priority class:
+  without it `SetPriorityClass` sets High and reports success, so
+  `set_priority_checked` also reads the class back.
+- `ControlService` accepts every name the SCM allows (no `/`, `\`, control
+  characters; at most 256 UTF-16 units) except the broker's own. A stricter list
+  is a dead end for the user, because a refusal never falls back.
 - Broker exit codes are machine-readable failure classes: `1` generic broker
   failure, `2` install-integrity failure (the installation does not match its
   pinned manifest — only Repair/Install helps). Windows renders
@@ -375,7 +386,8 @@ the old service before calling the shared protected-copy routine. See `installer
   telemetry never preempts boot, updates, or interactive workloads on
   low-core-count CPUs.
 - Shutdown coordinates `BROKER_STOPPING` between `run_broker`, `TraceCleanup`,
-  and `tm-file-maint` so teardown clears service-hosted trace
+  `tm-file-maint` and the file, network and disk requests, which check it under
+  their slot's lock, so teardown clears service-hosted trace
   slots cleanly and cannot race into starting an orphaned kernel ETW session;
   the Windows service panic hook also calls `stop_live_etw_sessions()` before
   aborting and flushes the file appender on orderly exit.
@@ -397,8 +409,9 @@ the old service before calling the shared protected-copy routine. See `installer
   with `--single-instance-handoff` and closes the foreign session. A successful
   repair/upgrade from a foreign session therefore needs this switch (or an app
   restart, which the startup redirect handles) before the service is usable;
-  repair itself does not fail. Elevated sessions refuse the switch so
-  elevation is never silently preserved.
+  repair itself does not fail. An elevated session may switch too: this is an
+  explicit click, and the installed GUI inherits the elevation on purpose. Only
+  the redirect at startup leaves an elevated session alone.
 - `service_state` keeps the two ways a ping can fail apart. A broker that
   ANSWERS and refuses is `"broker authentication failed"`; a pipe that never
   answered while SCM reports RUNNING is `"its control pipe did not answer"`.

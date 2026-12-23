@@ -173,6 +173,7 @@ struct PrevTick {
     /// `None` when the platform did not report the counter that tick: a
     /// later reading has nothing to be differenced against.
     cpu_time_s: Option<f64>,
+    /// The newest total seen for this process, `None` before the first.
     net_total_bytes: Option<u64>,
 }
 
@@ -627,11 +628,11 @@ impl AppHistoryDb {
             });
 
             // Cumulative counters are differenced only against a reading of
-            // the SAME counter on the previous tick. A gap (per-process
-            // network is collected only while a page shows it; the broker can
-            // miss a tick) used to difference against zero and credit the
-            // process's whole lifetime total again on every return. Without a
-            // pair, the rate covers this window; a first sighting of this
+            // the SAME counter: the previous tick's, or for network the newest
+            // one seen. A gap (per-process network is collected only while a
+            // page shows it; the broker can miss a tick) used to difference
+            // against zero and credit the process's whole lifetime total again
+            // on every return. Without a pair, the rate covers this window; a first sighting of this
             // identity contributes nothing either way.
             let prev_cpu = prev.and_then(|prev| prev.cpu_time_s);
             let prev_net = prev.and_then(|prev| prev.net_total_bytes);
@@ -690,7 +691,9 @@ impl AppHistoryDb {
                     start_epoch_s: p.creation_identity(),
                     app_identity: key,
                     cpu_time_s: p.cpu_time_s,
-                    net_total_bytes: net_total,
+                    // Kept across a tick without a reading: the counter is
+                    // cumulative, so the next one still covers the gap.
+                    net_total_bytes: net_total.or(prev_net.filter(|_| same_process)),
                 },
             );
         }
@@ -927,7 +930,7 @@ mod tests {
             1.0,
         );
         let entry = &db.entries()["app.exe"];
-        assert_eq!(entry.network_bytes, 0, "no pair of totals, no delta");
+        assert_eq!(entry.network_bytes, 10_000, "only what the gap moved");
         assert!(entry.cpu_seconds < 1e-6, "{}", entry.cpu_seconds);
 
         // Once both ends are real again, ordinary deltas resume.
@@ -936,7 +939,7 @@ mod tests {
             1.0,
         );
         let entry = &db.entries()["app.exe"];
-        assert_eq!(entry.network_bytes, 1_000);
+        assert_eq!(entry.network_bytes, 11_000);
         assert!((entry.cpu_seconds - 1.5).abs() < 1e-6);
     }
 

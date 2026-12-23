@@ -941,6 +941,7 @@ impl Settings {
                     | "users"
                     | "details"
                     | "services"
+                    | "drivers"
             ) {
                 s.default_start_page = page;
             }

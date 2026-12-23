@@ -2757,6 +2757,7 @@ impl PlatformActions for LinuxActions {
         let direct = process_dump::write_core_dump(
             pid,
             expected_start_epoch_s,
+            None,
             dump_type,
             &mut file,
             progress.as_ref().map(|_| &cb as &dyn Fn(u64, u64)),
@@ -3316,18 +3317,24 @@ pub(super) fn set_efficiency_mode_direct(
     } else {
         libc::SCHED_OTHER
     };
-    // Zeroed rather than named: `libc::sched_param` carries private trailing
-    // members on some targets (musl keeps the deprecated sporadic-server
-    // fields), and the kernel reads `sched_priority` only.
-    let mut param: libc::sched_param = unsafe { std::mem::zeroed() };
-    param.sched_priority = 0;
+    // The kernel's own `struct sched_param`: the priority and nothing else.
+    let sched_priority: libc::c_int = 0;
     // `IOPRIO_WHO_PROCESS = 1`, `IOPRIO_CLASS_IDLE = 3` (encoded as `3 << 13`),
     // `0` resets to `IOPRIO_CLASS_NONE`.
     let ioprio: libc::c_long = if enabled { 3 << 13 } else { 0 };
     let tids = process_tids(pid);
     verify_process_identity(pid, expected_start_epoch_s)?;
     apply_to_threads("sched_setscheduler", &tids, |tid| {
-        let rc = unsafe { libc::sched_setscheduler(tid as libc::pid_t, policy, &param) };
+        // The system call itself: musl's `sched_setscheduler` only ever returns
+        // ENOSYS, which left the static build without efficiency mode.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_sched_setscheduler,
+                tid as libc::c_long,
+                policy as libc::c_long,
+                &raw const sched_priority,
+            )
+        };
         if rc == 0 {
             // I/O priority is best-effort alongside the CPU scheduling policy.
             let _ = unsafe {
@@ -3987,12 +3994,29 @@ mod tests {
     /// A child blocked reading its stdin: a process nothing else in this
     /// test binary touches, whose descriptors and threads hold still.
     fn quiet_child() -> std::process::Child {
-        std::process::Command::new("cat")
+        use std::io::{Read as _, Write as _};
+        let mut child = std::process::Command::new("cat")
             .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
             .spawn()
-            .expect("spawn cat")
+            .expect("spawn cat");
+        // `spawn` returns at the exec, while the loader still opens and closes
+        // libraries. An echoed byte proves that `cat` has got past that.
+        let mut byte = [0u8];
+        child
+            .stdin
+            .as_mut()
+            .expect("piped stdin")
+            .write_all(b"x")
+            .expect("write to cat");
+        child
+            .stdout
+            .as_mut()
+            .expect("piped stdout")
+            .read_exact(&mut byte)
+            .expect("cat echoes");
+        child
     }
 
     /// The Handles column counts the process' open descriptors, whether the

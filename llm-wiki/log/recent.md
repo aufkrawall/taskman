@@ -1,3 +1,35 @@
+## 2026-12-23 - fixes from a review of the brokers, sampler and installer
+
+- Linux dump: the owner/dumpable check ran before the target was stopped, and PID and start time survive
+  the `exec` of a setuid program. `write_core_dump(required_uid)` repeats it once every thread is
+  stopped; `PtraceGuard::seize_all` lists threads until no new one shows up.
+- Realtime priority: `SetPriorityClass` succeeds with High when `SeIncreaseBasePriorityPrivilege` is
+  missing, and the service's privilege list left it out. Needs a service reinstall to take effect.
+- `AdjustTokenPrivileges` returns an empty previous state when nothing changed; that was read as "was
+  disabled", so dropping the last guard could disable a privilege that had been on.
+- A trailing `$` is no proof of SYSTEM (managed service accounts); the SID decides
+  (`canonicalize_machine_account`).
+- Per-process network rates divide by the time since the last reading, not by one tick. App history keeps
+  the last total across such a gap, so the traffic of the missed tick is still counted.
+- A parent that started after its child holds a recycled PID (`parent_start_is_plausible`).
+- musl stubs `sched_setscheduler` with `ENOSYS`; efficiency mode uses the raw system call now. Running
+  the musl build of the `tm-platform` tests in WSL showed it; the gnu build never did.
+- Flaky tests, found by running every suite repeatedly in overlapping processes (Windows, and the musl
+  build in WSL), each fixed at its cause:
+  - `HWND_TOP` does not order a background program's windows; the z-order test inserts each window behind
+    the previous one instead.
+  - `cat` still loads libraries when `spawn` returns, so its descriptor count moved; the test waits for an
+    echoed byte.
+  - A child forked by a parallel test keeps a copy of a lock file until its exec, so closing did not release
+    the lock; the test unlocks explicitly.
+  - Process-wide state shared between parallel tests (`BROKER_STOPPING`, the changed-attributes list), a
+    2 ms head start for a dump cancel, a fixed 50 ms wait for "paused", a 100 ms
+    silence read as "never started", and two samples in one millisecond.
+  - Killing `cmd /C ping` left the `ping` running for 30 s, and its inherited output kept `cargo test`
+    waiting. Tests start `ping` directly.
+- Not covered by a test: the second maintenance thread of a file trace and a driver list that keeps
+  growing, because neither can be produced without a real kernel session or SCM.
+
 ## 2026-12-23 - review of the changes since 2026-12-19
 
 - Title bar: `WM_NCHITTEST` knew nothing of egui's dialogs and menus. `app_ui::titlebar_overlays`

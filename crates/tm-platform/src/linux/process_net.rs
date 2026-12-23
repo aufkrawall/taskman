@@ -28,7 +28,7 @@ const OWNER_RETRY_FIRST: Duration = Duration::from_secs(2);
 const OWNER_RETRY_MAX: Duration = Duration::from_secs(60);
 
 /// A dump that does not finish within this long is abandoned for the tick.
-const RECV_TIMEOUT_MS: libc::suseconds_t = 500_000;
+const RECV_TIMEOUT_US: u32 = 500_000;
 
 /// Bytes each process received and sent in the last window.
 pub(super) type Window = HashMap<u32, (u64, u64)>;
@@ -231,7 +231,8 @@ fn open_sock_diag() -> std::io::Result<OwnedFd> {
     let socket = unsafe { OwnedFd::from_raw_fd(raw) };
     let timeout = libc::timeval {
         tv_sec: 0,
-        tv_usec: RECV_TIMEOUT_MS,
+        // The field's type differs between C libraries.
+        tv_usec: RECV_TIMEOUT_US as _,
     };
     // SAFETY: `timeout` is a valid `timeval` for the duration of the call.
     let set = unsafe {
