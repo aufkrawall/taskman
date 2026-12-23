@@ -706,9 +706,7 @@ mod tests {
         h.start(); // spawn() auto-starts via factory; explicit start harmless
         assert!(wait_for(|| h.tick_count() >= 2, 5000));
         h.pause();
-        // Give the engine a moment to apply pause.
-        std::thread::sleep(Duration::from_millis(50));
-        assert_eq!(h.state(), EngineState::Paused);
+        assert!(wait_for(|| h.state() == EngineState::Paused, 5000));
         let frozen_ticks = h.tick_count();
         std::thread::sleep(Duration::from_millis(80));
         assert_eq!(h.tick_count(), frozen_ticks);
@@ -748,12 +746,18 @@ mod tests {
         h.pause();
         assert!(wait_for(|| h.state() == EngineState::Paused, 2000));
         let before = h.tick_count();
-        let ts_before = h.latest().map(|s| s.timestamp_ms).unwrap_or(0);
+        let snapshot_before = h.latest().expect("sampled before the pause");
 
         h.request_refresh();
         assert!(
             wait_for(
-                || h.tick_count() > before && h.latest().map(|s| s.timestamp_ms) != Some(ts_before),
+                // The snapshot itself, not its timestamp: two samples can fall
+                // into the same millisecond.
+                || {
+                    h.tick_count() > before
+                        && h.latest()
+                            .is_some_and(|now| !Arc::ptr_eq(&now, &snapshot_before))
+                },
                 2000
             ),
             "refresh must sample while paused"

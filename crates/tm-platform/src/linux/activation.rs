@@ -1655,6 +1655,10 @@ mod tests {
         assert_eq!(first.metadata().unwrap().mode() & 0o777, 0o600);
         let second = open_lock_file(&path).unwrap();
         assert!(!try_acquire_lock(&second).unwrap());
+        // Closing alone releases the lock only once no copy of the descriptor
+        // is left, and a parallel test that spawns a child has one between fork
+        // and exec.
+        first.unlock().unwrap();
         drop(first);
         assert!(try_acquire_lock(&second).unwrap());
 

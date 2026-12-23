@@ -478,11 +478,12 @@ mod tests {
             ));
         }
         drop(started_tx);
-        let mut dequeue_confirmed = 0;
-        while started_rx.recv_timeout(Duration::from_millis(100)).is_ok() {
-            dequeue_confirmed += 1;
+        // Both signals come for certain; the limit only ends a broken run.
+        for _ in 0..2 {
+            started_rx
+                .recv_timeout(Duration::from_secs(30))
+                .expect("both workers dequeued their blocker");
         }
-        assert_eq!(dequeue_confirmed, 2, "both workers dequeued their blocker");
 
         // Fill both lane buffers (32 each, round-robin => 64 jobs).
         for _ in 0..64 {

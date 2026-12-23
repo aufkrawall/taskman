@@ -275,11 +275,15 @@ mod tests {
         let mut windows = TestWindows(Vec::new());
         for _ in 0..162 {
             let hwnd = create_monitor_window(hinstance, class_name, std::ptr::null_mut()).unwrap();
+            // Each window goes directly behind the one before. Raising each to
+            // `HWND_TOP` instead does not order them: where that puts a
+            // background program's window depends on the foreground window.
+            let behind = windows.0.last().copied().unwrap_or(HWND_TOP);
             windows.0.push(hwnd);
             unsafe {
                 SetWindowPos(
                     hwnd,
-                    Some(HWND_TOP),
+                    Some(behind),
                     0,
                     0,
                     0,
@@ -289,8 +293,8 @@ mod tests {
                 .unwrap();
             }
         }
-        let bottom = windows.0[0];
-        let top = *windows.0.last().unwrap();
+        let top = windows.0[0];
+        let bottom = *windows.0.last().unwrap();
         assert!(is_window_above(top, bottom));
         assert!(!is_window_above(bottom, top));
         assert!(!is_window_above(top, top));
