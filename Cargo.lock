@@ -869,7 +869,7 @@ checksum = "edf234dd1594d6dd434a8fb8cada51ddbbc593e40e4a01556a0b31c62da2775b"
 [[package]]
 name = "ecolor"
 version = "0.38.1"
-source = "git+https://github.com/aufkrawall/egui-clearcpu?tag=0.38.1-clearcpu.4#98698ecf7258076a11496cc0e87484432905b432"
+source = "git+https://github.com/aufkrawall/egui-clearcpu?tag=0.38.1-clearcpu.5#437500b3fae5dea0817b6729868753fb6c729783"
 dependencies = [
  "bytemuck",
  "emath",
@@ -878,7 +878,7 @@ dependencies = [
 [[package]]
 name = "eframe"
 version = "0.38.1"
-source = "git+https://github.com/aufkrawall/egui-clearcpu?tag=0.38.1-clearcpu.4#98698ecf7258076a11496cc0e87484432905b432"
+source = "git+https://github.com/aufkrawall/egui-clearcpu?tag=0.38.1-clearcpu.5#437500b3fae5dea0817b6729868753fb6c729783"
 dependencies = [
  "ahash",
  "bytemuck",
@@ -916,7 +916,7 @@ dependencies = [
 [[package]]
 name = "egui"
 version = "0.38.1"
-source = "git+https://github.com/aufkrawall/egui-clearcpu?tag=0.38.1-clearcpu.4#98698ecf7258076a11496cc0e87484432905b432"
+source = "git+https://github.com/aufkrawall/egui-clearcpu?tag=0.38.1-clearcpu.5#437500b3fae5dea0817b6729868753fb6c729783"
 dependencies = [
  "accesskit",
  "ahash",
@@ -935,7 +935,7 @@ dependencies = [
 [[package]]
 name = "egui-wgpu"
 version = "0.38.1"
-source = "git+https://github.com/aufkrawall/egui-clearcpu?tag=0.38.1-clearcpu.4#98698ecf7258076a11496cc0e87484432905b432"
+source = "git+https://github.com/aufkrawall/egui-clearcpu?tag=0.38.1-clearcpu.5#437500b3fae5dea0817b6729868753fb6c729783"
 dependencies = [
  "ahash",
  "bytemuck",
@@ -954,7 +954,7 @@ dependencies = [
 [[package]]
 name = "egui-winit"
 version = "0.38.1"
-source = "git+https://github.com/aufkrawall/egui-clearcpu?tag=0.38.1-clearcpu.4#98698ecf7258076a11496cc0e87484432905b432"
+source = "git+https://github.com/aufkrawall/egui-clearcpu?tag=0.38.1-clearcpu.5#437500b3fae5dea0817b6729868753fb6c729783"
 dependencies = [
  "accesskit_winit",
  "arboard",
@@ -977,7 +977,7 @@ dependencies = [
 [[package]]
 name = "egui_glow"
 version = "0.38.1"
-source = "git+https://github.com/aufkrawall/egui-clearcpu?tag=0.38.1-clearcpu.4#98698ecf7258076a11496cc0e87484432905b432"
+source = "git+https://github.com/aufkrawall/egui-clearcpu?tag=0.38.1-clearcpu.5#437500b3fae5dea0817b6729868753fb6c729783"
 dependencies = [
  "bytemuck",
  "egui",
@@ -990,7 +990,7 @@ dependencies = [
 [[package]]
 name = "egui_software"
 version = "0.38.1"
-source = "git+https://github.com/aufkrawall/egui-clearcpu?tag=0.38.1-clearcpu.4#98698ecf7258076a11496cc0e87484432905b432"
+source = "git+https://github.com/aufkrawall/egui-clearcpu?tag=0.38.1-clearcpu.5#437500b3fae5dea0817b6729868753fb6c729783"
 dependencies = [
  "ecolor",
  "emath",
@@ -1006,7 +1006,7 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 [[package]]
 name = "emath"
 version = "0.38.1"
-source = "git+https://github.com/aufkrawall/egui-clearcpu?tag=0.38.1-clearcpu.4#98698ecf7258076a11496cc0e87484432905b432"
+source = "git+https://github.com/aufkrawall/egui-clearcpu?tag=0.38.1-clearcpu.5#437500b3fae5dea0817b6729868753fb6c729783"
 dependencies = [
  "bytemuck",
 ]
@@ -1041,7 +1041,7 @@ dependencies = [
 [[package]]
 name = "epaint"
 version = "0.38.1"
-source = "git+https://github.com/aufkrawall/egui-clearcpu?tag=0.38.1-clearcpu.4#98698ecf7258076a11496cc0e87484432905b432"
+source = "git+https://github.com/aufkrawall/egui-clearcpu?tag=0.38.1-clearcpu.5#437500b3fae5dea0817b6729868753fb6c729783"
 dependencies = [
  "ahash",
  "bytemuck",
@@ -1066,7 +1066,7 @@ dependencies = [
 [[package]]
 name = "epaint_default_fonts"
 version = "0.38.1"
-source = "git+https://github.com/aufkrawall/egui-clearcpu?tag=0.38.1-clearcpu.4#98698ecf7258076a11496cc0e87484432905b432"
+source = "git+https://github.com/aufkrawall/egui-clearcpu?tag=0.38.1-clearcpu.5#437500b3fae5dea0817b6729868753fb6c729783"
 
 [[package]]
 name = "equivalent"

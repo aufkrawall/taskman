@@ -2,7 +2,7 @@
 
 - See render-pipeline.md, "Text profiles". Three causes, by size: glyphs rounded to whole pixels, a
   blend fitted by eye, and coarse curves in `vello_cpu`. The first is TaskMan's option, the others are
-  fixed in the fork.
+  fixed in egui-clearcpu 0.38.1-clearcpu.5.
 - `Standard` is the new default. `Sharp` stays, at about 0.9 of native weight.
 - The open question of the Linux weight is settled: plain blending, like cairo.
 - A ClearType contrast above 1 from `cttune.exe` was rejected as malformed and turned ClearType off.
