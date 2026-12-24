@@ -1,9 +1,10 @@
-//! Per-adapter network facts the sampler can't get from sysinfo: hardware
-//! description, negotiated link speed, oper status and unicast addresses.
+//! Per-adapter network facts: byte counters ([`traffic`]), and hardware
+//! description, negotiated link speed, oper status and unicast addresses
+//! ([`adapters`]).
 //!
-//! Source: `GetAdaptersAddresses` (description/link/oper status, keyed by
-//! the adapter's friendly name — the same name sysinfo exposes). None of it
-//! is consent-gated.
+//! Sources: `GetIfTable2` for the counters and `GetAdaptersAddresses` for the
+//! rest. Both know an adapter by its friendly name, which joins them. None of
+//! it is consent-gated.
 //!
 //! Wi-Fi connection details (SSID, signal strength) live in [`wifi_details`]
 //! instead of this walk. Since the Windows 11 Wi-Fi/location privacy
@@ -20,10 +21,11 @@ use std::{
 
 use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS};
 use windows::Win32::NetworkManagement::IpHelper::{
-    GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, GetAdaptersAddresses,
-    IP_ADAPTER_ADDRESSES_LH, IP_ADAPTER_UNICAST_ADDRESS_LH,
+    FreeMibTable, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
+    GetAdaptersAddresses, GetIfTable2, IP_ADAPTER_ADDRESSES_LH, IP_ADAPTER_UNICAST_ADDRESS_LH,
+    MIB_IF_ROW2, MIB_IF_TABLE2,
 };
-use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+use windows::Win32::NetworkManagement::Ndis::{IfOperStatusUp, MediaConnectStateDisconnected};
 use windows::Win32::Networking::WinSock::{
     AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6,
 };
@@ -59,6 +61,73 @@ pub struct WifiDetails {
     /// refusal is what makes Windows show its one-time location permission
     /// prompt, so callers must never retry this eagerly.
     pub access_denied: bool,
+}
+
+/// Bytes one adapter has moved since it came up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdapterTraffic {
+    /// Friendly name, the key of [`adapters`].
+    pub name: String,
+    pub received: u64,
+    pub sent: u64,
+}
+
+/// The byte counters of every connected hardware adapter, sorted by name.
+/// `None` if Windows refuses the table.
+///
+/// One `GetIfTable2` call. `sysinfo::Networks` reads the same table, but each of
+/// its refreshes also walks the addresses of all adapters, and that was more than a
+/// quarter of a sampling tick for something nobody read.
+pub fn traffic() -> Option<Vec<AdapterTraffic>> {
+    let mut table: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
+    // SAFETY: on success `table` points to `NumEntries` rows until `FreeMibTable`.
+    unsafe {
+        if GetIfTable2(&mut table) != ERROR_SUCCESS || table.is_null() {
+            return None;
+        }
+        let rows =
+            std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize);
+        let out = hardware_traffic(rows);
+        FreeMibTable(table.cast());
+        Some(out)
+    }
+}
+
+/// The table lists each adapter again for every filter driver stacked on it. These
+/// copies share all of the interface GUID except its first field, so a GUID that
+/// occurs more than once belongs to software. This is sysinfo's rule, kept so that
+/// the same adapters appear as before.
+fn hardware_traffic(rows: &[MIB_IF_ROW2]) -> Vec<AdapterTraffic> {
+    let family = |row: &MIB_IF_ROW2| {
+        let guid = row.InterfaceGuid;
+        (guid.data2, guid.data3, guid.data4)
+    };
+    let connected: Vec<&MIB_IF_ROW2> = rows
+        .iter()
+        .filter(|row| {
+            (row.TransmitLinkSpeed != 0 || row.ReceiveLinkSpeed != 0)
+                && row.MediaConnectState != MediaConnectStateDisconnected
+                && row.PhysicalAddressLength != 0
+        })
+        .collect();
+    let mut members: HashMap<_, u32> = HashMap::new();
+    for row in &connected {
+        *members.entry(family(row)).or_default() += 1;
+    }
+    let mut out: Vec<AdapterTraffic> = connected
+        .into_iter()
+        .filter(|row| members[&family(row)] == 1)
+        .map(|row| {
+            let len = row.Alias.iter().position(|&c| c == 0);
+            AdapterTraffic {
+                name: String::from_utf16_lossy(&row.Alias[..len.unwrap_or(row.Alias.len())]),
+                received: row.InOctets,
+                sent: row.OutOctets,
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
 }
 
 /// FriendlyName → adapter facts. One `GetAdaptersAddresses` call. The
@@ -296,6 +365,65 @@ mod tests {
             interface_guid_key(&format!("{guid:?}")),
             interface_guid_key("{6B29FC40-CA47-1067-B31D-00DD010662DA}")
         );
+    }
+
+    /// The same adapters with the same counters as `sysinfo::Networks`, which
+    /// supplied them before.
+    #[test]
+    fn traffic_lists_the_adapters_sysinfo_lists() {
+        let before = traffic().expect("GetIfTable2");
+        let networks = sysinfo::Networks::new_with_refreshed_list().expect("sysinfo");
+        let after = traffic().expect("GetIfTable2");
+        let mut names: Vec<String> = networks
+            .keys()
+            .map(|name| name.to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        let ours = |list: &[AdapterTraffic]| -> Vec<String> {
+            list.iter().map(|adapter| adapter.name.clone()).collect()
+        };
+        assert_eq!(ours(&before), names);
+        assert_eq!(ours(&after), names);
+        for (low, high) in before.iter().zip(&after) {
+            let data = networks
+                .iter()
+                .find(|(name, _)| name.to_string_lossy() == low.name)
+                .map(|(_, data)| data)
+                .expect("listed");
+            assert!((low.received..=high.received).contains(&data.total_received()));
+            assert!((low.sent..=high.sent).contains(&data.total_transmitted()));
+        }
+    }
+
+    #[test]
+    fn adapters_repeated_by_filter_drivers_are_software() {
+        let row = |data1: u32, tail: u16, name: &str, received: u64| {
+            let mut row = MIB_IF_ROW2 {
+                InterfaceGuid: windows::core::GUID::from_values(data1, tail, 0, [0; 8]),
+                TransmitLinkSpeed: 1_000_000_000,
+                PhysicalAddressLength: 6,
+                InOctets: received,
+                ..Default::default()
+            };
+            for (slot, unit) in row.Alias.iter_mut().zip(name.encode_utf16()) {
+                *slot = unit;
+            }
+            row
+        };
+        let mut unplugged = row(5, 5, "Unplugged", 9);
+        unplugged.MediaConnectState = MediaConnectStateDisconnected;
+        let rows = [
+            row(1, 1, "Wi-Fi", 7),
+            row(2, 2, "Filter", 1),
+            row(3, 2, "Filter-0000", 1),
+            row(4, 4, "Ethernet", 3),
+            unplugged,
+        ];
+        let listed: Vec<(String, u64)> = hardware_traffic(&rows)
+            .into_iter()
+            .map(|adapter| (adapter.name, adapter.received))
+            .collect();
+        assert_eq!(listed, [("Ethernet".into(), 3), ("Wi-Fi".into(), 7)]);
     }
 
     #[test]

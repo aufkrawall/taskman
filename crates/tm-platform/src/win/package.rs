@@ -36,7 +36,7 @@ const MAX_ID_CHARS: u32 = 1024;
 const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 
 /// The package a process runs under.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ProcessPackage {
     /// `GetPackageFullName`, e.g. `NotepadPlusPlus_1.0.0.0_neutral__2247w0b46hfww`.
     pub full_name: String,

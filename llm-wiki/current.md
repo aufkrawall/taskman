@@ -2040,6 +2040,11 @@ fork's [FORK.md](https://github.com/aufkrawall/egui-clearcpu/blob/clearcpu/FORK.
   transitioning from zero visible surfaces to at least one visible surface (unless
   paused), so taskbar monitor transitions while the main window is open do not
   log redundant interval changes or force off-schedule full-system telemetry samples.
+  `sync_surface_visibility` only notes that refresh; `update_demand`, which runs next, sends
+  the new demand first and then asks. For the main window it asks with `engine.warm_up`: a
+  sample now and `WARM_UP_TICKS` (2) more, `WARM_UP_INTERVAL` (300 ms) apart, because rates
+  need two readings. The same happens when a visible page demands more than before, and after
+  a start with a window. A start into the tray and headless runs keep the plain interval.
   `TelemetryDemand::hidden()` and background sampler mode remain
   preserved while the main window is hidden. Non-Windows targets use a no-op stub in
   `tm-platform/src/lib.rs`.

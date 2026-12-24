@@ -17,6 +17,8 @@
 compile_error!("tm-app requires at least one renderer feature: `software`, `wgpu`, or `glow`");
 
 mod action_executor;
+#[cfg(test)]
+mod alloc_count;
 mod app;
 mod app_ui;
 mod dialogs;

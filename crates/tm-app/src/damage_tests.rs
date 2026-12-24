@@ -46,6 +46,10 @@ struct Rig {
     changed_frames: usize,
     total_shapes: usize,
     prev_buf: Vec<u32>,
+    /// Seconds between two frames.
+    dt: f64,
+    /// How many tiles the last frame repainted.
+    dirty_tiles: usize,
 }
 
 impl Rig {
@@ -93,6 +97,8 @@ impl Rig {
             changed_frames: 0,
             total_shapes: 0,
             prev_buf: vec![0u32; (W * H) as usize],
+            dt: 1.0,
+            dirty_tiles: 0,
         }
     }
 
@@ -109,7 +115,7 @@ impl Rig {
     /// buffer and from scratch into a fresh one. The two must be bit-identical
     /// after every frame.
     fn step(&mut self, events: Vec<egui::Event>) {
-        self.time += 1.0;
+        self.time += self.dt;
         self.frame_nr += 1;
         let mut viewports = egui::ViewportIdMap::default();
         viewports.insert(
@@ -167,7 +173,7 @@ impl Rig {
         let shapes = std::mem::take(&mut output.shapes);
         {
             let mut target = Target::new(&mut self.buf, tw, th).expect("target");
-            self.painter.paint_shapes_damaged_aged(
+            let damage = self.painter.paint_shapes_damaged_aged(
                 &mut target,
                 &shape_ctx,
                 shapes.clone(),
@@ -175,6 +181,7 @@ impl Rig {
                 force_full,
                 1,
             );
+            self.dirty_tiles = damage.dirty_tiles;
         }
         let mut reference_buf = vec![0u32; (tw * th) as usize];
         {
@@ -401,4 +408,55 @@ fn damaged_repaint_matches_a_full_repaint_at_150_percent_scaling() {
     let mut rig = Rig::with_ppp(Tab::Processes, 1.5);
     drive(&mut rig);
     assert_exercised(&rig);
+}
+
+/// Dialogs and menus are there at once: no fade that repaints the window at the display
+/// rate, and no page behind a dialog that is repainted along with it.
+#[test]
+fn an_open_dialog_or_menu_leaves_a_static_frame_alone() {
+    let mut rig = Rig::new(Tab::Processes);
+    for _ in 0..3 {
+        rig.step(Vec::new());
+    }
+    rig.dt = 1.0 / 144.0;
+    // A frame or two may lay the new area out unseen, to learn its size.
+    let settle = |rig: &mut Rig, what: &str| {
+        for _ in 0..2 {
+            rig.step(Vec::new());
+        }
+        let shown = rig.buf.clone();
+        for frame in 0..20 {
+            rig.step(Vec::new());
+            assert!(rig.buf == shown, "{what} moved in frame {frame}");
+        }
+        rig.dirty_tiles
+    };
+
+    let pos = rig.find_text("mockapp.exe").expect("a process row");
+    rig.step(vec![egui::Event::PointerMoved(pos)]);
+    let before = rig.buf.clone();
+    for pressed in [true, false] {
+        rig.step(vec![egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: Modifiers::default(),
+        }]);
+    }
+    let repainted = settle(&mut rig, "context menu");
+    assert!(repainted < 10, "{repainted} tiles for an open menu");
+    assert!(before != rig.buf, "no context menu opened");
+    assert!(rig.find_text("Go to details").is_some());
+    rig.step(vec![egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::default(),
+    }]);
+
+    rig.app.show_settings = true;
+    rig.step(Vec::new());
+    let repainted = settle(&mut rig, "settings");
+    assert_eq!(repainted, 0, "tiles behind the dialog");
 }

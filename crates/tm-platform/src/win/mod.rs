@@ -17,6 +17,7 @@ mod image_path;
 /// Cross-process coordination between the instances of one session.
 pub mod instance;
 pub mod locale;
+pub mod mapped_file;
 pub mod memory_info;
 mod module_etw;
 mod net_etw;

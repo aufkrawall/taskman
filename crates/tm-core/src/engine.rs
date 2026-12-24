@@ -67,10 +67,23 @@ pub enum EngineCmd {
     /// sample (used on window restore so a fresh snapshot does not trigger a
     /// sub-jiffy window).
     RefreshIfStale(Duration),
+    /// The same for a surface that starts to show telemetry nobody watched before,
+    /// followed by [`WARM_UP_TICKS`] early ticks.
+    WarmUp(Duration),
     /// Sample immediately and reply with the snapshot (tests/selfcheck only).
     SampleNow(Sender<Arc<Snapshot>>),
     Shutdown,
 }
+
+/// Early ticks after the engine starts or a surface appears.
+///
+/// A rate needs two samples, and a counter group delivers its first values one tick
+/// after the sample that completes it. At the usual one second per tick, columns that
+/// had no provider so far would show "—" for two to three seconds.
+const WARM_UP_TICKS: u32 = 2;
+/// Their distance. A CPU time read in Linux jiffies (10 ms) needs a window like this to
+/// say anything, see `EngineCmd::RefreshIfStale`.
+const WARM_UP_INTERVAL: Duration = Duration::from_millis(300);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EngineState {
@@ -167,6 +180,13 @@ impl EngineHandle {
     /// `min_age` old, avoiding near-zero-interval samples on window restore.
     pub fn request_refresh_if_stale(&self, min_age: Duration) {
         let _ = self.cmd_tx.send(EngineCmd::RefreshIfStale(min_age));
+    }
+
+    /// Like [`Self::request_refresh_if_stale`], for a window or page that just appeared:
+    /// the next ticks come early, so that rates and counters it is the first to need
+    /// show up in a moment instead of seconds. A paused engine takes the one sample only.
+    pub fn warm_up(&self, min_age: Duration) {
+        let _ = self.cmd_tx.send(EngineCmd::WarmUp(min_age));
     }
 
     pub fn set_speed_paused(&self, paused: bool) {
@@ -344,6 +364,16 @@ impl TickHealth {
     }
 }
 
+/// Time from one tick to the next.
+fn cadence(shared: &Shared, early_ticks: u32) -> Duration {
+    let interval = *sync::read(&shared.interval);
+    if early_ticks > 0 {
+        interval.min(WARM_UP_INTERVAL)
+    } else {
+        interval
+    }
+}
+
 fn run_loop(
     factory: CollectorFactory,
     start_immediately: bool,
@@ -398,6 +428,13 @@ fn run_loop(
     if let Some(demand) = pending_demand.take() {
         collector.set_demand(demand);
     }
+    // Ticks that are still to come early. The first sample counts as one of them, and
+    // nobody waits for the rates of a headless run or of a launch into the tray.
+    let mut early_ticks = if start_immediately || pending_background == Some(true) {
+        0
+    } else {
+        1 + WARM_UP_TICKS
+    };
     if let Some(background) = pending_background.take() {
         collector.set_background(background);
     }
@@ -427,9 +464,10 @@ fn run_loop(
         if *sync::read(&shared.state) == EngineState::Running && Instant::now() >= next_due {
             last_tick = Instant::now();
             health.sample(&mut collector, shared);
+            early_ticks = early_ticks.saturating_sub(1);
             // Anchored at the tick's start: the interval is a cadence, not a
             // gap after the work.
-            next_due = last_tick + *sync::read(&shared.interval);
+            next_due = last_tick + cadence(shared, early_ticks);
         }
 
         // Wait for the next tick while staying responsive to commands.
@@ -446,7 +484,7 @@ fn run_loop(
             Ok(EngineCmd::SetInterval(i)) => {
                 tracing::info!(interval_ms = i.as_millis() as u64, "interval changed");
                 *sync::write(&shared.interval) = i;
-                next_due = last_tick + i;
+                next_due = last_tick + cadence(shared, early_ticks);
             }
             Ok(EngineCmd::SetDemand(d)) => collector.set_demand(d),
             Ok(EngineCmd::SetBackground(b)) => collector.set_background(b),
@@ -473,21 +511,29 @@ fn run_loop(
                 // The cadence restarts from it.
                 last_tick = Instant::now();
                 health.sample(&mut collector, shared);
-                next_due = last_tick + *sync::read(&shared.interval);
+                next_due = last_tick + cadence(shared, early_ticks);
             }
             Ok(EngineCmd::RefreshIfStale(min_age)) => {
                 if last_tick.elapsed() >= min_age {
                     last_tick = Instant::now();
                     health.sample(&mut collector, shared);
-                    next_due = last_tick + *sync::read(&shared.interval);
+                    next_due = last_tick + cadence(shared, early_ticks);
                 }
+            }
+            Ok(EngineCmd::WarmUp(min_age)) => {
+                if last_tick.elapsed() >= min_age {
+                    last_tick = Instant::now();
+                    health.sample(&mut collector, shared);
+                }
+                early_ticks = WARM_UP_TICKS;
+                next_due = last_tick + cadence(shared, early_ticks);
             }
             Ok(EngineCmd::SampleNow(reply)) => {
                 last_tick = Instant::now();
                 if let Some(arc) = health.sample(&mut collector, shared) {
                     let _ = reply.send(arc);
                 }
-                next_due = last_tick + *sync::read(&shared.interval);
+                next_due = last_tick + cadence(shared, early_ticks);
             }
             Ok(EngineCmd::Shutdown) => break,
             Err(RecvTimeoutError::Timeout) => {}
@@ -818,6 +864,51 @@ mod tests {
     }
 
     /// Every publication fires the installed notifier (event-driven UI).
+    /// A launch and a restored window get their first rates after a moment, and then
+    /// the engine is back at its interval. The hour-long interval makes every other
+    /// tick a failure.
+    #[test]
+    fn a_warm_up_ticks_early_and_only_then() {
+        let hour = Duration::from_secs(3600);
+        let early = u64::from(WARM_UP_TICKS);
+        let (h, join) = spawn_lazy(Box::new(|| Box::new(TinyCollector)), hour, None).unwrap();
+        h.start();
+        assert!(wait_for(|| h.tick_count() == 1 + early, 10_000));
+        assert!(!wait_for(|| h.tick_count() > 1 + early, 700), "ticked on");
+
+        h.warm_up(Duration::ZERO);
+        assert!(wait_for(|| h.tick_count() == 2 * (1 + early), 10_000));
+        assert!(!wait_for(|| h.tick_count() > 2 * (1 + early), 700));
+
+        // Data this fresh is not sampled again at once, but its successors come.
+        h.warm_up(hour);
+        assert!(wait_for(
+            || h.tick_count() == 2 * (1 + early) + early,
+            10_000
+        ));
+
+        h.pause();
+        assert!(wait_for(|| h.state() == EngineState::Paused, 10_000));
+        let paused_at = h.tick_count();
+        h.warm_up(Duration::ZERO);
+        assert!(wait_for(|| h.tick_count() == paused_at + 1, 10_000));
+        assert!(!wait_for(|| h.tick_count() > paused_at + 1, 700));
+        h.shutdown();
+        join.join().unwrap();
+    }
+
+    #[test]
+    fn a_launch_into_the_tray_does_not_warm_up() {
+        let hour = Duration::from_secs(3600);
+        let (h, join) = spawn_lazy(Box::new(|| Box::new(TinyCollector)), hour, None).unwrap();
+        h.set_background(true);
+        h.start();
+        assert!(wait_for(|| h.tick_count() == 1, 10_000));
+        assert!(!wait_for(|| h.tick_count() > 1, 700));
+        h.shutdown();
+        join.join().unwrap();
+    }
+
     #[test]
     fn publication_notifies_ui_wake() {
         static WAKES: AtomicU32 = AtomicU32::new(0);

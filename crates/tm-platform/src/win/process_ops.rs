@@ -1263,16 +1263,24 @@ impl AsyncServiceCatalog {
         Self { state }
     }
 
-    fn get_or_trigger_refresh(&self) -> std::sync::Arc<ServiceCatalog> {
+    /// Ask the worker for a new catalog if the last one is due. Never waits.
+    fn trigger_refresh(&self) {
         let (lock, condvar) = &*self.state;
         let mut guard = tm_core::sync::lock(lock);
         let due = guard
             .refreshed_at
             .is_none_or(|at| at.elapsed() >= SERVICE_CATALOG_REFRESH_TTL);
-        let wake = due && !guard.refresh_in_flight && !guard.refresh_requested;
-        if wake {
+        if due && !guard.refresh_in_flight && !guard.refresh_requested {
             guard.refresh_requested = true;
+            drop(guard);
+            condvar.notify_all();
         }
+    }
+
+    fn get_or_trigger_refresh(&self) -> std::sync::Arc<ServiceCatalog> {
+        self.trigger_refresh();
+        let (lock, condvar) = &*self.state;
+        let mut guard = tm_core::sync::lock(lock);
         let initial_deadline =
             if guard.refreshed_at.is_none() {
                 Some(*guard.initial_deadline.get_or_insert_with(|| {
@@ -1281,9 +1289,6 @@ impl AsyncServiceCatalog {
             } else {
                 None
             };
-        if wake {
-            condvar.notify_all();
-        }
         if let Some(deadline) = initial_deadline {
             while guard.refreshed_at.is_none() {
                 let remaining = deadline.saturating_duration_since(std::time::Instant::now());
@@ -1306,10 +1311,18 @@ impl AsyncServiceCatalog {
 /// snapshot is older than [`SERVICE_CATALOG_REFRESH_TTL`], so a stalled
 /// `services.exe` RPC under heavy RAM pressure can never block `tm-engine`.
 pub fn service_catalog_cached() -> std::sync::Arc<ServiceCatalog> {
+    async_service_catalog().get_or_trigger_refresh()
+}
+
+/// Start reading the catalog, so that the first [`service_catalog_cached`] finds it
+/// ready or waits less for it.
+pub fn warm_service_catalog() {
+    async_service_catalog().trigger_refresh();
+}
+
+fn async_service_catalog() -> &'static AsyncServiceCatalog {
     static ASYNC_CATALOG: std::sync::OnceLock<AsyncServiceCatalog> = std::sync::OnceLock::new();
-    ASYNC_CATALOG
-        .get_or_init(AsyncServiceCatalog::start)
-        .get_or_trigger_refresh()
+    ASYNC_CATALOG.get_or_init(AsyncServiceCatalog::start)
 }
 
 /// Read one service's configuration through an open SCM handle. Failures

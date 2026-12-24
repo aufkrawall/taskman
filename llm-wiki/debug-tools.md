@@ -178,6 +178,11 @@ normal GUI log.
   cargo build --release -p tm-app --target-dir target/prof`, then run it under
   `valgrind --tool=callgrind` with the scroll probe for ~60 s and read it with
   `callgrind_annotate --auto=yes`.
+- `cargo test -p tm-app --release frame_cost -- --ignored --nocapture --test-threads=1`
+  measures the real app without a window (`frame_cost.rs`): UI pass, CPU paint, allocations and
+  repainted tiles for each page while idle, hovering, scrolling, ticking and resizing, and how
+  many frames a click keeps repainting. `TASKMAN_FRAME_COST=<page>` limits it to one page. It
+  does not cover the present, the GPU renderers or the sampler.
 - `TASKMAN_INPUT_STATS=1` logs a once-per-second summary of `CursorMoved`
   decisions (`moves_s`, `dup`, `same_target`, `stable_veto`, `coalesced`,
   `repaint_now`, `trailing`, `active`), software-renderer frame timings

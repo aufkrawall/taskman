@@ -367,6 +367,12 @@ pub fn install_visuals(ctx: &egui::Context) {
             // `tooltip_delay` rather than calling `request_repaint()` every
             // frame while the pointer moves over a tooltipped widget.
             style.interaction.show_tooltips_only_when_still = false;
+            // Menus, dialogs, tooltips and hover highlights appear at once.
+            // egui fades each of them in over 0.2 s by default, which delays
+            // what the user asked for and repaints on every refresh meanwhile.
+            style.animation_time = 0.0;
+            // The same for a list that brings the keyboard's row into view.
+            style.scroll_animation = egui::style::ScrollAnimation::none();
             style.spacing.item_spacing = egui::vec2(8.0, 6.0);
             style.spacing.button_padding = egui::vec2(10.0, 4.0);
             style.spacing.interact_size = egui::vec2(40.0, 18.0);

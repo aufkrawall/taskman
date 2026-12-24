@@ -112,6 +112,7 @@ platform boundary (`tm-core` ← `tm-platform` ← `tm-app` / `tm-service`), and
     shell icon cache is not safe to hit concurrently), and refuses blank or
     bare names — the shell answers an empty name with the CURRENT DIRECTORY's
     folder icon),
+    `mapped_file.rs` (read-only mapping of a file that stays mapped, for the system fonts),
     `net_info.rs` (cached adapter/link/IP metadata plus
     `wifi_details()`, the ONLY location-gated call — SSID/signal, opt-in via
     `Settings.wifi_details`),
@@ -493,7 +494,12 @@ platform boundary (`tm-core` ← `tm-platform` ← `tm-app` / `tm-service`), and
   three handles. Per-process thread counts come from the `cpu_load` kernel
   table (a Toolhelp thread snapshot cost ~30 ms per tick), and the service
   catalog caches each service's configuration for 60 s (the SCM round trips
-  cost ~36 ms per tick). `collect_gpus` / `collect_disks` / `collect_networks`
+  cost ~36 ms per tick). The first tick must not wait for a driver: the DXGI adapter probe
+  (~340 ms with an NVIDIA driver) runs on `tm-gpu-probe`, and only `GPU_ADAPTER` demand waits
+  for the very first result (`finish_gpu_probe`). Version resources and package visuals of the
+  first tick are read in parallel (`in_parallel`). Network counters come from the one
+  `GetIfTable2` call of `net_info::traffic`, with sysinfo's adapter filter. Linux does the
+  same with NVML (`nvml::loaded_or_start`). `collect_gpus` / `collect_disks` / `collect_networks`
   are the self-contained tail phases; `apply_process_gpu` folds the per-process
   GPU view in. The process loop itself stays inline: every invariant it
   carries is commented where it is enforced.

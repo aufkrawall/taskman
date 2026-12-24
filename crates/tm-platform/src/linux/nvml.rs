@@ -199,13 +199,39 @@ fn cache() -> &'static std::sync::Mutex<Option<(Sample, Instant)>> {
     CACHE.get_or_init(|| std::sync::Mutex::new(None))
 }
 
+/// The handle itself is dropped once the symbols are bound and the library
+/// is never `dlclose`d: NVML keeps driver state that must not be torn down
+/// underneath live device handles, and the mapping costs nothing for a
+/// process that samples GPUs.
+static LIBRARY: OnceLock<Option<Library>> = OnceLock::new();
+
+/// Load NVML if nobody did yet, and wait for it.
 fn library() -> Option<&'static Library> {
-    // The handle itself is dropped once the symbols are bound and the library
-    // is never `dlclose`d: NVML keeps driver state that must not be torn down
-    // underneath live device handles, and the mapping costs nothing for a
-    // process that samples GPUs.
-    static LIBRARY: OnceLock<Option<Library>> = OnceLock::new();
     LIBRARY.get_or_init(load).as_ref()
+}
+
+/// Whether every other function here answers without waiting for the driver.
+///
+/// `nvmlInit` can take a second when it has to wake a GPU, so the first call
+/// that finds NVML unloaded loads it on a thread and returns `false`. A caller
+/// that can do without the readings for a tick asks this first.
+pub(super) fn loaded_or_start() -> bool {
+    if LIBRARY.get().is_some() {
+        return true;
+    }
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let spawned = std::thread::Builder::new()
+            .name("tm-nvml-load".into())
+            .spawn(|| {
+                library();
+            });
+        if let Err(error) = spawned {
+            tracing::warn!(%error, "no thread for loading NVML; loading it in place");
+            library();
+        }
+    });
+    LIBRARY.get().is_some()
 }
 
 /// Bind NVML once. `None` is permanent for this process.
@@ -954,6 +980,18 @@ mod tests {
     /// The three engine readings of one pid, for comparing a fold's result.
     fn pcts(sm: Option<f32>, enc: Option<f32>, dec: Option<f32>) -> EnginePcts {
         EnginePcts { sm, enc, dec }
+    }
+
+    /// Loading runs on its own thread, and ends with an answer also on a host
+    /// without NVML; otherwise the sampler would skip NVML forever.
+    #[test]
+    fn loading_in_the_background_settles() {
+        let deadline = Instant::now() + std::time::Duration::from_secs(30);
+        while !loaded_or_start() {
+            assert!(Instant::now() < deadline, "NVML never finished loading");
+            std::thread::yield_now();
+        }
+        assert_eq!(available(), LIBRARY.get().is_some_and(Option::is_some));
     }
 
     /// The next window starts after the newest sample of this one: asking from

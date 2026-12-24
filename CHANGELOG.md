@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Improved
+
+- **Menus, dialogs and tooltips appear at once:** they no longer fade in over 0.2 seconds. That also saves work: opening the settings took 412 ms of CPU time with the CPU renderer and now takes 7 ms.
+- **Pages and sorting:** switching the page or clicking a column header is done after two frames instead of 0.2 seconds of repainting.
+- **Open dialogs:** with the CPU renderer, the page behind an open dialog was redrawn on every frame, 11 ms each time in a large window. Now it is left alone until something changes.
+- **First data after the start:** the first readings no longer wait for the graphics driver, which took a third of a second on one PC. In that test they arrive after 140 ms instead of 550 ms. On Linux with an NVIDIA card they no longer wait for the driver library either. Only the GPU card of the **Performance** page still waits.
+- **Values that need two readings:** right after the start, after the window comes back from the tray and after switching to a page that needs more data, the next reading follows after 0.3 seconds instead of a full interval. CPU, disk and network show real numbers sooner.
+- **Less background load on Windows:** a reading takes about a quarter less time, mostly because the network adapters are listed once instead of twice.
+- **Less memory:** the Windows system fonts are no longer copied into the program's own memory, which saves about 4.5 MB.
+
 ## 0.1.45 - 2026-12-23
 
 ### New

@@ -2,7 +2,7 @@
 //! on Windows 11, SF Pro via SFNS on macOS, Fontconfig-selected faces on
 //! Linux), fall back to known distro paths and then egui's bundled defaults.
 //!
-//! System font files are read on a background thread so startup stays fast.
+//! System font files are opened on a background thread so startup stays fast.
 //!
 //! ## Why the hinting tweak matters more than anything else here
 //!
@@ -164,8 +164,8 @@ pub fn poll_async_apply(ctx: &egui::Context) {
 #[derive(Clone, Copy)]
 struct LoadedFace {
     name: &'static str,
-    /// Process-lifetime raw font bytes leaked once inside
-    /// [`system_font_cache`]. Sharing `&'static [u8]` lets multiple `FontData`
+    /// Process-lifetime raw font bytes, loaded once inside
+    /// [`system_font_cache`] (see [`font_file`]). Sharing `&'static [u8]` lets multiple `FontData`
     /// instances (e.g. Regular, Semibold, Display, Small of `SegUIVar.ttf`) and
     /// repeated `fonts::reapply` calls share one allocation with zero copies.
     bytes: &'static [u8],
@@ -555,14 +555,13 @@ fn fontconfig_match_face(pattern: &str) -> Option<(String, u32)> {
 
 fn load_first_face(paths: &[(String, u32)]) -> Option<(&'static [u8], u32)> {
     for (path, index) in paths {
-        let Ok(bytes) = std::fs::read(path) else {
+        let Some(bytes) = font_file(path) else {
             continue;
         };
         // epaint panics on a face it cannot parse, and Fontconfig can answer
         // with PCF, Type 1 or other non-sfnt files; try the next candidate.
-        if is_loadable_font_face(&bytes, *index) {
-            let leaked: &'static [u8] = Box::leak(bytes.into_boxed_slice());
-            return Some((leaked, *index));
+        if is_loadable_font_face(bytes, *index) {
+            return Some((bytes, *index));
         }
         tracing::warn!(
             path = %path,
@@ -571,6 +570,22 @@ fn load_first_face(paths: &[(String, u32)]) -> Option<(&'static [u8], u32)> {
         );
     }
     None
+}
+
+/// The bytes of a font file for the rest of the process.
+///
+/// Windows shares the pages with everyone who uses the font, instead of 4.5 MB of copies
+/// for ours. Elsewhere a mapped file can be shortened under us, which would crash the
+/// program, so there it is a copy.
+fn font_file(path: &str) -> Option<&'static [u8]> {
+    #[cfg(target_os = "windows")]
+    {
+        tm_platform::win::mapped_file::map_for_process_lifetime(path.as_ref()).ok()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::fs::read(path).ok().map(|bytes| &*bytes.leak())
+    }
 }
 
 /// Whether `bytes` pass the header check epaint's parser (skrifa) starts

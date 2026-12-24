@@ -1,3 +1,25 @@
+## 2026-12-24 - snappier GUI, faster first data
+
+Measured with `frame_cost.rs` (busy 300-process snapshot, 2241 x 1680 px, 144 Hz, Ryzen 7 5700X) and
+with timers in the sampler.
+
+- egui's default `animation_time` (0.2 s) and scroll animation cost about 30 repaints per menu, dialog,
+  page switch and sort click. Both are off (`theme::install_visuals`). Settings: 208 ms and 412 ms CPU
+  until settled before, 21 ms and 7 ms now.
+- `Ui::disable` fades each text by copying its galley. The CPU renderer recognizes text by the galley's
+  address, so the page behind a dialog was repainted on every frame (11.3 ms, now 0.1 ms).
+  `block_page_behind_dialog` and `dim_page_behind_dialog` draw one shade instead; the pictures differ
+  by at most 1 of 255 for 94 % of the pixels. The fork's #24 removes the cause for every other disabled
+  text, such as greyed menu entries.
+- Sampler: first tick 548 to 142 ms (DXGI probe on its own thread), regular tick 7.4-8.1 to 5.2-5.9 ms
+  (sysinfo called `GetIfTable2` twice). Linux in WSL: first tick 116 to 18 ms (NVML).
+- Fonts are mapped instead of read (`mapped_file.rs`). The file stays open without write sharing,
+  because a mapped file that shrinks would crash the reader.
+- Tried and dropped: `HeapOptimizeResources` after the start. The memory it seemed to free goes away by
+  itself about 6 s later, when the graphics driver unloads; the call itself frees at most 1 MB.
+- Left alone after measuring: the PDH groups (0.7 ms per tick), the DirectWrite query per resize step
+  (0.1 ms), wheel smoothing, the tooltip delay.
+
 ## 2026-12-23 - fixes from a review of the brokers, sampler and installer
 
 - Linux dump: the owner/dumpable check ran before the target was stopped, and PID and start time survive

@@ -53,6 +53,29 @@ pub fn titlebar_overlays(ctx: &egui::Context) -> Vec<[f32; 4]> {
     })
 }
 
+/// Take the input away from everything drawn into `ui` after this call.
+///
+/// [`egui::Ui::disable`] also fades each shape on its own, and to fade a text egui
+/// copies its glyph mesh. The CPU renderer recognizes unchanged text by its address, so
+/// the whole page behind an open dialog was repainted on every frame.
+/// [`dim_page_behind_dialog`] draws one shade over the page instead.
+pub fn block_page_behind_dialog(ui: &mut egui::Ui) {
+    let opacity = ui.opacity();
+    ui.disable();
+    ui.set_opacity(opacity);
+}
+
+/// The other half of [`block_page_behind_dialog`], once the page is drawn: fade it
+/// towards `clear_color` (what lies below the page) like a disabled widget.
+pub fn dim_page_behind_dialog(ui: &egui::Ui, clear_color: [f32; 4]) {
+    let shade = 1.0 - ui.visuals().disabled_alpha();
+    let byte = |v: f32| (v.clamp(0.0, 1.0) * shade * 255.0).round() as u8;
+    let [r, g, b, _] = clear_color;
+    let color = Color32::from_rgba_premultiplied(byte(r), byte(g), byte(b), byte(1.0));
+    ui.painter()
+        .rect_filled(ui.ctx().content_rect(), 0.0, color);
+}
+
 /// Centered search field spanning the top of the window. The blank strip on
 /// either side behaves as an additional native titlebar drag region while the
 /// search box remains a normal interactive text control.

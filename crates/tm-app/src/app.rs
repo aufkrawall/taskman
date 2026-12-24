@@ -481,6 +481,8 @@ pub struct TaskManApp {
     painted_last_frame: bool,
     /// Last visibility shipped to the engine (act only on a change).
     surface_visible: bool,
+    /// A surface appeared: `update_demand` asks for a fresh sample.
+    surface_refresh_due: bool,
     /// Whether the frame just completed painted the Performance NETWORK
     /// card — the only surface that shows the Wi-Fi details (SSID, signal).
     /// Same `logic`-before-`ui` handshake as [`Self::painted_last_frame`],
@@ -1317,6 +1319,7 @@ impl TaskManApp {
             painted_last_frame: true,
             perf_net_card_painted: false,
             surface_visible: true,
+            surface_refresh_due: false,
             fps_probe,
             scroll_probe: ScrollProbe::from_env(),
             last_frame: None,
@@ -1711,9 +1714,22 @@ impl TaskManApp {
             self.surface_visible,
             wifi_details,
         );
+        let wants_more = d.bits() & !self.last_demand_bits != 0;
         if d.bits() != self.last_demand_bits {
             self.last_demand_bits = d.bits();
             self.engine.set_demand(d);
+        }
+        // Asked for last: a sample taken before the engine knows about the new demand
+        // would leave every column that depends on it at "—" for another tick.
+        // Avoid a sub-jiffy off-schedule sample when a hidden tick just landed:
+        // `/proc/stat` jiffies tick at 100 Hz, so a < 250 ms window can see 0 jiffies on
+        // an idle core and drop per-core data.
+        let fresh = std::time::Duration::from_millis(250);
+        let refresh_due = std::mem::take(&mut self.surface_refresh_due);
+        if self.surface_visible && (refresh_due || wants_more) {
+            self.engine.warm_up(fresh);
+        } else if refresh_due {
+            self.engine.request_refresh_if_stale(fresh);
         }
     }
 
@@ -1726,7 +1742,7 @@ impl TaskManApp {
     /// out this releases every provider that costs the SYSTEM something
     /// ([`TelemetryDemand::hidden`]), stretches the tick and drops the
     /// sampling thread into Windows' background scheduling mode; on the way
-    /// back in it restores all three and forces one immediate sample so the
+    /// back in it restores all three and asks for one immediate sample so the
     /// restored window does not open on data up to [`HIDDEN_INTERVAL`] old.
     fn sync_surface_visibility(&mut self) {
         let now = std::time::Instant::now();
@@ -1775,13 +1791,8 @@ impl TaskManApp {
         if let Some(interval) = transition.set_interval {
             self.engine.set_interval(interval);
         }
-        if transition.request_refresh {
-            // Avoid a sub-jiffy off-schedule sample when a hidden tick just
-            // landed: `/proc/stat` jiffies tick at 100 Hz, so a < 250 ms
-            // window can see 0 jiffies on an idle core and drop per-core data.
-            self.engine
-                .request_refresh_if_stale(std::time::Duration::from_millis(250));
-        }
+        // `update_demand`, which runs next, sends the refresh.
+        self.surface_refresh_due |= transition.request_refresh;
         if visible != prev_main {
             tracing::debug!(visible, taskbar_active, "surface visibility changed");
             if !visible {
@@ -2634,7 +2645,7 @@ impl eframe::App for TaskManApp {
         crate::search::set_active_content(&ctx, self.tab.key());
         let modal_open = self.modal_open();
         if modal_open {
-            ui.disable();
+            crate::app_ui::block_page_behind_dialog(ui);
         }
         ctx.data_mut(|d| {
             let first = d
@@ -2680,6 +2691,10 @@ impl eframe::App for TaskManApp {
                     });
                 }
             });
+
+        if modal_open {
+            crate::app_ui::dim_page_behind_dialog(ui, self.clear_color(ui.visuals()));
+        }
 
         // ------------------------------------------------ dialogs & toasts
         if !modal_open && self.modal_open() {
@@ -3880,6 +3895,10 @@ mod keyboard_tests;
 #[cfg(test)]
 #[path = "damage_tests.rs"]
 mod damage_tests;
+
+#[cfg(test)]
+#[path = "frame_cost.rs"]
+mod frame_cost;
 
 #[cfg(test)]
 mod tests {

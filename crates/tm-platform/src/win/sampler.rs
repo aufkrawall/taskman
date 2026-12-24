@@ -18,7 +18,7 @@ use crate::win::{
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use sysinfo::{Disks, MemoryRefreshKind, Networks, RefreshKind, System};
+use sysinfo::{Disks, MemoryRefreshKind, RefreshKind, System};
 use tm_core::classify;
 use tm_core::demand::TelemetryDemand;
 use tm_core::engine::SystemCollector;
@@ -35,6 +35,10 @@ const ATTR_REFRESH_SPREAD_SECS: u64 = 6;
 fn attr_refresh_ttl(pid: u32) -> Duration {
     Duration::from_secs(ATTR_REFRESH_BASE_SECS + u64::from(pid) % ATTR_REFRESH_SPREAD_SECS)
 }
+
+/// How long the Performance page's first sample waits for the graphics adapters. The
+/// probe takes some 300 ms; a driver that hangs must not take the page with it.
+const GPU_PROBE_WAIT: Duration = Duration::from_secs(3);
 
 /// How often mounted volume metadata (`GetVolumeInformationW`,
 /// `GetDiskFreeSpaceExW`, `DeviceIoControl`) is refreshed. Live disk activity
@@ -207,7 +211,8 @@ impl NotRespondingHold {
 pub struct Sampler {
     sys: System,
     disks: Disks,
-    networks: Networks,
+    /// The last table [`net_info::traffic`] delivered.
+    networks: Vec<net_info::AdapterTraffic>,
     cpu_static: Option<cpu_info::CpuStatic>,
     prev_net_totals: HashMap<String, (u64, u64)>,
     last_tick: Option<Instant>,
@@ -220,6 +225,8 @@ pub struct Sampler {
     gpu_adapters: Option<Vec<gpu::AdapterInfo>>,
     /// When `gpu_adapters` was last probed (re-probes are rate-limited).
     gpu_probed_at: Option<Instant>,
+    /// A probe that is still running (see [`Sampler::start_gpu_probe`]).
+    gpu_probe: Option<std::sync::mpsc::Receiver<Vec<gpu::AdapterInfo>>>,
     /// Static RAM hardware facts (SMBIOS), probed once.
     ram_static: Option<memory_info::RamStatic>,
     /// Static host/OS strings cached once in `lazy_init` instead of reading
@@ -562,6 +569,24 @@ fn process_net_rates(
     )
 }
 
+/// Run `work` for each item on a few threads and wait for all of them.
+fn in_parallel<T: Sync>(items: &[T], work: impl Fn(&T) + Sync) {
+    let threads = std::thread::available_parallelism().map_or(1, usize::from);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let run = || {
+        while let Some(item) = items.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+            work(item);
+        }
+    };
+    std::thread::scope(|scope| {
+        // This thread works too, so a thread that does not start costs only time.
+        for _ in 1..threads.min(8).min(items.len()) {
+            let _ = std::thread::Builder::new().spawn_scoped(scope, run);
+        }
+        run();
+    });
+}
+
 impl Sampler {
     /// Cheap construction: no blocking system queries here. All heavy state
     /// (user map, disk/network lists, first full refresh) is built lazily on
@@ -578,7 +603,7 @@ impl Sampler {
         Self {
             sys,
             disks: Disks::new().expect("sysinfo supports this system"),
-            networks: Networks::new().expect("sysinfo supports this system"),
+            networks: Vec::new(),
             cpu_static: None,
             prev_net_totals: HashMap::new(),
             last_tick: None,
@@ -588,6 +613,7 @@ impl Sampler {
             attrs: HashMap::new(),
             gpu_adapters: None,
             gpu_probed_at: None,
+            gpu_probe: None,
             ram_static: None,
             static_hostname: String::new(),
             static_os_name: "Windows".into(),
@@ -618,6 +644,11 @@ impl Sampler {
         if self.initialized {
             return;
         }
+        // Both take a while on threads of their own, so they start first.
+        process_ops::warm_service_catalog();
+        if self.demand.any_gpu() {
+            self.start_gpu_probe();
+        }
         // Static hardware facts: SMBIOS parsing + CPUID topology probing.
         self.cpu_static = Some(cpu_info::CpuStatic::probe());
         self.ram_static = Some(memory_info::probe());
@@ -632,7 +663,6 @@ impl Sampler {
         self.self_elevated = process_ops::is_elevated();
         self.disks = Disks::new_with_refreshed_list().expect("sysinfo supports this system");
         self.disks_refreshed_at = Some(Instant::now());
-        self.networks = Networks::new_with_refreshed_list().expect("sysinfo supports this system");
         self.initialized = true;
     }
 
@@ -656,7 +686,9 @@ impl Sampler {
             self.disks.refresh(true);
             self.disks_refreshed_at = Some(started);
         }
-        self.networks.refresh(true);
+        if let Some(traffic) = net_info::traffic() {
+            self.networks = traffic;
+        }
     }
 
     /// Cached slow-changing attributes for one pid; refreshes them natively
@@ -1345,9 +1377,9 @@ impl Sampler {
             .gpu_probed_at
             .is_none_or(|at| at.elapsed() >= GPU_REPROBE_INTERVAL);
         if (wanted && self.gpu_adapters.is_none()) || (unknown_adapter && reprobe_due) {
-            self.gpu_adapters = Some(gpu::adapters());
-            self.gpu_probed_at = Some(Instant::now());
+            self.start_gpu_probe();
         }
+        self.finish_gpu_probe();
         match self.gpu_adapters.clone() {
             Some(adapters) => gpu::merge(
                 gpu::filter_adapters(adapters),
@@ -1356,6 +1388,72 @@ impl Sampler {
             ),
             None => Vec::new(),
         }
+    }
+
+    /// List the graphics adapters on a thread of its own, unless one already does.
+    ///
+    /// DXGI loads every graphics driver for this, which takes some 300 ms. The first
+    /// process list must not wait for that: it was ready long before.
+    fn start_gpu_probe(&mut self) {
+        if self.gpu_probe.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("tm-gpu-probe".into())
+            .spawn(move || {
+                let _ = tx.send(gpu::adapters());
+            });
+        match spawned {
+            Ok(_) => self.gpu_probe = Some(rx),
+            Err(error) => {
+                tracing::warn!(%error, "could not start the graphics adapter probe thread");
+                self.gpu_adapters = Some(gpu::adapters());
+            }
+        }
+        self.gpu_probed_at = Some(Instant::now());
+    }
+
+    /// Take over the list of a finished probe.
+    ///
+    /// Only the Performance page waits for the very first one. It has a card per
+    /// adapter, and it falls back to another card when the selected one is missing.
+    fn finish_gpu_probe(&mut self) {
+        use std::sync::mpsc::RecvTimeoutError;
+        let Some(probe) = &self.gpu_probe else {
+            return;
+        };
+        let wait = if self.gpu_adapters.is_none() && self.demand.wants(TelemetryDemand::GPU_ADAPTER)
+        {
+            GPU_PROBE_WAIT
+        } else {
+            Duration::ZERO
+        };
+        match probe.recv_timeout(wait) {
+            Ok(adapters) => {
+                self.gpu_adapters = Some(adapters);
+                self.gpu_probe = None;
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            // The probe died. The next tick may start another one.
+            Err(RecvTimeoutError::Disconnected) => self.gpu_probe = None,
+        }
+    }
+
+    /// Read the file description of every running program, several files at a time.
+    ///
+    /// Each one is read once and cached. The first tick needs all of them, and reading
+    /// them one after the other kept a new window waiting for its process list.
+    fn warm_program_versions(&mut self) {
+        let mut programs = HashSet::new();
+        for process in self.cpu_load.live_processes() {
+            let path = self.image_paths.get(process.pid, process.start_epoch_s);
+            programs.extend(path.map(|path| path.to_string_lossy().into_owned()));
+        }
+        let programs: Vec<String> = programs.into_iter().collect();
+        in_parallel(&programs, |path| {
+            version::query(path);
+        });
     }
 
     /// One entry per physical disk ("Disk 0 (C: D:)", like Task Manager), with
@@ -1496,12 +1594,15 @@ impl Sampler {
         };
         let wifi = self.collect_wifi(Instant::now());
         let mut nets = Vec::new();
-        for (name, data) in &self.networks {
-            let name = name.to_string_lossy();
-            let recv_total = data.total_received();
-            let sent_total = data.total_transmitted();
+        for net_info::AdapterTraffic {
+            name,
+            received,
+            sent,
+        } in &self.networks
+        {
+            let (recv_total, sent_total) = (*received, *sent);
             let (recv_bps, sent_bps) = match (
-                self.prev_net_totals.get(name.as_ref()).copied(),
+                self.prev_net_totals.get(name).copied(),
                 self.first_tick_done,
             ) {
                 (Some((pr, ps)), true) => (
@@ -1510,13 +1611,13 @@ impl Sampler {
                 ),
                 _ => (0.0, 0.0),
             };
-            let ai = adapter_info.get(name.as_ref());
+            let ai = adapter_info.get(name);
             let wifi_info =
                 ai.and_then(|a| wifi.as_ref().and_then(|w| w.by_guid.get(&a.interface_guid)));
             nets.push(NetworkInfo {
                 name: name.to_string(),
                 desc: ai.map_or_else(String::new, |a| a.desc.clone()),
-                kind: classify_adapter(&name),
+                kind: classify_adapter(name),
                 oper_up: ai.is_some_and(|a| a.oper_up),
                 recv_bps,
                 sent_bps,
@@ -1599,6 +1700,10 @@ impl Sampler {
         // that failed above leaves its time to the next.
         self.last_tick = Some(started);
         let load = self.last_load.clone();
+
+        if self.tick_no == 1 {
+            self.warm_program_versions();
+        }
 
         // ---- refresh raw data --------------------------------------------------
         self.refresh_raw(started);
@@ -2031,6 +2136,14 @@ impl Sampler {
         // The ancestor walk stops at windowed processes and at system
         // processes (svchost/services/...), matching Task Manager.
         refine_categories_and_group_apps(&mut processes, window_owners.complete);
+        if self.tick_no == 1 {
+            // The same as `warm_program_versions`, for the manifests of the Store apps.
+            let apps: HashSet<&super::package::ProcessPackage> = packages.values().collect();
+            let apps: Vec<_> = apps.into_iter().collect();
+            in_parallel(&apps, |app| {
+                super::package::app_visuals(app);
+            });
+        }
         name_package_entries(&mut processes, &packages, super::package::app_visuals);
 
         // ---- per-process network (ETW) --------------------------------------------

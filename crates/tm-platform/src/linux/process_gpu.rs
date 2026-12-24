@@ -78,7 +78,8 @@ impl ProcessGpu {
     ///
     /// `fill_processes` gates the per-process columns; the adapters' engine
     /// lists are filled either way, because the Performance page charts them
-    /// from the adapter surface alone.
+    /// from the adapter surface alone. Without `ask_nvml` only the DRM half
+    /// answers, as on a host that has no NVML.
     ///
     /// A process is "covered" only when a source that enumerates GPU users
     /// answered for it: every process when NVML answered its per-process
@@ -93,6 +94,7 @@ impl ProcessGpu {
         interval_s: f64,
         now: Instant,
         fill_processes: bool,
+        ask_nvml: bool,
     ) {
         let live: HashSet<u32> = processes.iter().map(|p| p.pid).collect();
         self.fds.retain(|pid, _| live.contains(pid));
@@ -141,7 +143,7 @@ impl ProcessGpu {
             }
         }
 
-        let nvml = nvml::process_usage();
+        let nvml = ask_nvml.then(nvml::process_usage).flatten();
         if let Some((nvidia, _)) = &nvml {
             for reading in nvidia {
                 let slot = usage.entry(reading.pid).or_default();

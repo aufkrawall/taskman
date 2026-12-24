@@ -104,7 +104,10 @@ fn card_cache() -> &'static Mutex<Option<CardCache>> {
 /// and GTT use, temperature) for a surface that shows them. Without it the
 /// adapters are still listed — as Windows lists the adapters it enumerated —
 /// while their measurements stay unavailable.
-pub fn gpus(measure: bool) -> Vec<GpuInfo> {
+///
+/// `nvml` answers whether to ask NVML in this call, too. It is only asked
+/// itself when there is an NVIDIA card.
+pub fn gpus(measure: bool, nvml: impl FnOnce() -> bool) -> Vec<GpuInfo> {
     let (cards, nvidia_names) = {
         let mut guard = tm_core::sync::lock(card_cache());
         let stale = guard
@@ -125,13 +128,14 @@ pub fn gpus(measure: bool) -> Vec<GpuInfo> {
     // Warm the one-second NVML window outside the identity cache lock and only
     // when at least one enumerated DRM card is NVIDIA: initializing NVML on a
     // non-NVIDIA host would load driver libraries/tables for nothing.
-    if measure && cards.iter().any(|card| is_nvidia_card(&card.facts)) {
+    let nvml = measure && cards.iter().any(|card| is_nvidia_card(&card.facts)) && nvml();
+    if nvml {
         let _ = sensors::nvml_gpus();
     }
     cards
         .iter()
         .enumerate()
-        .map(|(id, card)| gpu_for(id, card, measure, &nvidia_names))
+        .map(|(id, card)| gpu_for(id, card, measure, nvml, &nvidia_names))
         .collect()
 }
 
@@ -160,6 +164,7 @@ fn gpu_for(
     id: usize,
     card: &CardIdentity,
     measure: bool,
+    nvml: bool,
     nvidia_names: &HashMap<String, String>,
 ) -> GpuInfo {
     let facts = if measure {
@@ -177,7 +182,10 @@ fn gpu_for(
     }
     // One adapter's NVML readings, from the cached enumeration: no adapter that
     // DRM did not enumerate can appear here.
-    let readings = slot.as_deref().and_then(sensors::gpu_for_slot);
+    let readings = slot
+        .as_deref()
+        .filter(|_| nvml)
+        .and_then(sensors::gpu_for_slot);
     crate::linux_sensors::with_nvml(gpu, slot.as_deref(), nvidia, readings.as_slice())
 }
 

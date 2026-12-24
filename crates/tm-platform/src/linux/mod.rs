@@ -962,7 +962,11 @@ impl SystemCollector for LinuxCollector {
         // per-process samples, and the Performance page charts them from the
         // adapter surface alone. Only the per-process columns wait for
         // `providers.process_gpu`, and the fd walk stays cached between ticks.
-        let mut gpus = drm::gpus(true);
+        // Starting NVML can take a second. Only the Performance page's GPU card
+        // waits for that; for the others the readings follow a tick later.
+        let wants_adapters = self.demand.wants(TelemetryDemand::GPU_ADAPTER);
+        let nvml = || wants_adapters || nvml::loaded_or_start();
+        let mut gpus = drm::gpus(true, nvml);
         if providers.measure_gpus {
             self.process_gpu.apply(
                 &mut processes,
@@ -970,6 +974,7 @@ impl SystemCollector for LinuxCollector {
                 interval_s,
                 started,
                 providers.process_gpu,
+                nvml(),
             );
         } else {
             self.process_gpu.forget();
