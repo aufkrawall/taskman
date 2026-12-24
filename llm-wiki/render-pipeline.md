@@ -380,6 +380,7 @@ geometry in the same mesh keeps covered-only dithering.
 **CPU and GPU text match on every background.** The correction does not need the pixel below. On D3D12
 and Vulkan (`Unorm`, bundled face and Segoe UI Variable, 1.0-2.0 `ppp`) the renderers differ by at
 most 3 of 255. TaskMan always selects `Unorm`. sRGB surfaces are up to 5 off for upright text.
+OpenGL draws grayscale text only, and is within the same 3 of 255.
 
 ## Text profiles
 
@@ -416,8 +417,23 @@ summed contrast relative to native.
 | `Smooth` | 9-23 | 6-23 | 0.98-1.04 |
 | `Sharp` | 15-43 (before: 27-50) | 14-43 (before: 30-59) | 0.86-1.00 |
 
-At 13 px and common scales, `Standard` is at 8-15. DirectWrite samples coverage in coarser steps, which
+`Sharp` was measured before its dark theme lost the rest of its contrast, which changes little for
+light text. At 13 px and common scales, `Standard` is at 8-15. DirectWrite samples coverage in coarser steps, which
 explains part of the rest.
+
+**Windows' own text comes in two weights.** XAML apps have the weight of Direct2D, and so of `Standard`.
+GDI programs draw thinner text, above all light text on dark. Windows 11's Task Manager has both: its
+sidebar is XAML in grayscale, its process list is GDI ClearType in Segoe UI at 12 pt x scale (a
+GDI rendering at 18 px and 150 % is identical to a screen copy, pixel for pixel). Next to that list,
+TaskMan's strokes are thicker at 150 %, partly because its text is larger (13 against 12):
+
+| stroke thickness against the list | dark | light |
+| --- | --- | --- |
+| `Standard` | +28 % | +15 % |
+| `Sharp` | +13 % | same |
+
+That is accepted. GDI gets there by fitting stems to whole pixels, which costs true letter shapes and
+even spacing.
 
 **Measured against FreeType with cairo** (Adwaita Sans, `hintslight`, 11/13/17 px, 100-300 %, 84
 combinations): ink 1.00-1.01. RMS is 1-6 where cairo's baseline falls on a whole pixel. Elsewhere cairo

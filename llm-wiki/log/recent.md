@@ -8,7 +8,11 @@
 - A ClearType contrast above 1 from `cttune.exe` was rejected as malformed and turned ClearType off.
 - Rejected: `Sharp` with quarter pixels off. Its hinting moves no stem sideways in the four Windows
   fonts tested, so whole pixels gain nothing.
-- Not checked: by eye in the running app, a real Linux desktop, and AMD or Intel GPUs.
+- The user compared the installed build (CPU renderer, 150 %, dark) with Windows' Task Manager and
+  found TaskMan's strokes thicker. Measured: see render-pipeline.md, "Windows' own text comes in two
+  weights". Decision: `Standard` stays as it is.
+- OpenGL's grayscale text is within 3 of 255 of the CPU renderer (fork test `grayscale_text`).
+- Not checked: a real Linux desktop, and AMD or Intel GPUs.
 
 ## 2026-12-24 - faster opening from the tray and the taskbar display
 

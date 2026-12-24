@@ -4,7 +4,7 @@
 
 ### Improved
 
-- **Text looks like in other Windows programs:** letters are now spaced evenly. Before, each one was moved to a whole pixel, so gaps were up to a pixel too wide or too narrow. With the font smoothing **Standard**, strokes also have the weight they have in current Windows apps, with ClearType and with grayscale smoothing, at every scaling.
+- **Text looks like in newer Windows apps:** letters are now spaced evenly. Before, each one was moved to a whole pixel, so gaps were up to a pixel too wide or too narrow. With the font smoothing **Standard**, strokes also have the weight they have in newer Windows apps, with ClearType and with grayscale smoothing, at every scaling. Older parts of Windows, such as the process list of its Task Manager, draw thinner text; **Sharp** comes closer to that.
 - **Text on Linux:** letters are spaced evenly there too, and the weight now matches programs that draw with FreeType and cairo. Before, text was too heavy in the dark theme and too thin in the light theme.
 - **Text with Direct3D 12 and Vulkan:** it now looks the same as with the CPU renderer on every background.
 - **Menus, dialogs and tooltips appear at once:** they no longer fade in over 0.2 seconds. That also saves work: opening the settings took 412 ms of CPU time with the CPU renderer and now takes 7 ms.
@@ -20,7 +20,7 @@
 
 ### Changed
 
-- **Font smoothing:** the default is now **Standard**, which matches the system's own text. **Sharp**, the default until now, stays as the thinner option. Existing installations keep their setting, so choose **Standard** in the settings to get the new default.
+- **Font smoothing:** the default is now **Standard**, which matches the text of newer Windows apps. **Sharp**, the default until now, stays as the thinner option. Existing installations keep their setting, so choose **Standard** in the settings to get the new default.
 
 ### Fixed
 
