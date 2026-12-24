@@ -157,8 +157,8 @@ normal GUI log.
   calibration, or Linux's fontconfig policy.
 - The CPU renderer uses software presentation on the native display. The
   swapchain settings apply to WGPU only.
-- `TASKMAN_TEXT_SMOOTHING=sharp|standard|smooth` overrides the persisted glyph
-  weight/grid-fitting profile for A/B comparison without touching config.ini.
+- `TASKMAN_TEXT_SMOOTHING=sharp|standard|smooth` overrides the persisted
+  text profile for A/B comparison without touching config.ini.
 - Windows WGPU compiles only D3D12; Linux only Vulkan; macOS only Metal.
 - WGPU defaults to the low-power adapter for this 2D monitor UI.
   `WGPU_POWER_PREF=high` is the opt-in discrete/high-performance override.

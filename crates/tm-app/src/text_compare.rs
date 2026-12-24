@@ -1,36 +1,16 @@
-//! Side-by-side comparison of the text-smoothing profiles.
+//! TaskMan's text next to native text, and the text profiles next to each other.
 //!
-//! Renders the same string through each [`TextSmoothing`] profile with sub-pixel
-//! (`ClearType`) coverage active, using the real UI font, and writes magnified PNGs. The
-//! question "which profile is right for `ClearType`" is a judgement about how text looks,
-//! so it deserves pictures rather than an argument.
+//! Renders a string through each [`TextSmoothing`] profile with the real UI font, the app's own
+//! options and the CPU painter. The tests compare the result with Direct2D on Windows and, on
+//! request, with FreeType and cairo on Linux. How text looks is also a matter of judgement, so
+//! this writes magnified PNGs as well, native text included:
 //!
 //! ```text
 //! TASKMAN_TEXT_COMPARE=target/text cargo test -p tm-app text_compare
 //! ```
-//!
-//! # What the profile means once sub-pixel is on
-//!
-//! Not what it used to. The coverage ramp (`FontColorTransferFunction`) is consulted only
-//! by the grayscale rasterizer; the sub-pixel path writes per-channel coverage and the
-//! renderer applies gamma and enhanced contrast instead. So the profile was left almost
-//! inert -- measured at 100% scaling the three were indistinguishable.
-//!
-//! It now selects the **weight** of sub-pixel text, which is the useful thing left for it
-//! to control:
-//!
-//! | | grid-fit horizontally | binning | blend |
-//! | --- | --- | --- | --- |
-//! | `Sharp` | yes | no | thinner (gamma pulled back, no contrast boost) |
-//! | `Standard` | no | no | the display's own DirectWrite parameters |
-//! | `Smooth` | no | yes | the display's parameters, softest |
-//!
-//! Measure at both **100%** and **150% scaling**: at 100% the LCD filter's outer taps
-//! and contrast dominate 1 px stem weight, while at 150% stems are ~2 px and gamma drives
-//! perceived thickness.
 
 use eframe::egui::epaint::text::{
-    FontData, FontDefinitions, FontFamily, FontTweak, LcdFilter, SubpixelMode, VariationCoords,
+    FontData, FontDefinitions, FontFamily, FontTweak, SubpixelMode, VariationCoords,
 };
 use eframe::egui::{self, Color32, FontId, Pos2, Rect, pos2, vec2};
 use egui_software::{Painter, ShapeContext, Target};
@@ -130,12 +110,9 @@ fn definitions(
 struct Cfg {
     smoothing: TextSmoothing,
     subpixel: SubpixelMode,
-    filter: Option<LcdFilter>,
     theme: egui::Theme,
     /// Physical pixels per point. 1.5 is Windows' 150% scaling.
     ppp: f32,
-    /// `None` uses the display's own DirectWrite parameters.
-    blend: Option<(f32, f32)>,
     /// `(background, text)`; `None` uses the theme's page and body-text colours.
     colors: Option<(Color32, Color32)>,
     /// Overrides the app's grayscale coverage curve.
@@ -153,10 +130,8 @@ impl Cfg {
         Self {
             smoothing,
             subpixel,
-            filter: None,
             theme: egui::Theme::Dark,
             ppp: 1.0,
-            blend: None,
             colors: None,
             transfer: None,
             params: None,
@@ -185,37 +160,40 @@ impl Cfg {
         self.ppp = ppp;
         self
     }
-    fn filter(mut self, f: LcdFilter) -> Self {
-        self.filter = Some(f);
-        self
-    }
-    fn blend(mut self, gamma: f32, contrast: f32) -> Self {
-        self.blend = Some((gamma, contrast));
-        self
-    }
+}
+
+/// A rendered string and where it was laid out, in physical pixels.
+struct Rendered {
+    pixels: Vec<u32>,
+    /// One advance per character, kerning included.
+    advances: Vec<f32>,
+    /// Where the first glyph starts, and the baseline.
+    origin: (f32, f32),
 }
 
 fn render(bytes: &[u8], smoothing: TextSmoothing, subpixel: SubpixelMode) -> Vec<u32> {
     render_cfg(bytes, Cfg::new(smoothing, subpixel))
 }
 
-fn render_with_filter(
-    bytes: &[u8],
-    smoothing: TextSmoothing,
-    subpixel: SubpixelMode,
-    filter: LcdFilter,
-) -> Vec<u32> {
-    render_cfg(bytes, Cfg::new(smoothing, subpixel).filter(filter))
+fn render_cfg(bytes: &[u8], cfg: Cfg) -> Vec<u32> {
+    render_laid_out(bytes, cfg).pixels
 }
 
-fn render_cfg(bytes: &[u8], cfg: Cfg) -> Vec<u32> {
+/// The page and body-text colours of a theme.
+fn theme_colors(theme: egui::Theme) -> (Color32, Color32) {
+    let palette = match theme {
+        egui::Theme::Dark => (0x19, 0xe6),
+        egui::Theme::Light => (0xf3, 0x1a),
+    };
+    (Color32::from_gray(palette.0), Color32::from_gray(palette.1))
+}
+
+fn render_laid_out(bytes: &[u8], cfg: Cfg) -> Rendered {
     let Cfg {
         smoothing,
         subpixel,
-        filter,
         theme,
         ppp,
-        blend,
         colors,
         transfer,
         params,
@@ -233,16 +211,8 @@ fn render_cfg(bytes: &[u8], cfg: Cfg) -> Vec<u32> {
     for t in [egui::Theme::Dark, egui::Theme::Light] {
         ctx.style_mut_of(t, |style| {
             let o = &mut style.visuals.text_options;
-            // Exactly what the app would pick for this profile, so the profile rows show
-            // real behaviour; the sweeps below then override single knobs.
+            // Exactly what the app picks for this profile.
             crate::theme::configure_text_options(o, smoothing, t, subpixel, &params);
-            if let Some(filter) = filter {
-                o.lcd_filter = filter;
-            }
-            if let (Some((gamma, contrast)), false) = (blend, subpixel.is_off()) {
-                o.text_gamma = gamma;
-                o.text_contrast = contrast;
-            }
             if let Some(transfer) = transfer {
                 o.color_transfer_function = transfer;
             }
@@ -252,25 +222,20 @@ fn render_cfg(bytes: &[u8], cfg: Cfg) -> Vec<u32> {
         egui::Theme::Dark => egui::ThemePreference::Dark,
         egui::Theme::Light => egui::ThemePreference::Light,
     });
-    let (bg_color, fg_color) = colors.unwrap_or(match theme {
-        egui::Theme::Dark => (
-            Color32::from_rgb(0x19, 0x19, 0x19),
-            Color32::from_rgb(0xe6, 0xe6, 0xe6),
-        ),
-        egui::Theme::Light => (
-            Color32::from_rgb(0xf3, 0xf3, 0xf3),
-            Color32::from_rgb(0x1a, 0x1a, 0x1a),
-        ),
-    });
+    let (bg_color, fg_color) = colors.unwrap_or(theme_colors(theme));
 
-    let build = |ui: &mut egui::Ui| {
-        ui.painter().text(
-            pos2(6.0, 12.0),
-            egui::Align2::LEFT_TOP,
-            SAMPLE,
-            FontId::proportional(13.0),
-            fg_color,
-        );
+    let mut advances = Vec::new();
+    let mut origin = (0.0, 0.0);
+    let mut build = |ui: &mut egui::Ui| {
+        let galley =
+            ui.painter()
+                .layout_no_wrap(SAMPLE.to_owned(), FontId::proportional(13.0), fg_color);
+        let pos = pos2(6.0, 12.0);
+        let row = &galley.rows[0];
+        advances = row.glyphs.iter().map(|g| g.advance_width * ppp).collect();
+        let baseline = pos + row.pos.to_vec2() + row.glyphs[0].pos.to_vec2();
+        origin = ((baseline.x * ppp).round(), (baseline.y * ppp).round());
+        ui.painter().galley(pos, galley, fg_color);
     };
     let input = || egui::RawInput {
         screen_rect: Some(Rect::from_min_size(
@@ -291,28 +256,13 @@ fn render_cfg(bytes: &[u8], cfg: Cfg) -> Vec<u32> {
         out.textures_delta.clear();
     };
 
-    let mut build = build;
     let mut warm = ctx.run_ui(input(), &mut build);
     apply(&mut painter, &mut warm);
     let mut out = ctx.run_ui(input(), &mut build);
     apply(&mut painter, &mut out);
 
-    if !subpixel.is_off() {
-        // Mirror what `software_integration` does: take the blend from the atlas options
-        // (only readable once a pass has run), so rasterization and blending cannot
-        // disagree.
-        let (gamma, contrast) = ctx.fonts(|f| (f.options().text_gamma, f.options().text_contrast));
-        painter.set_subpixel(subpixel, gamma, contrast);
-    }
-    // ...and the render-time grayscale curve, as `software_integration` does.
-    let text_options = ctx.fonts(|f| *f.options());
-    painter.set_gray_text(
-        text_options.color_transfer_function.render_time_exponents(),
-        egui::epaint::polarity_split(
-            text_options.text_background_luma,
-            text_options.text_inverse_background_luma,
-        ),
-    );
+    // Like `software_integration`: blend with the options the atlas was rasterized with.
+    painter.set_text_options(&ctx.fonts(|f| *f.options()));
 
     let shape_ctx = ShapeContext {
         pixels_per_point: out.pixels_per_point,
@@ -325,7 +275,39 @@ fn render_cfg(bytes: &[u8], cfg: Cfg) -> Vec<u32> {
     let mut target = Target::new(&mut buf, W, H).expect("target");
     Painter::clear(&mut target, bg_color);
     painter.paint_shapes(&mut target, &shape_ctx, out.shapes);
-    buf
+    Rendered {
+        pixels: buf,
+        advances,
+        origin,
+    }
+}
+
+/// The same string at the same place in the same colours, drawn by Direct2D.
+#[cfg(windows)]
+fn render_native(
+    ours: &Rendered,
+    theme: egui::Theme,
+    subpixel: SubpixelMode,
+    ppp: f32,
+) -> Vec<u32> {
+    use crate::dwrite_reference::{Antialias, render};
+    let (bg, fg) = theme_colors(theme);
+    let rgb = |c: Color32| [c.r(), c.g(), c.b()];
+    render(
+        SAMPLE,
+        &ours.advances,
+        13.0 * ppp,
+        ours.origin,
+        (W, H),
+        rgb(bg),
+        rgb(fg),
+        if subpixel.is_off() {
+            Antialias::Grayscale
+        } else {
+            Antialias::ClearType
+        },
+    )
+    .expect("Direct2D reference rendering failed")
 }
 
 /// Nearest-neighbour magnification, so individual sub-pixel fringes stay visible.
@@ -429,7 +411,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Write one magnified PNG per profile. Off unless `TASKMAN_TEXT_COMPARE` names a
+    /// Write magnified PNGs of every profile and of native text. Off unless `TASKMAN_TEXT_COMPARE` names a
     /// path prefix, so a normal `cargo test` writes nothing.
     #[test]
     fn write_text_smoothing_comparison() {
@@ -442,89 +424,30 @@ mod tests {
         };
         let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
 
-        for (name, smoothing) in [
-            ("sharp", TextSmoothing::Sharp),
-            ("standard", TextSmoothing::Standard),
-            ("smooth", TextSmoothing::Smooth),
-        ] {
-            let buf = render(&bytes, smoothing, SubpixelMode::Rgb);
-            write_zoomed(&base.join(format!("{prefix}-{name}-lcd.png")), &buf);
-        }
-        // The LCD filter matters more than the profile does: it trades sharpness against
-        // colour directly. Every shipped preset, for comparison.
-        for (name, filter) in [
-            ("filter-freetype", LcdFilter::FREETYPE_DEFAULT),
-            ("filter-light", LcdFilter::LIGHT),
-            ("filter-classic", LcdFilter::CLASSIC),
-            ("filter-none", LcdFilter::NONE),
-        ] {
-            let buf =
-                render_with_filter(&bytes, TextSmoothing::Standard, SubpixelMode::Rgb, filter);
-            write_zoomed(&base.join(format!("{prefix}-{name}.png")), &buf);
-        }
-
-        // At 150% scaling, which is where the weight question actually bites: a 13 pt
-        // string is ~20 px tall and stems are ~2 px, a different regime from 100%.
-        for (name, gamma, contrast) in [
-            ("g18-c05", 1.8, 0.5),
-            ("g18-c00", 1.8, 0.0),
-            ("g14-c00", 1.4, 0.0),
-            ("g10-c00", 1.0, 0.0),
-        ] {
-            let cfg = Cfg::new(TextSmoothing::Standard, SubpixelMode::Rgb)
-                .ppp(1.5)
-                .blend(gamma, contrast);
-            write_zoomed(
-                &base.join(format!("{prefix}-150-{name}.png")),
-                &render_cfg(&bytes, cfg),
-            );
-        }
-        // ...and Sharp vs Standard at 150%, since the profile question was only ever
-        // measured at 100%.
-        for (name, sm) in [
-            ("sharp", TextSmoothing::Sharp),
-            ("standard", TextSmoothing::Standard),
-        ] {
-            let cfg = Cfg::new(sm, SubpixelMode::Rgb).ppp(1.5);
-            write_zoomed(
-                &base.join(format!("{prefix}-150-{name}.png")),
-                &render_cfg(&bytes, cfg),
-            );
-        }
-
-        // The proposal: Sharp's grid-fitting plus a thinner blend, which is what native
-        // Windows text looks like on a dark UI at this scale.
-        write_zoomed(
-            &base.join(format!("{prefix}-150-proposed.png")),
-            &render_cfg(
-                &bytes,
-                Cfg::new(TextSmoothing::Sharp, SubpixelMode::Rgb)
-                    .ppp(1.5)
-                    .blend(1.3, 0.0),
-            ),
-        );
-
-        // Grayscale `Sharp` for reference: what the app drew before this work.
-        let buf = render(&bytes, TextSmoothing::Sharp, SubpixelMode::Off);
-        write_zoomed(&base.join(format!("{prefix}-sharp-gray.png")), &buf);
-
-        // Every profile in both themes, LCD and grayscale, at 100% and 150%: what the
-        // weight tests measure, to look at.
         for (theme_name, theme) in [("dark", egui::Theme::Dark), ("light", egui::Theme::Light)] {
-            for (scale_name, ppp) in [("100", 1.0_f32), ("150", 1.5)] {
+            for (scale_name, ppp) in [("100", 1.0_f32), ("125", 1.25), ("150", 1.5)] {
                 for (aa_name, subpixel) in [("lcd", SubpixelMode::Rgb), ("gray", SubpixelMode::Off)]
                 {
-                    for (name, sm) in [
-                        ("sharp", TextSmoothing::Sharp),
-                        ("standard", TextSmoothing::Standard),
-                    ] {
-                        let cfg = Cfg::new(sm, subpixel).theme(theme).ppp(ppp);
+                    let write = |name: &str, pixels: &[u32]| {
                         write_zoomed(
                             &base.join(format!(
                                 "{prefix}-{theme_name}-{scale_name}-{aa_name}-{name}.png"
                             )),
-                            &render_cfg(&bytes, cfg),
+                            pixels,
                         );
+                    };
+                    for (name, smoothing) in [
+                        ("sharp", TextSmoothing::Sharp),
+                        ("standard", TextSmoothing::Standard),
+                        ("smooth", TextSmoothing::Smooth),
+                    ] {
+                        let cfg = Cfg::new(smoothing, subpixel).theme(theme).ppp(ppp);
+                        let ours = render_laid_out(&bytes, cfg);
+                        write(name, &ours.pixels);
+                        #[cfg(windows)]
+                        if smoothing == TextSmoothing::Standard {
+                            write("native", &render_native(&ours, theme, subpixel, ppp));
+                        }
                     }
                 }
             }
@@ -532,7 +455,7 @@ mod tests {
     }
 
     /// Under sub-pixel rendering, `Sharp` and `Standard` must produce distinct output
-    /// (grid-fitting, LCD filter, and blend weight).
+    /// (hinting and weight).
     #[test]
     fn the_profiles_differ_under_subpixel() {
         let Some(bytes) = font_or_skip() else { return };
@@ -556,15 +479,8 @@ mod tests {
             .sum()
     }
 
-    /// Under sub-pixel rendering, `Sharp` must render *thinner* than `Standard`.
-    ///
-    /// This is the whole point of the profile now: DirectWrite's gamma and contrast
-    /// describe DirectWrite's curve, and fed unchanged into this one they lift a
-    /// half-covered pixel from 128 to 178 on a dark UI -- fat and glowing next to native
-    /// Windows text, which errs thin. If a future change makes the profiles equivalent
-    /// again, the setting silently stops doing anything and this catches it.
-    ///
-    /// Measured at both 100% (1080p) and 150% (4K) scaling.
+    /// Under sub-pixel rendering, `Sharp` must render *thinner* than `Standard`, or the setting
+    /// does nothing. Measured at 100% (1080p) and 150% (4K) scaling.
     #[test]
     fn sharp_renders_thinner_than_standard_under_subpixel() {
         let Some(bytes) = font_or_skip() else { return };
@@ -601,8 +517,7 @@ mod tests {
             .sum()
     }
 
-    /// Under sub-pixel rendering on a light UI, `Sharp` must also render *thinner*
-    /// than `Standard` — lowering gamma blindly would thicken dark-on-light text.
+    /// The same for dark text, which a lower gamma alone would make heavier.
     #[test]
     fn sharp_renders_thinner_than_standard_under_subpixel_in_light_mode() {
         let Some(bytes) = font_or_skip() else { return };
@@ -644,69 +559,64 @@ mod tests {
             .sum()
     }
 
-    /// TaskMan's text weight against native DirectWrite text: the claim "weighs like
-    /// Windows" as a measurement.
+    /// RMS difference in levels (0-255) over the pixels where either image has ink.
+    #[cfg(windows)]
+    fn rms_levels(a: &[u32], b: &[u32], background: Color32) -> f64 {
+        let channels = |px: u32| [(px >> 16) & 0xff, (px >> 8) & 0xff, px & 0xff].map(f64::from);
+        let background = egui_software::pack_rgb(background.r(), background.g(), background.b());
+        let (mut sum, mut count) = (0.0, 0);
+        for (&a, &b) in a.iter().zip(b) {
+            if a == background && b == background {
+                continue;
+            }
+            for (a, b) in channels(a).into_iter().zip(channels(b)) {
+                sum += (a - b).powi(2);
+                count += 1;
+            }
+        }
+        (sum / f64::from(count.max(1))).sqrt()
+    }
+
+    /// Standard text looks like Windows' own, pixel by pixel, and Sharp is about a tenth thinner
+    /// (at 175% its hinting makes up for that).
     ///
-    /// The reference is DirectWrite's own rasterizer and blender (`dwrite_reference`,
-    /// Windows-default parameters, `DWRITE_RENDERING_MODE_DEFAULT` -- natural symmetric at
-    /// these sizes, what WinUI/WPF text uses) on the same face, size and colours. Ink is
-    /// summed luma contrast against the background. Measured 2026-11-27 on Segoe UI
-    /// Variable Text: Sharp keeps 0.89-0.94 of native ink (thin and crisp, by design),
-    /// Standard 0.95-1.13 (it uses the display's parameters unmodified). Every ratio is
-    /// printed so the documentation can quote real numbers.
+    /// The reference is DirectWrite with Direct2D ([`crate::dwrite_reference`]): same face, size,
+    /// colours and advances, Windows' default parameters. The RMS difference catches wrong glyph
+    /// positions, a wrong filter and a wrong blend. Glyphs on whole pixels, as before 2026-12-24,
+    /// gave 32-54 here. Ink is the summed contrast to the background, so it is the weight.
+    /// Every number is printed, for the documentation to quote.
     #[cfg(windows)]
     #[test]
-    fn the_weight_matches_native_directwrite_text() {
-        use crate::dwrite_reference::{Antialias, render as dwrite};
-        use windows::Win32::Graphics::DirectWrite::DWRITE_RENDERING_MODE_DEFAULT;
+    fn standard_text_matches_direct2d() {
         let Some(bytes) = font_or_skip() else { return };
         let mut failures = Vec::new();
-        for ppp in [1.0_f32, 1.25, 1.5] {
+        for ppp in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
             for theme in [egui::Theme::Dark, egui::Theme::Light] {
-                let (bg, fg) = match theme {
-                    egui::Theme::Dark => ([0x19u8; 3], [0xe6u8; 3]),
-                    egui::Theme::Light => ([0xf3u8; 3], [0x1au8; 3]),
-                };
-                let measure = |buf: &[u32]| match theme {
+                let weight = |buf: &[u32]| match theme {
                     egui::Theme::Dark => ink(buf),
                     egui::Theme::Light => dark_ink(buf),
                 };
-                for (aa_name, aa, subpixel) in [
-                    (
-                        "cleartype",
-                        Antialias::ClearType(DWRITE_RENDERING_MODE_DEFAULT),
-                        SubpixelMode::Rgb,
-                    ),
-                    (
-                        "grayscale",
-                        Antialias::Grayscale(DWRITE_RENDERING_MODE_DEFAULT),
-                        SubpixelMode::Off,
-                    ),
+                for (aa_name, subpixel) in [
+                    ("cleartype", SubpixelMode::Rgb),
+                    ("grayscale", SubpixelMode::Off),
                 ] {
-                    let native = dwrite(
-                        SAMPLE,
-                        13.0 * ppp,
-                        (6.0 * ppp, 12.0 * ppp),
-                        (W, H),
-                        bg,
-                        fg,
-                        aa,
-                    )
-                    .expect("DirectWrite reference rendering failed");
-                    let native_ink = measure(&native);
-                    for (name, smoothing, band) in [
-                        ("sharp", TextSmoothing::Sharp, 0.85..=0.97),
-                        ("standard", TextSmoothing::Standard, 0.92..=1.17),
+                    for (name, smoothing, max_rms, band) in [
+                        ("sharp", TextSmoothing::Sharp, 34.0, 0.84..=1.03),
+                        ("standard", TextSmoothing::Standard, 17.0, 0.97..=1.04),
                     ] {
-                        let ours = measure(&render_cfg(
+                        let ours = render_laid_out(
                             &bytes,
                             Cfg::new(smoothing, subpixel).theme(theme).ppp(ppp),
-                        ));
-                        let ratio = ours / native_ink;
-                        let what = format!("ppp={ppp} {theme:?} {aa_name} {name}");
-                        eprintln!("directwrite ink ratio {what}: {ratio:.3}");
-                        if !band.contains(&ratio) {
-                            failures.push(format!("{what}: {ratio:.3} outside {band:?}"));
+                        );
+                        let native = render_native(&ours, theme, subpixel, ppp);
+                        let rms = rms_levels(&ours.pixels, &native, theme_colors(theme).0);
+                        let ratio = weight(&ours.pixels) / weight(&native);
+                        let what = format!(
+                            "{ppp} {theme:?} {aa_name} {name}: RMS {rms:.1}, ink {ratio:.3}"
+                        );
+                        eprintln!("direct2d {what}");
+                        if rms > max_rms || !band.contains(&ratio) {
+                            failures.push(what);
                         }
                     }
                 }
@@ -714,7 +624,7 @@ mod tests {
         }
         assert!(
             failures.is_empty(),
-            "text weight drifted from native DirectWrite:\n{}",
+            "text drifted from native Windows text:\n{}",
             failures.join("\n")
         );
     }
@@ -763,7 +673,12 @@ mod tests {
                         .args([
                             "-q",
                             "--font",
-                            &format!("sans-serif {}px", 13.0 * ppp),
+                            // 13 px at 96 dpi. The size stays and the DPI scales, as on a
+                            // desktop: a face with optical sizes has other shapes at a larger
+                            // font size.
+                            "sans-serif 9.75",
+                            "--dpi",
+                            &(96.0 * ppp).to_string(),
                             "--antialias",
                             aa,
                             "--subpixel-order",
@@ -840,8 +755,8 @@ mod tests {
     }
 
     /// Grayscale text whose polarity opposes the theme -- the Light theme's white label on
-    /// an accent button -- must keep light-on-dark weight. A curve chosen by theme thinned
-    /// it with the dark-text exponent, below even raw linear coverage.
+    /// an accent button -- must keep light-on-dark weight. A curve chosen by theme would thin
+    /// it below raw coverage.
     #[test]
     fn opposite_polarity_grayscale_text_is_not_thinned() {
         let Some(bytes) = font_or_skip() else { return };

@@ -123,14 +123,20 @@ fn parse_properties(text: &str) -> FontconfigProperties {
     properties
 }
 
+/// FreeType with cairo uses glyph coverage as alpha. Windows' gamma and contrast would make text
+/// here heavier or thinner than in other apps.
+fn plain_blending() -> Params {
+    Params {
+        gamma: 1.0,
+        contrast: 0.0,
+        grayscale_contrast: 0.0,
+        ..Params::default()
+    }
+}
+
 fn params_from_output(text: &str) -> Params {
     let properties = parse_properties(text);
-    // FreeType/Fontconfig on Linux has no DirectWrite enhanced-contrast boost, so keep
-    // contrast at 0.0 instead of inheriting Windows' 0.5 default.
-    let mut params = Params {
-        contrast: 0.0,
-        ..Params::default()
-    };
+    let mut params = plain_blending();
 
     params.hint_style = if properties.hinting == Some(false) {
         HintStyleChoice::None
@@ -255,7 +261,7 @@ pub(super) fn query() -> Params {
             let _ = CACHE.set(params);
             params
         }
-        None => Params::default(),
+        None => plain_blending(),
     }
 }
 
@@ -609,7 +615,7 @@ mod tests {
     }
 
     #[test]
-    fn linux_params_zero_contrast_and_parse_hintstyle() {
+    fn linux_params_blend_plainly_and_parse_hintstyle() {
         let slight = params_from_output(
             "Pattern has 34 elts (size 16)\n\
              \tantialias: True(w)\n\
@@ -618,7 +624,10 @@ mod tests {
              \trgba: 1(i)(w)\n\
              \tlcdfilter: 1(i)(w)\n",
         );
-        assert_eq!(slight.contrast, 0.0);
+        assert_eq!(
+            (slight.gamma, slight.contrast, slight.grayscale_contrast),
+            (1.0, 0.0, 0.0)
+        );
         assert_eq!(slight.hint_style, HintStyleChoice::Slight);
 
         let disabled_hinting = params_from_output(

@@ -3496,6 +3496,7 @@ dependencies = [
  "tray-icon",
  "wgpu",
  "windows 0.101.0",
+ "windows-numerics 0.101.0",
  "winit",
  "zbus 6.8.0",
 ]

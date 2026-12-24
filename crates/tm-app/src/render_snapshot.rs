@@ -312,10 +312,7 @@ fn render() -> Vec<u32> {
 
 /// Render one frame, optionally with sub-pixel (`ClearType`) glyph coverage.
 ///
-/// The mode has to be set in two places that must agree: `TextOptions` decides how the
-/// glyph atlas is *rasterized*, and the painter decides how those texels are *blended*.
-/// Setting one without the other is the failure mode worth guarding against -- it does
-/// not error, it just draws wrong colours.
+/// The painter takes the mode from the atlas's own options, so the two cannot disagree.
 fn render_with(subpixel: egui::epaint::text::SubpixelMode) -> Vec<u32> {
     let ctx = egui::Context::default();
     theme::install_visuals(&ctx);
@@ -329,11 +326,6 @@ fn render_with(subpixel: egui::epaint::text::SubpixelMode) -> Vec<u32> {
     }
 
     let mut painter = Painter::new();
-    if !subpixel.is_off() {
-        // Windows' defaults. The real values come from the platform at run time; here
-        // they only have to be representative.
-        painter.set_subpixel(subpixel, 1.8, 0.5);
-    }
 
     // Two passes: egui resolves sizes and hover state from the previous frame, so the
     // first pass is a layout warm-up and the second is the one worth painting. Both
@@ -356,15 +348,7 @@ fn render_with(subpixel: egui::epaint::text::SubpixelMode) -> Vec<u32> {
     apply(&mut painter, &mut warmup);
     let mut output = build_frame(&ctx);
     apply(&mut painter, &mut output);
-    // The app's grayscale curve is applied at render time, from the atlas's own options.
-    let text_options = ctx.fonts(|f| *f.options());
-    painter.set_gray_text(
-        text_options.color_transfer_function.render_time_exponents(),
-        egui::epaint::polarity_split(
-            text_options.text_background_luma,
-            text_options.text_inverse_background_luma,
-        ),
-    );
+    painter.set_text_options(&ctx.fonts(|f| *f.options()));
 
     // Paint from untessellated shapes so the glyph blitter is exercised -- that is the
     // path the Software renderer uses, and the one sub-pixel text will hang off.

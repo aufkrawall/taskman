@@ -1,3 +1,15 @@
+## 2026-12-24 - text matches native text
+
+- See render-pipeline.md, "Text profiles". Three causes, by size: glyphs rounded to whole pixels, a
+  blend fitted by eye, and coarse curves in `vello_cpu`. The first is TaskMan's option, the others are
+  fixed in the fork.
+- `Standard` is the new default. `Sharp` stays, at about 0.9 of native weight.
+- The open question of the Linux weight is settled: plain blending, like cairo.
+- A ClearType contrast above 1 from `cttune.exe` was rejected as malformed and turned ClearType off.
+- Rejected: `Sharp` with quarter pixels off. Its hinting moves no stem sideways in the four Windows
+  fonts tested, so whole pixels gain nothing.
+- Not checked: by eye in the running app, a real Linux desktop, and AMD or Intel GPUs.
+
 ## 2026-12-24 - faster opening from the tray and the taskbar display
 
 - See render-pipeline.md, "What was left past the grace". Uses `Frame::prepare_to_show` of egui-clearcpu

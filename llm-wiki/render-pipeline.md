@@ -1,6 +1,6 @@
 # Render Pipeline
 
-Last verified: 2026-11-27 (render-time polarity grayscale curve in all renderers, inverse-surface GPU LCD calibration, weight measured against native DirectWrite, hardware CPU/GPU parity numbers)
+Last verified: 2026-12-24 (text blend, glyph positions and weight measured against Direct2D and cairo)
 
 Primary sources (paths starting with `egui:` are in our fork
 [egui-clearcpu](https://github.com/aufkrawall/egui-clearcpu)):
@@ -332,26 +332,22 @@ Two details that make it correct rather than approximately correct:
   own TrueType/CFF instructions (Segoe UI Variable) get skrifa's `SmoothMode::Lcd`, which
   only flips GETINFO from grayscale to LCD ClearType. Autohinted fonts (many Linux faces)
   keep the requested mode: for the autohinter LCD mode, like FreeType's `FT_LOAD_TARGET_LCD`,
-  turns horizontal hinting and stem adjustment off, which would silently drop the horizontal
-  grid-fitting `Sharp` asks for (`epaint` `lcd_aware_hinting_target`).
+  turns horizontal hinting and stem adjustment off (`epaint` `lcd_aware_hinting_target`).
+- **Curves are flattened to 0.01 px before the fill.** `vello_cpu`'s own lines are up to a quarter
+  of a pixel off, which made round letters lighter outside and heavier inside.
 
 **BGR panels swap R and B at blend time** rather than rebuilding the atlas. Valid because
 the filter is symmetric, so filtering in RGB and swapping is algebraically identical to
 filtering in BGR. The mode is still process/window-wide; Linux fontconfig does not expose
 per-monitor orders, so mixed-panel LCD layouts remain a documented limitation.
 
-Blending is gamma-corrected with a contrast boost:
-
-```
-a'  = a * (1 + k * (1 - a))                      # enhanced contrast
-out = ( src^g * a' + dst^g * (1 - a') ) ^ (1/g)  # gamma-space blend
-```
-
-Without it, light-on-dark text comes out bloated and dark-on-light anaemic, because sRGB
-values are not proportional to light. **The curve is an empirical match, not a published
-specification** — Microsoft has never documented DirectWrite's exact one; this is the model
-Skia and Chromium converged on. The *parameters* are not guesswork: they come from
-`IDWriteRenderingParams` for the monitor, carrying the user's own `cttune.exe` calibration.
+Coverage becomes alpha through DirectWrite's own correction, `epaint::text::GlyphBlend`. Microsoft
+published the formula in Windows Terminal (MIT license); the fork's `llm-wiki/render-pipeline.md` has
+it. It depends on the text colour only, never on the background, and is the same for the CPU and the
+GPU renderer. Its three parameters come from `IDWriteRenderingParams1` for the monitor, including the
+user's own `cttune.exe` calibration: gamma, ClearType contrast and grayscale contrast. The tuner offers
+contrasts above 1; they are valid. On Linux gamma is 1 and both contrasts are 0, which is plain
+blending, as FreeType with cairo does it.
 
 ### WGPU dual-source path
 
@@ -375,91 +371,60 @@ replace the required per-driver pipeline run.
 For the managed atlas, `egui_lcd.wgsl` emits source color at location 0 / source 0 and
 per-channel coverage at location 0 / source 1. The pipeline blends `ONE` against
 `ONE_MINUS_SRC1`, so RGB each use their own coverage. BGR is a blend-time channel swap;
-the atlas remains RGB-filtered. The 48-byte `Locals` uniform carries the active order,
-`TextOptions::text_contrast`, `text_gamma`, `text_background_luma`,
-`text_inverse_background_luma` and the grayscale-curve exponents; the font atlas is drawn with a
-second uniform bind group whose `font_atlas` flag is 1, which is how `egui.wgsl` tells glyph
+the atlas remains RGB-filtered. The 48-byte `Locals` uniform carries the active order and the
+parameters of `GlyphBlend`; the font atlas is drawn with a second uniform bind group whose `font_atlas` flag is 1, which is how `egui.wgsl` tells glyph
 coverage from user textures without a third pipeline. LCD sub-pixel edges skip dithering so
 `Unorm`, `sRGB`, and CPU output stay deterministic without edge sparkle; ordinary non-LCD
 geometry in the same mesh keeps covered-only dithering.
 
-**GPU gamma handling:** fixed-function dual-source blending cannot read the destination pixel,
-so the shader solves for the blend weight that lands on the software renderer's `TextGamma`
-result `(s^g * a + d^g * (1 - a))^(1/g)` for an ASSUMED background `d`, on `Unorm` and sRGB
-targets alike (sRGB solves in linear space). Text polarity splits exactly like the grayscale
-curve (`epaint::polarity_split`, below): text of the theme's polarity is assumed on the page
-(`text_background_luma`: `0.13` Dark, `0.96` Light), the rest on the inverse surface
-(`text_inverse_background_luma`: `0.13` in the Light theme, where light text is the dark toast
-UI; unknown in the Dark theme, which draws no dark text) or on the pure black/white endpoint
-when that is unknown. Calibration is exact only on the assumed surface; elsewhere the weight is
-the chord through that surface and the text colour. Modelled errors on real surfaces: <= 2 LSB on
-the pages, ~3-7 LSB at worst partial coverage on heat cells and selection rows. Measured on
-D3D12 and Vulkan by the hardware suite (`Unorm`, bundled face and Segoe UI Variable, 1.0/1.25/
-1.5/2.0 `ppp`): mean difference <= 1.04 LSB on upright text (<= 1.61 on italics), isolated pixels up to 7 LSB where
-two glyph quads overlap (the second glyph is solved against the surface, but the pixel already
-holds the first glyph's ink), italic rows up to 8 LSB (the CPU rasterizer snaps vertices to
-1/16 px, the GPU to 1/256 px, which shifts sheared edges by a fraction of a texel). Before the
-inverse surface existed, the Light theme's white toast text was solved against pure black and
-drew up to ~16 LSB heavier on the GPU. Both CPU and GPU apply enhanced contrast to glyph coverage
-*before* scaling by straight text opacity, and both apply `TextGamma` to transformed/italic/
-off-grid LCD grayscale fallbacks. LCD sub-pixel edges skip dithering. (With the earlier 1.98 Light gamma the same pixels reached 10/13 LSB; the steeper the
-curve, the more a coverage difference shows.)
+**CPU and GPU text match on every background.** The correction does not need the pixel below. On D3D12
+and Vulkan (`Unorm`, bundled face and Segoe UI Variable, 1.0-2.0 `ppp`) the renderers differ by at
+most 3 of 255. TaskMan always selects `Unorm`. sRGB surfaces are up to 5 off for upright text.
 
-## Text weight, and what `TextSmoothing` now means
+## Text profiles
 
-**The weight is measured against native Windows text, not judged by eye.**
-`crates/tm-app/src/dwrite_reference.rs` renders a string with DirectWrite's own rasterizer and
-blender (an `IDWriteBitmapRenderTarget`: a GDI DIB, no window, no GPU) using Windows' default
-parameters (gamma 1.8, contrast 0.5, level 1, RGB) and `DWRITE_RENDERING_MODE_DEFAULT` -- natural
-symmetric at these sizes, what WinUI/WPF use -- on the same face (Segoe UI Variable Text), size
-and colours. `text_compare::the_weight_matches_native_directwrite_text` compares summed luma
-contrast ("ink") at 100/125/150 % in both themes, ClearType and grayscale, and prints every ratio.
-Measured 2026-11-27:
+`theme::configure_text_options` is the one definition of every text option, for the app, the
+installer and the comparison harness. The grayscale path (RDP, portrait displays, Linux `rgba=none`,
+GPUs without dual-source blending) uses the same correction with the grayscale contrast.
 
-| profile | ClearType Dark | ClearType Light | grayscale Dark | grayscale Light |
-| --- | --- | --- | --- | --- |
-| `Sharp` | 0.89-0.93 | 0.89-0.93 | 0.90-0.93 | 0.90-0.91 |
-| `Standard` | 1.09-1.13 | 1.00-1.03 | 0.98-1.00 | 1.00 |
+| profile | LCD filter without a platform choice | gamma and contrasts | hinting |
+| --- | --- | --- | --- |
+| `Standard` (default) | `LIGHT`, which is DirectWrite's own | the platform's | epaint's default; Fontconfig's `hintstyle` on Linux |
+| `Smooth` | `FREETYPE_DEFAULT` | the platform's | epaint's default |
+| `Sharp` | `LIGHT` | dark theme: gamma x 0.72, no contrast; light theme: both contrasts - 0.5 | without vertical smoothing; `hintslight` is respected |
 
-`Sharp` is thin and crisp by design (~0.9 of native ink, between DirectWrite natural and GDI
-classic in Dark: GDI classic measures ~1.04 there). `Standard` feeds the display's parameters into
-this blend model unmodified, which in Dark ClearType lands ~10 % heavier than DirectWrite's own
-curve. The test bands are `Sharp` 0.85-0.97, `Standard` 0.92-1.17. Before this measurement the
-Light theme's `Sharp` ClearType sat at ~0.83 and its grayscale at ~0.81 -- both lighter than every
-native mode -- and the grayscale dark-text exponents assumed sRGB-space blending made dark-on-light
-text fat, while native DirectWrite dark-on-light text is in fact heavier than raw coverage.
+- In grayscale, `Smooth` looks like `Standard` on Windows, because only the LCD filter differs.
+- On Linux, `Sharp` has the weight of `Standard`. There is no correction to take away.
+- Glyphs sit on quarter pixels in every profile. Rounding each glyph to a whole pixel, as `Sharp` and
+  `Standard` did until 2026-12-24, put gaps off by up to 0.93 px at 13 px. It was the largest
+  difference to native text. The exception is Fontconfig's `hintmedium` and `hintfull`: that hinting
+  puts stems on whole pixels, so glyphs stay there too.
+- `Sharp` was the default until then, and every saved `config.ini` names the profile. So existing
+  installations keep it.
 
-`DirectWrite`'s gamma and contrast describe *DirectWrite's* curve; fed unchanged into this one they
-lift a half-covered pixel from 128 to 178 on a dark UI. Under sub-pixel rendering `Sharp` therefore
-pairs `LcdFilter::LIGHT` (`[0, 85, 86, 85, 0]`, omitting `FREETYPE_DEFAULT`'s `±2` outer sub-pixel
-taps when the platform did not specify a filter, e.g. Windows; explicit Linux Fontconfig
-`lcdfilter: default` stays `FREETYPE_DEFAULT`) with `contrast = 0.0` and scaled gamma.
+**Measured against native Windows text.** `dwrite_reference.rs` draws the string with DirectWrite and
+Direct2D (software target, no window) in the same face, size, colours and advances, with Windows'
+default parameters. GDI interop (`IDWriteBitmapRenderTarget`), the reference before, blends ClearType
+with an older formula. `text_compare::standard_text_matches_direct2d` checks 100-200 % in both themes.
+The table is from a wider run with the app's options: 308 combinations of 11-31 px, 80-300 % and both
+themes, on Segoe UI Variable. RMS is the difference in levels of 255 over inked pixels, ink is the
+summed contrast relative to native.
 
-**Grayscale weight is applied by the renderer, per text colour.** With sub-pixel rendering off
-(`SubpixelMode::Off` -- Linux `rgba=none`, RDP, portrait displays, non-dual-source GPUs) the atlas
-holds raw coverage (`FontColorTransferFunction::PolarityGamma`) and every renderer -- CPU blit and
-triangle paths, `egui.wgsl`, the LCD shader's ordinary-texel branch, Glow -- applies
-`alpha = coverage^e`, with `e` the light-text exponent when the text colour's luma is above
-`polarity_split` and the dark-text exponent otherwise. `polarity_split` is the midpoint of the
-page and inverse-surface lumas when both are known (Light theme: `0.545`, so light-gray toast text
-counts as light), the page luma when only it is (Dark theme: `0.13`, so mid-luma accent text such
-as `#3a63d9` stays light-on-dark), and `0.5` when neither is. A curve chosen by THEME, as before,
-thinned the Light theme's white toast text with the dark-text exponent: ~17 % below raw coverage
-(`text_compare::opposite_polarity_grayscale_text_is_not_thinned`).
+| profile | RMS ClearType | RMS grayscale | ink |
+| --- | --- | --- | --- |
+| `Standard` | 9-23 (before: 24-49) | 6-23 (before: 29-56) | 0.98-1.03 |
+| `Smooth` | 9-23 | 6-23 | 0.98-1.04 |
+| `Sharp` | 15-43 (before: 27-50) | 14-43 (before: 30-59) | 0.86-1.00 |
 
-| profile | grid-fit | binning | platform-default LCD filter | LCD gamma (Dark / Light) | grayscale exponent (light / dark text) |
-| --- | --- | --- | --- | --- | --- |
-| `Sharp` | full on Windows/default and Fontconfig `hintmedium`/`hintfull`; light for `hintslight`; off for `hintnone` | no | `LIGHT` (explicit Fontconfig `default` stays `FREETYPE_DEFAULT`) | `gamma * 0.78`, `0.0` / `gamma * 0.88`, `0.0` | `0.80` / `1.15` |
-| `Standard` | follows Fontconfig `hintstyle` (`hintmedium` = full, as FreeType's normal target) | no | `FREETYPE_DEFAULT` | display params | `0.65` / `0.95` |
-| `Smooth` | default (`preserve_linear_metrics`) | yes | `FREETYPE_DEFAULT` | display params | `0.65` / `0.95` |
+At 13 px and common scales, `Standard` is at 8-15. DirectWrite samples coverage in coarser steps, which
+explains part of the rest.
 
-`theme::configure_text_options` is the one definition of every text option (filter, blend,
-grayscale curve, polarity surfaces, hinting switch); `apply_text_aa` and the comparison harness
-both call it, and the harness also uses the app's `fonts::hinting_target`, so `text_compare`
-renders exactly what the app renders. `TASKMAN_TEXT_COMPARE=<prefix> cargo test -p tm-app
-text_compare` writes magnified PNGs of every profile, filter and blend, plus both themes x
-100/150 % x LCD/grayscale. The LCD filter is the other real knob -- unfiltered 96.6 sharpness at
-92.0 fringe, `FREETYPE_DEFAULT` 75.3 at 64.1, `CLASSIC` 69.9 at 58.8.
+**Measured against FreeType with cairo** (Adwaita Sans, `hintslight`, 11/13/17 px, 100-300 %, 84
+combinations): ink 1.00-1.01. RMS is 1-6 where cairo's baseline falls on a whole pixel. Elsewhere cairo
+shifts the text by a quarter or half pixel vertically and blurs it; TaskMan does not, so 19-58 are left.
+
+`TASKMAN_TEXT_COMPARE=<prefix> cargo test -p tm-app text_compare` writes magnified PNGs of every
+profile and of native text, in both themes, at 100/125/150 %, LCD and grayscale.
 
 ## When sub-pixel text is refused
 
@@ -486,8 +451,7 @@ Enabling it where it is not valid looks *worse* than grayscale, so it is gated o
 Linux `fc-match` is resolved from absolute root-owned system locations rather than
 `PATH`, but it inherits the user's environment and reads the effective per-user KDE/GNOME
 fontconfig files. The result is cached process-wide; no frame spawns `fc-match`.
-Linux sets `contrast = 0.0` (no DirectWrite enhanced-contrast boost), parses `hinting` and
-`hintstyle` for `TextSmoothing::Standard`, maps `lcdfilter` to FreeType default, light,
+Linux reports plain blending (gamma 1, no contrast), parses `hinting` and `hintstyle`, maps `lcdfilter` to FreeType default, light,
 legacy/classic and none, and resolves both file path and `.ttc` face index (`%{index}`) for
 system-font selection. The system-font lookup uses the same canonical absolute executable and
 parent-directory policy as the policy query. One 750 ms absolute deadline covers process
@@ -522,8 +486,7 @@ Everything below is headless; none of it opens a window.
   drawn as a straight stroke across the plot.
 - In the fork: `cargo test -p egui-wgpu` - pure coverage for feature detection/request policy, atlas
   full/partial state transitions, managed-texture-only pipeline selection, transform
-  fallback policy, all-white untextured exclusion, RGB/BGR/contrast uniform fields, the
-  32-byte uniform layout, and Naga parse/validation of both LCD fragment entry points.
+  fallback policy, all-white untextured exclusion, the 48-byte uniform layout, and Naga parse/validation of both LCD fragment entry points.
 - `cargo test -p tm-platform` — fontconfig parser policy for RGB/BGR, unknown/vertical/none,
   antialias false, malformed output, lcd filter mapping, trusted program/parent metadata,
   absolute font-file policy, bounded output and timeout kill/reap. Windows tests cover
@@ -534,16 +497,15 @@ Everything below is headless; none of it opens a window.
   dual-source adapter is missing (`CLEARCPU_GPU_BACKEND=dx12|vulkan` narrows the run). They cover
   plain/off-grid text, BGR, neutral/tinted contrast, opaque/translucent and colored text,
   hardware filtering, dithering and the sRGB entry point, and the CPU-vs-GPU parity of the real
-  shaders: ClearType and grayscale, page and toast surfaces, the bundled face and the system UI
-  face with `Sharp` hinting, 1.0-2.0 `ppp`. Each case prints its measured upright/italic
+  shaders: ClearType and grayscale, light and dark text, corrected and plain blending, the bundled
+  face and the system UI face with `Sharp` hinting, 1.0-2.0 `ppp`. Each case prints its measured upright/italic
   max/mean; bounds are the measurements above plus a small margin, and
   `CLEARCPU_PARITY_DUMP=<dir>` keeps both frames of a failing case. Grayscale on sRGB targets is
   reported, not bounded: the stock ordinary pipeline blends every fill in linear space there,
-  and TaskMan always selects `Unorm`. The `egui-wgpu` unit test of the calibration is a Rust
-  MODEL of the shader (Naga validates WGSL but cannot run it); this suite is the check for the
-  shader itself. Manual hardware coverage, not portable CI coverage.
-- `cargo test -p tm-app the_weight_matches_native_directwrite_text -- --nocapture` (Windows) -- the
-  native-weight comparison above.
+  and TaskMan always selects `Unorm`. Naga validates the WGSL but cannot run it, so this suite is
+  the check for the shader itself. Manual hardware coverage, not portable CI coverage.
+- `cargo test -p tm-app standard_text_matches_direct2d -- --nocapture` (Windows) -- the comparison
+  with native text above.
 - `TASKMAN_RENDER_SNAPSHOT=target/frame.png cargo test -p tm-app write_cpu_frame_snapshot`
   writes the frame, and a `-cleartype` variant beside it, to look at.
 
@@ -575,11 +537,9 @@ on this host.
   report added one more manual check: reveal/restore cycles (tray, Ctrl+Shift+Esc, taskbar)
   followed by scrolling — the release-time client-area invalidation is the repair, and a
   recurrence means a WM_PAINT arrived whose frame bailed (instrument `present_rects`).
-- **DirectWrite as the glyph source.** The blend parameters already come from DirectWrite;
-  the *rasterization* is still epaint's own 3x path. `IDWriteGlyphRunAnalysis` with
-  `DWRITE_TEXTURE_CLEARTYPE_3x1` would give bitmaps identical to Windows'. It also requires
-  switching layout to linear (unhinted) advances to match `MEASURING_MODE_NATURAL`, which
-  inverts the grid-fitting argument in `fonts.rs`'s module doc — read that before starting.
+- **DirectWrite as the glyph source.** Only the rasterization is not DirectWrite's.
+  `IDWriteGlyphRunAnalysis` would give identical bitmaps. The difference left is small (see "Text
+  profiles"), so this is hardly worth it.
 - **Linux per-monitor LCD policy.** fontconfig supplies one process-wide `rgba`/`lcdfilter`
   result. Mixed-panel desktops or a monitor with a different stripe order cannot be
   resolved per window from that signal alone. Fractional Wayland scaling is handled
@@ -589,28 +549,12 @@ on this host.
 - **GPU hardware validation is manual.** The normal CPU-side Naga test proves WGSL syntax
   and module validity but not per-driver dual-source blend behavior. Release verification
   must run the ignored `egui_kittest` suite on D3D12 and Vulkan hardware (both passed on an
-  NVIDIA host on 2026-11-27; no AMD/Intel or Linux Vulkan driver measured yet).
-- **GPU ClearType cannot see the real background.** Exact only on the assumed page/inverse
-  surface; heat cells, selection rows and overlapping glyph margins stay a few LSB off the CPU
-  result. Removing that needs destination reads (framebuffer fetch or an offscreen copy),
-  which fixed-function dual-source blending cannot provide.
-- **Only Windows' 100/125/150 % are measured against native text in the gate**, on Segoe UI
-  Variable; 175/200 % have CPU/GPU parity coverage (2.0 `ppp`) but no native reference.
-- **Linux weight against FreeType + cairo is measured, not gated.**
-  `TASKMAN_LINUX_TEXT_REFERENCE=1 cargo test -p tm-app linux_weight_against_freetype_cairo
-  -- --nocapture` renders the Fontconfig `sans-serif` face with `/usr/bin/pango-view` (the
-  GTK/cairo stack) and prints ratios. Measured 2026-11-27 in Arch WSL (Adwaita Sans,
-  `hintslight`; the rasterizer is the same code as bare metal): Dark Sharp 1.02-1.10, Standard
-  1.08-1.19 (TaskMan gamma-corrects, cairo blends in sRGB, which thins light-on-dark text);
-  Light grayscale Sharp 0.92-0.94, Standard ~1.0; **Light subpixel Sharp 0.85-0.87 and
-  Standard 0.80-0.83** -- lighter than cairo, and Standard lighter than Sharp, because Linux
-  reports `contrast = 0` and Standard then blends dark ink at the raw gamma 1.8 while Sharp
-  scales it down to ~1.58. Open decision, **deferred until the bare-metal runs below**:
-  calibrate Linux LCD weight toward cairo (the desktop's look) or keep the Windows-calibrated
-  gamma-corrected look; either way the Standard/Sharp inversion should go. Qt and GTK 4 blend
-  differently from cairo's image surface, so this reference is the GTK3/cairo look, not
-  "Linux". Leading proposal if calibrating: Light Sharp ~0.9 of cairo and Standard ~1.0 (the
-  Windows relation), Dark unchanged (its surplus over cairo is cairo's ungamma'd blend).
+  NVIDIA host on 2026-12-24; no AMD/Intel or Linux Vulkan driver measured yet).
+- **Linux against FreeType with cairo is measured, not gated.** `TASKMAN_LINUX_TEXT_REFERENCE=1 cargo
+  test -p tm-app linux_weight_against_freetype_cairo -- --nocapture` draws the Fontconfig
+  `sans-serif` face with `/usr/bin/pango-view` and prints the ink ratios. It has not been run since the
+  switch to plain blending on 2026-12-24; the numbers in "Text profiles" come from references made in
+  Arch WSL and compared on Windows. Qt and GTK 4 may blend differently.
 - **WSL cannot test the GPU LCD path.** Its Vulkan device is Mesa Dozen on the Windows
   D3D12 driver and reports `dualSrcBlend = false`, so TaskMan falls back to grayscale there and
   the hardware suite fails (correctly, not a skip); the test process then segfaulted at teardown
@@ -631,13 +575,10 @@ on this host.
      matter.
   4. Visual, by the user (GUI checks are manual): TaskMan on CPU and on Vulkan next to a Qt
      app (Dolphin/Kate) and a GTK app, Light and Dark, at 100 % and the fractional scale in
-     use. Capture with `grim` for side-by-side zooms; note whether TaskMan looks lighter in
-     Light/subpixel as measured.
+     use. Capture with `grim` for side-by-side zooms.
   5. Fractional scaling: confirm TaskMan's surface is not compositor-resampled
      (`WAYLAND_DEBUG=1` shows `wp_fractional_scale_v1`/`wp_viewport` in use, and LCD fringes
      stay crisp at 125/150 %). A resampled surface smears sub-pixel text into colour noise.
-  6. Then decide the calibration above; any change gets a ratio band in the Linux diagnostic
-     and a CHANGELOG entry.
 - **Performance work.** The rasterizer and application loops are optimized for low CPU load:
   - Axis-aligned rect fast path (`span::fast_rect` with `Shape::Vec` recursive flattening for containers).
   - Uniform untextured triangle fast paths (opaque and translucent) with single-branch edge testing.

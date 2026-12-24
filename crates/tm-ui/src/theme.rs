@@ -140,20 +140,21 @@ fn env_subpixel() -> Option<bool> {
     })
 }
 
-/// Active glyph-weight choice. Process-global like the UI language, because
+/// Active text profile. Process-global like the UI language, because
 /// [`install_visuals`] is called from contexts that do not carry settings
 /// (startup, per-frame theme re-check).
-static SMOOTHING: AtomicU8 = AtomicU8::new(0);
+static SMOOTHING: AtomicU8 = AtomicU8::new(SMOOTHING_AT_START);
+const SMOOTHING_AT_START: u8 = 0;
 
 fn smoothing_code(v: TextSmoothing) -> u8 {
     match v {
-        TextSmoothing::Sharp => 0,
-        TextSmoothing::Standard => 1,
+        TextSmoothing::Standard => 0,
+        TextSmoothing::Sharp => 1,
         TextSmoothing::Smooth => 2,
     }
 }
 
-/// Publish the user's glyph-weight choice. Returns true when it changed, so
+/// Publish the user's text profile. Returns true when it changed, so
 /// the caller can reinstall visuals; egui rebuilds the glyph atlas by itself
 /// once the new text options reach it, so no restart is needed.
 pub fn set_text_smoothing(v: TextSmoothing) -> bool {
@@ -162,9 +163,9 @@ pub fn set_text_smoothing(v: TextSmoothing) -> bool {
 
 pub fn text_smoothing() -> TextSmoothing {
     match SMOOTHING.load(Ordering::Relaxed) {
-        1 => TextSmoothing::Standard,
+        1 => TextSmoothing::Sharp,
         2 => TextSmoothing::Smooth,
-        _ => TextSmoothing::Sharp,
+        _ => TextSmoothing::Standard,
     }
 }
 
@@ -436,34 +437,18 @@ pub fn install_visuals(ctx: &egui::Context) {
 /// The fork stores per-channel LCD coverage in the atlas's RGB channels. The software
 /// painter always consumes it; WGPU does so through a dual-source font-atlas pipeline
 /// when the device enabled that feature. Glow and unsupported WGPU adapters remain on the
-/// byte-identical grayscale path, so the renderer interlock above still decides whether
-/// LCD rasterization is valid at all.
-///
-/// For grayscale text (`SubpixelMode::Off`, e.g. RDP, portrait monitors, mixed-monitor
-/// straddle, non-dual-source GPUs, or Linux desktops with `rgba=none`):
-/// * `font_hinting` stays on unless Linux Fontconfig explicitly disables hinting.
-/// * Glyph positions snap to physical pixels (`TessellationOptions`
-///   `round_text_to_pixels`, default-on).
-/// * `subpixel_binning` caches each glyph at four fractional x-offsets rasterized from
-///   shifted vector outlines and blitted 1:1 — more even spacing, softer stems. Only
-///   [`TextSmoothing::Smooth`] asks for it.
-/// * The coverage→alpha curve (`grayscale_transfer`) is applied by the renderer per draw,
-///   by the TEXT colour's polarity (`epaint::polarity_split`): light-on-dark text gets
-///   `0.80` Sharp / `0.65` Standard, dark-on-light text `1.15` Sharp / `0.95` Standard --
-///   measured against native DirectWrite text (`text_compare`), Sharp keeps ~0.9 of
-///   native ink in both themes and Standard ~1.0. A curve chosen by theme would also hit
-///   opposite-polarity text -- the Light theme's white toast labels -- with the wrong
-///   direction.
+/// grayscale path, so the renderer interlock above decides whether LCD rasterization is
+/// valid at all.
 fn apply_text_aa(opts: &mut egui::epaint::TextOptions, theme: egui::Theme) {
     let smoothing = env_smoothing().unwrap_or_else(text_smoothing);
     configure_text_options(opts, smoothing, theme, subpixel_mode(), &subpixel_params());
 }
 
-/// Every text option the app derives from a smoothing profile, theme, renderer-gated
-/// sub-pixel mode and platform parameters.
+/// Every text option the app derives from a text profile, the theme, the renderer-gated
+/// sub-pixel mode and the platform's parameters.
 ///
-/// The one definition, shared with `text_compare` so the comparison harness renders
-/// exactly what the app renders (hinting, filter, blend and grayscale curve alike).
+/// The one definition, shared with `text_compare` so its measurements are of what the app
+/// renders. Only `Sharp` depends on the theme.
 pub fn configure_text_options(
     opts: &mut egui::epaint::TextOptions,
     smoothing: TextSmoothing,
@@ -471,84 +456,44 @@ pub fn configure_text_options(
     subpixel: egui::epaint::text::SubpixelMode,
     params: &tm_platform::text_rendering::Params,
 ) {
-    let binning = matches!(smoothing, TextSmoothing::Smooth);
-    opts.color_transfer_function = grayscale_transfer(smoothing);
-    opts.subpixel_binning = binning;
-    // The polarity reference for the grayscale curve, and the GPU LCD blend calibration.
-    opts.text_background_luma = text_background_luma(theme);
-    opts.text_inverse_background_luma = text_inverse_background_luma(theme);
+    use tm_platform::text_rendering::HintStyleChoice;
 
-    // Sub-pixel (ClearType) coverage. Orthogonal to the grayscale weight above: it
-    // changes how glyphs are RASTERIZED, and is gated on the active renderer being able
-    // to blend per channel at all.
     opts.subpixel = subpixel;
-    if !subpixel.is_off() {
-        opts.cleartype_level = params.cleartype_level;
-        opts.lcd_filter = lcd_filter(smoothing, params.lcd_filter);
+    opts.cleartype_level = params.cleartype_level;
+    opts.lcd_filter = lcd_filter(smoothing, params.lcd_filter);
 
-        // Under sub-pixel rendering the smoothing profile becomes a WEIGHT and filter
-        // control: `Sharp` pairs `LcdFilter::LIGHT` (omitting `FREETYPE_DEFAULT`'s `±2`
-        // outer taps when the platform did not specify a filter) with `contrast = 0.0`
-        // and polarity-appropriate gamma tuning so 13 px rows stay crisp and lean.
-        let (gamma, contrast) = cleartype_weight(smoothing, theme, params);
-        opts.text_gamma = gamma;
-        opts.text_contrast = contrast;
-    }
-    // The atlas ceiling is NOT set here. `Context::update_fonts_mut` overwrites
-    // `TextOptions::max_texture_side` with `RawInput::max_texture_side` on every
-    // pass before the `Fonts` object is built, so a value written into this
-    // style would be discarded; the renderer's own integration supplies it (16 K
-    // for the software renderer this app defaults to).
-    // Respect an explicit Linux Fontconfig `hinting: false` / `hintstyle: hintnone`;
-    // otherwise keep hinting on so stems stay crisp.
-    opts.font_hinting = params.hint_style != tm_platform::text_rendering::HintStyleChoice::None;
+    // The renderer turns coverage into alpha, for LCD and for grayscale text
+    // (`epaint::text::GlyphBlend`).
+    opts.color_transfer_function = egui::epaint::FontColorTransferFunction::AtBlend;
+    let weight = TextWeight::new(smoothing, theme, params);
+    opts.text_gamma = weight.gamma;
+    opts.text_contrast = weight.contrast;
+    opts.text_grayscale_contrast = weight.grayscale_contrast;
+
+    // Glyphs at quarter pixels, because rounding each one to a whole pixel makes the gaps
+    // between letters uneven. Only a Linux desktop that asks for medium or full hinting wants
+    // whole pixels: that hinting puts the stems on them.
+    opts.subpixel_binning = !matches!(
+        params.hint_style,
+        HintStyleChoice::Medium | HintStyleChoice::Full
+    );
+    opts.font_hinting = params.hint_style != HintStyleChoice::None;
+    // `max_texture_side` is not set here: `Context::update_fonts_mut` overwrites it on every
+    // pass with the renderer's own limit.
 }
 
-/// Calibrated grayscale coverage-to-alpha curve for `SubpixelMode::Off` glyphs.
-///
-/// Shared with `text_compare` so grayscale comparisons mirror app rendering. The renderer
-/// picks the exponent per draw from the text colour's polarity
-/// ([`egui::epaint::FontColorTransferFunction::PolarityGamma`]).
-///
-/// Calibrated against native DirectWrite grayscale text (Windows-default parameters,
-/// `text_compare::the_weight_matches_native_directwrite_text`): Sharp keeps ~0.9 of native
-/// ink in both themes, Standard ~1.0, at 100/125/150%. Native dark-on-light text is heavier
-/// than raw coverage blended in sRGB (DirectWrite's gamma and contrast add weight there),
-/// so the dark-text exponents sit near 1, not above it.
-pub const fn grayscale_transfer(
-    smoothing: TextSmoothing,
-) -> egui::epaint::FontColorTransferFunction {
-    use egui::epaint::FontColorTransferFunction::PolarityGamma;
-    match smoothing {
-        TextSmoothing::Sharp => PolarityGamma {
-            light_text: 0.80,
-            dark_text: 1.15,
-        },
-        TextSmoothing::Standard | TextSmoothing::Smooth => PolarityGamma {
-            light_text: 0.65,
-            dark_text: 0.95,
-        },
-    }
-}
-
-/// Map platform LCD filter preference and smoothing profile to epaint's 5-tap filter.
-///
-/// Shared with `text_compare` so the comparison harness mirrors app rendering.
+/// Map platform LCD filter preference and text profile to epaint's 5-tap filter.
 pub fn lcd_filter(
     smoothing: TextSmoothing,
     choice: tm_platform::text_rendering::LcdFilterChoice,
 ) -> egui::epaint::LcdFilter {
     use tm_platform::text_rendering::LcdFilterChoice;
     match (smoothing, choice) {
-        // When the platform did not specify an explicit filter (e.g. Windows), `Sharp`
-        // uses `LIGHT` to omit `FREETYPE_DEFAULT`'s `±2` sub-pixel taps that otherwise
-        // fatten 1px stems at 100% scaling. An explicit Linux Fontconfig `lcdfilter: default`
-        // is respected as `FREETYPE_DEFAULT`.
-        (TextSmoothing::Sharp, LcdFilterChoice::PlatformDefault) => egui::epaint::LcdFilter::LIGHT,
-        (_, LcdFilterChoice::PlatformDefault | LcdFilterChoice::Default) => {
-            egui::epaint::LcdFilter::FREETYPE_DEFAULT
-        }
-        (_, LcdFilterChoice::Light) => egui::epaint::LcdFilter::LIGHT,
+        // `LIGHT` averages three stripes, like DirectWrite does.
+        (TextSmoothing::Sharp | TextSmoothing::Standard, LcdFilterChoice::PlatformDefault)
+        | (_, LcdFilterChoice::Light) => egui::epaint::LcdFilter::LIGHT,
+        (TextSmoothing::Smooth, LcdFilterChoice::PlatformDefault)
+        | (_, LcdFilterChoice::Default) => egui::epaint::LcdFilter::FREETYPE_DEFAULT,
         // fontconfig's legacy filter and epaint's classic ClearType filter have the same
         // role; use the normalized five-tap approximation rather than inventing an
         // unverified FreeType coefficient table.
@@ -557,63 +502,53 @@ pub fn lcd_filter(
     }
 }
 
-/// Expected sRGB background luminance: the polarity reference for grayscale text, and the
-/// background GPU fixed-function LCD blending calibrates against to match CPU `TextGamma`.
-pub const fn text_background_luma(theme: egui::Theme) -> f32 {
-    match theme {
-        egui::Theme::Dark => 0.13,
-        egui::Theme::Light => 0.96,
-    }
+/// The parameters of `epaint::text::GlyphBlend` for a text profile.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TextWeight {
+    gamma: f32,
+    contrast: f32,
+    grayscale_contrast: f32,
 }
 
-/// Expected luminance under text whose polarity opposes the theme, or `-1.0` for none.
-///
-/// The Light theme's light text is the toast UI, drawn on `from_black_alpha(220)` over the
-/// page (`#212121`, luma ~0.13); without this the GPU LCD blend assumed pure black there and
-/// drew that text up to ~16 LSB heavier than the CPU renderer, and polarity would split at
-/// the 0.96 page, misreading light-gray toast text as dark-on-light. The Dark theme draws no
-/// dark text, and an inverse surface there would move the polarity split above mid-luma
-/// accent text (`#3a63d9`, luma ~0.39) that sits on the dark page.
-pub const fn text_inverse_background_luma(theme: egui::Theme) -> f32 {
-    match theme {
-        egui::Theme::Dark => -1.0,
-        egui::Theme::Light => text_background_luma(egui::Theme::Dark),
-    }
-}
+impl TextWeight {
+    /// Factor on the gamma for `Sharp` in the dark theme. Less gamma thins light text, but makes
+    /// dark text heavier, so the light theme keeps the platform's gamma.
+    const SHARP_DARK_GAMMA: f32 = 0.72;
+    /// Taken off both contrasts for `Sharp` in the light theme, which thins dark text.
+    const SHARP_LIGHT_CONTRAST: f32 = 0.5;
 
-/// Weight tuning for [`TextSmoothing::Sharp`] under sub-pixel rendering.
-///
-/// Dropping `contrast` to `0.0` avoids lifting 1px stem edges at 100% scaling. Measured
-/// against native DirectWrite ClearType (Windows-default parameters,
-/// `text_compare::the_weight_matches_native_directwrite_text`), Dark gamma `~1.40` and
-/// Light gamma `~1.58` (on Windows' `1.8`) both keep ~0.9 of native ink at 100-150%: thin
-/// and crisp in both themes. (Light used to be `~1.98`, which left only ~0.83.)
-const SHARP_DARK_GAMMA_SCALE: f32 = 0.78;
-const SHARP_LIGHT_GAMMA_SCALE: f32 = 0.88;
-const SHARP_CONTRAST: f32 = 0.0;
-
-/// Blend gamma and contrast for a smoothing profile under sub-pixel rendering.
-///
-/// Shared with `text_compare` so the comparison harness renders what the app renders.
-pub fn cleartype_weight(
-    smoothing: TextSmoothing,
-    theme: egui::Theme,
-    params: &tm_platform::text_rendering::Params,
-) -> (f32, f32) {
-    match (smoothing, theme) {
-        // Thin and crisp: closest to native Windows on a dark UI, trimming 100% ink by
-        // ~10.4% and 150% ink by ~8.0% relative to the prior 0.88/0.25 + FREETYPE_DEFAULT.
-        (TextSmoothing::Sharp, egui::Theme::Dark) => (
-            (params.gamma * SHARP_DARK_GAMMA_SCALE).clamp(1.0, 3.0),
-            params.contrast.min(SHARP_CONTRAST),
-        ),
-        // Same crispness goal on a light UI without inverting gamma polarity.
-        (TextSmoothing::Sharp, egui::Theme::Light) => (
-            (params.gamma * SHARP_LIGHT_GAMMA_SCALE).clamp(1.0, 3.0),
-            params.contrast.min(SHARP_CONTRAST),
-        ),
-        // The display's own DirectWrite / Fontconfig parameters, unmodified.
-        (TextSmoothing::Standard | TextSmoothing::Smooth, _) => (params.gamma, params.contrast),
+    /// `Sharp` is about a tenth thinner than native text (`text_compare` measures it). On a
+    /// platform that blends plainly (Linux) there is no correction to take away, and `Sharp`
+    /// has the same weight as `Standard`.
+    fn new(
+        smoothing: TextSmoothing,
+        theme: egui::Theme,
+        params: &tm_platform::text_rendering::Params,
+    ) -> Self {
+        let native = Self {
+            gamma: params.gamma,
+            contrast: params.contrast,
+            grayscale_contrast: params.grayscale_contrast,
+        };
+        if smoothing != TextSmoothing::Sharp {
+            return native;
+        }
+        match theme {
+            // Without contrast, the few dark texts of this theme keep their weight.
+            egui::Theme::Dark => Self {
+                gamma: (native.gamma * Self::SHARP_DARK_GAMMA).max(1.0),
+                contrast: 0.0,
+                grayscale_contrast: 0.0,
+            },
+            egui::Theme::Light => {
+                let less = |contrast: f32| (contrast - Self::SHARP_LIGHT_CONTRAST).max(0.0);
+                Self {
+                    gamma: native.gamma,
+                    contrast: less(native.contrast),
+                    grayscale_contrast: less(native.grayscale_contrast),
+                }
+            }
+        }
     }
 }
 
@@ -788,14 +723,14 @@ mod tests {
     #[test]
     fn fontconfig_lcdfilter_choices_map_to_filter_tables() {
         use tm_platform::text_rendering::LcdFilterChoice;
-        // Platform-unspecified (`PlatformDefault`, e.g. Windows): `Sharp` uses `LIGHT`.
+        // Windows names no filter: `LIGHT` is DirectWrite's own.
         assert_eq!(
             lcd_filter(TextSmoothing::Sharp, LcdFilterChoice::PlatformDefault),
             egui::epaint::LcdFilter::LIGHT
         );
         assert_eq!(
             lcd_filter(TextSmoothing::Standard, LcdFilterChoice::PlatformDefault),
-            egui::epaint::LcdFilter::FREETYPE_DEFAULT
+            egui::epaint::LcdFilter::LIGHT
         );
         assert_eq!(
             lcd_filter(TextSmoothing::Smooth, LcdFilterChoice::PlatformDefault),
@@ -828,62 +763,82 @@ mod tests {
         );
     }
 
+    fn options(
+        smoothing: TextSmoothing,
+        theme: egui::Theme,
+        params: &tm_platform::text_rendering::Params,
+    ) -> egui::epaint::TextOptions {
+        let mut opts = egui::epaint::TextOptions::default();
+        configure_text_options(
+            &mut opts,
+            smoothing,
+            theme,
+            egui::epaint::text::SubpixelMode::Rgb,
+            params,
+        );
+        opts
+    }
+
+    /// Standard text must look like the platform's: its parameters reach the renderer unchanged.
     #[test]
-    fn grayscale_transfer_follows_text_polarity_not_theme() {
-        let half = |smoothing, rgb: [f32; 3], theme| {
-            let exponent = grayscale_transfer(smoothing)
-                .polarity_exponent(
-                    rgb,
-                    text_background_luma(theme),
-                    text_inverse_background_luma(theme),
-                )
-                .expect("the grayscale curve is applied at render time");
-            0.5_f32.powf(exponent)
+    fn standard_uses_the_platforms_blend_parameters() {
+        let tuned = tm_platform::text_rendering::Params {
+            gamma: 2.0,
+            contrast: 1.5,
+            grayscale_contrast: 0.7,
+            ..Default::default()
         };
-        let white = [1.0; 3];
-        let ink = [0x1a as f32 / 255.0; 3];
-        let accent_text_dark = [0.0, 0x1b as f32 / 255.0, 0x2e as f32 / 255.0];
+        for smoothing in [TextSmoothing::Standard, TextSmoothing::Smooth] {
+            for theme in [egui::Theme::Dark, egui::Theme::Light] {
+                let opts = options(smoothing, theme, &tuned);
+                assert_eq!(
+                    (
+                        opts.text_gamma,
+                        opts.text_contrast,
+                        opts.text_grayscale_contrast
+                    ),
+                    (2.0, 1.5, 0.7)
+                );
+            }
+        }
+    }
 
-        // Light-on-dark lifts partial coverage above raw linear (0.5) without `2c - c^2`
-        // bloat (0.75), with Sharp leaner than Standard.
-        let ds = half(TextSmoothing::Sharp, white, egui::Theme::Dark);
-        let dt = half(TextSmoothing::Standard, white, egui::Theme::Dark);
-        assert!(
-            ds > 0.5 && ds < dt && dt < 0.70,
-            "light text: sharp={ds} std={dt}"
-        );
+    /// Until the settings are loaded, the app must draw with the default profile. Otherwise the
+    /// first frame builds an atlas that is thrown away.
+    #[test]
+    fn the_profile_before_the_settings_are_loaded_is_the_default() {
+        assert_eq!(smoothing_code(TextSmoothing::default()), SMOOTHING_AT_START);
+        assert_eq!(SMOOTHING_AT_START, 0, "`text_smoothing` falls back to it");
+    }
 
-        // Dark-on-light stays near raw coverage (native DirectWrite is not thin there),
-        // Sharp leaner than Standard.
-        let ls = half(TextSmoothing::Sharp, ink, egui::Theme::Light);
-        let lt = half(TextSmoothing::Standard, ink, egui::Theme::Light);
-        assert!(
-            ls < lt && ls > 0.4 && lt < 0.6,
-            "dark text: sharp={ls} std={lt}"
-        );
-
-        // Opposite-polarity text keeps its own direction: the Light theme's white and
-        // light-gray toast text is lifted like Dark-theme text, dark text thinned anywhere.
-        let light_gray = [0xc8 as f32 / 255.0; 3];
-        assert_eq!(half(TextSmoothing::Sharp, white, egui::Theme::Light), ds);
-        assert_eq!(
-            half(TextSmoothing::Sharp, light_gray, egui::Theme::Light),
-            ds
-        );
-        assert_eq!(
-            half(TextSmoothing::Sharp, accent_text_dark, egui::Theme::Dark),
-            ls
-        );
-        // Mid-luma accent text on the dark page stays light-on-dark.
-        let kernel_blue = [
-            0x3a as f32 / 255.0,
-            0x63 as f32 / 255.0,
-            0xd9 as f32 / 255.0,
-        ];
-        assert_eq!(
-            half(TextSmoothing::Sharp, kernel_blue, egui::Theme::Dark),
-            ds
-        );
+    /// Regression: glyphs were rounded to whole pixels, up to a pixel off, in every profile but
+    /// Smooth.
+    #[test]
+    fn glyphs_sit_on_quarter_pixels_unless_full_hinting_was_asked_for() {
+        use tm_platform::text_rendering::{HintStyleChoice, Params};
+        for smoothing in [
+            TextSmoothing::Sharp,
+            TextSmoothing::Standard,
+            TextSmoothing::Smooth,
+        ] {
+            for (hint_style, quarter_pixels) in [
+                (HintStyleChoice::Default, true),
+                (HintStyleChoice::None, true),
+                (HintStyleChoice::Slight, true),
+                (HintStyleChoice::Medium, false),
+                (HintStyleChoice::Full, false),
+            ] {
+                let params = Params {
+                    hint_style,
+                    ..Default::default()
+                };
+                assert_eq!(
+                    options(smoothing, egui::Theme::Dark, &params).subpixel_binning,
+                    quarter_pixels,
+                    "{smoothing:?} {hint_style:?}"
+                );
+            }
+        }
     }
 
     /// The heat map must have no unpainted floor and must rise smoothly:
@@ -1014,47 +969,76 @@ mod tests {
         assert_eq!(dark_visuals().override_text_color, Some(DARK.text));
     }
 
+    /// Sharp thins the text of its theme, and does not thicken text of the other polarity, such
+    /// as the light text on a dark toast in the light theme.
     #[test]
-    fn sharp_cleartype_weight_respects_polarity_in_dark_and_light_modes() {
-        let win = tm_platform::text_rendering::Params {
-            enabled: true,
-            gamma: 1.8,
-            contrast: 0.5,
-            ..Default::default()
-        };
-        let (dark_g, dark_c) = cleartype_weight(TextSmoothing::Sharp, egui::Theme::Dark, &win);
-        let (light_g, light_c) = cleartype_weight(TextSmoothing::Sharp, egui::Theme::Light, &win);
-        assert!(
-            dark_g < win.gamma,
-            "dark Sharp should lower gamma to thin white ink"
-        );
-        // Light used to RAISE gamma to thin dark ink; measured against native DirectWrite
-        // that left Light ~0.83 of native ink. Both themes now sit below Windows' gamma and
-        // the weight itself is pinned by `text_compare`'s DirectWrite comparison.
-        assert!(
-            (1.0..win.gamma).contains(&light_g) && light_g > dark_g,
-            "light Sharp gamma {light_g} must stay below Windows' and above dark's {dark_g}"
-        );
-        assert!(dark_c < win.contrast && light_c < win.contrast);
+    fn sharp_is_thinner_than_standard() {
+        use egui::epaint::text::GlyphBlend;
+        let windows = tm_platform::text_rendering::Params::default();
+        for (theme, own, other) in [
+            (
+                egui::Theme::Dark,
+                [[1.0; 3], [0.8; 3]],
+                [[0.1; 3], [0.0; 3]],
+            ),
+            (
+                egui::Theme::Light,
+                [[0.1; 3], [0.0; 3]],
+                [[1.0; 3], [0.8; 3]],
+            ),
+        ] {
+            let sharp = GlyphBlend::from(&options(TextSmoothing::Sharp, theme, &windows));
+            let standard = GlyphBlend::from(&options(TextSmoothing::Standard, theme, &windows));
+            // LCD and grayscale alpha, averaged over all coverages: the weight of a glyph's edges.
+            let weights = |blend: &GlyphBlend, text: [f32; 3]| {
+                let mean = |alpha: &dyn Fn(f32) -> f32| {
+                    (1..255).map(|c| alpha(c as f32 / 255.0)).sum::<f32>() / 254.0
+                };
+                [
+                    mean(&|coverage| blend.lcd_alpha([coverage; 3], text)[0]),
+                    mean(&|coverage| blend.grayscale_alpha(coverage, text)),
+                ]
+            };
+            for (texts, max) in [(own, 0.95), (other, 1.03)] {
+                for text in texts {
+                    for (thin, normal) in weights(&sharp, text)
+                        .into_iter()
+                        .zip(weights(&standard, text))
+                    {
+                        assert!(
+                            thin <= normal * max && thin > normal * 0.75,
+                            "{theme:?}, text {text:?}: {thin} against {normal}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
-        // Zero-contrast (Linux) must not be boosted by Sharp.
+    /// Linux blends plainly, in every profile.
+    #[test]
+    fn plain_blending_stays_plain() {
         let linux = tm_platform::text_rendering::Params {
-            enabled: true,
-            gamma: 1.8,
+            gamma: 1.0,
             contrast: 0.0,
+            grayscale_contrast: 0.0,
             ..Default::default()
         };
-        assert_eq!(
-            cleartype_weight(TextSmoothing::Sharp, egui::Theme::Dark, &linux).1,
-            0.0
-        );
-        assert_eq!(
-            cleartype_weight(TextSmoothing::Sharp, egui::Theme::Light, &linux).1,
-            0.0
-        );
-        assert_eq!(text_background_luma(egui::Theme::Dark), 0.13);
-        assert_eq!(text_background_luma(egui::Theme::Light), 0.96);
-        assert_eq!(text_inverse_background_luma(egui::Theme::Light), 0.13);
-        assert_eq!(text_inverse_background_luma(egui::Theme::Dark), -1.0);
+        for smoothing in [
+            TextSmoothing::Sharp,
+            TextSmoothing::Standard,
+            TextSmoothing::Smooth,
+        ] {
+            let opts = options(smoothing, egui::Theme::Dark, &linux);
+            assert_eq!(
+                (
+                    opts.text_gamma,
+                    opts.text_contrast,
+                    opts.text_grayscale_contrast
+                ),
+                (1.0, 0.0, 0.0),
+                "{smoothing:?}"
+            );
+        }
     }
 }

@@ -4,6 +4,9 @@
 
 ### Improved
 
+- **Text looks like in other Windows programs:** letters are now spaced evenly. Before, each one was moved to a whole pixel, so gaps were up to a pixel too wide or too narrow. With the font smoothing **Standard**, strokes also have the weight they have in current Windows apps, with ClearType and with grayscale smoothing, at every scaling.
+- **Text on Linux:** letters are spaced evenly there too, and the weight now matches programs that draw with FreeType and cairo. Before, text was too heavy in the dark theme and too thin in the light theme.
+- **Text with Direct3D 12 and Vulkan:** it now looks the same as with the CPU renderer on every background.
 - **Menus, dialogs and tooltips appear at once:** they no longer fade in over 0.2 seconds. That also saves work: opening the settings took 412 ms of CPU time with the CPU renderer and now takes 7 ms.
 - **Pages and sorting:** switching the page or clicking a column header is done after two frames instead of 0.2 seconds of repainting.
 - **Open dialogs:** with the CPU renderer, the page behind an open dialog was redrawn on every frame, 11 ms each time in a large window. Now it is left alone until something changes.
@@ -15,8 +18,13 @@
 - **CPU renderer on Windows:** resizing the window takes less work per step (about 1.5 ms less in a large window). In the background, the picture buffer is released after 10 seconds, which saves about 15 MB for a window of that size.
 - **Greyed-out text:** disabled entries, for example in an open menu, are no longer redrawn while nothing changes.
 
+### Changed
+
+- **Font smoothing:** the default is now **Standard**, which matches the system's own text. **Sharp**, the default until now, stays as the thinner option. Existing installations keep their setting, so choose **Standard** in the settings to get the new default.
+
 ### Fixed
 
+- **ClearType tuner:** choosing a strong contrast in Windows' ClearType tuner no longer turns ClearType off in this program.
 - **Newly connected drives:** a drive that has just been plugged in no longer shows 100 % active time in its first reading.
 
 ## 0.1.45 - 2026-12-23

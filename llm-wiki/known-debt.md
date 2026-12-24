@@ -61,17 +61,13 @@ items across Phases 2–6. The following concrete gaps remain:
   the link would mean re-introducing a parent the collector API did not
   report; the honest root is preferred over a synthesized edge.
 - **Sub-pixel (ClearType-like) text: DONE with platform residuals** (updated
-  2026-11-23). epaint always stored `Color32`, so per-channel coverage needed no new
+  2026-12-24). epaint always stored `Color32`, so per-channel coverage needed no new
   texture format; the contract now uses RGB coverage with alpha zero as an explicit LCD
   tag. Neutral, tinted and full coverage are equally identifiable; zero coverage is
-  `(0,0,0,0)`, and mixed premultiplied color glyphs retain non-zero alpha. The software
-  renderer applies the full gamma/contrast model and routes direct-blit texels
-  individually. WGPU uses a second dual-source font-atlas pipeline only when the selected
+  `(0,0,0,0)`, and mixed premultiplied color glyphs retain non-zero alpha. All renderers
+  use DirectWrite's blend, see `render-pipeline.md`. WGPU uses a second dual-source font-atlas pipeline only when the selected
   device enabled `DUAL_SOURCE_BLENDING`; the pipeline is selected only for non-white-UV
   managed-font meshes with LCD content. Glow and unsupported adapters stay grayscale.
-  - **Accepted GPU limitation:** fixed-function dual-source blending cannot reproduce the
-    software renderer's nonlinear destination-gamma term. WGPU carries RGB/BGR order and
-    contrast, but its output is not claimed to be DirectWrite-gamma-exact.
   - **Windows monitor policy:** the window placement/monitor/DPI key refreshes the
     DirectWrite policy after moves, including same-sized moves. Multiple intersecting
     monitors must agree on validated parameters and stripe order; any failed/malformed

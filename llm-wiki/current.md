@@ -410,12 +410,8 @@ pass. The durable outcomes that outlive the individual fixes:
   an unavailable query, malformed parameters or conflicting monitor policies disable LCD
   for that window. Moving back to a complete agreement re-enables it.
   `TASKMAN_SUBPIXEL=0` still forces off.
-- **WGPU contrast is honored; destination gamma is not claimed.** RGB/BGR and
-  `TextOptions::text_contrast` travel through the renderer uniform. Fixed-function
-  dual-source blending cannot read the framebuffer, so the nonlinear software
-  destination-gamma term remains a documented GPU limitation. The `Locals` uniform is
-  explicitly padded to 32 bytes, and Naga parse+validation covers both fragment paths in
-  the normal `egui-wgpu` suite.
+- **CPU and WGPU text match.** Both use DirectWrite's blend, which depends on the text colour only.
+  See `render-pipeline.md`, "Text profiles".
 - **Linux uses the desktop's effective fontconfig policy.** A cached startup query reads
   horizontal `rgba`, `antialias` and `lcdfilter` through a trusted absolute `fc-match`
   path while inheriting the user's KDE/GNOME fontconfig environment. `rgb`/`bgr` enable

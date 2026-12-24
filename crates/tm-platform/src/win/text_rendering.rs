@@ -29,11 +29,14 @@ pub struct TextRenderingParams {
     /// The panel's sub-pixel stripe order. `false` is the usual RGB.
     pub bgr: bool,
 
-    /// Gamma of the text blend space. Windows' default is 1.8.
+    /// Gamma of the alpha correction. Windows' default is 1.8.
     pub gamma: f32,
 
-    /// Enhanced-contrast boost. Windows' default is 0.5.
+    /// Contrast boost for ClearType text. Windows' default is 0.5.
     pub contrast: f32,
+
+    /// Contrast boost for grayscale text. Windows' default is 1.0.
+    pub grayscale_contrast: f32,
 
     /// How far to blend toward grayscale: 1.0 is full ClearType, 0.0 is grayscale.
     pub cleartype_level: f32,
@@ -50,6 +53,7 @@ impl Default for TextRenderingParams {
             bgr: false,
             gamma: 1.8,
             contrast: 0.5,
+            grayscale_contrast: 1.0,
             cleartype_level: 1.0,
         }
     }
@@ -76,19 +80,19 @@ impl TextRenderingParams {
 pub fn query(hwnd: Option<isize>) -> TextRenderingParams {
     if !system_wants_cleartype() {
         tracing::debug!("font smoothing is off or not ClearType; sub-pixel text disabled");
-        return TextRenderingParams::disabled();
+        return grayscale_only(hwnd);
     }
     if is_remote_session() {
         // Remote Desktop compresses and may rescale the framebuffer for an unknown client
         // panel geometry, turning sub-pixel fringes into colour noise.
         tracing::debug!("remote desktop session active; sub-pixel text disabled");
-        return TextRenderingParams::disabled();
+        return grayscale_only(hwnd);
     }
     if !is_per_monitor_dpi_aware() {
         // DWM would stretch our output, smearing the sub-pixel fringes into visible
         // colour noise. Grayscale survives scaling; sub-pixel does not.
         tracing::debug!("not per-monitor DPI aware; sub-pixel text disabled");
-        return TextRenderingParams::disabled();
+        return grayscale_only(hwnd);
     }
     let params = match hwnd {
         Some(hwnd) => query_window_monitors(hwnd).unwrap_or_else(TextRenderingParams::disabled),
@@ -98,6 +102,14 @@ pub fn query(hwnd: Option<isize>) -> TextRenderingParams {
     };
     tracing::debug!(?params, "sub-pixel text parameters");
     params
+}
+
+/// The monitor's blend parameters with sub-pixel rendering off. Grayscale text uses them too.
+fn grayscale_only(hwnd: Option<isize>) -> TextRenderingParams {
+    TextRenderingParams {
+        enabled: false,
+        ..blend_params(hwnd)
+    }
 }
 
 /// Cheap identity of the window's current monitor placement.
@@ -239,12 +251,16 @@ fn rects_intersect(a: [i32; 4], b: [i32; 4]) -> bool {
     a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1]
 }
 
+/// The largest contrast Windows accepts (`EnhancedContrastLevel` 1000 in the registry). The
+/// ClearType tuner itself offers values above 1.
+const MAX_CONTRAST: f32 = 10.0;
+
 fn validated_params(params: TextRenderingParams) -> Option<TextRenderingParams> {
+    // `contains` is false for NaN.
     (params.gamma.is_finite()
         && params.gamma >= 1.0
-        && params.contrast.is_finite()
-        && (0.0..=1.0).contains(&params.contrast)
-        && params.cleartype_level.is_finite()
+        && (0.0..=MAX_CONTRAST).contains(&params.contrast)
+        && (0.0..=MAX_CONTRAST).contains(&params.grayscale_contrast)
         && (0.0..=1.0).contains(&params.cleartype_level))
     .then_some(params)
 }
@@ -278,7 +294,9 @@ fn monitor_policy(monitors: &[Option<TextRenderingParams>]) -> TextRenderingPara
 /// used, and unlike [`query`] this is safe to call before a window exists. The renderer
 /// needs them at construction time, and `enabled` on the result must be ignored.
 pub fn blend_params(hwnd: Option<isize>) -> TextRenderingParams {
-    dwrite_params(hwnd).unwrap_or_default()
+    dwrite_params(hwnd)
+        .and_then(validated_params)
+        .unwrap_or_default()
 }
 
 /// Has the user asked for ClearType?
@@ -421,13 +439,20 @@ fn dwrite_params_for_monitor(
 ) -> Option<TextRenderingParams> {
     use windows::Win32::Graphics::DirectWrite::{
         DWRITE_PIXEL_GEOMETRY_BGR, DWRITE_PIXEL_GEOMETRY_FLAT, IDWriteRenderingParams,
+        IDWriteRenderingParams1,
     };
+    use windows::core::Interface as _;
 
     let params: IDWriteRenderingParams =
         unsafe { factory.CreateMonitorRenderingParams(monitor) }.ok()?;
 
     let gamma = unsafe { params.GetGamma() };
     let contrast = unsafe { params.GetEnhancedContrast() };
+    // Part of DirectWrite since Windows 8.
+    let grayscale_contrast = params.cast::<IDWriteRenderingParams1>().map_or(
+        TextRenderingParams::default().grayscale_contrast,
+        |params| unsafe { params.GetGrayscaleEnhancedContrast() },
+    );
     let level = unsafe { params.GetClearTypeLevel() };
     let geometry = unsafe { params.GetPixelGeometry() };
     let horizontal_panel = monitor_supports_horizontal_lcd(monitor);
@@ -442,6 +467,7 @@ fn dwrite_params_for_monitor(
         bgr: geometry == DWRITE_PIXEL_GEOMETRY_BGR,
         gamma,
         contrast,
+        grayscale_contrast,
         cleartype_level: level,
     })
 }
@@ -459,6 +485,7 @@ mod tests {
         assert!(!d.bgr, "RGB is the usual stripe order");
         assert_eq!(d.gamma, 1.8);
         assert_eq!(d.contrast, 0.5);
+        assert_eq!(d.grayscale_contrast, 1.0);
         assert_eq!(d.cleartype_level, 1.0);
     }
 
@@ -466,10 +493,8 @@ mod tests {
     fn disabled_keeps_the_other_values_sane() {
         let d = TextRenderingParams::disabled();
         assert!(!d.enabled);
-        // Even when disabled the blend parameters must stay usable: the renderer reads
-        // them regardless, and a zero gamma would produce black text.
-        assert!(d.gamma >= 1.0);
-        assert!((0.0..=1.0).contains(&d.contrast));
+        // Grayscale text uses the blend parameters too, so they must stay usable.
+        assert_eq!(validated_params(d), Some(d));
     }
 
     /// `query` must never panic and must return usable values, whatever the machine
@@ -478,17 +503,9 @@ mod tests {
     #[test]
     fn query_returns_usable_values_on_this_machine() {
         let p = query(None);
-        assert!(p.gamma.is_finite() && p.gamma >= 1.0, "gamma {}", p.gamma);
-        assert!(
-            p.contrast.is_finite() && (0.0..=1.0).contains(&p.contrast),
-            "contrast {}",
-            p.contrast
-        );
-        assert!(
-            p.cleartype_level.is_finite() && (0.0..=1.0).contains(&p.cleartype_level),
-            "level {}",
-            p.cleartype_level
-        );
+        assert_eq!(validated_params(p), Some(p));
+        let blend = blend_params(None);
+        assert_eq!(validated_params(blend), Some(blend));
     }
 
     #[test]
@@ -554,6 +571,19 @@ mod tests {
             validated_params(TextRenderingParams::default()),
             Some(TextRenderingParams::default())
         );
+    }
+
+    /// Regression: a contrast above 1, which the ClearType tuner offers, turned ClearType off.
+    #[test]
+    fn every_contrast_the_cleartype_tuner_offers_is_accepted() {
+        for contrast in [0.0, 0.5, 1.0, 1.5, 2.0, MAX_CONTRAST] {
+            let tuned = TextRenderingParams {
+                contrast,
+                grayscale_contrast: contrast,
+                ..TextRenderingParams::default()
+            };
+            assert_eq!(validated_params(tuned), Some(tuned));
+        }
     }
 
     #[test]

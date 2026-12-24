@@ -4,16 +4,13 @@
 //!
 //! System font files are opened on a background thread so startup stays fast.
 //!
-//! ## Why the hinting tweak matters more than anything else here
+//! ## Hinting
 //!
-//! epaint rasterizes through `skrifa`, which runs the font's real TrueType
-//! instructions — but epaint's DEFAULT `SmoothHinting` sets both
-//! `preserve_linear_metrics: true` and `symmetric_rendering: true`, and both
-//! of those switch horizontal grid-fitting OFF. Vertical stems then land on
-//! fractional pixel columns and get split across two grey columns, which is
-//! the "blurry, fat" look. Windows grid-fits horizontally, which is what puts
-//! a stem fully inside one pixel column. [`hinting_target`] turns that back on
-//! for the sharp profile.
+//! epaint rasterizes through `skrifa`, which runs the font's own TrueType instructions. Like in
+//! ClearType, they fit strokes to the pixel grid vertically only: with the Windows UI fonts no
+//! [`HintingTarget`] moves a stem sideways. epaint's default target rasterizes closest to
+//! DirectWrite. Where glyphs are placed and how coverage becomes alpha matters more; both are in
+//! [`crate::theme::configure_text_options`].
 
 use egui::epaint::text::{FontTweak, HintingTarget, SmoothHinting, VariationCoords};
 use egui::{self, FontData, FontDefinitions, FontFamily};
@@ -83,19 +80,15 @@ pub fn reapply(ctx: &egui::Context) {
     ctx.data_mut(|d| d.insert_temp(egui::Id::unique(FAMILIES_READY_KEY), true));
 }
 
-/// Grid-fitting profile for the active smoothing choice and platform hinting preference.
+/// Hinting for a text profile and the desktop's own hinting preference.
 ///
-/// `preserve_linear_metrics: false` + `symmetric_rendering: false` is the
-/// combination epaint documents as "lets the (auto)hinter snap horizontally
-/// for crisper stems"; egui positions glyphs from the shaper's advances, so
-/// this changes sharpness, not layout.
+/// `symmetric_rendering: false` tells the font's instructions that there is no vertical
+/// smoothing, so some of them fit horizontal strokes harder.
 pub fn hinting_target(smoothing: TextSmoothing, hint_style: HintStyleChoice) -> HintingTarget {
     match smoothing {
         TextSmoothing::Sharp => match hint_style {
-            // Respect Linux Fontconfig `hintslight` so modern Linux UI faces (Noto Sans,
-            // Inter, Cantarell, Adwaita Sans) keep clean horizontal proportions and spacing
-            // while still using Sharp's lean blend weights. Windows/macOS report `Default`
-            // and, like `hintmedium`/`hintfull`, keep full horizontal+vertical grid-fitting.
+            // Respect Fontconfig's `hintslight`, so that Linux UI faces (Noto Sans, Inter,
+            // Cantarell, Adwaita Sans) keep their proportions.
             HintStyleChoice::Slight => HintingTarget::Smooth(SmoothHinting {
                 light: true,
                 symmetric_rendering: true,
@@ -777,7 +770,7 @@ mod tests {
             hinting_target(TextSmoothing::Standard, HintStyleChoice::Medium),
             full
         );
-        // Windows / platform-unspecified `Sharp` keeps full horizontal+vertical grid-fitting.
+        // Windows and other platforms without a preference.
         assert_eq!(
             hinting_target(TextSmoothing::Sharp, HintStyleChoice::Default),
             full

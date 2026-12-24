@@ -601,8 +601,12 @@ pub mod text_rendering {
     pub struct Params {
         pub enabled: bool,
         pub bgr: bool,
+        /// Gamma of the alpha correction. `1.0` means the platform blends text plainly.
         pub gamma: f32,
+        /// Contrast boost for sub-pixel text.
         pub contrast: f32,
+        /// Contrast boost for grayscale text. Windows keeps it apart from `contrast`.
+        pub grayscale_contrast: f32,
         pub cleartype_level: f32,
         pub lcd_filter: LcdFilterChoice,
         pub hint_style: HintStyleChoice,
@@ -615,6 +619,7 @@ pub mod text_rendering {
                 bgr: false,
                 gamma: 1.8,
                 contrast: 0.5,
+                grayscale_contrast: 1.0,
                 cleartype_level: 1.0,
                 lcd_filter: LcdFilterChoice::PlatformDefault,
                 hint_style: HintStyleChoice::Default,
@@ -675,6 +680,7 @@ pub mod text_rendering {
             bgr: p.bgr,
             gamma: p.gamma,
             contrast: p.contrast,
+            grayscale_contrast: p.grayscale_contrast,
             cleartype_level: p.cleartype_level,
             lcd_filter: LcdFilterChoice::PlatformDefault,
             hint_style: HintStyleChoice::Default,

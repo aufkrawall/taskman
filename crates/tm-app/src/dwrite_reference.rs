@@ -1,61 +1,66 @@
-//! Native DirectWrite text rendering, as the ground truth for `text_compare`'s weight tests.
+//! Native Windows text, as the ground truth for `text_compare`.
 //!
-//! Renders a string with the system's own rasterizer and blender into an
-//! `IDWriteBitmapRenderTarget` (a GDI DIB in memory, no window, no GPU), so "TaskMan text
-//! weighs like native Windows text" is a measured claim rather than a by-eye one.
+//! DirectWrite rasterizes and Direct2D blends, into a bitmap in memory: no window, no GPU. That
+//! is how current Windows apps draw text. GDI interop (`IDWriteBitmapRenderTarget`) blends
+//! ClearType with an older formula, so it is not a reference for them.
 //!
-//! The blend parameters are Windows' documented defaults (gamma 1.8, enhanced contrast 0.5,
-//! ClearType level 1, RGB), not this machine's `cttune.exe` values: the harness renders the
-//! app with the same defaults (no platform query runs under `cargo test`), and the comparison
-//! must not depend on who ran it.
+//! The parameters are Windows' defaults and not this machine's `cttune.exe` values. The app side
+//! of the comparison uses the same defaults, and the result must not depend on who runs it.
 
-use windows::Win32::Foundation::{COLORREF, RECT};
+use windows::Win32::Foundation::RECT;
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
+};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1Factory,
+};
 use windows::Win32::Graphics::DirectWrite::{
-    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_METRICS, DWRITE_FONT_STRETCH_NORMAL,
-    DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_GLYPH_METRICS, DWRITE_GLYPH_RUN,
-    DWRITE_MEASURING_MODE_NATURAL, DWRITE_PIXEL_GEOMETRY_RGB, DWRITE_RENDERING_MODE,
-    DWRITE_TEXT_ANTIALIAS_MODE_CLEARTYPE, DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE,
-    DWriteCreateFactory, IDWriteBitmapRenderTarget1, IDWriteFactory, IDWriteFontCollection,
-    IDWriteFontFace,
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_GLYPH_RUN, DWRITE_MEASURING_MODE_NATURAL,
+    DWRITE_PIXEL_GEOMETRY_RGB, DWRITE_RENDERING_MODE_DEFAULT, DWriteCreateFactory, IDWriteFactory1,
+    IDWriteFontCollection, IDWriteFontFace,
 };
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
-    CreateSolidBrush, DIBSECTION, DeleteObject, FillRect, GetCurrentObject, GetObjectW, HGDIOBJ,
-    OBJ_BITMAP,
+    BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC,
+    DeleteObject, HGDIOBJ, SelectObject,
 };
-use windows::core::{BOOL, Interface, PCWSTR, w};
+use windows::core::{BOOL, PCWSTR, w};
 
-/// How the reference rasterizes.
+/// How the reference antialiases.
 #[derive(Clone, Copy, Debug)]
 pub enum Antialias {
-    /// ClearType with the given DirectWrite rendering mode.
-    ClearType(DWRITE_RENDERING_MODE),
-    /// Grayscale antialiasing with the given rendering mode.
-    Grayscale(DWRITE_RENDERING_MODE),
+    ClearType,
+    Grayscale,
 }
 
-/// Render `text` at `em_px` pixels in `family` (falling back to Segoe UI), top-left at
-/// `(x, y)` pixels, into a `width`×`height` `0x00RRGGBB` buffer cleared to `bg`.
+/// Render `text` at `em_px` pixels in the Windows UI face with the given `advances` (pixels, one
+/// per character), with the baseline starting at `(x, baseline)`, into a `width`x`height`
+/// `0x00RRGGBB` buffer cleared to `bg`.
 ///
-/// Returns `None` when DirectWrite or the face is unavailable, so a caller can fail with
-/// the reason instead of silently comparing against nothing.
+/// The caller passes the advances so that both sides lay the text out alike, kerning included.
+#[allow(clippy::too_many_arguments)]
 pub fn render(
     text: &str,
+    advances: &[f32],
     em_px: f32,
-    (x, y): (f32, f32),
+    (x, baseline): (f32, f32),
     (width, height): (u32, u32),
     bg: [u8; 3],
     fg: [u8; 3],
     antialias: Antialias,
-) -> Option<Vec<u32>> {
-    let factory: IDWriteFactory =
-        unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }.ok()?;
+) -> windows::core::Result<Vec<u32>> {
+    let factory: IDWriteFactory1 = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }?;
     let face = system_face(&factory)?;
 
-    let mut font_metrics = DWRITE_FONT_METRICS::default();
-    unsafe { face.GetMetrics(&mut font_metrics) };
-    let per_unit = em_px / f32::from(font_metrics.designUnitsPerEm);
-
     let codepoints: Vec<u32> = text.chars().map(u32::from).collect();
+    assert_eq!(
+        codepoints.len(),
+        advances.len(),
+        "one advance per character"
+    );
     let mut glyphs = vec![0u16; codepoints.len()];
     unsafe {
         face.GetGlyphIndices(
@@ -63,55 +68,41 @@ pub fn render(
             codepoints.len() as u32,
             glyphs.as_mut_ptr(),
         )
-    }
-    .ok()?;
-    let mut metrics = vec![DWRITE_GLYPH_METRICS::default(); glyphs.len()];
-    unsafe {
-        face.GetDesignGlyphMetrics(
-            glyphs.as_ptr(),
-            glyphs.len() as u32,
-            metrics.as_mut_ptr(),
-            false,
-        )
-    }
-    .ok()?;
-    let advances: Vec<f32> = metrics
-        .iter()
-        .map(|m| m.advanceWidth as f32 * per_unit)
-        .collect();
-
-    let interop = unsafe { factory.GetGdiInterop() }.ok()?;
-    let target = unsafe { interop.CreateBitmapRenderTarget(None, width, height) }.ok()?;
-    unsafe { target.SetPixelsPerDip(1.0) }.ok()?;
-    let (mode, aa) = match antialias {
-        Antialias::ClearType(mode) => (mode, DWRITE_TEXT_ANTIALIAS_MODE_CLEARTYPE),
-        Antialias::Grayscale(mode) => (mode, DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE),
-    };
-    let target1: IDWriteBitmapRenderTarget1 = target.cast().ok()?;
-    unsafe { target1.SetTextAntialiasMode(aa) }.ok()?;
-
-    let dc = unsafe { target.GetMemoryDC() };
-    let colorref =
-        |[r, g, b]: [u8; 3]| COLORREF(u32::from(r) | (u32::from(g) << 8) | (u32::from(b) << 16));
-    let brush = unsafe { CreateSolidBrush(colorref(bg)) };
-    let rect = RECT {
-        left: 0,
-        top: 0,
-        right: width as i32,
-        bottom: height as i32,
-    };
-    unsafe {
-        FillRect(dc, &rect, brush);
-        let _ = DeleteObject(HGDIOBJ(brush.0));
-    }
-
+    }?;
+    // Gamma 1.8, contrast 0.5 for ClearType and 1.0 for grayscale, ClearType level 1.
     let params = unsafe {
-        factory.CreateCustomRenderingParams(1.8, 0.5, 1.0, DWRITE_PIXEL_GEOMETRY_RGB, mode)
-    }
-    .ok()?;
-    let ascent = f32::from(font_metrics.ascent) * per_unit;
+        factory.CreateCustomRenderingParams(
+            1.8,
+            0.5,
+            1.0,
+            1.0,
+            DWRITE_PIXEL_GEOMETRY_RGB,
+            DWRITE_RENDERING_MODE_DEFAULT,
+        )
+    }?;
+
+    let bitmap = Bitmap::new(width, height)?;
+    let d2d: ID2D1Factory = unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }?;
+    let target = unsafe {
+        d2d.CreateDCRenderTarget(&D2D1_RENDER_TARGET_PROPERTIES {
+            r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_IGNORE,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            ..Default::default()
+        })
+    }?;
+    let color = |[r, g, b]: [u8; 3]| D2D1_COLOR_F {
+        r: f32::from(r) / 255.0,
+        g: f32::from(g) / 255.0,
+        b: f32::from(b) / 255.0,
+        a: 1.0,
+    };
     let run = DWRITE_GLYPH_RUN {
-        fontFace: std::mem::ManuallyDrop::new(Some(face.clone())),
+        fontFace: std::mem::ManuallyDrop::new(Some(face)),
         fontEmSize: em_px,
         glyphCount: glyphs.len() as u32,
         glyphIndices: glyphs.as_ptr(),
@@ -121,75 +112,128 @@ pub fn render(
         bidiLevel: 0,
     };
     let drawn = unsafe {
-        target.DrawGlyphRun(
-            x,
-            y + ascent,
-            DWRITE_MEASURING_MODE_NATURAL,
-            &run,
-            &params,
-            colorref(fg),
-            None,
-        )
+        target
+            .BindDC(
+                bitmap.dc,
+                &RECT {
+                    left: 0,
+                    top: 0,
+                    right: width as i32,
+                    bottom: height as i32,
+                },
+            )
+            .and_then(|()| target.CreateSolidColorBrush(&color(fg), None))
+            .and_then(|brush| {
+                target.SetTextRenderingParams(&params);
+                target.SetTextAntialiasMode(match antialias {
+                    Antialias::ClearType => D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE,
+                    Antialias::Grayscale => D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+                });
+                target.BeginDraw();
+                target.Clear(Some(&color(bg)));
+                target.DrawGlyphRun(
+                    windows_numerics::Vector2 { x, y: baseline },
+                    &run,
+                    &brush,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+                target.EndDraw(None, None)
+            })
     };
     drop(std::mem::ManuallyDrop::into_inner(run.fontFace));
-    drawn.ok()?;
+    drawn?;
+    Ok(bitmap.pixels())
+}
 
-    // The render target's bitmap is a 32-bpp top-down DIB selected into its memory DC.
-    let bitmap = unsafe { GetCurrentObject(dc, OBJ_BITMAP) };
-    let mut dib = DIBSECTION::default();
-    let got = unsafe {
-        GetObjectW(
+/// A 32-bit top-down bitmap selected into a memory DC of its own.
+struct Bitmap {
+    dc: windows::Win32::Graphics::Gdi::HDC,
+    bitmap: windows::Win32::Graphics::Gdi::HBITMAP,
+    previous: HGDIOBJ,
+    bits: *const u32,
+    len: usize,
+}
+
+impl Bitmap {
+    fn new(width: u32, height: u32) -> windows::core::Result<Self> {
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width as i32,
+                biHeight: -(height as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits = std::ptr::null_mut();
+        let dc = unsafe { CreateCompatibleDC(None) };
+        let bitmap = match unsafe {
+            CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0)
+        } {
+            Ok(bitmap) => bitmap,
+            Err(error) => {
+                let _ = unsafe { DeleteDC(dc) };
+                return Err(error);
+            }
+        };
+        Ok(Self {
+            dc,
             bitmap,
-            std::mem::size_of::<DIBSECTION>() as i32,
-            Some((&raw mut dib).cast()),
-        )
-    };
-    if got == 0 || dib.dsBm.bmBits.is_null() || dib.dsBm.bmBitsPixel != 32 {
-        return None;
+            previous: unsafe { SelectObject(dc, HGDIOBJ(bitmap.0)) },
+            bits: bits.cast(),
+            len: (width * height) as usize,
+        })
     }
-    let stride = dib.dsBm.bmWidthBytes as usize;
-    let bits = dib.dsBm.bmBits.cast::<u8>();
-    let mut out = Vec::with_capacity((width * height) as usize);
-    for row in 0..height as usize {
-        let line =
-            unsafe { std::slice::from_raw_parts(bits.add(row * stride), width as usize * 4) };
-        for px in line.as_chunks::<4>().0 {
-            // BGRX in memory.
-            out.push((u32::from(px[2]) << 16) | (u32::from(px[1]) << 8) | u32::from(px[0]));
+
+    /// The pixels as `0x00RRGGBB`.
+    fn pixels(&self) -> Vec<u32> {
+        // SAFETY: `CreateDIBSection` allocated `len` 32-bit pixels, and they live until `drop`.
+        unsafe { std::slice::from_raw_parts(self.bits, self.len) }
+            .iter()
+            .map(|pixel| pixel & 0x00ff_ffff)
+            .collect()
+    }
+}
+
+impl Drop for Bitmap {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.previous);
+            let _ = DeleteObject(HGDIOBJ(self.bitmap.0));
+            let _ = DeleteDC(self.dc);
         }
     }
-    Some(out)
 }
 
 /// Segoe UI Variable Text (the `wght 400`, `opsz 10.5` instance TaskMan renders), else
 /// Segoe UI.
-fn system_face(factory: &IDWriteFactory) -> Option<IDWriteFontFace> {
+fn system_face(factory: &IDWriteFactory1) -> windows::core::Result<IDWriteFontFace> {
     let mut collection: Option<IDWriteFontCollection> = None;
-    unsafe { factory.GetSystemFontCollection(&mut collection, false) }.ok()?;
-    let collection = collection?;
-    for family in [w!("Segoe UI Variable Text"), w!("Segoe UI")] {
-        if let Some(face) = face_in(&collection, family) {
-            return Some(face);
-        }
-    }
-    None
+    unsafe { factory.GetSystemFontCollection(&mut collection, false) }?;
+    let collection = collection.ok_or_else(windows::core::Error::empty)?;
+    face_in(&collection, w!("Segoe UI Variable Text"))
+        .or_else(|_| face_in(&collection, w!("Segoe UI")))
 }
 
-fn face_in(collection: &IDWriteFontCollection, family: PCWSTR) -> Option<IDWriteFontFace> {
+fn face_in(
+    collection: &IDWriteFontCollection,
+    family: PCWSTR,
+) -> windows::core::Result<IDWriteFontFace> {
     let mut index = 0u32;
     let mut exists = BOOL(0);
-    unsafe { collection.FindFamilyName(family, &mut index, &mut exists) }.ok()?;
+    unsafe { collection.FindFamilyName(family, &mut index, &mut exists) }?;
     if !exists.as_bool() {
-        return None;
+        return Err(windows::core::Error::empty());
     }
-    let family = unsafe { collection.GetFontFamily(index) }.ok()?;
+    let family = unsafe { collection.GetFontFamily(index) }?;
     let font = unsafe {
         family.GetFirstMatchingFont(
             DWRITE_FONT_WEIGHT_NORMAL,
             DWRITE_FONT_STRETCH_NORMAL,
             DWRITE_FONT_STYLE_NORMAL,
         )
-    }
-    .ok()?;
-    unsafe { font.CreateFontFace() }.ok()
+    }?;
+    unsafe { font.CreateFontFace() }
 }

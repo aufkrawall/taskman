@@ -104,26 +104,19 @@ impl UpdateSpeed {
     }
 }
 
-/// Glyph anti-aliasing weight.
+/// How text is drawn.
 ///
-/// This is the coverage-to-alpha ramp, which decides how heavy the strokes
-/// come out. It is independent of sub-pixel (ClearType) rendering: that is a
-/// capability of the display and the active renderer, not a preference, and it
-/// has been available on the CPU rasterizer since 2026-09-01 (see
-/// `llm-wiki/render-pipeline.md`). The forked epaint atlas stores `Color32`,
-/// so all three weights below apply per channel when sub-pixel is active.
+/// Independent of sub-pixel (ClearType) rendering, which depends on the display and the
+/// renderer. `tm-ui`'s `configure_text_options` maps each profile to rendering options.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum TextSmoothing {
-    /// Raw coverage: the thinnest, crispest strokes. Windows UI text is
-    /// rendered close to this weight, which is why it is the default.
-    #[default]
+    /// Thinner strokes than other apps have.
     Sharp,
-    /// egui's per-theme ramp — light mode linear, dark mode `2c - c^2`,
-    /// which inflates partially covered pixels to keep bright-on-dark text
-    /// from looking spindly, at the cost of heavier strokes.
+    /// Like the platform's own text: the display's parameters on Windows, plain blending as in
+    /// FreeType with cairo on Linux.
+    #[default]
     Standard,
-    /// Standard plus sub-pixel binning: glyphs are cached at four fractional
-    /// horizontal offsets for more even spacing, and look softer for it.
+    /// Standard with a wider sub-pixel filter: less colour, softer edges.
     Smooth,
 }
 
@@ -1651,7 +1644,7 @@ perf_selected_key={long}
     }
 
     #[test]
-    fn text_smoothing_round_trips_and_defaults_to_sharp() {
+    fn text_smoothing_round_trips_and_defaults_to_standard() {
         for mode in [
             TextSmoothing::Sharp,
             TextSmoothing::Standard,
@@ -1659,7 +1652,7 @@ perf_selected_key={long}
         ] {
             assert_eq!(TextSmoothing::from_cfg(mode.as_cfg()), Some(mode));
         }
-        assert_eq!(Settings::default().text_smoothing, TextSmoothing::Sharp);
+        assert_eq!(Settings::default().text_smoothing, TextSmoothing::Standard);
         let s = Settings::from_ini_text(
             "[general]
 text_smoothing=smooth
@@ -1672,7 +1665,7 @@ text_smoothing=smooth
 text_smoothing=banana
 ",
         );
-        assert_eq!(s.text_smoothing, TextSmoothing::Sharp);
+        assert_eq!(s.text_smoothing, TextSmoothing::Standard);
     }
     use super::*;
 
