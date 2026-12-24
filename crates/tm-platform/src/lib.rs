@@ -1003,6 +1003,8 @@ pub mod taskbar_monitor {
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum Action {
+        /// The mouse button went down on the display, so `OpenMain` is likely to follow.
+        PrepareMain,
         OpenMain,
         OpenSettings,
         Exit,

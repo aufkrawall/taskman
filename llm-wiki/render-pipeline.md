@@ -283,8 +283,7 @@ window at all. Two costs sat in that gap.
   `HIDDEN_RESIDENCY_GRACE` (10 s), so the tray still ends at near-zero
   resident memory while a minimize/restore is a surface reconfigure.
 - **A restore past the grace re-enumerated every adapter.** Measured from the
-  logs, device creation is 240–430 ms on this host and the pipelines ~36 ms
-  (FXC; DXC would not pay for its size). Most of the device cost is
+  logs, device creation is 240–430 ms on this host. Most of the device cost is
   `enumerate_adapters`: wgpu-hal's D3D12 `Adapter::expose` opens an
   `ID3D12Device` on every listed adapter — WARP and any second GPU included —
   and `Adapter::open` reuses that probe device. `Painter::suspend` now keeps
@@ -296,6 +295,16 @@ window at all. Two costs sat in that gap.
   hands back the same per-adapter device while anything holds it. Every
   device creation logs `Created the wgpu device in <n> ms from <source>`, and the
   renderer logs `Compiled the egui pipelines in <n> ms`.
+- **What was left past the grace** (log of an RTX 5070, 2026-12-24): device 44–87 ms, pipelines
+  171–177 ms (FXC), the rest ~10 ms. The fork now leaves the test-only texture filter out of the
+  shaders and compiles the pipelines side by side: 34 ms instead of 148 ms in a test program.
+- **The button press hides the rest.** `WM_LBUTTONDOWN` on the taskbar display and the tray icon's
+  button-down event call `signal_prepare_window`, and `logic` passes that on as
+  `eframe::Frame::prepare_to_show`. The fork creates the device and the pipelines of the still hidden
+  window, whose first frame then takes 5 ms instead of 130 ms. If no show follows, they are released
+  after another 10 s. Rejected: doing it on hover, because crossing the display on the way to
+  something else would cost memory each time, and keeping the device, which holds 32 MB of video memory.
+  The hotkey and a second launch have no such head start.
   Stale-risk: the hidden-state GPU-memory counters for a held empty adapter
   device were not measured here (the user tests GUI restores manually).
 

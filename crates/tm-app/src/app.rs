@@ -923,6 +923,9 @@ impl TaskManApp {
                 Arc::new(|_action| {
                     #[cfg(target_os = "windows")]
                     match _action {
+                        tm_platform::taskbar_monitor::Action::PrepareMain => {
+                            crate::signal_prepare_window();
+                        }
                         tm_platform::taskbar_monitor::Action::OpenMain => {
                             crate::signal_tray(crate::TRAY_ACTION_OPEN);
                         }

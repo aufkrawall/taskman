@@ -1527,6 +1527,10 @@ impl eframe::App for NativeApp {
         // one of the frames it is owed on the frame that requested it.
         #[cfg(target_os = "windows")]
         self.finish_reveal(ctx);
+        #[cfg(target_os = "windows")]
+        if PREPARE_WINDOW.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            frame.prepare_to_show();
+        }
         // In `logic`, not `ui`: a window hidden to the tray runs no `ui` at
         // all, and the icon is exactly how such a window comes back.
         #[cfg(any(target_os = "windows", target_os = "linux"))]
@@ -1736,11 +1740,31 @@ static TRAY_HANDLERS: std::sync::Once = std::sync::Once::new();
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 pub(crate) fn signal_tray(action: u8) {
     TRAY_ACTION.fetch_max(action, std::sync::atomic::Ordering::AcqRel);
+    wake_tray_context();
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+fn wake_tray_context() {
     if let Some(context) = TRAY_CONTEXT.get()
         && let Some(context) = tm_core::sync::lock(context).as_ref()
     {
         context.request_repaint();
     }
+}
+
+/// Set while the mouse button is down on the tray icon or the taskbar display.
+#[cfg(target_os = "windows")]
+static PREPARE_WINDOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Let the renderer get ready, because the window is likely to be opened next.
+///
+/// The GPU device is released while the window is in the tray, and a new one takes longer
+/// than the rest of opening the window. The button is down for about as long, so this hides
+/// most of that time. Done on hover it would also cost memory when nobody clicks.
+#[cfg(target_os = "windows")]
+pub(crate) fn signal_prepare_window() {
+    PREPARE_WINDOW.store(true, std::sync::atomic::Ordering::Release);
+    wake_tray_context();
 }
 
 /// Only armed when the show-request listener thread could not be created;
@@ -1940,6 +1964,11 @@ fn tray_thread_main() {
                 } => {
                     signal_tray(TRAY_ACTION_OPEN);
                 }
+                tray_icon::TrayIconEvent::Click {
+                    button: tray_icon::MouseButton::Left,
+                    button_state: tray_icon::MouseButtonState::Down,
+                    ..
+                } => signal_prepare_window(),
                 tray_icon::TrayIconEvent::Click {
                     button: tray_icon::MouseButton::Right,
                     button_state: tray_icon::MouseButtonState::Up,

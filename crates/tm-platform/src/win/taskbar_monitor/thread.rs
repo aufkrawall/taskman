@@ -41,9 +41,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RegisterWindowMessageW, SetForegroundWindow, SetMenuDefaultItem, SetTimer, SetWindowLongPtrW,
     TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateMessage, WINEVENT_OUTOFCONTEXT,
     WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
-    WM_DWMCOLORIZATIONCOLORCHANGED, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NULL,
-    WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_POPUP,
+    WM_DWMCOLORIZATIONCOLORCHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    WM_NULL, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -652,7 +652,12 @@ pub(super) unsafe extern "system" fn wnd_proc(
             );
             LRESULT(0)
         }
-        WM_LBUTTONUP => {
+        WM_LBUTTONDOWN | WM_LBUTTONUP => {
+            let action = if msg == WM_LBUTTONDOWN {
+                Action::PrepareMain
+            } else {
+                Action::OpenMain
+            };
             state.with_ctx_mut(hwnd, |ctx| ctx.hide_tooltip());
             let callback = state
                 .ctx
@@ -661,7 +666,7 @@ pub(super) unsafe extern "system" fn wnd_proc(
                 .filter(|ctx| ctx.accepts_input())
                 .map(|ctx| ctx.callback.clone());
             if let Some(cb) = callback {
-                cb(Action::OpenMain);
+                cb(action);
             }
             LRESULT(0)
         }
@@ -1011,6 +1016,8 @@ mod tests {
 
         let callback_saw_unlocked_ctx = Arc::new(AtomicBool::new(false));
         let callback_flag = callback_saw_unlocked_ctx.clone();
+        let actions = Arc::new(Mutex::new(Vec::new()));
+        let callback_actions = actions.clone();
         let state_slot = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let state_slot_cb = state_slot.clone();
 
@@ -1020,7 +1027,8 @@ mod tests {
                 visible: AtomicBool::new(false),
                 notifier: Arc::new(|| {}),
             });
-            ctx.callback = Arc::new(move |_| {
+            ctx.callback = Arc::new(move |action| {
+                tm_core::sync::lock(&callback_actions).push(action);
                 let raw = state_slot_cb.load(Ordering::Acquire) as *const WndProcState;
                 if !raw.is_null() {
                     let st = unsafe { &*raw };
@@ -1069,8 +1077,14 @@ mod tests {
         );
 
         unsafe {
+            let _ = SendMessageW(hwnd, WM_LBUTTONDOWN, Some(WPARAM(0)), Some(LPARAM(0)));
             let _ = SendMessageW(hwnd, WM_LBUTTONUP, Some(WPARAM(0)), Some(LPARAM(0)));
         }
+        assert_eq!(
+            *tm_core::sync::lock(&actions),
+            [Action::PrepareMain, Action::OpenMain],
+            "only the release opens the window"
+        );
         assert!(
             callback_saw_unlocked_ctx.load(Ordering::Acquire),
             "action callback must execute without holding a WindowCtx borrow"

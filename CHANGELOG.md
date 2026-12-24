@@ -9,8 +9,11 @@
 - **Open dialogs:** with the CPU renderer, the page behind an open dialog was redrawn on every frame, 11 ms each time in a large window. Now it is left alone until something changes.
 - **First data after the start:** the first readings no longer wait for the graphics driver, which took a third of a second on one PC. In that test they arrive after 140 ms instead of 550 ms. On Linux with an NVIDIA card they no longer wait for the driver library either. Only the GPU card of the **Performance** page still waits.
 - **Values that need two readings:** right after the start, after the window comes back from the tray and after switching to a page that needs more data, the next reading follows after 0.3 seconds instead of a full interval. CPU, disk and network show real numbers sooner.
+- **Opening from the tray or the taskbar display (Direct3D 12):** after more than 10 seconds in the background, this took about a quarter of a second, because the program gives its graphics memory back there. Getting it again now takes about half as long and starts when the mouse button goes down, so the window follows the click almost at once. The program still uses as little memory in the background as before. The first start is about 0.1 seconds faster too.
 - **Less background load on Windows:** a reading takes about a quarter less time, mostly because the network adapters are listed once instead of twice.
 - **Less memory:** the Windows system fonts are no longer copied into the program's own memory, which saves about 4.5 MB.
+- **CPU renderer on Windows:** resizing the window takes less work per step (about 1.5 ms less in a large window). In the background, the picture buffer is released after 10 seconds, which saves about 15 MB for a window of that size.
+- **Greyed-out text:** disabled entries, for example in an open menu, are no longer redrawn while nothing changes.
 
 ### Fixed
 

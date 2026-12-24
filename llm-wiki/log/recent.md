@@ -1,3 +1,10 @@
+## 2026-12-24 - faster opening from the tray and the taskbar display
+
+- See render-pipeline.md, "What was left past the grace". Uses `Frame::prepare_to_show` of egui-clearcpu
+  0.38.1-clearcpu.4.
+- The user checked it by hand with the installed program. The time from the click to the picture was only
+  measured in a test program.
+
 ## 2026-12-24 - 100 % disk activity at the start
 
 - All drives showed 100 % active time in the first reading. The faster warm-up ticks (0.3 s) queued
