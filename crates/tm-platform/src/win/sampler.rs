@@ -644,8 +644,9 @@ impl Sampler {
         if self.initialized {
             return;
         }
-        // Both take a while on threads of their own, so they start first.
+        // These take a while on threads of their own, so they start first.
         process_ops::warm_service_catalog();
+        let _ = self.pdh.request_and_read(self.demand, Instant::now());
         if self.demand.any_gpu() {
             self.start_gpu_probe();
         }

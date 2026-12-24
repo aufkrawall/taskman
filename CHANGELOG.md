@@ -12,6 +12,10 @@
 - **Less background load on Windows:** a reading takes about a quarter less time, mostly because the network adapters are listed once instead of twice.
 - **Less memory:** the Windows system fonts are no longer copied into the program's own memory, which saves about 4.5 MB.
 
+### Fixed
+
+- **Newly connected drives:** a drive that has just been plugged in no longer shows 100 % active time in its first reading.
+
 ## 0.1.45 - 2026-12-23
 
 ### New

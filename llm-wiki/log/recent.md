@@ -1,3 +1,14 @@
+## 2026-12-24 - 100 % disk activity at the start
+
+- All drives showed 100 % active time in the first reading. The faster warm-up ticks (0.3 s) queued
+  requests while the PDH worker was still opening its counters (about 450 ms, once per process), and
+  the worker then collected twice in a row. PDH gives a *valid* 0 % idle for two readings within one
+  tick of the system clock; 2 ms apart it was still wrong (75 %), from 20 ms on it was right.
+- `next_request` in `win/perfcounters.rs` keeps `MIN_RATE_WINDOW` (100 ms) between two collections and
+  merges the requests that arrive meanwhile. The counters are opened in parallel with the first tick.
+- `read_pairs` drops values whose status is not valid: a new instance comes as 0 with
+  `PDH_CSTATUS_INVALID_DATA`, so a drive that was just plugged in also showed 100 %.
+
 ## 2026-12-24 - snappier GUI, faster first data
 
 Measured with `frame_cost.rs` (busy 300-process snapshot, 2241 x 1680 px, 144 Hz, Ryzen 7 5700X) and

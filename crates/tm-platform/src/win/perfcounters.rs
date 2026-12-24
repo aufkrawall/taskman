@@ -16,8 +16,9 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use tm_core::demand::TelemetryDemand;
 use windows::Win32::System::Performance::{
-    PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY, PdhAddEnglishCounterW,
-    PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW, PdhOpenQueryW,
+    PDH_CSTATUS_NEW_DATA, PDH_CSTATUS_VALID_DATA, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE,
+    PDH_HCOUNTER, PDH_HQUERY, PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData,
+    PdhGetFormattedCounterArrayW, PdhOpenQueryW,
 };
 use windows::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
 use windows::core::PCWSTR;
@@ -267,6 +268,9 @@ impl QueryGroup {
         }
     }
 
+    /// The value of each instance that has one. An instance that was not there at the
+    /// previous collection has no rate yet: PDH reports 0 for it, marked as invalid.
+    /// Taken at its word, a drive that was just plugged in would be 0 % idle.
     fn read_pairs(&mut self, handle: PDH_HCOUNTER) -> Vec<(String, f64)> {
         let mut out = Vec::new();
         unsafe {
@@ -295,6 +299,12 @@ impl QueryGroup {
                 count2 as usize,
             );
             for item in items {
+                if !matches!(
+                    item.FmtValue.CStatus,
+                    PDH_CSTATUS_VALID_DATA | PDH_CSTATUS_NEW_DATA
+                ) {
+                    continue;
+                }
                 let name = item.szName.to_string().unwrap_or_default();
                 let val = item.FmtValue.Anonymous.doubleValue;
                 out.push((name, val));
@@ -738,6 +748,14 @@ impl Drop for QueryGroup {
 /// sampler treats it as unavailable ("—") instead of presenting frozen rates.
 pub const PDH_STALE_AFTER: Duration = Duration::from_secs(15);
 
+/// The shortest time between two collections.
+///
+/// A rate is the difference of two collections, and PDH dates them with the coarse system
+/// clock. Two within one of its ticks are no time apart: PDH then reports every rate as a
+/// valid 0, so each drive was 0 % idle, i.e. 100 % active. That happened when requests
+/// piled up behind a slow one, such as the first, which opens the counters (450 ms).
+const MIN_RATE_WINDOW: Duration = Duration::from_millis(100);
+
 /// Immutable snapshot of all PDH-derived metrics from one collection cycle.
 #[derive(Debug, Clone)]
 pub struct PdhSnapshot {
@@ -847,28 +865,47 @@ impl Drop for AsyncPdhCollector {
     }
 }
 
+/// Wait for a request, and in any case until `not_before`. Requests that arrive meanwhile
+/// become one, with the newest demand. `None` means the collector is gone.
+fn next_request(
+    (lock, condvar): &(std::sync::Mutex<AsyncPdhState>, std::sync::Condvar),
+    not_before: Option<Instant>,
+) -> Option<TelemetryDemand> {
+    let mut guard = tm_core::sync::lock(lock);
+    loop {
+        if guard.shutdown {
+            return None;
+        }
+        let too_early = not_before
+            .map(|at| at.saturating_duration_since(Instant::now()))
+            .filter(|left| !left.is_zero());
+        guard = match too_early {
+            Some(left) => {
+                condvar
+                    .wait_timeout(guard, left)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .0
+            }
+            None => {
+                if let Some(demand) = guard.pending_demand.take() {
+                    return Some(demand);
+                }
+                condvar
+                    .wait(guard)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+            }
+        };
+    }
+}
+
 fn pdh_worker_main(shared: std::sync::Arc<(std::sync::Mutex<AsyncPdhState>, std::sync::Condvar)>) {
     super::prioritize_current_thread();
     let mut pdh = PdhCounters::new();
-    let (lock, condvar) = &*shared;
-    loop {
-        let demand = {
-            let mut guard = tm_core::sync::lock(lock);
-            while !guard.shutdown && guard.pending_demand.is_none() {
-                guard = condvar
-                    .wait(guard)
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-            }
-            if guard.shutdown {
-                break;
-            }
-            match guard.pending_demand.take() {
-                Some(demand) => demand,
-                None => continue,
-            }
-        };
-
+    let (lock, _) = &*shared;
+    let mut not_before = None;
+    while let Some(demand) = next_request(&shared, not_before) {
         pdh.tick(demand);
+        not_before = Some(Instant::now() + MIN_RATE_WINDOW);
         let snapshot = std::sync::Arc::new(PdhSnapshot {
             collected_at: Instant::now(),
             gpu_engines: pdh.read_gpu_engines().unwrap_or_default(),
@@ -1232,6 +1269,58 @@ mod tests {
         for m in mems {
             assert!(m.dedicated_bytes < 1024 * 1024 * 1024 * 1024);
         }
+    }
+
+    /// Requests that queued up behind a slow collection must not be collected back to
+    /// back.
+    #[test]
+    fn a_queued_request_waits_for_the_rate_window() {
+        let state = AsyncPdhState {
+            pending_demand: None,
+            latest: None,
+            shutdown: false,
+        };
+        let shared = (std::sync::Mutex::new(state), std::sync::Condvar::new());
+        let not_before = Instant::now() + Duration::from_millis(60);
+        let taken = std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let demand = next_request(&shared, Some(not_before));
+                (demand, Instant::now())
+            });
+            tm_core::sync::lock(&shared.0).pending_demand = Some(TelemetryDemand::DISK_RATE);
+            shared.1.notify_one();
+            worker.join().expect("worker")
+        });
+        assert_eq!(taken.0, Some(TelemetryDemand::DISK_RATE));
+        assert!(taken.1 >= not_before, "collected inside the window");
+        assert_eq!(tm_core::sync::lock(&shared.0).pending_demand, None);
+
+        // Closing does not wait for the window.
+        tm_core::sync::lock(&shared.0).shutdown = true;
+        let hour = Instant::now() + Duration::from_secs(3600);
+        assert_eq!(next_request(&shared, Some(hour)), None);
+    }
+
+    /// PDH itself: a rate over [`MIN_RATE_WINDOW`] is one, and the drives of a test
+    /// machine are not all busy for its whole length.
+    #[test]
+    fn the_rate_window_is_long_enough_for_the_disk_counters() {
+        let mut group = QueryGroup::new();
+        group.open(&[DISK_IDLE]);
+        let Some(handle) = group.counters.first().map(|counter| counter.handle) else {
+            return; // No disk counters on this machine.
+        };
+        group.collect();
+        let deadline = Instant::now() + MIN_RATE_WINDOW;
+        while Instant::now() < deadline {
+            std::thread::park_timeout(deadline.saturating_duration_since(Instant::now()));
+        }
+        assert!(group.collect());
+        let idle = group.read_pairs(handle);
+        assert!(
+            idle.is_empty() || idle.iter().any(|(_, pct)| *pct > 0.0),
+            "{idle:?}"
+        );
     }
 
     #[test]
