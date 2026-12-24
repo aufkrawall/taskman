@@ -166,8 +166,10 @@ impl Cfg {
 struct Rendered {
     pixels: Vec<u32>,
     /// One advance per character, kerning included.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     advances: Vec<f32>,
     /// Where the first glyph starts, and the baseline.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     origin: (f32, f32),
 }
 
