@@ -1,9 +1,8 @@
 ## 2026-12-25 - UI, table, and platform sampler performance pass
 
 Measured with `frame_cost` (busy 300-process snapshot, 2241×1680 px @ 150% DPI, release)
-both against pinned `0.38.1-clearcpu.5` and against the local `egui-clearcpu` checkout
-(`d8c622fd6`..`bc3c1c611`; `Cargo.lock` stays pinned to `0.38.1-clearcpu.5` until a new
-fork tag is published):
+both against the prior `0.38.1-clearcpu.5` pin and against `0.38.1-clearcpu.6`
+(`ed57774e9`, now pinned in `Cargo.toml` and `crates/tm-app/Cargo.toml`):
 
 - **`tm-app` UI/table optimizations:**
   - `tabs/details.rs`: replaced 39 eager `String` fields per `Row` with lightweight
