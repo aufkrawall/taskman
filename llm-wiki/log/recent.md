@@ -1,3 +1,52 @@
+## 2026-12-25 - UI, table, and platform sampler performance pass
+
+Measured with `frame_cost` (busy 300-process snapshot, 2241×1680 px @ 150% DPI, release)
+both against pinned `0.38.1-clearcpu.5` and against the local `egui-clearcpu` checkout
+(`d8c622fd6`..`bc3c1c611`; `Cargo.lock` stays pinned to `0.38.1-clearcpu.5` until a new
+fork tag is published):
+
+- **`tm-app` UI/table optimizations:**
+  - `tabs/details.rs`: replaced 39 eager `String` fields per `Row` with lightweight
+    `(pid, start_epoch_s, proc_idx, depth, children)` + `Arc<Snapshot>` and lazy per-snapshot
+    cell memoization (`cached_field` + `format_field`) for visible rows/columns only.
+    `details tick` dropped from 2.01 ms / 21,252 allocs to 0.73 ms / 1,995 allocs (pinned)
+    and 0.69 ms / 0.25 ms paint / 1,410 allocs (+ fork), while `details idle` held flat at
+    1,377 allocs (pinned) and dropped to 785 allocs (+ fork).
+  - `widgets/tablekit.rs`: cached `is_accesskit_enabled()` per table instance (`TmTable`),
+    added `with_heat_from(usize)` so `row()` omits dividers overwritten by heat bands, and
+    batched `heat_cells` into fills -> separators -> selection overlay -> texts.
+  - `tabs/processes.rs` + `value_columns.rs` + `icon_cache.rs` + `app.rs`: reused
+    `children_all` across category filters (eliminating 4 duplicate `display_children_map`
+    passes), replaced `termination_targets: Vec` with inline `TerminationTargets`, switched
+    `value_text` / `RowData.cells` / `Roll::texts` to `Cow<'static, str>`, guarded selection
+    pruning on `!selection.is_empty()`, avoided unchanged `process_history_cache` clones,
+    and added zero-alloc borrowed `IconCache::prefetch_paths` / `prefetch_keys`.
+  - `tabs/performance.rs`: cached resource card list and sparkline series per snapshot/history
+    generation (`performance::Cache`), replaced double-layout `ellipsize` with single-pass
+    `layout_ellipsized` / `paint_ellipsized` reusing `Arc<Galley>`, and gated AccessKit
+    builders on `is_accesskit_enabled()`. `performance idle`: 671 -> 420 allocs (359 + fork);
+    `performance tick`: 0.45 -> 0.36 ms pass, 997 -> 748 allocs (0.32 ms / 1.35 ms paint / 685 + fork).
+  - Secondary tabs (`users.rs`, `app_history.rs`, `drivers.rs`, `services.rs`, `startup.rs`)
+    + `tm-core::AppHistoryDb::revision()`: added per-tab view caches (and zero-alloc
+    case-insensitive driver sorting via `tablekit::cmp_ignore_case`). `users idle`: 0.11 ->
+    0.06 ms, 572 -> 248 allocs (204 + fork); `apphistory idle`: 442 -> 329 allocs (271 + fork).
+- **Platform samplers (`tm-platform`):**
+  - `win/version.rs` + `win/sampler.rs`: switched global PE version cache to
+    `OnceLock<RwLock<HashMap<String, Arc<[String; 2]>>>>` (`query_arc`) and cached resolved
+    `Arc<[String; 2]>` per `(pid, start_epoch_s, exe_path)` on `Sampler`.
+  - `win/gpu.rs`: refactored `process_gpu_view` from O(pids × records) scans to one-pass
+    HashMap bucketing (removed resolved item from `known-debt.md`).
+  - `linux_telemetry.rs` + `linux/mod.rs`: replaced `before_refresh` + `sysinfo` process
+    refresh with a direct `/proc` walk and single-pass `parse_proc_stat_summary` +
+    `parse_proc_status_summary`, per-generation `proc_meta` (`uid`, `exe_path`), and O(1)
+    `uid_names` lookup; skips `readlink("/proc/<pid>/exe")` on kernel threads and
+    `PR_SET_DUMPABLE=0` processes. Verified natively in WSL (`cargo test -p tm-platform`:
+    530 + 9 passed) and via cross-`cargo check` for Linux gnu and musl.
+- **Combined `tmproject + egui-clearcpu` highlights (with `damage_tests` & `render_snapshot`
+  bit-identical):** `details scroll` paint 3.17 -> 0.62 ms (5.1×), `processes tick` paint
+  2.32 -> 0.82 ms (2.8×), `processes scroll` paint 3.56 -> 1.81 ms (2.0×), `processes resize`
+  paint 5.13 -> 3.70 ms, `details settings` first pass 5.29 -> 3.91 ms.
+
 ## 2026-12-25 - 7-day code review fixes and Sharp default restored
 
 - Reverted the default `TextSmoothing` profile back to `Sharp` (`tm-core/src/settings.rs`,

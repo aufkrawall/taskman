@@ -77,6 +77,16 @@ pub struct ResourceEntry {
     pub value_line: String,
 }
 
+/// Cached per-tick Performance view data so idle/hover/scroll frames avoid
+/// rebuilding the resource card list and sparkline series on every repaint.
+#[derive(Default)]
+pub struct Cache {
+    entries_key: Option<(u64, i18n::Lang)>,
+    entries: Vec<ResourceEntry>,
+    card_series_key: Option<(u64, usize, u64, u32, i18n::Lang)>,
+    card_series: Vec<Vec<Option<f64>>>,
+}
+
 /// Gutter between the page edges and the content — captions, titles, stats
 /// and charts all share it so their edges line up.
 const GUTTER: f32 = 16.0;
@@ -95,7 +105,7 @@ fn kernel_color(pal: &Palette) -> Color32 {
 
 pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
     let pal = theme::palette(ui);
-    let Some(_snap) = app.latest_snapshot() else {
+    let Some(snap) = app.latest_snapshot() else {
         ui.centered_and_justified(|ui| ui.label(i18n::tr(K::GatheringData)));
         return;
     };
@@ -118,7 +128,37 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
 
     // Selection persists by stable resource key so adapter/device
     // reordering cannot silently switch the selected page (§14.2).
-    let entries = build_resource_list(app);
+    let lang = i18n::lang();
+    let entries_key = (snap.timestamp_ms, lang);
+    let mut cache = std::mem::take(&mut app.perf_cache);
+    if cache.entries_key != Some(entries_key) {
+        cache.entries = build_resource_list_from(&snap);
+        cache.entries_key = Some(entries_key);
+    }
+    let series_key = (
+        snap.timestamp_ms,
+        app.history.len(),
+        app.history.last().map_or(0, |p| p.t_ms),
+        app.shared.settings.graph_seconds,
+        lang,
+    );
+    if cache.card_series_key != Some(series_key) {
+        let win = window(app);
+        cache.card_series = cache
+            .entries
+            .iter()
+            .map(|e| match e.kind {
+                ResourceKind::Cpu => cpu_total_series(win),
+                ResourceKind::Memory => memory_share_series(win),
+                ResourceKind::Disk => disk_activity_series(win, &e.key),
+                ResourceKind::Network => net_series(win, &e.key, 1),
+                ResourceKind::Gpu => gpu_util_series(win, &e.key),
+            })
+            .collect();
+        cache.card_series_key = Some(series_key);
+    }
+    let entries = &cache.entries;
+    let card_series = &cache.card_series;
     if !entries.iter().any(|e| e.key == app.perf_selected_key) {
         app.perf_selected_key = entries
             .first()
@@ -224,35 +264,35 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
         ui.ctx().data_mut(|data| {
             data.insert_temp(egui::Id::unique("tm-content-present"), "performance")
         });
+        let ak = ui.ctx().is_accesskit_enabled();
         cards_focus
             .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Unknown, true, app.tab.label()));
-        ui.ctx().accesskit_node_builder(cards_focus.id, |node| {
-            node.set_role(egui::accesskit::Role::List);
-            node.set_label(app.tab.label());
-            node.set_size_of_set(entries.len());
-        });
+        if ak {
+            ui.ctx().accesskit_node_builder(cards_focus.id, |node| {
+                node.set_role(egui::accesskit::Role::List);
+                node.set_label(app.tab.label());
+                node.set_size_of_set(entries.len());
+            });
+        }
         egui::ScrollArea::vertical()
             .id_salt("perf-cards")
             .show(ui, |ui| {
                 ui.set_width(card_w);
                 ui.vertical(|ui| {
-                    // Sparkline data is extracted in one immutable pass so
-                    // the mutable UI pass below never fights the borrow.
-                    let win = window(app);
-                    let card_series: Vec<Vec<Option<f64>>> = entries
-                        .iter()
-                        .map(|e| match e.kind {
-                            ResourceKind::Cpu => cpu_total_series(win),
-                            ResourceKind::Memory => memory_share_series(win),
-                            ResourceKind::Disk => disk_activity_series(win, &e.key),
-                            ResourceKind::Network => net_series(win, &e.key, 1),
-                            ResourceKind::Gpu => gpu_util_series(win, &e.key),
-                        })
-                        .collect();
                     for (index, (e, samples)) in entries.iter().zip(card_series.iter()).enumerate()
                     {
                         let selected = e.key == app.perf_selected_key;
-                        card_ui(app, ui, &pal, e, selected, samples, index, entries.len());
+                        card_ui(
+                            app,
+                            ui,
+                            &pal,
+                            e,
+                            selected,
+                            samples,
+                            index,
+                            entries.len(),
+                            ak,
+                        );
                     }
                     ui.add_space(8.0);
                 });
@@ -274,11 +314,13 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
         sresp.widget_info(|| {
             egui::WidgetInfo::labeled(egui::Role::Unknown, true, i18n::tr(K::PerfCardsWidth))
         });
-        ui.ctx().accesskit_node_builder(sresp.id, |node| {
-            node.set_role(egui::accesskit::Role::Splitter);
-            node.set_label(i18n::tr(K::PerfCardsWidth));
-            node.set_value(format!("{} px", card_w.round()));
-        });
+        if ak {
+            ui.ctx().accesskit_node_builder(sresp.id, |node| {
+                node.set_role(egui::accesskit::Role::Splitter);
+                node.set_label(i18n::tr(K::PerfCardsWidth));
+                node.set_value(format!("{} px", card_w.round()));
+            });
+        }
         if sresp.hovered() || sresp.dragged() {
             ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
         }
@@ -335,11 +377,7 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
         ui.add_space(6.0);
 
         // ---------------- right detail area ---------------------------------
-        if let Some(sel) = entries
-            .iter()
-            .find(|e| e.key == app.perf_selected_key)
-            .cloned()
-        {
+        if let Some(sel) = entries.iter().find(|e| e.key == app.perf_selected_key) {
             egui::ScrollArea::vertical()
                 .id_salt("perf-detail")
                 .auto_shrink(false)
@@ -347,13 +385,14 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
                     ui.vertical(|ui| match sel.kind {
                         ResourceKind::Cpu => cpu_page(app, ui, &pal),
                         ResourceKind::Memory => memory_page(app, ui, &pal),
-                        ResourceKind::Disk => disk_page(app, ui, &pal, &sel),
-                        ResourceKind::Network => network_page(app, ui, &pal, &sel),
-                        ResourceKind::Gpu => gpu_page(app, ui, &pal, &sel),
+                        ResourceKind::Disk => disk_page(app, ui, &pal, sel),
+                        ResourceKind::Network => network_page(app, ui, &pal, sel),
+                        ResourceKind::Gpu => gpu_page(app, ui, &pal, sel),
                     });
                 });
         }
     });
+    app.perf_cache = cache;
 }
 
 // ---------------------------------------------------------------- cards
@@ -377,6 +416,7 @@ fn card_ui(
     samples: &[Option<f64>],
     index: usize,
     total: usize,
+    ak: bool,
 ) {
     let size = egui::vec2(ui.available_width(), CARD_H);
     // Click-sense WITHOUT the focusable bit (same model as the tablekit
@@ -391,19 +431,21 @@ fn card_ui(
         egui::Sense::CLICK,
     );
     let list_id = search::content_focus_id("performance");
-    ui.ctx().register_accesskit_parent(resp.id, list_id);
-    ui.ctx().accesskit_node_builder(resp.id, |node| {
-        node.set_role(egui::accesskit::Role::ListItem);
-        node.set_label(e.title.as_str());
-        node.set_value(e.value_line.as_str());
-        node.set_selected(selected);
-        node.set_position_in_set(index + 1);
-        node.set_size_of_set(total);
-    });
-    if selected {
-        ui.ctx().accesskit_node_builder(list_id, |node| {
-            node.set_active_descendant(resp.id.accesskit_id());
+    if ak {
+        ui.ctx().register_accesskit_parent(resp.id, list_id);
+        ui.ctx().accesskit_node_builder(resp.id, |node| {
+            node.set_role(egui::accesskit::Role::ListItem);
+            node.set_label(e.title.as_str());
+            node.set_value(e.value_line.as_str());
+            node.set_selected(selected);
+            node.set_position_in_set(index + 1);
+            node.set_size_of_set(total);
         });
+        if selected {
+            ui.ctx().accesskit_node_builder(list_id, |node| {
+                node.set_active_descendant(resp.id.accesskit_id());
+            });
+        }
     }
     // Selected and hovered cards are lifted onto `card_bg`; the mini graph
     // inside then has to sink to keep a visible cell of its own, or it merges
@@ -463,28 +505,34 @@ fn card_ui(
     let max_text_w = rect.right() - 8.0 - tx;
     let title_font = FontId::proportional(17.0);
     let small_font = FontId::proportional(13.0);
-    ui.painter().text(
+    paint_ellipsized(
+        ui,
         Pos2::new(tx, rect.top() + 13.0),
         Align2::LEFT_CENTER,
-        ellipsize(ui, &e.title, &title_font, max_text_w),
+        &e.title,
         title_font,
         pal.text,
+        max_text_w,
     );
     if !e.subtitle.is_empty() {
-        ui.painter().text(
+        paint_ellipsized(
+            ui,
             Pos2::new(tx, rect.top() + 30.0),
             Align2::LEFT_CENTER,
-            ellipsize(ui, &e.subtitle, &small_font, max_text_w),
+            &e.subtitle,
             small_font.clone(),
             pal.text_dim,
+            max_text_w,
         );
     }
-    ui.painter().text(
+    paint_ellipsized(
+        ui,
         Pos2::new(tx, rect.top() + 47.0),
         Align2::LEFT_CENTER,
-        ellipsize(ui, &e.value_line, &small_font, max_text_w),
+        &e.value_line,
         small_font,
         pal.text_dim,
+        max_text_w,
     );
 }
 
@@ -540,11 +588,8 @@ fn gpu_util_series(win: &[HistoryPoint], key: &str) -> Vec<Option<f64>> {
         .collect()
 }
 
-fn build_resource_list(app: &TaskManApp) -> Vec<ResourceEntry> {
-    let mut out = Vec::new();
-    let Some(snap) = app.latest_snapshot() else {
-        return out;
-    };
+fn build_resource_list_from(snap: &tm_core::model::Snapshot) -> Vec<ResourceEntry> {
+    let mut out = Vec::with_capacity(2 + snap.disks.len() + snap.networks.len() + snap.gpus.len());
 
     out.push(ResourceEntry {
         kind: ResourceKind::Cpu,
@@ -634,40 +679,68 @@ fn disk_media_label(d: &tm_core::model::DiskInfo) -> String {
 
 // ---------------------------------------------------------------- helpers
 
-/// Ellipsize `s` so it fits `max_w` at `font`. Painter text is drawn
-/// unclipped, so overlong strings must be trimmed before painting or they
-/// bleed into neighboring elements.
-fn ellipsize(ui: &egui::Ui, s: &str, font: &FontId, max_w: f32) -> String {
-    if max_w <= 0.0 {
-        return String::new();
+/// Lay out `s` in `font` and `color`, ellipsizing so it fits `max_w`.
+///
+/// Lays out directly in the final `color` and returns the ready `Arc<Galley>`
+/// so callers paint it in one pass instead of laying out twice (first in white
+/// to measure and then again in the real color to paint).
+fn layout_ellipsized(
+    ui: &egui::Ui,
+    s: &str,
+    font: &FontId,
+    color: Color32,
+    max_w: f32,
+) -> Option<std::sync::Arc<egui::Galley>> {
+    if max_w <= 0.0 || s.is_empty() {
+        return None;
     }
-    let fits = |t: &str| {
-        ui.painter()
-            .layout_no_wrap(t.to_owned(), font.clone(), Color32::WHITE)
-            .size()
-            .x
-            <= max_w
-    };
-    if fits(s) {
-        return s.to_owned();
+    let painter = ui.painter();
+    let full = painter.layout_no_wrap(s.to_owned(), font.clone(), color);
+    if full.size().x <= max_w {
+        return Some(full);
     }
     let chars: Vec<char> = s.chars().collect();
     let (mut lo, mut hi) = (0usize, chars.len());
+    let mut best: Option<std::sync::Arc<egui::Galley>> = None;
+    let mut buf = String::with_capacity(s.len() + 3);
     while lo < hi {
         let mid = (lo + hi).div_ceil(2);
-        let t: String = chars[..mid].iter().collect::<String>() + "…";
-        if fits(&t) {
+        buf.clear();
+        buf.extend(chars[..mid].iter());
+        buf.push('…');
+        let galley = painter.layout_no_wrap(buf.clone(), font.clone(), color);
+        if galley.size().x <= max_w {
             lo = mid;
+            best = Some(galley);
         } else {
             hi = mid - 1;
         }
     }
-    let mut t: String = chars[..lo].iter().collect();
-    while t.ends_with(' ') {
-        t.pop();
+    let mut trimmed: String = chars[..lo].iter().collect();
+    let had_trailing_space = trimmed.ends_with(' ');
+    while trimmed.ends_with(' ') {
+        trimmed.pop();
     }
-    t.push('…');
-    t
+    if !had_trailing_space && let Some(galley) = best {
+        return Some(galley);
+    }
+    trimmed.push('…');
+    Some(painter.layout_no_wrap(trimmed, font.clone(), color))
+}
+
+fn paint_ellipsized(
+    ui: &egui::Ui,
+    pos: Pos2,
+    anchor: Align2,
+    s: &str,
+    font: FontId,
+    color: Color32,
+    max_w: f32,
+) {
+    if let Some(galley) = layout_ellipsized(ui, s, &font, color, max_w) {
+        let rect = anchor.anchor_size(pos, galley.size());
+        ui.painter().galley(rect.min, galley, color);
+    }
 }
 
 /// Chart block inset by the page gutter so chart edges align with the
@@ -695,8 +768,10 @@ fn page_chart(
         })
         .inner;
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Unknown, true, label));
-    ui.ctx()
-        .accesskit_node_builder(response.id, |node| node.set_label(label));
+    if ui.ctx().is_accesskit_enabled() {
+        ui.ctx()
+            .accesskit_node_builder(response.id, |node| node.set_label(label));
+    }
     response
 }
 
@@ -1103,29 +1178,17 @@ fn caption_dropdown_impl(
     let left = rect.left() + left_inset;
     let s = 3.2f32;
 
-    let right_w = right_text
-        .map(|text| {
-            painter
-                .layout_no_wrap(text.to_owned(), font.clone(), pal.text_dim)
-                .size()
-                .x
-                + 8.0
-        })
-        .unwrap_or(0.0);
-    let after_w = after_arrow
-        .map(|text| {
-            painter
-                .layout_no_wrap(text.to_owned(), font.clone(), pal.text_dim)
-                .size()
-                .x
-        })
-        .unwrap_or(0.0);
+    let right_galley =
+        right_text.map(|text| painter.layout_no_wrap(text.to_owned(), font.clone(), pal.text_dim));
+    let right_w = right_galley
+        .as_ref()
+        .map_or(0.0, |galley| galley.size().x + 8.0);
+    let after_galley =
+        after_arrow.map(|text| painter.layout_no_wrap(text.to_owned(), font.clone(), pal.text_dim));
+    let after_w = after_galley.as_ref().map_or(0.0, |galley| galley.size().x);
     let max_title_w = (rect.right() - right_inset - left - right_w - after_w - 18.0).max(24.0);
-    let display_title = ellipsize(ui, title, &font, max_title_w);
-    let title_width = painter
-        .layout_no_wrap(display_title.clone(), font.clone(), pal.text_dim)
-        .size()
-        .x;
+    let title_galley = layout_ellipsized(ui, title, &font, pal.text_dim, max_title_w);
+    let title_width = title_galley.as_ref().map_or(0.0, |galley| galley.size().x);
     let marker_x = left + title_width + 5.0;
 
     let dropdown_rect = egui::Rect::from_min_max(
@@ -1152,13 +1215,17 @@ fn caption_dropdown_impl(
     let is_hovered = arrow_resp.hovered();
     let text_color = if is_hovered { pal.text } else { pal.text_dim };
 
-    painter.text(
-        Pos2::new(left, center_y),
-        Align2::LEFT_CENTER,
-        &display_title,
-        font.clone(),
-        text_color,
-    );
+    if let Some(galley) = title_galley {
+        let galley = if is_hovered {
+            painter.layout_no_wrap(galley.text().to_owned(), font.clone(), text_color)
+        } else {
+            galley
+        };
+        let pos = Align2::LEFT_CENTER
+            .anchor_size(Pos2::new(left, center_y), galley.size())
+            .min;
+        painter.galley(pos, galley, text_color);
+    }
     painter.add(egui::Shape::convex_polygon(
         vec![
             Pos2::new(marker_x - s, center_y - s * 0.45),
@@ -1168,23 +1235,20 @@ fn caption_dropdown_impl(
         text_color,
         egui::Stroke::NONE,
     ));
-    if let Some(rest) = after_arrow {
-        painter.text(
-            Pos2::new(marker_x + s + 4.0, center_y),
-            Align2::LEFT_CENTER,
-            rest,
-            font.clone(),
-            pal.text_dim,
-        );
+    if let Some(galley) = after_galley {
+        let pos = Align2::LEFT_CENTER
+            .anchor_size(Pos2::new(marker_x + s + 4.0, center_y), galley.size())
+            .min;
+        painter.galley(pos, galley, pal.text_dim);
     }
-    if let Some(right) = right_text {
-        painter.text(
-            Pos2::new(rect.right() - right_inset, center_y),
-            Align2::RIGHT_CENTER,
-            right,
-            font,
-            pal.text_dim,
-        );
+    if let Some(galley) = right_galley {
+        let pos = Align2::RIGHT_CENTER
+            .anchor_size(
+                Pos2::new(rect.right() - right_inset, center_y),
+                galley.size(),
+            )
+            .min;
+        painter.galley(pos, galley, pal.text_dim);
     }
     arrow_resp
 }
@@ -1230,21 +1294,23 @@ fn big_stat(ui: &mut egui::Ui, pal: &Palette, label: &str, value: &str, w: f32) 
     let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 56.0), egui::Sense::hover());
     let label_font = FontId::proportional(13.0);
     let value_font = crate::theme::font_display_in(ui, 23.0);
-    let label = ellipsize(ui, label, &label_font, w - 4.0);
-    let value = ellipsize(ui, value, &value_font, w - 4.0);
-    ui.painter().text(
+    paint_ellipsized(
+        ui,
         Pos2::new(rect.left(), rect.top() + 9.0),
         Align2::LEFT_CENTER,
-        &label,
+        label,
         label_font,
         pal.text_dim,
+        w - 4.0,
     );
-    ui.painter().text(
+    paint_ellipsized(
+        ui,
         Pos2::new(rect.left(), rect.bottom() - 12.0),
         Align2::LEFT_CENTER,
-        &value,
+        value,
         value_font,
         pal.text,
+        w - 4.0,
     );
 }
 
@@ -1253,21 +1319,23 @@ fn med_stat(ui: &mut egui::Ui, pal: &Palette, label: &str, value: &str, w: f32) 
     let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 48.0), egui::Sense::hover());
     let label_font = FontId::proportional(13.0);
     let value_font = crate::theme::font_display_in(ui, 23.0);
-    let label = ellipsize(ui, label, &label_font, w - 4.0);
-    let value = ellipsize(ui, value, &value_font, w - 4.0);
-    ui.painter().text(
+    paint_ellipsized(
+        ui,
         Pos2::new(rect.left(), rect.top() + 9.0),
         Align2::LEFT_CENTER,
-        &label,
+        label,
         label_font,
         pal.text_dim,
+        w - 4.0,
     );
-    ui.painter().text(
+    paint_ellipsized(
+        ui,
         Pos2::new(rect.left(), rect.bottom() - 12.0),
         Align2::LEFT_CENTER,
-        &value,
+        value,
         value_font,
         pal.text,
+        w - 4.0,
     );
 }
 
@@ -1280,21 +1348,23 @@ fn kv_row(ui: &mut egui::Ui, pal: &Palette, key: &str, value: &str) {
     let key_font = FontId::proportional(13.0);
     let value_font = FontId::proportional(13.0);
     let value_x = rect.left() + 190.0;
-    let key = ellipsize(ui, key, &key_font, 190.0 - 8.0);
-    let value = ellipsize(ui, value, &value_font, rect.right() - GUTTER - value_x);
-    ui.painter().text(
+    paint_ellipsized(
+        ui,
         Pos2::new(rect.left(), rect.center().y),
         Align2::LEFT_CENTER,
-        &key,
+        key,
         key_font,
         pal.text_dim,
+        190.0 - 8.0,
     );
-    ui.painter().text(
+    paint_ellipsized(
+        ui,
         Pos2::new(value_x, rect.center().y),
         Align2::LEFT_CENTER,
-        &value,
+        value,
         value_font,
         pal.text,
+        rect.right() - GUTTER - value_x,
     );
 }
 

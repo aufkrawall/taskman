@@ -554,12 +554,14 @@ pub fn scrolled_rows(
         data.insert_temp(egui::Id::unique("tm-content-present"), id);
     });
     body_focus.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Unknown, true, id));
-    ui.ctx().accesskit_node_builder(body_focus.id, |node| {
-        node.set_role(egui::accesskit::Role::Table);
-        node.set_label(id);
-        node.set_row_count(row_count);
-        node.set_column_count(table.cols.len());
-    });
+    if table.accesskit_enabled(ui.ctx()) {
+        ui.ctx().accesskit_node_builder(body_focus.id, |node| {
+            node.set_role(egui::accesskit::Role::Table);
+            node.set_label(id);
+            node.set_row_count(row_count);
+            node.set_column_count(table.cols.len());
+        });
+    }
     let body = {
         let area = egui::ScrollArea::both()
             .id_salt(egui::Id::unique(("tm-rowscroll", id)))
@@ -787,6 +789,14 @@ pub struct TmTable {
     /// that paint an OPAQUE background (the heat band) can restore it on top
     /// of themselves instead of swallowing the highlight.
     row_overlay: std::cell::Cell<Option<Color32>>,
+    /// First column index painted as an opaque heat band via [`Self::heat_cells`].
+    /// When set, [`Self::row`] skips drawing redundant vertical column dividers
+    /// under those columns because [`Self::heat_cells`] paints its own band and
+    /// separators directly over them.
+    heat_from: Option<usize>,
+    /// Cached `ctx.is_accesskit_enabled()` for this frame so per-row and
+    /// per-cell AccessKit hooks skip work when no screen reader is active.
+    accesskit_enabled: std::cell::Cell<Option<bool>>,
     /// Last painted row, used to attach painted cell values to its accessible node.
     current_row: std::cell::Cell<Option<egui::Id>>,
     /// Whether this frame painted a selected row: the body's focus indicator.
@@ -843,6 +853,8 @@ impl TmTable {
             cols,
             row_h: ROW_H,
             row_overlay: std::cell::Cell::new(None),
+            heat_from: None,
+            accesskit_enabled: std::cell::Cell::new(None),
             layout: std::cell::RefCell::new(None),
             dirty: false,
         };
@@ -862,6 +874,23 @@ impl TmTable {
     pub fn with_row_height(mut self, row_h: f32) -> Self {
         self.row_h = row_h;
         self
+    }
+
+    /// Mark columns `from..` as painted via [`Self::heat_cells`] so [`Self::row`]
+    /// skips drawing column dividers underneath the opaque heat band.
+    pub fn with_heat_from(mut self, from: usize) -> Self {
+        self.heat_from = Some(from);
+        self
+    }
+
+    #[inline]
+    fn accesskit_enabled(&self, ctx: &egui::Context) -> bool {
+        if let Some(enabled) = self.accesskit_enabled.get() {
+            return enabled;
+        }
+        let enabled = ctx.is_accesskit_enabled();
+        self.accesskit_enabled.set(Some(enabled));
+        enabled
     }
 
     pub fn stored_widths(&self) -> std::collections::BTreeMap<String, f32> {
@@ -1023,11 +1052,18 @@ impl TmTable {
         let total_w = self.total_width();
         let (rect, _) = ui.allocate_exact_size(egui::vec2(total_w, h), Sense::hover());
         let header_id = egui::Id::unique(("tm-header-focus", self.id));
-        ui.ctx()
-            .register_accesskit_parent(header_id, crate::search::content_focus_id(self.id));
+        let ak = self.accesskit_enabled(ui.ctx());
+        if ak {
+            ui.ctx()
+                .register_accesskit_parent(header_id, crate::search::content_focus_id(self.id));
+        }
         let header_resp = ui.interact(rect, header_id, Sense::focusable_noninteractive());
-        ui.ctx()
-            .register_accesskit_parent(header_resp.id, crate::search::content_focus_id(self.id));
+        if ak {
+            ui.ctx().register_accesskit_parent(
+                header_resp.id,
+                crate::search::content_focus_id(self.id),
+            );
+        }
         let painter = ui.painter_at(rect.expand(2.0));
         let mut clicked = None;
         self.dirty = false;
@@ -1142,11 +1178,13 @@ impl TmTable {
                 .data_mut(|data| data.insert_temp(active_key, column.id));
             header_resp
                 .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Unknown, true, column.label));
-            ui.ctx().accesskit_node_builder(header_resp.id, |node| {
-                node.set_role(egui::accesskit::Role::ColumnHeader);
-                node.set_label(column.label);
-                node.set_column_index(active);
-            });
+            if ak {
+                ui.ctx().accesskit_node_builder(header_resp.id, |node| {
+                    node.set_role(egui::accesskit::Role::ColumnHeader);
+                    node.set_label(column.label);
+                    node.set_column_index(active);
+                });
+            }
         }
         let mut agg_idx = 0usize;
 
@@ -1450,21 +1488,23 @@ impl TmTable {
             egui::Id::unique(self.id).with(key),
             Sense::CLICK.union(Sense::hover()),
         );
-        ui.ctx()
-            .register_accesskit_parent(resp.id, crate::search::content_focus_id(self.id));
         self.current_row.set(Some(resp.id));
         if selected {
             self.selection_painted.set(true);
         }
-        ui.ctx().accesskit_node_builder(resp.id, |node| {
-            node.set_role(egui::accesskit::Role::Row);
-            node.set_selected(selected);
-        });
-        if selected {
+        if self.accesskit_enabled(ui.ctx()) {
             ui.ctx()
-                .accesskit_node_builder(crate::search::content_focus_id(self.id), |node| {
-                    node.set_active_descendant(resp.id.accesskit_id());
-                });
+                .register_accesskit_parent(resp.id, crate::search::content_focus_id(self.id));
+            ui.ctx().accesskit_node_builder(resp.id, |node| {
+                node.set_role(egui::accesskit::Role::Row);
+                node.set_selected(selected);
+            });
+            if selected {
+                ui.ctx()
+                    .accesskit_node_builder(crate::search::content_focus_id(self.id), |node| {
+                        node.set_active_descendant(resp.id.accesskit_id());
+                    });
+            }
         }
         if resp.clicked() || resp.secondary_clicked() {
             ui.ctx().memory_mut(|memory| {
@@ -1510,7 +1550,11 @@ impl TmTable {
         // from producing a non-finite coordinate.
         let ppp = ui.ctx().pixels_per_point();
         let ppp = if ppp > 0.0 { ppp } else { 1.0 };
-        for i in 1..self.cols.len() {
+        let guide_end = self
+            .heat_from
+            .unwrap_or(self.cols.len())
+            .min(self.cols.len());
+        for i in 1..guide_end {
             let x = self.boundary_x(rect, i).round_to_pixel_center(ppp);
             painter.line_segment(
                 [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
@@ -1541,6 +1585,9 @@ impl TmTable {
     /// separate: it identifies ownership, while this label is what a reader says.
     pub fn describe_row(&self, ui: &egui::Ui, response: &egui::Response, name: &str, index: usize) {
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Unknown, true, name));
+        if !self.accesskit_enabled(ui.ctx()) {
+            return;
+        }
         ui.ctx().accesskit_node_builder(response.id, |node| {
             node.set_role(egui::accesskit::Role::Row);
             node.set_label(name);
@@ -1551,6 +1598,9 @@ impl TmTable {
     /// Expose a cell of the row painted last to a screen reader. The cell
     /// painters do this themselves; only a caller that draws its own needs it.
     pub fn describe_cell(&self, ui: &egui::Ui, column: usize, value: &str) {
+        if !self.accesskit_enabled(ui.ctx()) {
+            return;
+        }
         let Some(id) = self.current_row.get() else {
             return;
         };
@@ -1694,14 +1744,23 @@ impl TmTable {
         let painter = ui.painter_at(row.expand(2.0));
         let ppp = ui.ctx().pixels_per_point();
         let ppp = if ppp > 0.0 { ppp } else { 1.0 };
+        let ak = self.accesskit_enabled(ui.ctx());
+        // Emit all solid heat rects before the separator lines so the renderer
+        // does not flush geometry batches between every adjacent cell.
         for (k, cell_data) in cells.iter().enumerate() {
-            self.describe_cell(ui, from + k, &cell_data.text);
+            if ak {
+                self.describe_cell(ui, from + k, &cell_data.text);
+            }
             let cell = self.col_rect(from + k, row);
             painter.rect_filled(cell, 0.0, crate::theme::heat_blue(pal, cell_data.intensity));
+        }
+        let sep_stroke = Stroke::new(guide_width(ppp), pal.heat_sep);
+        for k in 0..cells.len() {
+            let cell = self.col_rect(from + k, row);
             let sep_x = heat_separator_x(cell.left(), ppp);
             painter.line_segment(
                 [Pos2::new(sep_x, row.top()), Pos2::new(sep_x, row.bottom())],
-                Stroke::new(guide_width(ppp), pal.heat_sep),
+                sep_stroke,
             );
         }
         // Re-apply the row's selection/hover fill over the band we just

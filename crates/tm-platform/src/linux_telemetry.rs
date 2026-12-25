@@ -150,6 +150,153 @@ fn proc_stat_field<T: std::str::FromStr>(stat: &[u8], field: usize) -> Option<T>
     std::str::from_utf8(value).ok()?.parse().ok()
 }
 
+/// All process fields the Linux collector reads from a single `/proc/<pid>/stat`
+/// snapshot, parsed in one pass so every counter describes the exact same
+/// kernel record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcStatSummary {
+    /// Raw kernel `comm` (field 2, between first `'('` and last `')'`).
+    pub comm: String,
+    /// Process state character (field 3, e.g. `b'R'`, `b'S'`, `b'T'`).
+    pub state: u8,
+    /// Parent PID (field 4); `None` when `0` (init / kernel root).
+    pub ppid: Option<u32>,
+    /// True when field 9 (`flags`) carries `PF_KTHREAD` (`0x0020_0000`).
+    pub is_kthread: bool,
+    /// Minor and major page faults (fields 10 and 12).
+    pub faults: Option<(u64, u64)>,
+    /// Cumulative `utime + stime` jiffies (fields 14 + 15).
+    pub cpu_ticks: Option<u64>,
+    /// Nice value (field 19).
+    pub nice: Option<i32>,
+    /// Thread count (field 20).
+    pub num_threads: Option<u32>,
+    /// Boot-relative creation tick (field 22).
+    pub start_ticks: i64,
+    /// Resident set size in bytes (field 24 in pages * `page_size`).
+    pub rss_bytes: u64,
+    /// Scheduling policy (field 41, e.g. `0` = `SCHED_NORMAL`, `5` = `SCHED_IDLE`).
+    pub policy: Option<u32>,
+}
+
+/// Parse `/proc/<pid>/stat` in a single pass.
+///
+/// Field 2 (`comm`) may contain spaces, parentheses, and non-UTF-8 bytes, so it
+/// is bounded by the first `'('` and final `')'`, and all positional fields are
+/// read after the final `')'`. Returns `None` if the record is malformed or
+/// lacks the identity field (`starttime`).
+pub fn parse_proc_stat_summary(stat: &[u8], page_size: u64) -> Option<ProcStatSummary> {
+    const PF_KTHREAD: u64 = 0x0020_0000;
+    let open = stat.iter().position(|&byte| byte == b'(')?;
+    let close = stat.iter().rposition(|&byte| byte == b')')?;
+    if close <= open {
+        return None;
+    }
+    let comm = String::from_utf8_lossy(&stat[open + 1..close]).into_owned();
+
+    let parse_u64 = |raw: &[u8]| std::str::from_utf8(raw).ok()?.parse::<u64>().ok();
+    let parse_i64 = |raw: &[u8]| std::str::from_utf8(raw).ok()?.parse::<i64>().ok();
+    let parse_i32 = |raw: &[u8]| std::str::from_utf8(raw).ok()?.parse::<i32>().ok();
+    let parse_u32 = |raw: &[u8]| std::str::from_utf8(raw).ok()?.parse::<u32>().ok();
+
+    let mut state: Option<u8> = None;
+    let mut ppid: Option<u32> = None;
+    let mut flags: Option<u64> = None;
+    let mut minflt: Option<u64> = None;
+    let mut majflt: Option<u64> = None;
+    let mut utime: Option<u64> = None;
+    let mut stime: Option<u64> = None;
+    let mut nice: Option<i32> = None;
+    let mut num_threads: Option<u32> = None;
+    let mut start_ticks: Option<i64> = None;
+    let mut rss_pages: u64 = 0;
+    let mut policy: Option<u32> = None;
+
+    for (idx, field) in stat[close + 1..]
+        .split(|byte| byte.is_ascii_whitespace())
+        .filter(|part| !part.is_empty())
+        .enumerate()
+    {
+        match idx {
+            0 => state = field.first().copied(),
+            1 => ppid = parse_u32(field).filter(|&p| p != 0),
+            6 => flags = parse_u64(field),
+            7 => minflt = parse_u64(field),
+            9 => majflt = parse_u64(field),
+            11 => utime = parse_u64(field),
+            12 => stime = parse_u64(field),
+            16 => nice = parse_i32(field),
+            17 => num_threads = parse_u32(field),
+            19 => start_ticks = parse_i64(field),
+            21 => {
+                rss_pages = parse_i64(field)
+                    .and_then(|v| u64::try_from(v).ok())
+                    .unwrap_or(0)
+            }
+            38 => {
+                policy = parse_u32(field);
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    let start_ticks = start_ticks?;
+    Some(ProcStatSummary {
+        comm,
+        state: state?,
+        ppid,
+        is_kthread: flags.is_some_and(|f| (f & PF_KTHREAD) != 0),
+        faults: minflt.zip(majflt),
+        cpu_ticks: utime.zip(stime).and_then(|(u, s)| u.checked_add(s)),
+        nice,
+        num_threads,
+        start_ticks,
+        rss_bytes: rss_pages.saturating_mul(page_size),
+        policy,
+    })
+}
+
+/// Real UID and memory facts extracted in one pass from `/proc/<pid>/status`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProcStatusSummary {
+    pub real_uid: Option<u32>,
+    pub peak_bytes: Option<u64>,
+    pub commit_bytes: Option<u64>,
+}
+
+/// Parse `Uid` (real UID), `VmHWM`, and `VmData` in a single pass over
+/// `/proc/<pid>/status`.
+pub fn parse_proc_status_summary(text: &str) -> ProcStatusSummary {
+    let mut out = ProcStatusSummary::default();
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        match key {
+            "Uid" => {
+                out.real_uid = value.split_whitespace().next().and_then(|s| s.parse().ok());
+            }
+            "VmHWM" => {
+                out.peak_bytes = value
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .map(|kb| kb.saturating_mul(1024));
+            }
+            "VmData" => {
+                out.commit_bytes = value
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .map(|kb| kb.saturating_mul(1024));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// Distinct physical-core and package counts from a CPU topology tree
 /// (`/sys/devices/system/cpu`).
 ///
@@ -1136,5 +1283,56 @@ CapEff:\t0000000000800000
             "Uid:\t1000\t1000\t1000\t1000\n",
             1000
         ));
+    }
+
+    #[test]
+    fn parse_proc_stat_summary_matches_individual_parsers() {
+        // 41 fields total; hostile comm with spaces, parentheses, and invalid UTF-8.
+        // Fields after ')':
+        //  3:T 4:41 5:4242 6:4242 7:0 8:-1 9:0x200000(2097152) 10:120 11:0 12:7 13:0
+        // 14:150 15:45 16:0 17:0 18:20 19:-5 20:9 21:0 22:987654 23:100000 24:512
+        // 25..40 (16 zeros) 41:5(SCHED_IDLE)
+        let mut raw =
+            b"4242 (worker (with) \xff parens) T 41 4242 4242 0 -1 2097152 120 0 7 0 150 45 0 0 20 -5 9 0 987654 100000 512"
+                .to_vec();
+        for _ in 25..=40 {
+            raw.extend_from_slice(b" 0");
+        }
+        raw.extend_from_slice(b" 5\n");
+
+        let s = parse_proc_stat_summary(&raw, 4096).expect("valid stat");
+        assert_eq!(s.comm, "worker (with) \u{fffd} parens");
+        assert_eq!(s.state, b'T');
+        assert_eq!(s.ppid, Some(41));
+        assert!(s.is_kthread);
+        assert_eq!(s.faults, Some((120, 7)));
+        assert_eq!(s.cpu_ticks, Some(195));
+        assert_eq!(s.nice, Some(-5));
+        assert_eq!(s.num_threads, Some(9));
+        assert_eq!(s.start_ticks, 987_654);
+        assert_eq!(s.rss_bytes, 512 * 4096);
+        assert_eq!(s.policy, Some(5));
+
+        assert_eq!(parse_proc_stat_nice(&raw), s.nice);
+        assert_eq!(parse_proc_stat_num_threads(&raw), s.num_threads);
+        assert_eq!(parse_proc_stat_policy(&raw), s.policy);
+        assert_eq!(parse_proc_stat_faults(&raw), s.faults);
+
+        // Truncated record without starttime fails cleanly.
+        assert_eq!(parse_proc_stat_summary(b"1 (init) S 0 1 1", 4096), None);
+    }
+
+    #[test]
+    fn parse_proc_status_summary_extracts_uid_and_memory_in_one_pass() {
+        let status = "\
+Name:\tfirefox
+Uid:\t1000\t1000\t1000\t1000
+VmHWM:\t  412345 kB
+VmData:\t 300000 kB
+";
+        let s = parse_proc_status_summary(status);
+        assert_eq!(s.real_uid, Some(1000));
+        assert_eq!(s.peak_bytes, Some(412_345 * 1024));
+        assert_eq!(s.commit_bytes, Some(300_000 * 1024));
     }
 }

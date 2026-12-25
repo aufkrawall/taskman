@@ -231,15 +231,16 @@ pub fn in_display_order<T: Clone>(order: &[usize], logical: &[T; VALUE_COLS]) ->
 /// One numeric cell. `known` is false where the telemetry behind the column
 /// was never measured for this row: the cell then reads as unknown, never as
 /// a fabricated zero (core product invariant).
-pub fn value_text(li: usize, value: f64, known: bool) -> String {
+pub fn value_text(li: usize, value: f64, known: bool) -> std::borrow::Cow<'static, str> {
+    use std::borrow::Cow;
     match li {
-        _ if !known => "\u{2014}".to_string(),
-        CPU => format::format_pct_cell(value.min(100.0) as f32),
-        MEM => format::format_mb(value as u64),
-        2 => format::format_rate_mb(value),
-        NET => format::format_process_net_rate(value),
-        DISK_ACT | GPU => format::format_pct_cell(value.min(100.0) as f32),
-        _ => "\u{2014}".to_string(),
+        _ if !known => Cow::Borrowed("\u{2014}"),
+        CPU => Cow::Owned(format::format_pct_cell(value.min(100.0) as f32)),
+        MEM => Cow::Owned(format::format_mb(value as u64)),
+        2 => Cow::Owned(format::format_rate_mb(value)),
+        NET => Cow::Owned(format::format_process_net_rate(value)),
+        DISK_ACT | GPU => Cow::Owned(format::format_pct_cell(value.min(100.0) as f32)),
+        _ => Cow::Borrowed("\u{2014}"),
     }
 }
 

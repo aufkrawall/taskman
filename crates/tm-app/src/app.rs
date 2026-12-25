@@ -413,15 +413,20 @@ pub struct TaskManApp {
     pub perf_selected_key: String,
     /// One-shot type-ahead scroll target for the Performance card column.
     pub perf_jump_to: Option<String>,
+    pub perf_cache: crate::tabs::performance::Cache,
     pub details_state: crate::tabs::details::State,
     pub startup_sort: crate::widgets::tablekit::SortState,
+    pub startup_view: crate::tabs::startup::ViewCache,
     pub services_sort: crate::widgets::tablekit::SortState,
+    pub services_view: crate::tabs::services::ViewCache,
     pub users_sort: crate::widgets::tablekit::SortState,
+    pub users_cache: crate::tabs::users::Cache,
     /// Display order of the Users page's numeric block, the same drag-and-drop
     /// the Processes page has. Held per table: the two pages show the same
     /// columns but the user arranges each for what they are looking at there.
     pub users_value_order: Vec<usize>,
     pub app_history_sort: crate::widgets::tablekit::SortState,
+    pub app_history_cache: crate::tabs::app_history::Cache,
     /// Selected process by EXACT identity (audit §7): the toolbar's End Task
     /// and Efficiency commands validate start-time identity against the live
     /// snapshot before dispatching, so a recycled PID is never targeted.
@@ -1287,12 +1292,17 @@ impl TaskManApp {
             processes_state,
             perf_selected_key,
             perf_jump_to: None,
+            perf_cache: crate::tabs::performance::Cache::default(),
             details_state,
             startup_sort,
+            startup_view: crate::tabs::startup::ViewCache::default(),
             services_sort,
+            services_view: crate::tabs::services::ViewCache::default(),
             users_sort,
+            users_cache: crate::tabs::users::Cache::default(),
             users_value_order,
             app_history_sort,
+            app_history_cache: crate::tabs::app_history::Cache::default(),
             selection: crate::selection::Selection::default(),
             select_all_requested: false,
             title_bar_applied: None,
@@ -1480,8 +1490,14 @@ impl TaskManApp {
 
             for process in &latest.processes {
                 if !process.synthetic {
-                    self.process_history_cache
-                        .insert(process.pid, (process.name.clone(), process.display.clone()));
+                    let unchanged = self
+                        .process_history_cache
+                        .get(&process.pid)
+                        .is_some_and(|(n, d)| *n == process.name && *d == process.display);
+                    if !unchanged {
+                        self.process_history_cache
+                            .insert(process.pid, (process.name.clone(), process.display.clone()));
+                    }
                 }
             }
             if self.process_history_cache.len() > 4096 {
@@ -1520,20 +1536,14 @@ impl TaskManApp {
             // Rows that exited leave the selection with them, so the toolbar
             // never offers to end a process that is already gone and a
             // recycled pid can never inherit a selection.
-            let live: HashSet<u32> = latest
-                .processes
-                .iter()
-                .filter(|process| !process.synthetic)
-                .map(|process| process.pid)
-                .collect();
             if !self.selection.is_empty() {
                 let snapshot = latest.clone();
                 self.selection.retain_live(|identity| {
-                    live.contains(&identity.pid)
-                        && snapshot.process(identity.pid).is_some_and(|process| {
-                            process.creation_identity().is_none()
-                                || process.creation_identity() == identity.start_epoch_s
-                        })
+                    snapshot.process(identity.pid).is_some_and(|process| {
+                        !process.synthetic
+                            && (process.creation_identity().is_none()
+                                || process.creation_identity() == identity.start_epoch_s)
+                    })
                 });
             }
 
@@ -3753,19 +3763,14 @@ impl TaskManApp {
     /// is resolving, or is backing off from, so a steady snapshot costs one set
     /// insert per process and one map lookup per distinct executable.
     fn prefetch_snapshot_icons(&self, snapshot: &Snapshot) {
-        let paths: Vec<std::borrow::Cow<'_, str>> = snapshot
-            .processes
-            .iter()
-            .filter_map(|process| process.exe_path.as_deref())
-            .map(|path| path.to_string_lossy())
-            .collect();
-        let keys = icon_prefetch_keys(
-            paths
-                .iter()
-                .map(|path| crate::icon_cache::usable_icon_path(path)),
-        );
         self.shared.icons.warm_default_icon(&self.actions);
-        self.shared.icons.prefetch(&self.actions, keys);
+        self.shared.icons.prefetch_paths(
+            &self.actions,
+            snapshot
+                .processes
+                .iter()
+                .filter_map(|process| process.exe_path.as_deref()),
+        );
     }
 
     /// Warm the icon cache for the rows a page just rebuilt.
@@ -3789,6 +3794,33 @@ impl TaskManApp {
             .icon_prefetch_keys
             .saturating_add(prefetched);
         self.shared.icons.prefetch(&self.actions, keys);
+    }
+
+    pub fn prefetch_icon_paths<'a>(
+        &mut self,
+        paths: impl IntoIterator<Item = &'a std::path::Path>,
+    ) {
+        let seen = self.shared.icons.prefetch_paths(&self.actions, paths);
+        if seen > 0 {
+            self.input_stats.icon_prefetch_calls =
+                self.input_stats.icon_prefetch_calls.saturating_add(1);
+            self.input_stats.icon_prefetch_keys = self
+                .input_stats
+                .icon_prefetch_keys
+                .saturating_add(seen as u64);
+        }
+    }
+
+    pub fn prefetch_icon_keys<'a>(&mut self, keys: impl IntoIterator<Item = &'a str>) {
+        let seen = self.shared.icons.prefetch_keys(&self.actions, keys);
+        if seen > 0 {
+            self.input_stats.icon_prefetch_calls =
+                self.input_stats.icon_prefetch_calls.saturating_add(1);
+            self.input_stats.icon_prefetch_keys = self
+                .input_stats
+                .icon_prefetch_keys
+                .saturating_add(seen as u64);
+        }
     }
 
     /// Input/render diagnostics (`TASKMAN_INPUT_STATS=1`): logs `CursorMoved`

@@ -72,6 +72,14 @@ pub struct Cache {
     pub fetched: Instant,
 }
 
+/// Cached filtered+sorted row indices so idle/hover/scroll frames on Services
+/// skip re-filtering and re-sorting all services every repaint.
+#[derive(Default)]
+pub struct ViewCache {
+    key: Option<(Instant, String, tablekit::SortState)>,
+    indices: Vec<usize>,
+}
+
 fn ensure_fresh(app: &TaskManApp, ctx: &egui::Context) {
     let stale = {
         let guard = tm_core::sync::lock(&app.shared.services_cache);
@@ -221,8 +229,8 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
     // table froze the UI thread on that click.
     let snapshot = tm_core::sync::lock(&app.shared.services_cache)
         .as_ref()
-        .map(|cache| (cache.items.clone(), cache.error.clone()));
-    let Some((items, error)) = snapshot else {
+        .map(|cache| (cache.items.clone(), cache.error.clone(), cache.fetched));
+    let Some((items, error, fetched)) = snapshot else {
         ui.centered_and_justified(|ui| ui.label(i18n::tr(K::GatheringData)));
         return;
     };
@@ -232,9 +240,29 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
     }
 
     let q = crate::search::Query::new(&app.search);
-    let mut rows: Vec<&ServiceInfo> = items.iter().filter(|s| matches_search(&q, s)).collect();
     let sort = app.services_sort;
-    rows.sort_by(|a, b| compare_services(a, b, sort));
+    let cache_hit = app
+        .services_view
+        .key
+        .as_ref()
+        .is_some_and(|k| k.0 == fetched && k.1 == app.search && k.2 == sort);
+    if !cache_hit {
+        let mut indices: Vec<usize> = items
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| matches_search(&q, s))
+            .map(|(i, _)| i)
+            .collect();
+        indices.sort_by(|&a, &b| compare_services(&items[a], &items[b], sort));
+        app.services_view.indices = indices;
+        app.services_view.key = Some((fetched, app.search.clone(), sort));
+    }
+    let rows: Vec<&ServiceInfo> = app
+        .services_view
+        .indices
+        .iter()
+        .map(|&i| &items[i])
+        .collect();
 
     // While a dialog is up it owns the keyboard: the page's nav, row keys and
     // menu key all stand down (`TaskManApp::modal_open`).

@@ -161,7 +161,7 @@ impl Roll {
     }
 
     /// The row's cells, in LOGICAL order.
-    fn texts(&self) -> [String; VALUE_COLS] {
+    fn texts(&self) -> [std::borrow::Cow<'static, str>; VALUE_COLS] {
         std::array::from_fn(|li| value_columns::value_text(li, self.values[li], self.known[li]))
     }
 }
@@ -405,9 +405,32 @@ fn session_actions_enabled(can_disconnect: bool, account_row: bool) -> bool {
     can_disconnect && !account_row
 }
 
+struct UsersCacheKey {
+    snap_ts: u64,
+    sessions_fetched: Instant,
+    search: String,
+    sort: tablekit::SortState,
+    order: Vec<usize>,
+    view_gen: u64,
+    lang: i18n::Lang,
+}
+
+/// Cached per-snapshot Users aggregation and flattened display rows so
+/// idle/hover/scroll frames skip re-aggregating all processes every repaint.
+#[derive(Default)]
+pub struct Cache {
+    key: Option<UsersCacheKey>,
+    page: Option<PageRows>,
+    aggs: HashMap<u32, Agg>,
+    rows: Vec<URow>,
+    heat_max: HeatMax,
+    aggs_hdr: Vec<String>,
+}
+
 /// Per-column maximum, for the heat band. Unmeasured cells are left out: they
 /// must neither colour the band nor set the scale the measured ones are drawn
 /// against.
+#[derive(Default)]
 struct HeatMax {
     max: [f64; VALUE_COLS],
 }
@@ -449,13 +472,12 @@ fn heat_row(
     roll: &Roll,
     heat_max: &HeatMax,
 ) -> Option<&'static str> {
-    let texts = value_columns::in_display_order(order, &roll.texts());
-    let heat = value_columns::in_display_order(order, &heat_max.intensity(roll));
-    let cells: Vec<HeatCell<'_>> = heat
-        .iter()
-        .zip(texts)
-        .map(|(t, text)| HeatCell::new(*t, text))
-        .collect();
+    let raw_texts = roll.texts();
+    let raw_heat = heat_max.intensity(roll);
+    let cells: [HeatCell<'_>; VALUE_COLS] = std::array::from_fn(|slot| {
+        let li = order[slot];
+        HeatCell::new(raw_heat[li], raw_texts[li].as_ref())
+    });
     table.heat_cells(ui, pal, rect, FIXED_COLS, &cells);
 
     let pointer = ui.ctx().pointer_latest_pos()?;
@@ -598,108 +620,149 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
 
     let sessions_arc = app.shared.sessions_cache.clone();
     let guard = tm_core::sync::lock(&sessions_arc);
-    let Some((sessions_all, _)) = guard.as_ref() else {
+    let Some((sessions_all, sessions_fetched)) = guard.as_ref() else {
         ui.centered_and_justified(|ui| ui.label(i18n::tr(K::GatheringData)));
         return;
     };
+    let sessions_fetched = *sessions_fetched;
     let Some(snap) = app.latest_snapshot() else {
         return;
     };
 
-    // Copied out so the cache lock is released before any row UI runs: the
-    // row menu's "Sign out" goes through `session_action`, which locks this
-    // same cache, and a std Mutex is not re-entrant — holding the guard for
-    // the whole page froze the UI thread on that click. The rows are groups,
-    // not just the listed sessions: an account whose processes carry no
-    // session still gets one (`page_sessions`).
-    let page = page_sessions(sessions_all, &snap.processes);
-    drop(guard);
-    let sessions: Vec<&UserSession> = page.refs();
-
-    let mut aggs: HashMap<u32, Agg> = HashMap::with_capacity(sessions.len());
-    for s in &sessions {
-        aggs.insert(
-            s.id,
-            Agg {
-                roll: Roll::new(),
-                apps: HashMap::new(),
-            },
-        );
-    }
-    for p in &snap.processes {
-        let sid = process_session_id(&sessions, &page.account_ids, p);
-        let Some(sid) = sid else { continue };
-        let Some(a) = aggs.get_mut(&sid) else {
-            continue;
-        };
-        accumulate(a, p);
-    }
-
     let order = app.users_value_order.clone();
-    let q = search::Query::new(&app.search);
-    let mut rows: Vec<URow> = Vec::new();
-    let mut visible_sessions = sessions
-        .iter()
-        .enumerate()
-        .filter_map(|(index, session)| {
-            let display = display_name(session, &snap.system.hostname);
-            let agg = &aggs[&session.id];
-            (q.is_empty()
-                || q.matches_any(
-                    std::iter::once(display.as_str()).chain(agg.apps.keys().map(String::as_str)),
-                ))
-            .then_some(index)
-        })
-        .collect::<Vec<_>>();
     let sort = app.users_sort;
-    visible_sessions.sort_by(|left, right| {
-        let a = sessions[*left];
-        let b = sessions[*right];
-        compare_users(
-            a,
-            &aggs[&a.id],
-            b,
-            &aggs[&b.id],
-            &snap.system.hostname,
-            sort,
-        )
+    let generation = app.processes_state.view_generation();
+    let lang = i18n::lang();
+    let mut cache = std::mem::take(&mut app.users_cache);
+    let cache_hit = cache.key.as_ref().is_some_and(|k| {
+        k.snap_ts == snap.timestamp_ms
+            && k.sessions_fetched == sessions_fetched
+            && k.search == app.search
+            && k.sort == sort
+            && k.order == order
+            && k.view_gen == generation
+            && k.lang == lang
     });
-    for i in visible_sessions {
-        let s = sessions[i];
-        let a = &aggs[&s.id];
-        rows.push(URow::User(i));
-        if app.processes_state.expanded_users.contains(&s.id) {
-            let mut apps: Vec<(&String, &AppAgg)> = a.apps.iter().collect();
-            apps.sort_by(|left, right| {
-                compare_user_apps(left.0, &left.1.roll, right.0, &right.1.roll, sort)
-            });
-            for (name, entry) in apps {
-                rows.push(URow::App {
-                    session: s.id,
-                    name: name.clone(),
-                    exe: entry.exe.clone(),
-                    roll: Box::new(entry.roll.clone()),
+    let q = search::Query::new(&app.search);
+    if !cache_hit {
+        // Copied out so the cache lock is released before any row UI runs: the
+        // row menu's "Sign out" goes through `session_action`, which locks this
+        // same cache, and a std Mutex is not re-entrant — holding the guard for
+        // the whole page froze the UI thread on that click. The rows are groups,
+        // not just the listed sessions: an account whose processes carry no
+        // session still gets one (`page_sessions`).
+        let page = page_sessions(sessions_all, &snap.processes);
+        drop(guard);
+        let sessions: Vec<&UserSession> = page.refs();
+
+        let mut aggs: HashMap<u32, Agg> = HashMap::with_capacity(sessions.len());
+        for s in &sessions {
+            aggs.insert(
+                s.id,
+                Agg {
+                    roll: Roll::new(),
+                    apps: HashMap::new(),
+                },
+            );
+        }
+        for p in &snap.processes {
+            let sid = process_session_id(&sessions, &page.account_ids, p);
+            let Some(sid) = sid else { continue };
+            let Some(a) = aggs.get_mut(&sid) else {
+                continue;
+            };
+            accumulate(a, p);
+        }
+
+        let mut rows: Vec<URow> = Vec::new();
+        let mut visible_sessions = sessions
+            .iter()
+            .enumerate()
+            .filter_map(|(index, session)| {
+                let display = display_name(session, &snap.system.hostname);
+                let agg = &aggs[&session.id];
+                (q.is_empty()
+                    || q.matches_any(
+                        std::iter::once(display.as_str())
+                            .chain(agg.apps.keys().map(String::as_str)),
+                    ))
+                .then_some(index)
+            })
+            .collect::<Vec<_>>();
+        visible_sessions.sort_by(|left, right| {
+            let a = sessions[*left];
+            let b = sessions[*right];
+            compare_users(
+                a,
+                &aggs[&a.id],
+                b,
+                &aggs[&b.id],
+                &snap.system.hostname,
+                sort,
+            )
+        });
+        for i in visible_sessions {
+            let s = sessions[i];
+            let a = &aggs[&s.id];
+            rows.push(URow::User(i));
+            if app.processes_state.expanded_users.contains(&s.id) {
+                let mut apps: Vec<(&String, &AppAgg)> = a.apps.iter().collect();
+                apps.sort_by(|left, right| {
+                    compare_user_apps(left.0, &left.1.roll, right.0, &right.1.roll, sort)
                 });
+                for (name, entry) in apps {
+                    rows.push(URow::App {
+                        session: s.id,
+                        name: name.clone(),
+                        exe: entry.exe.clone(),
+                        roll: Box::new(entry.roll.clone()),
+                    });
+                }
             }
         }
+
+        let heat_max = HeatMax::over(rows.iter().map(|r| match r {
+            URow::User(i) => &aggs[&sessions[*i].id].roll,
+            URow::App { roll, .. } => &**roll,
+        }));
+        let logical_hdr = Aggregates::from_snapshot(&snap).strings();
+        let aggs_hdr = value_columns::in_display_order(&order, &logical_hdr);
+
+        cache.page = Some(page);
+        cache.aggs = aggs;
+        cache.rows = rows;
+        cache.heat_max = heat_max;
+        cache.aggs_hdr = aggs_hdr;
+        cache.key = Some(UsersCacheKey {
+            snap_ts: snap.timestamp_ms,
+            sessions_fetched,
+            search: app.search.clone(),
+            sort,
+            order: order.clone(),
+            view_gen: generation,
+            lang,
+        });
+    } else {
+        drop(guard);
     }
 
-    let heat_max = HeatMax::over(rows.iter().map(|r| match r {
-        URow::User(i) => &aggs[&sessions[*i].id].roll,
-        URow::App { roll, .. } => &**roll,
-    }));
+    let page = cache.page.as_ref().expect("users cache populated");
+    let sessions: Vec<&UserSession> = page.refs();
+    let aggs = &cache.aggs;
+    let rows = &cache.rows;
+    let heat_max = &cache.heat_max;
+    let aggs_hdr = &cache.aggs_hdr;
 
     // Warm the icons of the app rows this rebuild just produced. The page
     // re-derives its rows from the live snapshot every frame, so `IconPrefetch`
     // — not the frame — decides when the cache is asked again: a new sample, a
     // new search, or an expansion (a session's app rows only exist while it is
     // expanded, so clicking one creates icon-bearing rows without a sample).
-    let generation = app.processes_state.view_generation();
     if app
         .icons_prefetch
         .users_due(snap.timestamp_ms, generation, &app.search)
     {
-        let keys = prefetch_keys(&rows);
+        let keys = prefetch_keys(rows);
         app.prefetch_icons(keys);
     }
 
@@ -777,18 +840,14 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
         })
     });
 
-    // Header totals are machine totals, produced in logical order and shown
-    // in the user's display order.
-    let logical_hdr = Aggregates::from_snapshot(&snap).strings();
-    let aggs_hdr = value_columns::in_display_order(&order, &logical_hdr);
-
     let mut table = app
         .make_table("users", columns(&order))
         // Only the numeric block is draggable: `heat_cells` paints the blue
         // band as one contiguous span, and the first cell owns the chevron.
-        .reorderable(FIXED_COLS..FIXED_COLS + VALUE_COLS);
+        .reorderable(FIXED_COLS..FIXED_COLS + VALUE_COLS)
+        .with_heat_from(FIXED_COLS);
     prepare_auto_fit_widths(
-        ui, &mut table, &rows, &sessions, &aggs, &snap, &aggs_hdr, &order,
+        ui, &mut table, rows, &sessions, aggs, &snap, aggs_hdr, &order,
     );
     let avail = tablekit::table_avail(ui);
     let clicked = tablekit::scrolled_rows(
@@ -801,7 +860,7 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
             value_columns::display_col(&order, app.users_sort.column),
             app.users_sort.ascending,
         )),
-        Some(&aggs_hdr),
+        Some(aggs_hdr),
         rows.len(),
         (!q.is_empty()).then_some(i18n::tr(K::NoMatches)),
         focus_row,
@@ -818,7 +877,7 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
                             ui,
                             &pal,
                             table,
-                            &heat_max,
+                            heat_max,
                             s,
                             a,
                             &display,
@@ -844,7 +903,7 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
                             exe.as_deref(),
                             roll,
                             &order,
-                            &heat_max,
+                            heat_max,
                             ri,
                         );
                     }
@@ -869,6 +928,7 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
         app.persist_column_order("users", ids, &value_columns::default_ids());
     }
     app.persist_table(&table);
+    app.users_cache = cache;
 }
 
 fn compare_users(
@@ -1030,11 +1090,14 @@ fn user_row_ui(
     let expanded = app.processes_state.expanded_users.contains(&s.id);
     let seed = egui::Id::unique(("user-chev", s.id));
     let toggled = table.chevron(ui, rect, expanded, true, pal, seed);
-    if toggled && !app.processes_state.expanded_users.remove(&s.id) {
-        app.processes_state.expanded_users.insert(s.id);
-        // An expanded session adds app rows, i.e. new icon keys, without a new
-        // sample: bump the display-model generation so the prefetch gate reopens
-        // instead of waiting a sample for icons the user is about to look at.
+    if toggled {
+        if !app.processes_state.expanded_users.remove(&s.id) {
+            app.processes_state.expanded_users.insert(s.id);
+        }
+        // Expanding or collapsing changes the flattened row list (and on
+        // expand adds app rows with new icon keys) without a new sample: bump
+        // the display-model generation so both the view cache and icon
+        // prefetch gate update immediately.
         app.processes_state.invalidate();
     }
     let icon_rect = egui::Rect::from_center_size(

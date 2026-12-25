@@ -207,6 +207,12 @@ impl NotRespondingHold {
     }
 }
 
+struct CachedVersion {
+    start_epoch_s: Option<i64>,
+    path: std::path::PathBuf,
+    strings: Arc<[String; 2]>,
+}
+
 /// Everything that carries state between ticks.
 pub struct Sampler {
     sys: System,
@@ -220,6 +226,10 @@ pub struct Sampler {
     initialized: bool,
     tick_no: u64,
     attrs: HashMap<u32, PidAttrs>,
+    /// Cached PE version strings (`FileDescription`, `CompanyName`) per live
+    /// `(pid, start_epoch_s, exe_path)` so steady-state ticks skip the global
+    /// `version` lock and UTF-16/UTF-8 path conversions.
+    exe_versions: HashMap<u32, CachedVersion>,
     /// Every DXGI adapter, software renderers included: the LUIDs PDH may
     /// name. `collect_gpus` filters the displayed set from it each tick.
     gpu_adapters: Option<Vec<gpu::AdapterInfo>>,
@@ -611,6 +621,7 @@ impl Sampler {
             initialized: false,
             tick_no: 0,
             attrs: HashMap::new(),
+            exe_versions: HashMap::new(),
             gpu_adapters: None,
             gpu_probed_at: None,
             gpu_probe: None,
@@ -694,6 +705,30 @@ impl Sampler {
 
     /// Cached slow-changing attributes for one pid; refreshes them natively
     /// on a staggered TTL (`attr_refresh_ttl(pid)`).
+    fn version_for(
+        &mut self,
+        pid: u32,
+        start_epoch_s: Option<i64>,
+        exe: &std::path::Path,
+    ) -> Arc<[String; 2]> {
+        if let Some(cached) = self.exe_versions.get(&pid)
+            && cached.start_epoch_s == start_epoch_s
+            && cached.path == exe
+        {
+            return Arc::clone(&cached.strings);
+        }
+        let ver = version::query_arc(&exe.to_string_lossy());
+        self.exe_versions.insert(
+            pid,
+            CachedVersion {
+                start_epoch_s,
+                path: exe.to_path_buf(),
+                strings: Arc::clone(&ver),
+            },
+        );
+        ver
+    }
+
     fn attrs_for(
         &mut self,
         pid: u32,
@@ -1798,6 +1833,7 @@ impl Sampler {
         if self.tick_no.is_multiple_of(16) {
             let alive: HashSet<u32> = kernel_procs.iter().map(|p| p.pid).collect();
             self.attrs.retain(|pid, _| alive.contains(pid));
+            self.exe_versions.retain(|pid, _| alive.contains(pid));
             // A recycled PID must never inherit the previous process's path.
             self.image_paths.retain_live(&alive);
         }
@@ -1836,6 +1872,7 @@ impl Sampler {
 
             if is_dead {
                 self.attrs.remove(&pid_u);
+                self.exe_versions.remove(&pid_u);
                 self.image_paths.remove(pid_u);
                 self.prev_proc_net.remove(&pid_u);
                 self.last_proc_disk.remove(&pid_u);
@@ -1867,8 +1904,7 @@ impl Sampler {
             let mut entry = ProcessEntry::new(pid_u, name);
             // Friendly name (FileDescription) like TM: "Windows-Explorer".
             if let Some(exe) = exe_owned.as_ref() {
-                let exe_str = exe.to_string_lossy();
-                let ver = version::query(&exe_str);
+                let ver = self.version_for(pid_u, start_epoch_s, exe);
                 if !ver[0].is_empty() {
                     entry.display = ver[0].clone();
                 }
@@ -1995,7 +2031,7 @@ impl Sampler {
                     .get(p.pid, p.start_epoch_s)
                     .filter(|exe| !exe.as_os_str().is_empty());
                 if let Some(exe) = p.exe_path.as_ref() {
-                    let ver = version::query(&exe.to_string_lossy());
+                    let ver = self.version_for(p.pid, p.start_epoch_s, exe);
                     if p.display == p.name && !ver[0].is_empty() {
                         p.display = ver[0].clone();
                     }

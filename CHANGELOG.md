@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Improved
+
+- **Details, Processes, Performance, and secondary pages use less CPU and memory churn:** Details now formats cells lazily for visible rows and columns (cutting tick CPU time by roughly 2.7× and tick allocations by ~90% on a 300-process table), Performance caches card data and lays out ellipsized labels in one pass, and Users, App History, Startup, Services, and Drivers cache their filtered/sorted row models between refreshes. Table heat bands also batch fills, separators, and text in separate passes, and table/Performance AccessKit calls skip work when no screen reader is active.
+- **Lower Windows and Linux sampling overhead:** Windows caches executable version strings per process generation behind a read-write lock and buckets per-process GPU engine/memory records in one pass instead of rescanning every record per process. Linux replaces `sysinfo`'s multi-file process refresh and pre-refresh `/proc/<pid>/stat` bracket with a single-pass `/proc` walk that reads `/proc/<pid>/stat` once per process, caches immutable UID and executable metadata per generation, and skips `readlink("/proc/<pid>/exe")` on kernel threads and non-dumpable processes.
+
 ### Changed
 
 - **Font smoothing:** the default is **Sharp** again, matching the thinner look used before 0.1.46 while keeping the even quarter-pixel spacing and native blend improvements. **Standard** remains available in Settings.

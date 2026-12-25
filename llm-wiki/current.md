@@ -1768,7 +1768,8 @@ fork's [FORK.md](https://github.com/aufkrawall/egui-clearcpu/blob/clearcpu/FORK.
   gutter (`GUTTER`) across captions, charts, core grid and stats;
   table headers draw the aggregate exactly once and anchor the sort caret
   to the label edge (never column-center); painter-drawn texts that can
-  overflow (perf cards, kv rows, stats) go through `ellipsize()`;
+  overflow (perf cards, kv rows, stats) go through `paint_ellipsized()` /
+  `layout_ellipsized()` (single-pass color layout, no double layout);
   Users/Services/Startup show the centered "Gathering data" placeholder
   while their background fetch runs; `cmd_button` measures its label
   instead of a per-char heuristic.

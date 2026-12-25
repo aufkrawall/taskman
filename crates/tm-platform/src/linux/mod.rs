@@ -57,10 +57,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
-use sysinfo::{
-    Disks, MemoryRefreshKind, Networks, ProcessRefreshKind, ProcessesToUpdate, RefreshKind, System,
-    UpdateKind,
-};
+use sysinfo::{Disks, MemoryRefreshKind, Networks, RefreshKind, System};
 use tm_core::classify;
 use tm_core::demand::TelemetryDemand;
 use tm_core::engine::SystemCollector;
@@ -169,7 +166,11 @@ pub struct LinuxCollector {
     sys: System,
     disks: Disks,
     networks: Networks,
-    users: sysinfo::Users,
+    /// UID -> username map built from `sysinfo::Users` for O(1) lookups per
+    /// process instead of linearly scanning `/etc/passwd` entries every tick.
+    uid_names: HashMap<u32, String>,
+    /// System page size in bytes (`_SC_PAGESIZE`), cached once at construction.
+    page_size: u64,
     cpu_stats: cpu_stat::CpuStatSampler,
     process_cpu: process_cpu::ProcessCpuSampler,
     prev_net_totals: HashMap<String, (u64, u64)>,
@@ -182,6 +183,11 @@ pub struct LinuxCollector {
     /// per-row walks that only paint on screen (like `smaps_rollup` and
     /// brokered I/O) pause until visibility returns.
     background: bool,
+    /// Immutable per-generation process identity metadata (`uid`, `exe_path`)
+    /// cached per `(pid, start_ticks)` so steady-state ticks never re-read
+    /// `/proc/<pid>/status` for UID or retry `readlink("/proc/<pid>/exe")` on
+    /// kernel threads / unreadable processes.
+    proc_meta: HashMap<u32, ProcMetaEntry>,
     /// Command lines keyed by pid, with the start ticks and retry stamp.
     cmdlines: HashMap<u32, CmdlineEntry>,
     /// L1/L2/L3 totals in KB; cache geometry is static, so the sysfs walk
@@ -246,6 +252,13 @@ const PRIVATE_WS_SLOW_READ_THRESHOLD: std::time::Duration = std::time::Duration:
 const PRIVATE_WS_TICK_BUDGET: std::time::Duration = std::time::Duration::from_millis(25);
 const STATUS_MEM_BASE_TTL_SECS: u64 = 5;
 const CMDLINE_NONE_RETRY_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[derive(Clone)]
+struct ProcMetaEntry {
+    start_ticks: i64,
+    uid: Option<u32>,
+    exe_path: Option<std::path::PathBuf>,
+}
 
 #[derive(Clone)]
 struct CmdlineEntry {
@@ -377,25 +390,8 @@ impl SystemCollector for LinuxCollector {
         }
         self.sys.refresh_specifics(refresh);
         let mut stat_buf = Vec::with_capacity(512);
+        let mut verify_stat_buf = Vec::with_capacity(512);
         let mut text_buf = String::with_capacity(2048);
-        // Bracket sysinfo's observation. An identity read only after the
-        // refresh could belong to a later occupant of the same PID.
-        let before_refresh: HashMap<_, _> = self
-            .sys
-            .processes()
-            .values()
-            .filter(|p| p.thread_kind().is_none())
-            .filter_map(|p| {
-                let pid = p.pid().as_u32();
-                linux_proc_start_ticks_into(pid, &mut stat_buf).map(|ticks| (pid, ticks))
-            })
-            .collect();
-        // No `.with_cpu()`: every CPU number comes from `/proc` above
-        // (`cpu_stat` for the machine, `process_cpu` for each process). Asking
-        // sysinfo for CPU as well would keep a second, differently-windowed
-        // accumulator whose gate skips refreshes closer than 200 ms.
-        self.sys
-            .refresh_processes_specifics(ProcessesToUpdate::All, true, process_refresh_kind());
         let refresh_disk_list = self
             .disk_topology
             .as_ref()
@@ -450,12 +446,13 @@ impl SystemCollector for LinuxCollector {
         // fallback without inventing window facts.
         let window_observation = self.window_observer.observe();
 
-        let n_procs = self
-            .sys
-            .processes()
-            .values()
-            .filter(|p| p.thread_kind().is_none())
-            .count();
+        // Direct single-pass `/proc` enumeration replaces `sysinfo`'s multi-file
+        // refresh and the pre-refresh `/proc/<pid>/stat` bracket: every core
+        // process field (`comm`, state, ppid, rss, CPU ticks, faults, threads,
+        // nice, policy, kthread flag, start ticks) comes from ONE atomic
+        // `/proc/<pid>/stat` read per thread-group leader.
+        let pids = list_proc_pids();
+        let n_procs = pids.len();
         let sessions_available = sessions::available();
         let btime_and_hz = proc_stat
             .as_deref()
@@ -478,67 +475,125 @@ impl SystemCollector for LinuxCollector {
         let current_uid = unsafe { libc::getuid() };
         let mut thread_total = 0usize;
         let mut smaps_budget_used = std::time::Duration::ZERO;
-        for (pid, p) in self.sys.processes() {
-            // sysinfo inserts every Linux task (thread) into the process map as
-            // its own entry whenever tasks are refreshed (its default, even in
-            // `ProcessRefreshKind::nothing()`). The refresh above opts out, and
-            // this guard keeps any entry a task-enabled refresh left behind out
-            // of the list: Windows Task Manager never lists threads as
-            // processes, and each thread entry repeats the parent's memory
-            // while splitting its CPU.
-            if p.thread_kind().is_some() {
+        for pid_u in pids {
+            // One `/proc/<pid>/stat` read provides every atomic field for this
+            // process generation (`comm`, state, ppid, rss, CPU jiffies,
+            // faults, nice, thread count, policy, kthread flag, starttime).
+            if read_proc_bytes(pid_u, "stat", &mut stat_buf).is_none() {
                 continue;
             }
-            let pid_u = pid.as_u32();
+            let Some(parsed) = linux_telemetry::parse_proc_stat_summary(&stat_buf, self.page_size)
+            else {
+                continue;
+            };
             live_pids.insert(pid_u);
-            let name = p.name().to_string_lossy().into_owned();
-            let proc_uid = p.user_id().map(|uid| **uid);
+            let boot_start_ticks = Some(parsed.start_ticks);
+            let is_kthread = parsed.is_kthread;
+            let name = parsed.comm;
+            let proc_cpu = parsed.cpu_ticks.map(|cpu_ticks| {
+                self.process_cpu.observe(
+                    pid_u,
+                    process_cpu::PidCpuStat {
+                        cpu_ticks,
+                        start_ticks: parsed.start_ticks,
+                    },
+                )
+            });
 
-            // One `/proc/<pid>/stat` read feeds both the identity bracket and
-            // the CPU accountant, so the counters can only describe the record
-            // the bracket just validated.
-            let has_stat = read_proc_bytes(pid_u, "stat", &mut stat_buf).is_some();
-            let stat_slice = has_stat.then_some(stat_buf.as_slice());
-            let boot_start_ticks = before_refresh
+            // Resolve cached immutable generation metadata (`uid`, `exe_path`)
+            // and check `/proc/<pid>/fd` in one pass. On a new `(pid, start_ticks)`,
+            // one `/proc/<pid>/status` read supplies UID, `VmHWM`, `VmData`, and
+            // `PR_SET_DUMPABLE=0` verification without touching `readlink("exe")`
+            // for kernel threads or non-dumpable processes.
+            let (proc_uid, exe_path, fd_handles, is_non_dumpable) = if let Some(cached) = self
+                .proc_meta
                 .get(&pid_u)
-                .copied()
-                .filter(|&before| stat_slice.and_then(parse_proc_stat_starttime) == Some(before));
-            let proc_cpu = stat_slice
-                .and_then(process_cpu::parse_pid_cpu_stat)
-                .map(|stat| self.process_cpu.observe(pid_u, stat));
-            let is_kthread = stat_slice.is_some_and(parse_proc_stat_is_kthread);
-            // One `stat("/proc/<pid>/fd")` both gives the handle count on Linux
-            // 6.2+ AND reveals same-UID non-dumpable processes (whose
-            // `/proc/<pid>/fd` is root-owned) without triggering kernel
-            // `ptrace_may_access` checks. When a same-UID process has root-owned
-            // `fd`, we inspect world-readable `/proc/<pid>/status` to distinguish
-            // unprivileged `PR_SET_DUMPABLE=0` hardening (e.g. EAC v2 on Linux)
-            // from setuid/setgid/file-capability binaries (`sudo`, `kwin_wayland`,
-            // `gamescope`, `ping`), skipping ptrace-guarded reads and broker
-            // escalation only for the former.
-            let (fd_handles, is_non_dumpable) = if is_kthread {
-                (None, false)
+                .filter(|m| m.start_ticks == parsed.start_ticks)
+            {
+                let uid = cached.uid;
+                let exe = cached.exe_path.clone();
+                let (handles, non_dumpable) = if is_kthread {
+                    (None, false)
+                } else {
+                    fd_info(
+                        pid_u,
+                        uid,
+                        current_uid,
+                        StatusSource::Scratch(&mut text_buf),
+                    )
+                };
+                (uid, exe, handles, non_dumpable)
+            } else if is_kthread {
+                let meta = ProcMetaEntry {
+                    start_ticks: parsed.start_ticks,
+                    uid: Some(0),
+                    exe_path: None,
+                };
+                self.proc_meta.insert(pid_u, meta);
+                (Some(0), None, None, false)
             } else {
-                fd_info(pid_u, proc_uid, current_uid, &mut text_buf)
+                let status_ok = read_proc_string(pid_u, "status", &mut text_buf).is_ok();
+                let summary = if status_ok {
+                    linux_telemetry::parse_proc_status_summary(&text_buf)
+                } else {
+                    linux_telemetry::ProcStatusSummary::default()
+                };
+                let uid = summary.real_uid;
+                let (handles, non_dumpable) = fd_info(
+                    pid_u,
+                    uid,
+                    current_uid,
+                    if status_ok {
+                        StatusSource::Prefetched(&text_buf)
+                    } else {
+                        StatusSource::Scratch(&mut text_buf)
+                    },
+                );
+                let exe = if non_dumpable {
+                    None
+                } else {
+                    read_proc_exe(pid_u)
+                };
+                // Verify the PID did not recycle during the first-sight reads
+                // before committing to the per-generation caches. Steady-state
+                // ticks hit `proc_meta` above and never take this branch.
+                let still_same = linux_proc_start_ticks_into(pid_u, &mut verify_stat_buf)
+                    == Some(parsed.start_ticks);
+                if still_same {
+                    self.proc_meta.insert(
+                        pid_u,
+                        ProcMetaEntry {
+                            start_ticks: parsed.start_ticks,
+                            uid,
+                            exe_path: exe.clone(),
+                        },
+                    );
+                    if status_ok {
+                        self.status_mem.insert(
+                            pid_u,
+                            StatusMemEntry {
+                                start_ticks: parsed.start_ticks,
+                                peak_bytes: summary.peak_bytes,
+                                commit_bytes: summary.commit_bytes,
+                                sampled_at: started,
+                            },
+                        );
+                    }
+                }
+                (uid, exe, handles, non_dumpable)
             };
             let desktop_evidence = if is_kthread {
                 let mut evidence = desktop_session::DesktopEvidence::default();
                 evidence.role = Some(classify::DesktopRoleEvidence::System);
                 evidence
             } else {
-                boot_start_ticks.map_or_else(desktop_session::DesktopEvidence::default, |ticks| {
-                    self.desktop_evidence
-                        .evidence(pid_u, ticks, started, !is_non_dumpable)
-                })
+                self.desktop_evidence
+                    .evidence(pid_u, parsed.start_ticks, started, !is_non_dumpable)
             };
-            // Only a process whose generation this tick bracketed (or a kernel
-            // thread proven by `PF_KTHREAD`) has an authoritative role. `None`
-            // tells the classifier that nothing was observed, so it may still
-            // use its userspace-name fallback.
             let desktop_role = if is_kthread {
                 Some(classify::DesktopRoleEvidence::System)
             } else {
-                boot_start_ticks.map(|_| desktop_evidence.role_marker())
+                Some(desktop_evidence.role_marker())
             };
             let has_window = with_own_window(
                 pid_u,
@@ -558,15 +613,18 @@ impl SystemCollector for LinuxCollector {
             // The kernel's `comm` holds at most 15 bytes; the executable or
             // argv name it was cut from is what the user knows the process by.
             // Classification above keeps the kernel name it was written for.
-            let full_name =
-                linux_telemetry::untruncated_comm(&name, p.exe(), command_line.as_deref());
+            let full_name = linux_telemetry::untruncated_comm(
+                &name,
+                exe_path.as_deref(),
+                command_line.as_deref(),
+            );
             let mut entry = ProcessEntry::new(pid_u, full_name.clone());
             entry.display = full_name;
-            entry.ppid = p.parent().map(|x| x.as_u32());
+            entry.ppid = parsed.ppid;
             entry.category = category;
             entry.desktop_role = desktop_role;
             entry.cpu_pct = proc_cpu.and_then(|cpu| cpu.pct);
-            let rss = p.memory();
+            let rss = parsed.rss_bytes;
             entry.working_set_bytes = Some(rss);
             if !is_kthread && !is_non_dumpable && rss > 0 {
                 if let Some(ticks) = boot_start_ticks {
@@ -696,7 +754,7 @@ impl SystemCollector for LinuxCollector {
                     });
             entry.cpu_time_s = proc_cpu.and_then(|cpu| cpu.cpu_time_s);
             let proc_idx = processes.len();
-            let faults = stat_slice.and_then(linux_telemetry::parse_proc_stat_faults);
+            let faults = parsed.faults;
             if is_kthread || is_non_dumpable {
                 apply_activity(&mut self.activity, &mut entry, faults, None, interval_s);
             } else {
@@ -736,7 +794,7 @@ impl SystemCollector for LinuxCollector {
             } else {
                 None
             };
-            entry.exe_path = p.exe().map(|e| e.to_path_buf());
+            entry.exe_path = exe_path;
             entry.description = entry
                 .exe_path
                 .as_deref()
@@ -752,11 +810,9 @@ impl SystemCollector for LinuxCollector {
                     entry.exe_path.as_deref(),
                 )
             };
-            entry.user = p
-                .user_id()
-                .and_then(|uid| username_for_uid(&self.users, uid));
-            entry.status = match p.status() {
-                sysinfo::ProcessStatus::Stop => ProcStatus::Suspended,
+            entry.user = proc_uid.and_then(|uid| self.uid_names.get(&uid).cloned());
+            entry.status = match parsed.state {
+                b'T' => ProcStatus::Suspended,
                 _ => ProcStatus::Running,
             };
             if sessions_available {
@@ -768,17 +824,17 @@ impl SystemCollector for LinuxCollector {
                     })
                 });
             }
-            entry.threads = stat_slice.and_then(linux_telemetry::parse_proc_stat_num_threads);
+            entry.threads = parsed.num_threads;
             thread_total += entry.threads.map_or(1, |n| n as usize);
             entry.handles = fd_handles;
             entry.command_line = command_line;
-            entry.priority = proc_priority(stat_slice);
+            entry.priority = parsed
+                .nice
+                .map_or(PriorityClass::Unknown, priority_for_nice);
             entry.power_throttled = if is_kthread {
                 None
             } else {
-                stat_slice
-                    .and_then(linux_telemetry::parse_proc_stat_policy)
-                    .map(|pol| pol == libc::SCHED_IDLE as u32)
+                parsed.policy.map(|pol| pol == libc::SCHED_IDLE as u32)
             };
             entry.elevated = entry.user.as_deref().map(|u| u == "root");
             classification_ctx.push((name, has_window, desktop_evidence));
@@ -786,6 +842,7 @@ impl SystemCollector for LinuxCollector {
         }
         self.desktop_evidence.retain_live(&live_pids);
         self.process_cpu.retain_live(&live_pids);
+        self.proc_meta.retain(|pid, _| live_pids.contains(pid));
         self.cmdlines.retain(|pid, _| live_pids.contains(pid));
         self.private_ws.retain(|pid, _| live_pids.contains(pid));
         self.status_mem.retain(|pid, _| live_pids.contains(pid));
@@ -1542,11 +1599,43 @@ fn collect_disks(
     (out, volume_infos)
 }
 
-fn username_for_uid(users: &sysinfo::Users, uid: &sysinfo::Uid) -> Option<String> {
-    users
-        .iter()
-        .find(|u| u.id() == uid)
-        .map(|u| u.name().to_string())
+fn parse_pid_bytes(bytes: &[u8]) -> Option<u32> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut pid: u32 = 0;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        pid = pid.checked_mul(10)?.checked_add(u32::from(b - b'0'))?;
+    }
+    Some(pid)
+}
+
+fn list_proc_pids() -> Vec<u32> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let mut pids = Vec::with_capacity(256);
+    for entry in entries.flatten() {
+        if let Some(pid) = parse_pid_bytes(entry.file_name().as_bytes()) {
+            pids.push(pid);
+        }
+    }
+    pids
+}
+
+fn read_proc_exe(pid: u32) -> Option<std::path::PathBuf> {
+    let path = ProcPath::for_pid(pid, "exe")?;
+    std::fs::read_link(path.as_path()).ok()
+}
+
+fn linux_page_size() -> u64 {
+    // SAFETY: `sysconf(_SC_PAGESIZE)` has no memory-safety preconditions.
+    let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    u64::try_from(size).ok().filter(|&v| v > 0).unwrap_or(4096)
 }
 
 fn merge_child_app_groups(processes: &mut [ProcessEntry]) {
@@ -2009,6 +2098,11 @@ fn is_same_uid_non_dumpable_owner(proc_uid: Option<u32>, fd_uid: u32, current_ui
     current_uid != 0 && proc_uid == Some(current_uid) && fd_uid != current_uid
 }
 
+enum StatusSource<'a> {
+    Prefetched(&'a str),
+    Scratch(&'a mut String),
+}
+
 /// Inspect `/proc/<pid>/fd` with one `stat` call to return
 /// `(fd_count, is_unprivileged_non_dumpable)`.
 ///
@@ -2024,7 +2118,7 @@ fn fd_info(
     pid: u32,
     proc_uid: Option<u32>,
     current_uid: u32,
-    status_buf: &mut String,
+    status_source: StatusSource<'_>,
 ) -> (Option<u32>, bool) {
     use std::os::unix::fs::MetadataExt;
     let Some(path) = ProcPath::for_pid(pid, "fd") else {
@@ -2036,8 +2130,15 @@ fn fd_info(
     };
     let same_uid_root_fd = is_same_uid_non_dumpable_owner(proc_uid, meta.uid(), current_uid);
     let unprivileged_non_dumpable = same_uid_root_fd
-        && read_proc_string(pid, "status", status_buf).is_ok()
-        && linux_telemetry::status_is_unprivileged_same_uid(status_buf, current_uid);
+        && match status_source {
+            StatusSource::Prefetched(status) => {
+                linux_telemetry::status_is_unprivileged_same_uid(status, current_uid)
+            }
+            StatusSource::Scratch(status_buf) => {
+                read_proc_string(pid, "status", status_buf).is_ok()
+                    && linux_telemetry::status_is_unprivileged_same_uid(status_buf, current_uid)
+            }
+        };
     // Linux 6.2+ reports the number of open descriptors as the directory's
     // size, one `stat` instead of listing every descriptor. Older kernels
     // report 0, which is also what a process with no descriptors shows, so 0
@@ -2059,7 +2160,7 @@ fn fd_info(
 #[cfg(test)]
 fn fd_count(pid: u32) -> Option<u32> {
     let mut buf = String::new();
-    fd_info(pid, None, 0, &mut buf).0
+    fd_info(pid, None, 0, StatusSource::Scratch(&mut buf)).0
 }
 
 fn proc_cmdline(pid: u32) -> Option<String> {
@@ -2108,15 +2209,6 @@ fn cached_cmdline(
         },
     );
     cmdline
-}
-
-/// Priority class for the `/proc/<pid>/stat` record the sample loop already
-/// read. Parsing after the final ')' avoids spaces and parentheses in process
-/// names corrupting positional fields.
-fn proc_priority(stat_bytes: Option<&[u8]>) -> PriorityClass {
-    stat_bytes
-        .and_then(linux_telemetry::parse_proc_stat_nice)
-        .map_or(PriorityClass::Unknown, priority_for_nice)
 }
 
 /// The nice value `set_priority` writes for each class, and the anchors
@@ -3472,6 +3564,7 @@ fn parse_proc_stat_starttime(pid_stat: &[u8]) -> Option<i64> {
 }
 
 /// True when `/proc/<pid>/stat` field 9 (`flags`) carries `PF_KTHREAD` (`0x00200000`).
+#[cfg(test)]
 fn parse_proc_stat_is_kthread(pid_stat: &[u8]) -> bool {
     const PF_KTHREAD: u64 = 0x0020_0000;
     let Some(after_comm) = pid_stat
@@ -3618,36 +3711,26 @@ pub(super) fn process_start_ticks_optional(pid: u32) -> Option<u64> {
         .and_then(|ticks| u64::try_from(ticks).ok())
 }
 
-/// What each tick asks sysinfo for per process. Everything else (CPU, command
-/// line, identity) is read from `/proc` by the collector itself.
-fn process_refresh_kind() -> ProcessRefreshKind {
-    ProcessRefreshKind::nothing()
-        .with_memory()
-        .with_user(UpdateKind::OnlyIfNotSet)
-        .with_exe(UpdateKind::OnlyIfNotSet)
-        // Tasks would make sysinfo list and parse every thread of every
-        // process each tick (thousands of `/proc/<pid>/task/<tid>/stat`
-        // reads); the thread count comes from the process' own stat record.
-        .without_tasks()
-}
-
 pub fn create_collector() -> LinuxCollector {
+    let users = sysinfo::Users::new_with_refreshed_list().expect("sysinfo supports this system");
+    let uid_names: HashMap<u32, String> = users
+        .iter()
+        .map(|u| (**u.id(), u.name().to_string()))
+        .collect();
     LinuxCollector {
-        // Not `System::new_all()`: that also reads every process' environment,
-        // working directory and threads, none of which a tick uses. The process
-        // list is still filled here, so the first tick's identity bracket has
-        // a generation to compare against; the CPU list feeds the core-count
-        // fallback and the frequency probe.
+        // Not `System::new_all()`: process enumeration runs directly over
+        // `/proc` in one pass; `sysinfo::System` supplies only RAM/swap and
+        // the CPU list (fallback core count and frequency probe).
         sys: System::new_with_specifics(
             RefreshKind::nothing()
                 .with_cpu(sysinfo::CpuRefreshKind::nothing())
-                .with_memory(MemoryRefreshKind::nothing().with_ram().with_swap())
-                .with_processes(process_refresh_kind()),
+                .with_memory(MemoryRefreshKind::nothing().with_ram().with_swap()),
         )
         .expect("sysinfo supports this system"),
         disks: Disks::new_with_refreshed_list().expect("sysinfo supports this system"),
         networks: Networks::new_with_refreshed_list().expect("sysinfo supports this system"),
-        users: sysinfo::Users::new_with_refreshed_list().expect("sysinfo supports this system"),
+        uid_names,
+        page_size: linux_page_size(),
         cpu_stats: cpu_stat::CpuStatSampler::default(),
         process_cpu: process_cpu::ProcessCpuSampler::new(linux_clk_tck()),
         prev_net_totals: HashMap::new(),
@@ -3655,6 +3738,7 @@ pub fn create_collector() -> LinuxCollector {
         first_tick_done: false,
         demand: TelemetryDemand::core(),
         background: false,
+        proc_meta: HashMap::new(),
         cmdlines: HashMap::new(),
         cache_kb: cache_totals_kb(&read_cache_indexes()),
         window_observer: x11_windows::WindowObserver::new(),

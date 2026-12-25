@@ -396,6 +396,94 @@ impl IconCache {
             .fetch_add(requested.len() as u64, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Speculatively prefetch icons for borrowed executable paths without
+    /// allocating intermediate `Vec`/`HashSet`/`String` buffers for paths that
+    /// are already cached, queued, or backing off. Returns the number of
+    /// non-empty usable paths inspected.
+    pub fn prefetch_paths<'a>(
+        &self,
+        actions: &Arc<dyn tm_platform::actions::PlatformActions>,
+        paths: impl IntoIterator<Item = &'a std::path::Path>,
+    ) -> usize {
+        let mut seen = 0usize;
+        let mut requested: Vec<String> = Vec::new();
+        {
+            let mut inner = sync::lock(&self.inner);
+            let base_in_flight = self.in_flight.load(std::sync::atomic::Ordering::Relaxed);
+            for path in paths {
+                let raw = path.to_string_lossy();
+                let Some(key) = icon_lookup_key(&raw) else {
+                    continue;
+                };
+                seen += 1;
+                if inner.tex.contains_key(key)
+                    || inner.queued.contains(key)
+                    || inner.failed.get(key).is_some_and(Failure::waiting)
+                {
+                    continue;
+                }
+                if base_in_flight + requested.len() >= PREFETCH_CAP {
+                    continue;
+                }
+                let owned = key.to_string();
+                inner.queued.insert(owned.clone());
+                requested.push(owned);
+            }
+        }
+        if !requested.is_empty() {
+            self.ensure_worker(actions);
+            for key in &requested {
+                self.send_request(key);
+            }
+            self.prefetched
+                .fetch_add(requested.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        seen
+    }
+
+    /// Speculatively prefetch icons for borrowed lookup keys (`&str`) without
+    /// allocating for keys that are already cached, queued, or backing off.
+    /// Returns the number of non-empty usable keys inspected.
+    pub fn prefetch_keys<'a>(
+        &self,
+        actions: &Arc<dyn tm_platform::actions::PlatformActions>,
+        keys: impl IntoIterator<Item = &'a str>,
+    ) -> usize {
+        let mut seen = 0usize;
+        let mut requested: Vec<String> = Vec::new();
+        {
+            let mut inner = sync::lock(&self.inner);
+            let base_in_flight = self.in_flight.load(std::sync::atomic::Ordering::Relaxed);
+            for raw in keys {
+                let Some(key) = icon_lookup_key(raw) else {
+                    continue;
+                };
+                seen += 1;
+                if inner.tex.contains_key(key)
+                    || inner.queued.contains(key)
+                    || inner.failed.get(key).is_some_and(Failure::waiting)
+                {
+                    continue;
+                }
+                if base_in_flight + requested.len() >= PREFETCH_CAP {
+                    continue;
+                }
+                let owned = key.to_string();
+                inner.queued.insert(owned.clone());
+                requested.push(owned);
+            }
+        }
+        if !requested.is_empty() {
+            self.ensure_worker(actions);
+            for key in &requested {
+                self.send_request(key);
+            }
+            self.prefetched
+                .fetch_add(requested.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        seen
+    }
+
     /// Resolve `key` against the cache, scheduling background extraction when
     /// it is unknown and uploading up to [`UPLOAD_BUDGET`] freshly decoded
     /// results per pass. Never blocks; starts its worker on first use.

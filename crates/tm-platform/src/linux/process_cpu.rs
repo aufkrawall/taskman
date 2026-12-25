@@ -135,6 +135,7 @@ impl ProcessCpuSampler {
 ///
 /// Field two is the command name and may contain spaces, `)` bytes and
 /// non-UTF-8 data. Fixed fields therefore begin only after the final `)`.
+#[cfg(test)]
 pub fn parse_pid_cpu_stat(input: &[u8]) -> Option<PidCpuStat> {
     let close = input.iter().rposition(|&byte| byte == b')')?;
     let parse_u64 = |field: &[u8]| std::str::from_utf8(field).ok()?.parse::<u64>().ok();

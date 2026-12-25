@@ -970,115 +970,174 @@ impl Default for State {
 
 pub struct Cache {
     pub key: (u64, u64, String, ColumnId, SortOrder, u64),
+    pub snap: Arc<tm_core::model::Snapshot>,
     pub rows: Vec<Row>,
+    /// Lazy per-snapshot formatted strings for allocating numeric cells of
+    /// painted rows, avoiding both full-table formatting on tick and repeated
+    /// per-frame formatting on idle/hover repaints.
+    cells: HashMap<(usize, ColumnId), String>,
 }
 
+/// Lightweight display entry referencing a process in [`Cache::snap`].
+///
+/// Cell strings are formatted lazily for visible columns of visible rows via
+/// [`format_field`] instead of allocating ~39 `String`s for every process on
+/// every tick.
 pub struct Row {
     pub pid: u32,
     pub start_epoch_s: Option<i64>,
-    pub name: String,
-    pub icon_path: Option<String>,
+    pub proc_idx: usize,
     pub depth: usize,
     pub children: bool,
-    pub pid_s: String,
-    pub status: String,
-    pub proc_status: ProcStatus,
-    pub power_throttled: bool,
-    pub user: String,
-    pub user_sid: String,
-    pub cpu_s: String,
-    pub mem_s: String,
-    pub net_s: String,
-    pub net_recv_s: String,
-    pub net_send_s: String,
-    pub platform: String,
-    pub elevated: String,
-    pub uac: String,
-    pub gpu_util_s: String,
-    pub gpu_engine_s: String,
-    pub priority_s: String,
-    pub threads_s: String,
-    pub handles_s: String,
-    pub cpu_time_s: String,
-    pub commit_s: String,
-    pub peak_mem_s: String,
-    pub working_set_s: String,
-    pub shared_working_set_s: String,
-    pub gpu_dedicated_s: String,
-    pub gpu_shared_s: String,
-    pub description_s: String,
-    pub publisher_s: String,
-    pub ppid_s: String,
-    pub session_id_s: String,
-    pub image_path_s: String,
-    pub page_faults_s: String,
-    pub io_total_s: String,
-    pub io_read_s: String,
-    pub io_write_s: String,
-    pub disk_activity_s: String,
-    pub io_ops_s: String,
-    pub hard_faults_s: String,
-    pub command_line_s: String,
-    /// True when the per-process CPU accountant could not attribute a share to
-    /// this row in the window, so its CPU cell reads "—" for lack of a
-    /// measurement rather than for lack of load.
-    pub cpu_unknown: bool,
-    /// True when the per-process network source (an ETW session) produced
-    /// nothing for this row, so its network cells read "—" for lack of a
-    /// source rather than for lack of traffic.
-    pub net_unknown: bool,
-    /// Same for the per-process disk service-time source.
-    pub disk_activity_unknown: bool,
-    /// Same for the GPU utilization/memory sources.
-    pub gpu_unknown: bool,
-    /// True when the Memory cell is the RSS fallback rather than the private
-    /// working set, so the cell can say which of the two it is showing (see
-    /// [`value_columns::mem_is_rss`]).
-    pub mem_rss_fallback: bool,
 }
 
 impl Row {
-    pub fn field(&self, cid: ColumnId) -> &str {
-        match cid {
-            ColumnId::Name => &self.name,
-            ColumnId::Pid => &self.pid_s,
-            ColumnId::Status => &self.status,
-            ColumnId::User => &self.user,
-            ColumnId::UserSid => &self.user_sid,
-            ColumnId::Cpu => &self.cpu_s,
-            ColumnId::Memory => &self.mem_s,
-            ColumnId::Network => &self.net_s,
-            ColumnId::NetworkReceive => &self.net_recv_s,
-            ColumnId::NetworkSend => &self.net_send_s,
-            ColumnId::Platform => &self.platform,
-            ColumnId::Elevated => &self.elevated,
-            ColumnId::Uac => &self.uac,
-            ColumnId::GpuUtil => &self.gpu_util_s,
-            ColumnId::GpuEngine => &self.gpu_engine_s,
-            ColumnId::Priority => &self.priority_s,
-            ColumnId::Threads => &self.threads_s,
-            ColumnId::Handles => &self.handles_s,
-            ColumnId::CpuTime => &self.cpu_time_s,
-            ColumnId::Commit => &self.commit_s,
-            ColumnId::PeakMemory => &self.peak_mem_s,
-            ColumnId::WorkingSet => &self.working_set_s,
-            ColumnId::SharedWorkingSet => &self.shared_working_set_s,
-            ColumnId::GpuDedicated => &self.gpu_dedicated_s,
-            ColumnId::GpuShared => &self.gpu_shared_s,
-            ColumnId::Description => &self.description_s,
-            ColumnId::Publisher => &self.publisher_s,
-            ColumnId::ParentPid => &self.ppid_s,
-            ColumnId::SessionId => &self.session_id_s,
-            ColumnId::ImagePath => &self.image_path_s,
-            ColumnId::PageFaults => &self.page_faults_s,
-            ColumnId::IoTotal => &self.io_total_s,
-            ColumnId::IoRead => &self.io_read_s,
-            ColumnId::IoWrite => &self.io_write_s,
-            ColumnId::DiskActivity => &self.disk_activity_s,
-            ColumnId::IoOps => &self.io_ops_s,
-            ColumnId::HardFaults => &self.hard_faults_s,
-            ColumnId::CommandLine => &self.command_line_s,
+    #[inline]
+    fn process<'a>(&self, snap: &'a tm_core::model::Snapshot) -> &'a ProcessEntry {
+        &snap.processes[self.proc_idx]
+    }
+}
+
+/// Format a single column cell directly from `p`, borrowing from `p` or static
+/// strings wherever possible so non-numeric columns and missing telemetry
+/// allocate nothing.
+fn format_field<'a>(p: &'a ProcessEntry, cid: ColumnId) -> std::borrow::Cow<'a, str> {
+    use std::borrow::Cow;
+    match cid {
+        ColumnId::Name => Cow::Borrowed(detail_name(p)),
+        ColumnId::Pid => Cow::Owned(p.pid.to_string()),
+        ColumnId::Status => process_status_text(p),
+        ColumnId::User => Cow::Borrowed(p.user.as_deref().unwrap_or("—")),
+        ColumnId::UserSid => Cow::Borrowed(p.user_sid.as_deref().unwrap_or("—")),
+        ColumnId::Cpu => p.cpu_pct.map_or(Cow::Borrowed("—"), |v| {
+            Cow::Owned(format::format_cpu_detail(v))
+        }),
+        ColumnId::Memory => Cow::Owned(format::format_k(p.mem_bytes)),
+        ColumnId::Network => option_rate_cow(process_network_rate(p)),
+        ColumnId::NetworkReceive => option_rate_cow(p.net_recv_bps),
+        ColumnId::NetworkSend => option_rate_cow(p.net_sent_bps),
+        ColumnId::Platform => Cow::Borrowed(match p.wow64 {
+            Some(true) => i18n::tr(K::Bit32),
+            Some(false) => i18n::tr(K::Bit64),
+            None => "—",
+        }),
+        ColumnId::Elevated => Cow::Borrowed(match p.elevated {
+            Some(true) => i18n::tr(K::Yes),
+            Some(false) => i18n::tr(K::No),
+            None => i18n::tr(K::UacUnknown),
+        }),
+        ColumnId::Uac => Cow::Borrowed(match p.uac_virtualization {
+            Some(UacVirtualization::Enabled) => i18n::tr(K::EnabledWord),
+            Some(UacVirtualization::Disabled) => i18n::tr(K::DisabledWord),
+            Some(UacVirtualization::NotAllowed) => i18n::tr(K::NotAllowed),
+            _ => i18n::tr(K::UacUnknown),
+        }),
+        ColumnId::GpuUtil => p.gpu_util_pct.map_or(Cow::Borrowed("—"), |v| {
+            Cow::Owned(format::format_pct_cell(v))
+        }),
+        ColumnId::GpuEngine => Cow::Borrowed(p.gpu_engine_label.as_deref().unwrap_or("—")),
+        ColumnId::Priority => Cow::Borrowed(priority_label(p.priority)),
+        ColumnId::Threads => p
+            .threads
+            .map_or(Cow::Borrowed("—"), |v| Cow::Owned(v.to_string())),
+        ColumnId::Handles => p
+            .handles
+            .map_or(Cow::Borrowed("—"), |v| Cow::Owned(v.to_string())),
+        ColumnId::CpuTime => p
+            .cpu_time_s
+            .map_or(Cow::Borrowed("—"), |v| Cow::Owned(format!("{v:.2} s"))),
+        ColumnId::Commit => opt_u64_bytes_cow(p.commit_bytes),
+        ColumnId::PeakMemory => opt_u64_bytes_cow(p.peak_mem_bytes),
+        ColumnId::WorkingSet => opt_u64_bytes_cow(p.working_set_bytes),
+        ColumnId::SharedWorkingSet => opt_u64_bytes_cow(p.shared_working_set_bytes()),
+        ColumnId::GpuDedicated => opt_u64_bytes_cow(p.gpu_dedicated_bytes),
+        ColumnId::GpuShared => opt_u64_bytes_cow(p.gpu_shared_bytes),
+        ColumnId::Description => Cow::Borrowed(
+            p.description
+                .as_deref()
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or(p.display.as_str()),
+        ),
+        ColumnId::Publisher => Cow::Borrowed(p.company.as_deref().unwrap_or("—")),
+        ColumnId::ParentPid => p
+            .ppid
+            .map_or(Cow::Borrowed("—"), |v| Cow::Owned(v.to_string())),
+        ColumnId::SessionId => p
+            .session_id
+            .map_or(Cow::Borrowed("—"), |v| Cow::Owned(v.to_string())),
+        ColumnId::ImagePath => p
+            .exe_path
+            .as_deref()
+            .map_or(Cow::Borrowed("—"), |path| path.to_string_lossy()),
+        ColumnId::PageFaults => p.page_faults_per_s.map_or(Cow::Borrowed("—"), |v| {
+            Cow::Owned(format::format_thousands(v.into()))
+        }),
+        ColumnId::IoTotal => Cow::Owned(format::format_rate(process_io_total_rate(p))),
+        ColumnId::IoRead => Cow::Owned(format::format_bytes_loc(p.disk_read_total)),
+        ColumnId::IoWrite => Cow::Owned(format::format_bytes_loc(p.disk_write_total)),
+        ColumnId::DiskActivity => p.disk_active_pct.map_or(Cow::Borrowed("—"), |v| {
+            Cow::Owned(format::format_pct_cell(v))
+        }),
+        ColumnId::IoOps => opt_per_second_cow(p.io_ops_per_s),
+        ColumnId::HardFaults => opt_per_second_cow(p.hard_faults_per_s),
+        ColumnId::CommandLine => Cow::Borrowed(p.command_line.as_deref().unwrap_or("—")),
+    }
+}
+
+/// Format `cid` for `proc_idx`, memoizing allocated strings inside `cells`
+/// while returning borrowed process/static slices directly with zero lookups.
+fn cached_field<'a>(
+    cells: &'a mut HashMap<(usize, ColumnId), String>,
+    proc_idx: usize,
+    p: &'a ProcessEntry,
+    cid: ColumnId,
+) -> &'a str {
+    // Non-allocating columns borrow straight from `p` or static i18n tables.
+    match cid {
+        ColumnId::Name => return detail_name(p),
+        ColumnId::User => return p.user.as_deref().unwrap_or("—"),
+        ColumnId::UserSid => return p.user_sid.as_deref().unwrap_or("—"),
+        ColumnId::Platform => {
+            return match p.wow64 {
+                Some(true) => i18n::tr(K::Bit32),
+                Some(false) => i18n::tr(K::Bit64),
+                None => "—",
+            };
         }
+        ColumnId::Elevated => {
+            return match p.elevated {
+                Some(true) => i18n::tr(K::Yes),
+                Some(false) => i18n::tr(K::No),
+                None => i18n::tr(K::UacUnknown),
+            };
+        }
+        ColumnId::Uac => {
+            return match p.uac_virtualization {
+                Some(UacVirtualization::Enabled) => i18n::tr(K::EnabledWord),
+                Some(UacVirtualization::Disabled) => i18n::tr(K::DisabledWord),
+                Some(UacVirtualization::NotAllowed) => i18n::tr(K::NotAllowed),
+                _ => i18n::tr(K::UacUnknown),
+            };
+        }
+        ColumnId::GpuEngine => return p.gpu_engine_label.as_deref().unwrap_or("—"),
+        ColumnId::Priority => return priority_label(p.priority),
+        ColumnId::Description => {
+            return p
+                .description
+                .as_deref()
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or(p.display.as_str());
+        }
+        ColumnId::Publisher => return p.company.as_deref().unwrap_or("—"),
+        ColumnId::CommandLine => return p.command_line.as_deref().unwrap_or("—"),
+        _ => {}
+    }
+    match cells.entry((proc_idx, cid)) {
+        std::collections::hash_map::Entry::Occupied(e) => e.into_mut().as_str(),
+        std::collections::hash_map::Entry::Vacant(e) => match format_field(p, cid) {
+            std::borrow::Cow::Borrowed(s) => s,
+            std::borrow::Cow::Owned(s) => e.insert(s).as_str(),
+        },
     }
 }
 
@@ -1241,20 +1300,29 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
     let mut cache = app.details_state.cache.take();
     let stale = cache.as_ref().is_none_or(|c| c.key != key);
     if stale {
+        let reuse_cells = cache
+            .as_mut()
+            .filter(|c| c.key.0 == key.0 && c.key.1 == key.1)
+            .map(|c| std::mem::take(&mut c.cells))
+            .unwrap_or_default();
         let rows = build_rows(&snap, &key.2, key.3, key.4, &app.details_state.collapsed);
         // Warm every icon the rebuilt rows will ask for, once, before their
         // first paint: the paint path may only ask for the rows it shows, and
         // a row whose icon is still pending paints an empty cell.
-        let keys = crate::app::icon_prefetch_keys(rows.iter().map(|row| row.icon_path.as_deref()));
-        app.prefetch_icons(keys);
+        app.prefetch_icon_paths(
+            rows.iter()
+                .filter_map(|row| row.process(&snap).exe_path.as_deref()),
+        );
         cache = Some(Cache {
             key: key.clone(),
+            snap: snap.clone(),
             rows,
+            cells: reuse_cells,
         });
         app.note_table_model_rebuild();
     }
-    let rows = match cache.as_ref() {
-        Some(cache) => &cache.rows,
+    let (cached_snap, rows, cached_cells) = match cache.as_mut() {
+        Some(cache) => (&cache.snap, &cache.rows, &mut cache.cells),
         None => return,
     };
 
@@ -1280,7 +1348,7 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
             let selected = app.selection.primary().map(|p| p.pid);
             let candidates = rows
                 .iter()
-                .map(|row| (row.pid, row.name.as_str()))
+                .map(|row| (row.pid, row.process(cached_snap).name.as_str()))
                 .collect::<Vec<_>>();
             if let Some(pid) = search::type_ahead_match(candidates, selected, &typed)
                 && let Some(row) = rows.iter().find(|row| row.pid == pid)
@@ -1292,7 +1360,7 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
         handle_keyboard_navigation(app, ui.ctx(), rows, dialog_open);
     }
 
-    prepare_auto_fit_widths(ui, &mut table, &visible_cols, rows);
+    prepare_auto_fit_widths(ui, &mut table, &visible_cols, cached_snap, rows);
 
     let avail = tablekit::table_avail(ui);
     let sorted_pos = visible_cols
@@ -1348,21 +1416,21 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
         focus_row,
         Some(anchor),
         |ui, table, _avail, _content_w, range| {
+            let pointer = ui.input(|input| input.pointer.hover_pos());
             for i in range {
                 let Some(row) = rows.get(i) else { continue };
+                let proc = row.process(cached_snap);
                 let selected = app.selection.contains_pid(row.pid);
                 let (rect, resp) = table.row(ui, &pal, selected, (row.pid, row.start_epoch_s));
-                table.describe_row(ui, &resp, &row.name, i);
+                table.describe_row(ui, &resp, &proc.name, i);
                 // A clipped cell cannot show its content; the full value
                 // becomes the row tooltip when that cell is under the pointer.
                 let mut truncated_tip: Option<String> = None;
-                let pointer = ui.input(|input| input.pointer.hover_pos());
 
                 // Name decorations follow the Name column even after it has
                 // been moved away from the first position.
                 for (pos, spec) in visible_cols.iter().enumerate() {
                     let cid = spec.cid;
-                    let text = row.field(cid);
                     if cid == ColumnId::Name {
                         let cell = table.col_rect(pos, rect);
                         let indented_cell =
@@ -1380,31 +1448,32 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
                         }
                         // One lookup per distinct image per frame, not per row
                         // (see `TmTable::row_icon`).
-                        let tex = table.row_icon(
-                            ui.ctx(),
-                            &app.shared.icons,
-                            &app.actions,
-                            row.icon_path.as_deref(),
-                        );
+                        let icon_path = proc.exe_path.as_deref().map(|p| p.to_string_lossy());
+                        let icon_key = icon_path
+                            .as_deref()
+                            .and_then(crate::icon_cache::usable_icon_path);
+                        let tex =
+                            table.row_icon(ui.ctx(), &app.shared.icons, &app.actions, icon_key);
                         table.icon_cell(ui, indented_cell, tex.as_ref());
                         let name_x = cell.left() + 56.0 + row.depth as f32 * TREE_INDENT;
                         if pointer.is_some_and(|pos| cell.contains(pos))
-                            && tablekit::text_width(ui, &row.name, tablekit::FONT_ROW) + 10.0
+                            && tablekit::text_width(ui, &proc.name, tablekit::FONT_ROW) + 10.0
                                 > cell.right() - name_x
                         {
-                            truncated_tip = Some(row.name.clone());
+                            truncated_tip = Some(proc.name.clone());
                         }
                         ui.painter_at(cell).text(
                             egui::Pos2::new(name_x, rect.center().y),
                             egui::Align2::LEFT_CENTER,
-                            &row.name,
+                            &proc.name,
                             egui::FontId::proportional(tablekit::FONT_ROW),
                             pal.text,
                         );
                     } else if cid == ColumnId::Status {
+                        let text = cached_field(cached_cells, row.proc_idx, proc, cid);
                         let cell = table.col_rect(pos, rect);
                         let mut x = cell.left() + 10.0;
-                        if row.proc_status == ProcStatus::Suspended {
+                        if proc.status == ProcStatus::Suspended {
                             let r = egui::Rect::from_center_size(
                                 egui::Pos2::new(x + 8.0, rect.center().y),
                                 egui::vec2(16.0, 16.0),
@@ -1412,7 +1481,7 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
                             crate::icons::draw_at(ui, r, Icon::Pause, pal.warn_orange);
                             x += 20.0;
                         }
-                        if row.power_throttled {
+                        if proc.power_throttled == Some(true) {
                             let r = egui::Rect::from_center_size(
                                 egui::Pos2::new(x + 8.0, rect.center().y),
                                 egui::vec2(16.0, 16.0),
@@ -1420,9 +1489,9 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
                             crate::icons::draw_at(ui, r, Icon::Leaf, pal.ok_green);
                             x += 20.0;
                         }
-                        let text_color = if row.proc_status == ProcStatus::Suspended {
+                        let text_color = if proc.status == ProcStatus::Suspended {
                             pal.warn_orange
-                        } else if row.proc_status == ProcStatus::NotResponding {
+                        } else if proc.status == ProcStatus::NotResponding {
                             pal.heat_high
                         } else {
                             pal.text
@@ -1435,6 +1504,7 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
                             text_color,
                         );
                     } else if cid_is_numeric(cid) {
+                        let text = cached_field(cached_cells, row.proc_idx, proc, cid);
                         let cell = table.col_rect(pos, rect);
                         ui.painter_at(cell).text(
                             egui::Pos2::new(cell.right() - 10.0, rect.center().y),
@@ -1446,13 +1516,15 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
                     } else if pointer
                         .is_some_and(|pointer| table.col_rect(pos, rect).contains(pointer))
                     {
+                        let text = cached_field(cached_cells, row.proc_idx, proc, cid);
                         // The clipped-text answer is only consumed for the cell
                         // under the pointer, so only that one is measured; the
                         // rest are painted without a text layout each.
                         if table.text_cell(ui, rect, pos, text, &pal, false) {
-                            truncated_tip = Some(text.to_string());
+                            truncated_tip = Some(text.to_owned());
                         }
                     } else {
+                        let text = cached_field(cached_cells, row.proc_idx, proc, cid);
                         table.text_cell_unmeasured(ui, rect, pos, text, &pal, false);
                     }
                 }
@@ -1462,7 +1534,7 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
                 // pointer; then a clipped cell shows its full value.
                 // on_hover_text consumes the response, so both attach before
                 // the context menu does.
-                let unknown_tip = cell_note_tip(ui, table, rect, &visible_cols, row);
+                let unknown_tip = cell_note_tip(ui, table, rect, &visible_cols, proc);
                 let hovering_cmd_target = pointer.is_some_and(|pt| {
                     visible_cols.iter().enumerate().any(|(pos, col)| {
                         matches!(col.cid, ColumnId::Name | ColumnId::CommandLine)
@@ -1471,11 +1543,15 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
                 });
                 let fallback_tip = match (
                     truncated_tip,
-                    hovering_cmd_target.then(|| command_line_tip(row)).flatten(),
+                    hovering_cmd_target
+                        .then(|| command_line_tip(proc))
+                        .flatten(),
                 ) {
-                    (Some(trunc), Some(cmd)) if trunc != cmd => Some(format!("{trunc}\n{cmd}")),
+                    (Some(trunc), Some(cmd)) if trunc != cmd.as_ref() => {
+                        Some(format!("{trunc}\n{cmd}"))
+                    }
                     (Some(trunc), _) => Some(trunc),
-                    (None, Some(cmd)) => Some(cmd.to_string()),
+                    (None, Some(cmd)) => Some(cmd.into_owned()),
                     (None, None) => None,
                 };
                 if resp.hovered() {
@@ -1585,29 +1661,21 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
     select_columns_dialog(app, &ctx_from(ui), &pal);
 }
 
-/// Name for the Details list: the image name, and nothing else.
-///
-/// Details is the diagnostic page. It shows `svchost.exe`, not "Host Process
-/// for Windows Services" — the description is the ambiguous half (a dozen
-/// processes share one) and it is available as its own optional column for
-/// anyone who wants it. The friendly name belongs on Processes, which is the
-/// app list.
-fn detail_name(p: &ProcessEntry) -> String {
-    p.name.clone()
-}
-
-fn command_line_tip(row: &Row) -> Option<&str> {
-    let value = row.command_line_s.as_str();
-    if !value.trim().is_empty() && value != "—" {
-        return Some(value);
+fn command_line_tip(p: &ProcessEntry) -> Option<std::borrow::Cow<'_, str>> {
+    if let Some(value) = p.command_line.as_deref()
+        && !value.trim().is_empty()
+        && value != "—"
+    {
+        return Some(std::borrow::Cow::Borrowed(value));
     }
-    let image = row.image_path_s.as_str();
-    if !image.trim().is_empty() && image != "—" {
-        return Some(image);
+    if let Some(path) = p.exe_path.as_deref() {
+        let image = path.to_string_lossy();
+        if !image.trim().is_empty() && image != "—" {
+            return Some(image);
+        }
     }
-    let name = row.name.as_str();
-    if !name.trim().is_empty() {
-        return Some(name);
+    if !p.name.trim().is_empty() {
+        return Some(std::borrow::Cow::Borrowed(p.name.as_str()));
     }
     None
 }
@@ -1747,6 +1815,7 @@ fn prepare_auto_fit_widths(
     ui: &egui::Ui,
     table: &mut tablekit::TmTable,
     visible_cols: &[ColSpec],
+    snap: &tm_core::model::Snapshot,
     rows: &[Row],
 ) {
     if !tablekit::auto_fit_wanted(ui) {
@@ -1756,17 +1825,18 @@ fn prepare_auto_fit_widths(
     for spec in visible_cols {
         let mut width = tablekit::text_width(ui, spec.label(), tablekit::FONT_HDR_LABEL) + 28.0;
         for row in rows {
+            let proc = row.process(snap);
             let extra = if spec.cid == ColumnId::Name {
                 66.0 + row.depth as f32 * TREE_INDENT
             } else if spec.cid == ColumnId::Status {
-                let glyphs = u8::from(row.proc_status == ProcStatus::Suspended)
-                    + u8::from(row.power_throttled);
+                let glyphs = u8::from(proc.status == ProcStatus::Suspended)
+                    + u8::from(proc.power_throttled == Some(true));
                 22.0 + f32::from(glyphs) * 20.0
             } else {
                 22.0
             };
-            width = width
-                .max(tablekit::text_width(ui, row.field(spec.cid), tablekit::FONT_ROW) + extra);
+            let text = format_field(proc, spec.cid);
+            width = width.max(tablekit::text_width(ui, text.as_ref(), tablekit::FONT_ROW) + extra);
         }
         widths.push(width);
     }
@@ -2046,24 +2116,44 @@ fn priority_label(p: PriorityClass) -> &'static str {
     }
 }
 
-fn opt_u64_bytes(v: Option<u64>) -> String {
-    v.map(format::format_k).unwrap_or_else(|| "—".into())
+fn opt_u64_bytes_cow(v: Option<u64>) -> std::borrow::Cow<'static, str> {
+    v.map_or(std::borrow::Cow::Borrowed("—"), |b| {
+        std::borrow::Cow::Owned(format::format_k(b))
+    })
+}
+
+/// The Details Name column always shows the image name, never the description.
+fn detail_name(p: &ProcessEntry) -> &str {
+    p.name.as_str()
 }
 
 /// A per-second count: grouped integer above one, one decimal below, and an
 /// em dash when the platform could not measure it at all.
 fn opt_per_second(v: Option<f64>) -> String {
+    opt_per_second_cow(v).into_owned()
+}
+
+/// A per-second count: grouped integer above one, one decimal below, and an
+/// em dash when the platform could not measure it at all.
+fn opt_per_second_cow(v: Option<f64>) -> std::borrow::Cow<'static, str> {
+    use std::borrow::Cow;
     let Some(v) = v.filter(|v| v.is_finite()) else {
-        return "—".into();
+        return Cow::Borrowed("—");
     };
     let v = v.max(0.0);
     if v >= 1.0 {
-        format::format_thousands(v.round() as u64)
+        Cow::Owned(format::format_thousands(v.round() as u64))
     } else if v > 0.0 {
-        format::num_fixed(v, 1)
+        Cow::Owned(format::num_fixed(v, 1))
     } else {
-        "0".into()
+        Cow::Borrowed("0")
     }
+}
+
+fn option_rate_cow(value: Option<f64>) -> std::borrow::Cow<'static, str> {
+    value.map_or(std::borrow::Cow::Borrowed("—"), |v| {
+        std::borrow::Cow::Owned(format::format_rate(v))
+    })
 }
 
 fn build_rows(
@@ -2077,43 +2167,46 @@ fn build_rows(
     // The tree is not a mode: it is exactly the Name column's unsorted
     // state. Any other order is a plain flat list.
     if order != SortOrder::Hierarchical {
-        let mut list: Vec<&ProcessEntry> = snap
+        let mut list: Vec<(usize, &ProcessEntry)> = snap
             .processes
             .iter()
-            .filter(|process| !process.synthetic && q.matches_process(process))
+            .enumerate()
+            .filter(|(_, process)| !process.synthetic && q.matches_process(process))
             .collect();
-        sort_processes(&mut list, sort_col, order);
+        sort_indexed_processes(&mut list, sort_col, order);
         return list
             .into_iter()
-            .map(|process| row_from_process(process, 0, false))
+            .map(|(proc_idx, process)| row_from_process(proc_idx, process, 0, false))
             .collect();
     }
 
-    let all: Vec<&ProcessEntry> = snap
+    let all: Vec<(usize, &ProcessEntry)> = snap
         .processes
         .iter()
-        .filter(|process| !process.synthetic)
+        .enumerate()
+        .filter(|(_, process)| !process.synthetic)
         .collect();
-    let by_pid: HashMap<u32, &ProcessEntry> =
-        all.iter().map(|process| (process.pid, *process)).collect();
+    let by_pid: HashMap<u32, (usize, &ProcessEntry)> = all
+        .iter()
+        .map(|&(idx, process)| (process.pid, (idx, process)))
+        .collect();
     let mut visible: HashSet<u32> = all
         .iter()
-        .copied()
-        .filter(|process| q.matches_process(process))
-        .map(|process| process.pid)
+        .filter(|(_, process)| q.matches_process(process))
+        .map(|(_, process)| process.pid)
         .collect();
     if !q.is_empty() {
         for matched in visible.clone() {
             let mut cursor = matched;
             let mut seen = HashSet::new();
             while seen.insert(cursor) {
-                let Some(current) = by_pid.get(&cursor).copied() else {
+                let Some((_, current)) = by_pid.get(&cursor).copied() else {
                     break;
                 };
-                let Some(parent) = current
+                let Some((_, parent)) = current
                     .ppid
                     .and_then(|pid| by_pid.get(&pid).copied())
-                    .filter(|parent| tm_core::model::is_plausible_parent(parent, current))
+                    .filter(|(_, parent)| tm_core::model::is_plausible_parent(parent, current))
                 else {
                     break;
                 };
@@ -2123,52 +2216,59 @@ fn build_rows(
         }
     }
 
-    let members: Vec<&ProcessEntry> = all
+    let members: Vec<(usize, &ProcessEntry)> = all
         .into_iter()
-        .filter(|process| visible.contains(&process.pid))
+        .filter(|(_, process)| visible.contains(&process.pid))
         .collect();
-    let mut children: HashMap<u32, Vec<&ProcessEntry>> = HashMap::new();
-    for process in &members {
+    let mut children: HashMap<u32, Vec<(usize, &ProcessEntry)>> = HashMap::new();
+    for &(idx, process) in &members {
         if let Some(parent) = process.ppid
             && parent != process.pid
             && visible.contains(&parent)
             && by_pid
                 .get(&parent)
-                .is_some_and(|parent| is_plausible_parent(parent, process))
+                .is_some_and(|(_, parent)| is_plausible_parent(parent, process))
         {
-            children.entry(parent).or_default().push(*process);
+            children.entry(parent).or_default().push((idx, process));
         }
     }
     for siblings in children.values_mut() {
-        sort_processes(siblings, sort_col, order);
+        sort_indexed_processes(siblings, sort_col, order);
     }
 
-    let attached: HashSet<u32> = children.values().flatten().map(|child| child.pid).collect();
-    let mut roots: Vec<&ProcessEntry> = members
+    let attached: HashSet<u32> = children
+        .values()
+        .flatten()
+        .map(|(_, child)| child.pid)
+        .collect();
+    let mut roots: Vec<(usize, &ProcessEntry)> = members
         .iter()
         .copied()
-        .filter(|process| !attached.contains(&process.pid))
+        .filter(|(_, process)| !attached.contains(&process.pid))
         .collect();
     // Malformed/cyclic parent graphs can have no natural root. Pick one
     // representative per still-uncovered component so every process remains
     // reachable while the render walk's visited set prevents loops.
     let mut covered = HashSet::new();
-    for root in roots.clone() {
+    for &(_, root) in &roots {
         mark_tree_component(root.pid, &children, &mut covered);
     }
-    for process in &members {
+    for &(idx, process) in &members {
         if !covered.contains(&process.pid) {
-            roots.push(*process);
+            roots.push((idx, process));
             mark_tree_component(process.pid, &children, &mut covered);
         }
     }
-    sort_processes(&mut roots, sort_col, order);
+    sort_indexed_processes(&mut roots, sort_col, order);
 
     let mut rows = Vec::with_capacity(members.len());
     let mut visited = HashSet::with_capacity(members.len());
-    let mut stack: Vec<(&ProcessEntry, usize)> =
-        roots.into_iter().rev().map(|root| (root, 0)).collect();
-    while let Some((process, depth)) = stack.pop() {
+    let mut stack: Vec<(usize, &ProcessEntry, usize)> = roots
+        .into_iter()
+        .rev()
+        .map(|(idx, root)| (idx, root, 0))
+        .collect();
+    while let Some((proc_idx, process, depth)) = stack.pop() {
         if !visited.insert(process.pid) {
             continue;
         }
@@ -2177,12 +2277,16 @@ fn build_rows(
             .into_iter()
             .flatten()
             .copied()
-            .filter(|child| !visited.contains(&child.pid))
+            .filter(|(_, child)| !visited.contains(&child.pid))
             .collect::<Vec<_>>();
         let has_children = !kids.is_empty();
-        rows.push(row_from_process(process, depth, has_children));
+        rows.push(row_from_process(proc_idx, process, depth, has_children));
         if has_children && (!collapsed.contains(&process.pid) || !q.is_empty()) {
-            stack.extend(kids.into_iter().rev().map(|child| (child, depth + 1)));
+            stack.extend(
+                kids.into_iter()
+                    .rev()
+                    .map(|(idx, child)| (idx, child, depth + 1)),
+            );
         }
     }
     rows
@@ -2199,9 +2303,13 @@ const TREE_INDENT: f32 = 18.0;
 /// order: processes come out of a hash map, so "unsorted" would reshuffle
 /// the whole tree on every tick. Start time plus PID is stable, and it is
 /// the order the OS actually created the children in.
-fn sort_processes(list: &mut [&ProcessEntry], sort_col: ColumnId, order: SortOrder) {
+fn sort_indexed_processes(
+    list: &mut [(usize, &ProcessEntry)],
+    sort_col: ColumnId,
+    order: SortOrder,
+) {
     if order == SortOrder::Hierarchical {
-        list.sort_by(|a, b| {
+        list.sort_by(|(_, a), (_, b)| {
             a.start_epoch_s
                 .cmp(&b.start_epoch_s)
                 .then_with(|| a.pid.cmp(&b.pid))
@@ -2209,7 +2317,7 @@ fn sort_processes(list: &mut [&ProcessEntry], sort_col: ColumnId, order: SortOrd
         return;
     }
     let ascending = order.ascending();
-    list.sort_by(|a, b| {
+    list.sort_by(|(_, a), (_, b)| {
         let ordering = sort_col.compare(a, b).then_with(|| a.pid.cmp(&b.pid));
         if ascending {
             ordering
@@ -2221,7 +2329,7 @@ fn sort_processes(list: &mut [&ProcessEntry], sort_col: ColumnId, order: SortOrd
 
 fn mark_tree_component(
     root: u32,
-    children: &HashMap<u32, Vec<&ProcessEntry>>,
+    children: &HashMap<u32, Vec<(usize, &ProcessEntry)>>,
     covered: &mut HashSet<u32>,
 ) {
     let mut stack = vec![root];
@@ -2234,12 +2342,13 @@ fn mark_tree_component(
                 .get(&pid)
                 .into_iter()
                 .flatten()
-                .map(|child| child.pid),
+                .map(|(_, child)| child.pid),
         );
     }
 }
 
-fn process_status_text(process: &ProcessEntry) -> String {
+fn process_status_text(process: &ProcessEntry) -> std::borrow::Cow<'static, str> {
+    use std::borrow::Cow;
     let base = match process.status {
         ProcStatus::Running => "",
         ProcStatus::Suspended => i18n::tr(K::StSuspended),
@@ -2247,119 +2356,22 @@ fn process_status_text(process: &ProcessEntry) -> String {
     };
     if process.power_throttled == Some(true) {
         if base.is_empty() {
-            i18n::tr(K::StEfficiencyMode).to_string()
+            Cow::Borrowed(i18n::tr(K::StEfficiencyMode))
         } else {
-            format!("{base}, {}", i18n::tr(K::StEfficiencyMode))
+            Cow::Owned(format!("{base}, {}", i18n::tr(K::StEfficiencyMode)))
         }
     } else {
-        base.to_string()
+        Cow::Borrowed(base)
     }
 }
 
-fn row_from_process(p: &ProcessEntry, depth: usize, children: bool) -> Row {
-    let platform = match p.wow64 {
-        Some(true) => i18n::tr(K::Bit32).to_string(),
-        Some(false) => i18n::tr(K::Bit64).to_string(),
-        None => "—".to_string(),
-    };
-    let elevated = match p.elevated {
-        Some(true) => i18n::tr(K::Yes).to_string(),
-        Some(false) => i18n::tr(K::No).to_string(),
-        None => i18n::tr(K::UacUnknown).to_string(),
-    };
-    let uac = match p.uac_virtualization {
-        Some(UacVirtualization::Enabled) => i18n::tr(K::EnabledWord).to_string(),
-        Some(UacVirtualization::Disabled) => i18n::tr(K::DisabledWord).to_string(),
-        Some(UacVirtualization::NotAllowed) => i18n::tr(K::NotAllowed).to_string(),
-        _ => i18n::tr(K::UacUnknown).to_string(),
-    };
+fn row_from_process(proc_idx: usize, p: &ProcessEntry, depth: usize, children: bool) -> Row {
     Row {
         pid: p.pid,
         start_epoch_s: p.creation_identity(),
-        name: detail_name(p),
-        icon_path: crate::icon_cache::row_icon_key(p.exe_path.as_deref()),
+        proc_idx,
         depth,
         children,
-        pid_s: p.pid.to_string(),
-        status: process_status_text(p),
-        proc_status: p.status,
-        power_throttled: p.power_throttled == Some(true),
-        user: p.user.clone().unwrap_or_else(|| "—".into()),
-        user_sid: p.user_sid.clone().unwrap_or_else(|| "—".into()),
-        cpu_s: p
-            .cpu_pct
-            .map(format::format_cpu_detail)
-            .unwrap_or_else(|| "—".into()),
-        mem_s: format::format_k(p.mem_bytes),
-        net_s: option_rate(process_network_rate(p)),
-        net_recv_s: option_rate(p.net_recv_bps),
-        net_send_s: option_rate(p.net_sent_bps),
-        platform,
-        elevated,
-        uac,
-        gpu_util_s: p
-            .gpu_util_pct
-            .map(format::format_pct_cell)
-            .unwrap_or_else(|| "—".into()),
-        gpu_engine_s: p.gpu_engine_label.clone().unwrap_or_else(|| "—".into()),
-        priority_s: priority_label(p.priority).to_string(),
-        threads_s: p
-            .threads
-            .map_or_else(|| "—".into(), |value| value.to_string()),
-        handles_s: p
-            .handles
-            .map_or_else(|| "—".into(), |value| value.to_string()),
-        cpu_time_s: p
-            .cpu_time_s
-            .map(|value| format!("{value:.2} s"))
-            .unwrap_or_else(|| "—".into()),
-        commit_s: opt_u64_bytes(p.commit_bytes),
-        peak_mem_s: opt_u64_bytes(p.peak_mem_bytes),
-        working_set_s: opt_u64_bytes(p.working_set_bytes),
-        shared_working_set_s: opt_u64_bytes(p.shared_working_set_bytes()),
-        gpu_dedicated_s: opt_u64_bytes(p.gpu_dedicated_bytes),
-        gpu_shared_s: opt_u64_bytes(p.gpu_shared_bytes),
-        description_s: p
-            .description
-            .as_ref()
-            .filter(|value| !value.trim().is_empty())
-            .cloned()
-            .unwrap_or_else(|| p.display.clone()),
-        publisher_s: p.company.clone().unwrap_or_else(|| "—".into()),
-        ppid_s: p.ppid.map_or_else(|| "—".into(), |value| value.to_string()),
-        session_id_s: p
-            .session_id
-            .map_or_else(|| "—".into(), |value| value.to_string()),
-        image_path_s: p
-            .exe_path
-            .as_ref()
-            .map(|path| path.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "—".into()),
-        page_faults_s: p
-            .page_faults_per_s
-            .map(|value| format::format_thousands(value.into()))
-            .unwrap_or_else(|| "—".into()),
-        io_total_s: format::format_rate(process_io_total_rate(p)),
-        io_read_s: format::format_bytes_loc(p.disk_read_total),
-        io_write_s: format::format_bytes_loc(p.disk_write_total),
-        disk_activity_s: p
-            .disk_active_pct
-            .map(format::format_pct_cell)
-            .unwrap_or_else(|| "—".into()),
-        io_ops_s: opt_per_second(p.io_ops_per_s),
-        hard_faults_s: opt_per_second(p.hard_faults_per_s),
-        command_line_s: p.command_line.clone().unwrap_or_else(|| "—".into()),
-        // The CPU accountant reports a share per window, so this is an
-        // unmeasured window rather than a down source.
-        cpu_unknown: p.cpu_pct.is_none(),
-        // "Unknown" is a property of the SOURCE (all-or-nothing ETW/PDH
-        // sessions), so a row that reports nothing from it can say why.
-        net_unknown: p.net_recv_bps.is_none()
-            && p.net_sent_bps.is_none()
-            && process_network_rate(p).is_none(),
-        disk_activity_unknown: p.disk_active_pct.is_none(),
-        gpu_unknown: p.gpu_util_pct.is_none(),
-        mem_rss_fallback: value_columns::mem_is_rss(p),
     }
 }
 
@@ -4086,30 +4098,32 @@ fn unavailable_column_tip(cid: ColumnId) -> Option<&'static str> {
     }
 }
 
-/// Whether this row's cell for `cid` is unknown because its source is down.
-fn column_value_unknown(row: &Row, cid: ColumnId) -> bool {
+/// Whether this process's cell for `cid` is unknown because its source is down.
+fn column_value_unknown(p: &ProcessEntry, cid: ColumnId) -> bool {
     match cid {
-        ColumnId::Cpu => row.cpu_unknown,
-        ColumnId::Network | ColumnId::NetworkReceive | ColumnId::NetworkSend => row.net_unknown,
-        ColumnId::DiskActivity => row.disk_activity_unknown,
+        ColumnId::Cpu => p.cpu_pct.is_none(),
+        ColumnId::Network | ColumnId::NetworkReceive | ColumnId::NetworkSend => {
+            p.net_recv_bps.is_none()
+                && p.net_sent_bps.is_none()
+                && process_network_rate(p).is_none()
+        }
+        ColumnId::DiskActivity => p.disk_active_pct.is_none(),
         ColumnId::GpuUtil | ColumnId::GpuEngine | ColumnId::GpuDedicated | ColumnId::GpuShared => {
-            row.gpu_unknown
+            p.gpu_util_pct.is_none()
         }
         _ => false,
     }
 }
 
-/// Why this row's cell for `cid` needs explaining: a "—" from a source that is
+/// Why this process's cell for `cid` needs explaining: a "—" from a source that is
 /// down, or a Memory number that is the RSS fallback instead of the private
 /// working set its header names. `None` where the cell is exactly what the
 /// header promises.
-fn cell_note(row: &Row, cid: ColumnId) -> Option<&'static str> {
+fn cell_note(p: &ProcessEntry, cid: ColumnId) -> Option<&'static str> {
     if cid == ColumnId::Memory {
-        return row
-            .mem_rss_fallback
-            .then_some(i18n::tr(K::TipMemoryRssFallback));
+        return value_columns::mem_is_rss(p).then_some(i18n::tr(K::TipMemoryRssFallback));
     }
-    unavailable_column_tip(cid).filter(|_| column_value_unknown(row, cid))
+    unavailable_column_tip(cid).filter(|_| column_value_unknown(p, cid))
 }
 
 /// The hover tip for the cell under the pointer, if it is one that needs
@@ -4121,11 +4135,11 @@ fn cell_note_tip(
     table: &tablekit::TmTable,
     rect: egui::Rect,
     visible_cols: &[ColSpec],
-    row: &Row,
+    p: &ProcessEntry,
 ) -> Option<&'static str> {
     let pointer = ui.ctx().pointer_latest_pos()?;
     visible_cols.iter().enumerate().find_map(|(pos, spec)| {
-        let note = cell_note(row, spec.cid)?;
+        let note = cell_note(p, spec.cid)?;
         table.col_rect(pos, rect).contains(pointer).then_some(note)
     })
 }
@@ -6212,21 +6226,23 @@ mod tests {
         let mut measured = ProcessEntry::new(42, "browser.exe");
         measured.net_recv_bps = Some(2_048.0);
         measured.net_sent_bps = Some(1_024.0);
-        let row = row_from_process(&measured, 0, false);
-        assert_eq!(row.field(ColumnId::Network), format::format_rate(3_072.0));
         assert_eq!(
-            row.field(ColumnId::NetworkReceive),
+            format_field(&measured, ColumnId::Network),
+            format::format_rate(3_072.0)
+        );
+        assert_eq!(
+            format_field(&measured, ColumnId::NetworkReceive),
             format::format_rate(2_048.0)
         );
         assert_eq!(
-            row.field(ColumnId::NetworkSend),
+            format_field(&measured, ColumnId::NetworkSend),
             format::format_rate(1_024.0)
         );
 
-        let unknown = row_from_process(&ProcessEntry::new(43, "unknown.exe"), 0, false);
-        assert_eq!(unknown.field(ColumnId::Network), "—");
-        assert_eq!(unknown.field(ColumnId::NetworkReceive), "—");
-        assert_eq!(unknown.field(ColumnId::NetworkSend), "—");
+        let unknown = ProcessEntry::new(43, "unknown.exe");
+        assert_eq!(format_field(&unknown, ColumnId::Network), "—");
+        assert_eq!(format_field(&unknown, ColumnId::NetworkReceive), "—");
+        assert_eq!(format_field(&unknown, ColumnId::NetworkSend), "—");
     }
 
     #[test]
@@ -6236,14 +6252,16 @@ mod tests {
         process.disk_write_bps = 1_024.0;
         process.disk_read_total = 9_999_999;
         process.disk_write_total = 8_888_888;
-        let row = row_from_process(&process, 0, false);
-        assert_eq!(row.field(ColumnId::IoTotal), format::format_rate(3_072.0));
         assert_eq!(
-            row.field(ColumnId::IoRead),
+            format_field(&process, ColumnId::IoTotal),
+            format::format_rate(3_072.0)
+        );
+        assert_eq!(
+            format_field(&process, ColumnId::IoRead),
             format::format_bytes_loc(9_999_999)
         );
         assert_eq!(
-            row.field(ColumnId::IoWrite),
+            format_field(&process, ColumnId::IoWrite),
             format::format_bytes_loc(8_888_888)
         );
     }
@@ -6284,27 +6302,30 @@ mod tests {
         p.disk_active_pct = None;
         p.io_ops_per_s = None;
         p.hard_faults_per_s = None;
-        let row = row_from_process(&p, 0, false);
-        assert_eq!(row.field(ColumnId::DiskActivity), "—");
-        assert_eq!(row.field(ColumnId::IoOps), "—");
-        assert_eq!(row.field(ColumnId::HardFaults), "—");
+        assert_eq!(format_field(&p, ColumnId::DiskActivity), "—");
+        assert_eq!(format_field(&p, ColumnId::IoOps), "—");
+        assert_eq!(format_field(&p, ColumnId::HardFaults), "—");
 
         // A measured zero is a different answer and prints as one.
         p.disk_active_pct = Some(0.0);
         p.io_ops_per_s = Some(0.0);
         p.hard_faults_per_s = Some(0.0);
-        let row = row_from_process(&p, 0, false);
-        assert_eq!(row.field(ColumnId::DiskActivity), "0 %");
-        assert_eq!(row.field(ColumnId::IoOps), "0");
-        assert_eq!(row.field(ColumnId::HardFaults), "0");
+        assert_eq!(format_field(&p, ColumnId::DiskActivity), "0 %");
+        assert_eq!(format_field(&p, ColumnId::IoOps), "0");
+        assert_eq!(format_field(&p, ColumnId::HardFaults), "0");
 
         p.disk_active_pct = Some(42.5);
         p.io_ops_per_s = Some(1_234.4);
         p.hard_faults_per_s = Some(0.4);
-        let row = row_from_process(&p, 0, false);
-        assert!(row.field(ColumnId::DiskActivity).ends_with('%'));
-        assert_eq!(row.field(ColumnId::IoOps), format::format_thousands(1_234));
-        assert_eq!(row.field(ColumnId::HardFaults), format::num_fixed(0.4, 1));
+        assert!(format_field(&p, ColumnId::DiskActivity).ends_with('%'));
+        assert_eq!(
+            format_field(&p, ColumnId::IoOps),
+            format::format_thousands(1_234)
+        );
+        assert_eq!(
+            format_field(&p, ColumnId::HardFaults),
+            format::num_fixed(0.4, 1)
+        );
     }
 
     /// The ETW disk session is only worth running while its column is on
@@ -6922,21 +6943,15 @@ mod tests {
     #[test]
     fn command_line_hover_requires_available_content() {
         let mut p = mk_proc(10, "svchost.exe");
-        assert_eq!(
-            command_line_tip(&row_from_process(&p, 0, false)),
-            Some("svchost.exe")
-        );
+        assert_eq!(command_line_tip(&p).as_deref(), Some("svchost.exe"));
         p.exe_path = Some(std::path::PathBuf::from(r"C:\WINDOWS\system32\svchost.exe"));
         assert_eq!(
-            command_line_tip(&row_from_process(&p, 0, false)),
+            command_line_tip(&p).as_deref(),
             Some(r"C:\WINDOWS\system32\svchost.exe")
         );
         let command = r"C:\WINDOWS\system32\svchost.exe -k LocalServiceNetworkRestricted -p";
         p.command_line = Some(command.into());
-        assert_eq!(
-            command_line_tip(&row_from_process(&p, 0, false)),
-            Some(command)
-        );
+        assert_eq!(command_line_tip(&p).as_deref(), Some(command));
     }
 
     #[test]
@@ -6944,11 +6959,11 @@ mod tests {
         let mut p = mk_proc(10, "test.exe");
         p.status = ProcStatus::Suspended;
         p.power_throttled = Some(true);
-        let row = row_from_process(&p, 0, false);
-        assert_eq!(row.proc_status, ProcStatus::Suspended);
-        assert!(row.power_throttled);
-        assert!(row.status.contains(i18n::tr(K::StSuspended)));
-        assert!(row.status.contains(i18n::tr(K::StEfficiencyMode)));
+        let status = format_field(&p, ColumnId::Status);
+        assert_eq!(p.status, ProcStatus::Suspended);
+        assert_eq!(p.power_throttled, Some(true));
+        assert!(status.contains(i18n::tr(K::StSuspended)));
+        assert!(status.contains(i18n::tr(K::StEfficiencyMode)));
     }
 
     #[test]

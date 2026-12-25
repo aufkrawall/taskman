@@ -48,6 +48,15 @@ pub enum Filter {
     Unsigned,
 }
 
+#[derive(Default)]
+struct ViewCache {
+    generation: u64,
+    counts: [usize; 6],
+    counts_gen: Option<u64>,
+    key: Option<(u64, Filter, String, tablekit::SortState, i18n::Lang)>,
+    indices: Vec<usize>,
+}
+
 pub struct State {
     poll: Poll<KernelDriverList>,
     rows: Option<Result<KernelDriverList, String>>,
@@ -59,6 +68,7 @@ pub struct State {
     /// (`control_service` blocks until the target state is reached). A refresh
     /// requested beside the job instead of behind it samples the old state.
     action_done: Arc<AtomicBool>,
+    view: ViewCache,
 }
 
 impl Default for State {
@@ -71,6 +81,7 @@ impl Default for State {
             sort: tablekit::SortState::new(0, true),
             selected: None,
             action_done: Arc::new(AtomicBool::new(false)),
+            view: ViewCache::default(),
         }
     }
 }
@@ -214,17 +225,18 @@ fn status_color(status: ServiceStatus, pal: &theme::Palette, dark: bool) -> egui
     }
 }
 
-/// The rows the table shows, in its order.
-fn display_rows<'a>(
-    list: &'a [KernelDriver],
+/// Indices into `list` for the rows the table shows, in display order.
+fn display_row_indices(
+    list: &[KernelDriver],
     filter: Filter,
     q: &Query,
     sort: tablekit::SortState,
     lang: i18n::Lang,
-) -> Vec<&'a KernelDriver> {
-    let mut rows: Vec<&KernelDriver> = list
+) -> Vec<usize> {
+    let mut rows: Vec<usize> = list
         .iter()
-        .filter(|d| {
+        .enumerate()
+        .filter(|(_, d)| {
             let filter_ok = match filter {
                 Filter::All => true,
                 Filter::Running => d.status == ServiceStatus::Running,
@@ -253,40 +265,41 @@ fn display_rows<'a>(
                 sig_label(d.signature),
             ])
         })
+        .map(|(i, _)| i)
         .collect();
 
-    rows.sort_by(|a, b| {
+    rows.sort_by(|&ia, &ib| {
+        let a = &list[ia];
+        let b = &list[ib];
         let ord = match sort.column {
-            0 => a
-                .name
-                .to_ascii_lowercase()
-                .cmp(&b.name.to_ascii_lowercase()),
+            0 => tablekit::cmp_ignore_case(&a.name, &b.name),
             1 => service_status_rank(a.status).cmp(&service_status_rank(b.status)),
             2 => a.startup_type.cmp(&b.startup_type),
-            3 => a
-                .description
-                .to_ascii_lowercase()
-                .cmp(&b.description.to_ascii_lowercase()),
-            4 => a
-                .publisher
-                .to_ascii_lowercase()
-                .cmp(&b.publisher.to_ascii_lowercase()),
+            3 => tablekit::cmp_ignore_case(&a.description, &b.description),
+            4 => tablekit::cmp_ignore_case(&a.publisher, &b.publisher),
             5 => a.signature.cmp(&b.signature),
             6 => a.base_address.cmp(&b.base_address),
-            7 => a
-                .path
-                .to_ascii_lowercase()
-                .cmp(&b.path.to_ascii_lowercase()),
+            7 => tablekit::cmp_ignore_case(&a.path, &b.path),
             _ => Ordering::Equal,
         };
         let ord = if sort.ascending { ord } else { ord.reverse() };
-        ord.then_with(|| {
-            a.name
-                .to_ascii_lowercase()
-                .cmp(&b.name.to_ascii_lowercase())
-        })
+        ord.then_with(|| tablekit::cmp_ignore_case(&a.name, &b.name))
     });
     rows
+}
+
+/// The rows the table shows, in its order.
+fn display_rows<'a>(
+    list: &'a [KernelDriver],
+    filter: Filter,
+    q: &Query,
+    sort: tablekit::SortState,
+    lang: i18n::Lang,
+) -> Vec<&'a KernelDriver> {
+    display_row_indices(list, filter, q, sort, lang)
+        .into_iter()
+        .map(|i| &list[i])
+        .collect()
 }
 
 /// The row the keyboard moves the selection to this frame, if any: type-ahead
@@ -332,6 +345,7 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
 
     if let Some(res) = app.drivers.poll.take() {
         inspector::merge(&mut app.drivers.rows, &mut app.drivers.stale, res);
+        app.drivers.view.generation = app.drivers.view.generation.wrapping_add(1);
     }
     app.drivers.absorb_completed_actions();
 
@@ -439,27 +453,46 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
     let bases_known = drivers.base_addresses_known;
     let list = &drivers.drivers;
 
-    let total_count = list.len();
-    let running_count = list
-        .iter()
-        .filter(|d| d.status == ServiceStatus::Running)
-        .count();
-    let stopped_count = list
-        .iter()
-        .filter(|d| d.status == ServiceStatus::Stopped)
-        .count();
-    let ms_count = list
-        .iter()
-        .filter(|d| d.signature == DriverSignatureStatus::Microsoft)
-        .count();
-    let signed_count = list
-        .iter()
-        .filter(|d| d.signature == DriverSignatureStatus::Signed)
-        .count();
-    let unsigned_count = list
-        .iter()
-        .filter(|d| d.signature == DriverSignatureStatus::Unsigned)
-        .count();
+    let generation = app.drivers.view.generation;
+    let [
+        total_count,
+        running_count,
+        stopped_count,
+        ms_count,
+        signed_count,
+        unsigned_count,
+    ] = if app.drivers.view.counts_gen == Some(generation) {
+        app.drivers.view.counts
+    } else {
+        let mut counts = [list.len(), 0, 0, 0, 0, 0];
+        for d in list {
+            match d.status {
+                ServiceStatus::Running => counts[1] += 1,
+                ServiceStatus::Stopped => counts[2] += 1,
+                _ => {}
+            }
+            match d.signature {
+                DriverSignatureStatus::Microsoft => counts[3] += 1,
+                DriverSignatureStatus::Signed => counts[4] += 1,
+                DriverSignatureStatus::Unsigned => counts[5] += 1,
+                DriverSignatureStatus::Unknown => {}
+            }
+        }
+        counts
+    };
+    let bases_known_copy = bases_known;
+    if app.drivers.view.counts_gen != Some(generation) {
+        app.drivers.view.counts = [
+            total_count,
+            running_count,
+            stopped_count,
+            ms_count,
+            signed_count,
+            unsigned_count,
+        ];
+        app.drivers.view.counts_gen = Some(generation);
+    }
+    let bases_known = bases_known_copy;
 
     let mut chips = Vec::new();
     ui.horizontal_wrapped(|ui| {
@@ -539,7 +572,23 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
     let lang = i18n::lang();
     let q = crate::search::Query::new(&app.search);
     let sort = app.drivers.sort;
-    let rows = display_rows(list, app.drivers.filter, &q, sort, lang);
+    let filter = app.drivers.filter;
+    let cache_hit = app.drivers.view.key.as_ref().is_some_and(|k| {
+        k.0 == generation && k.1 == filter && k.2 == app.search && k.3 == sort && k.4 == lang
+    });
+    if !cache_hit {
+        let Some(Ok(drivers)) = &app.drivers.rows else {
+            return;
+        };
+        let indices = display_row_indices(&drivers.drivers, filter, &q, sort, lang);
+        app.drivers.view.indices = indices;
+        app.drivers.view.key = Some((generation, filter, app.search.clone(), sort, lang));
+    }
+    let Some(Ok(drivers)) = &app.drivers.rows else {
+        return;
+    };
+    let list = &drivers.drivers;
+    let rows: Vec<&KernelDriver> = app.drivers.view.indices.iter().map(|&i| &list[i]).collect();
 
     let dialog_open = app.modal_open();
     let selected = app.drivers.selected.as_deref();

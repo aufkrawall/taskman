@@ -419,8 +419,6 @@ remain follow-up rather than being simulated in headless tests:
     so a line logged by another thread inside that window can be lost.
   - Machines with more than 64 logical CPUs: per-core counters cover the
     current processor group while per-process times span all groups.
-  - `gpu::process_gpu_view` rescans every GPU record per process
-    (processes x records per tick); fine at desktop scale.
   - macOS has no system thread-count source without Mach FFI, so its
     Performance page still shows 0 threads; Linux/macOS disk byte rates read
     0 B/s on the first sample (the model has no unknown rate).

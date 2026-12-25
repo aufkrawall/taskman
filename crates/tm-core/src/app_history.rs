@@ -205,6 +205,9 @@ pub struct AppHistoryDb {
     state: LoadState,
     /// Monotonic save generation; also guards against reordered writes.
     generation: u64,
+    /// Monotonic data revision bumped whenever `entries`, `names`, or
+    /// `icon_paths` change, so UI views can skip rebuilding unchanged tables.
+    revision: u64,
     writer: Option<HistoryWriter>,
     load_rx: Option<std::sync::mpsc::Receiver<Option<String>>>,
     save_after_load: bool,
@@ -421,6 +424,7 @@ impl AppHistoryDb {
                 self.entries = dbf.entries;
                 self.names = dbf.names;
                 self.icon_paths = dbf.icon_paths;
+                self.revision = self.revision.wrapping_add(1);
             }
             Err(e) => {
                 tracing::warn!(error = %e, path = %path.display(), "app-history db corrupt");
@@ -447,6 +451,7 @@ impl AppHistoryDb {
             prev: Default::default(),
             state: LoadState::default(),
             generation: 0,
+            revision: 0,
             writer: None,
             load_rx: None,
             save_after_load: false,
@@ -476,7 +481,14 @@ impl AppHistoryDb {
         self.icon_paths.clear();
         self.prev.clear();
         self.since_epoch_s = unix_now();
+        self.revision = self.revision.wrapping_add(1);
         self.enqueue_save();
+    }
+
+    /// Monotonic counter incremented whenever entries, display names, or icon
+    /// paths change.
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub fn entries(&self) -> &BTreeMap<String, AppUsage> {
@@ -698,6 +710,7 @@ impl AppHistoryDb {
             );
         }
         self.prev = next_prev;
+        self.revision = self.revision.wrapping_add(1);
     }
 }
 

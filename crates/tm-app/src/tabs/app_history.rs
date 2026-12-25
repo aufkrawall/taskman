@@ -149,6 +149,16 @@ pub(crate) fn first_search_match_name(
     first_search_match_in_rows(&rows, q, app.app_history_sort)
 }
 
+/// Cached App History display rows and column maxima so idle/hover/scroll
+/// frames avoid cloning the history maps and re-sorting every repaint.
+#[derive(Default)]
+pub struct Cache {
+    key: Option<(u64, u64, String, tablekit::SortState)>,
+    rows: Vec<Row>,
+    max_cpu: f64,
+    max_net: f64,
+}
+
 /// Arrow/Home/End/Page selection movement over the displayed rows. The
 /// selection is returned for the caller to store; `None` means "no keyboard
 /// movement this frame" and leaves the current selection alone. `dialog_open`
@@ -236,48 +246,71 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
     ui.add_space(6.0);
 
     let q = crate::search::Query::new(&app.search);
-    let db_names = app.app_history_db.display_name_map();
-    let db_icons = app.app_history_db.icon_path_map();
     let latest_snap = app.latest_snapshot();
-    let mut rows: Vec<Row> = app
-        .app_history_db
-        .entries()
-        .iter()
-        .map(|(k, v)| {
-            let shown = db_names.get(k).cloned().unwrap_or_else(|| k.clone());
-            let icon_path = resolve_row_icon_path(&db_icons, k, &shown, latest_snap.as_deref());
-            Row {
-                key: k.clone(),
-                name: shown,
-                icon_path,
-                cpu_seconds: v.cpu_seconds,
-                network_bytes: v.network_bytes,
-                network_available: v.network_available,
-            }
-        })
-        .filter(|row| q.matches_any([row.name.as_str()]))
-        .collect();
-    rows.sort_by(|a, b| compare_rows(a, b, app.app_history_sort));
-
-    // Warm the icons of the rows this rebuild just produced. The page
-    // re-derives its rows every frame, so `IconPrefetch` — not the frame —
-    // decides when the cache is asked again: a new sample or a new search.
     let sample_ms = latest_snap
         .as_ref()
         .map_or(0, |snapshot| snapshot.timestamp_ms);
+    let db_rev = app.app_history_db.revision();
+    let sort = app.app_history_sort;
+    let mut cache = std::mem::take(&mut app.app_history_cache);
+    let cache_hit = cache
+        .key
+        .as_ref()
+        .is_some_and(|k| k.0 == db_rev && k.1 == sample_ms && k.2 == app.search && k.3 == sort);
+    if !cache_hit {
+        let db_names = app.app_history_db.display_name_map();
+        let db_icons = app.app_history_db.icon_path_map();
+        let mut rows: Vec<Row> = app
+            .app_history_db
+            .entries()
+            .iter()
+            .map(|(k, v)| {
+                let shown = db_names.get(k).cloned().unwrap_or_else(|| k.clone());
+                let icon_path = resolve_row_icon_path(&db_icons, k, &shown, latest_snap.as_deref());
+                Row {
+                    key: k.clone(),
+                    name: shown,
+                    icon_path,
+                    cpu_seconds: v.cpu_seconds,
+                    network_bytes: v.network_bytes,
+                    network_available: v.network_available,
+                }
+            })
+            .filter(|row| q.matches_any([row.name.as_str()]))
+            .collect();
+        rows.sort_by(|a, b| compare_rows(a, b, sort));
+        let max_cpu = rows
+            .iter()
+            .map(|row| row.cpu_seconds)
+            .fold(0.0f64, f64::max);
+        let max_net = rows
+            .iter()
+            .filter(|row| row.network_available)
+            .map(|row| row.network_bytes as f64)
+            .fold(0.0f64, f64::max);
+        cache.rows = rows;
+        cache.max_cpu = max_cpu;
+        cache.max_net = max_net;
+        cache.key = Some((db_rev, sample_ms, app.search.clone(), sort));
+    }
+    let rows = &cache.rows;
+    let max_cpu = cache.max_cpu;
+    let max_net = cache.max_net;
+
+    // Warm the icons of the rows this rebuild just produced.
     if app.icons_prefetch.app_history_due(sample_ms, &app.search) {
         let keys = crate::app::icon_prefetch_keys(rows.iter().map(|row| row.icon_path.as_deref()));
         app.prefetch_icons(keys);
     }
 
-    let mut table = app.make_table("apphistory", columns());
+    let mut table = app.make_table("apphistory", columns()).with_heat_from(1);
     if tablekit::auto_fit_wanted(ui) {
         let mut fit = [
             tablekit::text_width(ui, table.cols[0].label, tablekit::FONT_HDR_LABEL) + 28.0,
             tablekit::text_width(ui, table.cols[1].label, tablekit::FONT_HDR_LABEL) + 28.0,
             tablekit::text_width(ui, table.cols[2].label, tablekit::FONT_HDR_LABEL) + 28.0,
         ];
-        for row in &rows {
+        for row in rows {
             fit[0] = fit[0].max(tablekit::text_width(ui, &row.name, tablekit::FONT_ROW) + 66.0);
             fit[1] = fit[1].max(
                 tablekit::text_width(
@@ -295,19 +328,6 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
         }
         table.apply_auto_fit(fit);
     }
-
-    // Per-column maxima over the whole model BEFORE virtualization
-    // (audit P0.2) — CPU time and network traffic each highlight their own
-    // top consumer.
-    let max_cpu = rows
-        .iter()
-        .map(|row| row.cpu_seconds)
-        .fold(0.0f64, f64::max);
-    let max_net = rows
-        .iter()
-        .filter(|row| row.network_available)
-        .map(|row| row.network_bytes as f64)
-        .fold(0.0f64, f64::max);
 
     let avail = crate::widgets::tablekit::table_avail(ui);
     if search::content_has_focus(ui.ctx()) && selected_name(ui.ctx()).is_none() && !rows.is_empty()
@@ -338,7 +358,7 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
     // frame in the page's temp-data key.
     if let Some(key) = keyboard_selection(
         ui.ctx(),
-        &rows,
+        rows,
         selected_name(ui.ctx()).as_deref(),
         app.modal_open(),
     ) {
@@ -394,7 +414,7 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
                     egui::FontId::proportional(tablekit::FONT_ROW),
                     pal.text,
                 );
-                let cells = vec![
+                let cells = [
                     tablekit::HeatCell::new(
                         tablekit::norm(row.cpu_seconds, max_cpu),
                         format::format_cpu_time(row.cpu_seconds),
@@ -406,9 +426,9 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
                             0.0
                         },
                         if row.network_available {
-                            format::format_bytes_loc(row.network_bytes)
+                            std::borrow::Cow::Owned(format::format_bytes_loc(row.network_bytes))
                         } else {
-                            "—".into()
+                            std::borrow::Cow::Borrowed("—")
                         },
                     ),
                 ];
@@ -430,6 +450,7 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
         app.persist_sort("apphistory", ids[column], app.app_history_sort.ascending);
     }
     app.persist_table(&table);
+    app.app_history_cache = cache;
 }
 
 /// Confirmation for "Delete usage history" (`show` parks the click here

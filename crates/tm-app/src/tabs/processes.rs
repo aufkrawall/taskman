@@ -32,6 +32,7 @@
 //!   model before virtualization (audit P0.2) — `heat_cells` only paints.
 
 use eframe::egui;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use tm_core::i18n::{self, K};
 use tm_core::model::DumpType;
@@ -200,6 +201,43 @@ pub enum DisplayRow {
     Process(RowData),
 }
 
+/// Inline storage for a row's termination targets: ordinary process rows carry
+/// exactly one identity with zero heap allocation, while aggregate group rows
+/// carry all represented members.
+#[derive(Debug, Clone)]
+enum TerminationTargets {
+    Single(crate::app::ProcessIdentity),
+    Many(Vec<crate::app::ProcessIdentity>),
+}
+
+impl TerminationTargets {
+    fn from_vec(mut v: Vec<crate::app::ProcessIdentity>) -> Self {
+        if v.len() == 1 {
+            Self::Single(v.swap_remove(0))
+        } else {
+            Self::Many(v)
+        }
+    }
+
+    fn to_vec(&self) -> Vec<crate::app::ProcessIdentity> {
+        match self {
+            Self::Single(id) => vec![id.clone()],
+            Self::Many(v) => v.clone(),
+        }
+    }
+}
+
+impl std::ops::Deref for TerminationTargets {
+    type Target = [crate::app::ProcessIdentity];
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Single(id) => std::slice::from_ref(id),
+            Self::Many(v) => v.as_slice(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RowData {
     pub pid: u32,
@@ -227,7 +265,7 @@ pub struct RowData {
     /// An aggregate group contains every represented member; ordinary process
     /// rows contain only themselves. Other process actions keep
     /// using the normal selection model and are deliberately unaffected.
-    termination_targets: Vec<crate::app::ProcessIdentity>,
+    termination_targets: TerminationTargets,
     /// cpu %, mem bytes, disk bps, net bps, disk-activity %, gpu %
     /// (aggregated over the display subtree).
     pub values: [f64; VALUE_COLS],
@@ -247,7 +285,7 @@ pub struct RowData {
     /// Careful with the name: the constructors below also bind a local called
     /// `cells`, which is the `CellValues` (numbers + `known`) they build this
     /// row from. This field is the formatted TEXT.
-    pub cells: [String; VALUE_COLS],
+    pub cells: [Cow<'static, str>; VALUE_COLS],
     /// False when this row's CPU share was not measured in the window; the
     /// cell then reads "—". A zero would claim an idle process.
     ///
@@ -642,7 +680,8 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
     let mut table = app
         .make_table("processes", columns(&value_order, &info_cols))
         .with_row_height(row_h)
-        .reorderable(value_lead..value_lead + VALUE_COLS);
+        .reorderable(value_lead..value_lead + VALUE_COLS)
+        .with_heat_from(value_lead);
 
     // Rebuild the flattened model only when snapshot/search/sort/view-state
     // changes — expansion is part of the key (§11.1).
@@ -663,11 +702,10 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
         // first painted: a row whose icon is still being resolved paints an
         // empty cell, and the paint path may only ask for the rows it shows.
         let dark = ui.visuals().dark_mode;
-        let keys = crate::app::icon_prefetch_keys(built.iter().map(|row| match row {
+        app.prefetch_icon_keys(built.iter().filter_map(|row| match row {
             DisplayRow::Process(process) => process.icon_key(dark),
             DisplayRow::GroupHeader(..) => None,
         }));
-        app.prefetch_icons(keys);
         let selectable = selectable_indices(&built, &expanded);
         cache = Some(Cache {
             key: key.clone(),
@@ -1152,7 +1190,7 @@ fn process_identity(process: &ProcessEntry) -> crate::app::ProcessIdentity {
 /// selected there (double-click and "Go to details" share this semantics).
 fn details_focus_targets(row: &RowData) -> Vec<crate::app::ProcessIdentity> {
     if row.aggregate {
-        row.termination_targets.clone()
+        row.termination_targets.to_vec()
     } else {
         vec![crate::app::ProcessIdentity {
             pid: row.pid,
@@ -1287,7 +1325,7 @@ pub(crate) fn termination_targets_for_selection(
         let identity = identity_of(&row);
         if selected.contains(&identity) {
             matched.insert(identity);
-            represented.extend(row.termination_targets);
+            represented.extend(row.termination_targets.iter().cloned());
         }
     }
     // A selected child can become hidden when its ancestor is collapsed. Do
@@ -1399,10 +1437,10 @@ fn prepare_auto_fit_widths(
                 .max(tablekit::text_width(ui, &text, tablekit::FONT_ROW) + 22.0);
         }
         let lead = FIXED_COLS + info_cols.len();
-        let values: Vec<String> = value_order.iter().map(|&li| value_text(row, li)).collect();
-        for (i, text) in values.iter().enumerate() {
-            widths[lead + i] =
-                widths[lead + i].max(tablekit::text_width(ui, text, tablekit::FONT_ROW) + 22.0);
+        for (i, &li) in value_order.iter().enumerate() {
+            let text = value_text(row, li);
+            widths[lead + i] = widths[lead + i]
+                .max(tablekit::text_width(ui, text.as_ref(), tablekit::FONT_ROW) + 22.0);
         }
     }
     for (col, agg) in table.numeric_indices().zip(aggs.iter()).collect::<Vec<_>>() {
@@ -1588,7 +1626,7 @@ fn row_ui<'a>(
     }
     cells.clear();
     for &li in &app.processes_state.value_order {
-        cells.push(HeatCell::new(row.heat[li], row.cells[li].as_str()));
+        cells.push(HeatCell::new(row.heat[li], row.cells[li].as_ref()));
     }
     table.heat_cells(
         ui,
@@ -1959,7 +1997,7 @@ fn context_menu(app: &mut TaskManApp, ui: &mut egui::Ui, row: &RowData) {
             // mode ON for a browser whose tick the user was clearing.
             app.set_efficiency_mode_batch(
                 &ctx,
-                row.termination_targets.clone(),
+                row.termination_targets.to_vec(),
                 !row.power_throttled,
             );
         } else {
@@ -2201,7 +2239,7 @@ fn end_process_checked(
         app.end_process_identity(ctx, identity_of(row), true, false, row.name.clone());
         return;
     }
-    let targets = resolve_termination_targets(app, row.termination_targets.clone());
+    let targets = resolve_termination_targets(app, row.termination_targets.to_vec());
     if targets.is_empty() {
         app.shared.toast(i18n::tr(K::ProcessExited));
         return;
@@ -2449,15 +2487,12 @@ fn build_grouped_rows(
         if cat == ProcCategory::Unknown && members.is_empty() {
             continue;
         }
-        let children = display_children_map(
-            &members,
-            &grouping.category,
-            &grouping.app_roots,
-            &grouping.app_group_parent,
-        );
-        let roots = tree_roots(&members, &children);
+        // `display_children_map` already cuts cross-category edges, so every
+        // member's children in `children_all` belong to `cat`; reusing it avoids
+        // rebuilding the topology four extra times per tick.
+        let roots = tree_roots(&members, &children_all);
         let layout =
-            (cat != ProcCategory::App).then(|| flat_layout(&members, &children, &all_by_pid));
+            (cat != ProcCategory::App).then(|| flat_layout(&members, &children_all, &all_by_pid));
         // Native Task Manager counts the rows a section shows, in every
         // section: Brave (28) contributes one to Apps, and WhatsApp (8) one to
         // Background processes (side-by-side capture, 2026-12-03: 72 rows,
@@ -2480,7 +2515,13 @@ fn build_grouped_rows(
         }
         if cat == ProcCategory::App {
             emit_tree(
-                &mut out, &roots, &children, &subtree, sort_col, ascending, expanded,
+                &mut out,
+                &roots,
+                &children_all,
+                &subtree,
+                sort_col,
+                ascending,
+                expanded,
             );
         } else {
             // Task Manager parity: Background/Windows groups are flat lists
@@ -2864,14 +2905,15 @@ fn emit_flat_with_family_groups<'a>(
                 image: p.name.clone(),
                 children: true,
                 aggregate: true,
-                termination_targets: fam
-                    .iter()
-                    .filter(|member| !member.synthetic)
-                    .map(|member| process_identity(member))
-                    .collect(),
+                termination_targets: TerminationTargets::from_vec(
+                    fam.iter()
+                        .filter(|member| !member.synthetic)
+                        .map(|member| process_identity(member))
+                        .collect(),
+                ),
                 values: cells.display,
                 heat: [0.0; VALUE_COLS],
-                cells: std::array::from_fn(|_| String::new()),
+                cells: std::array::from_fn(|_| Cow::Borrowed("")),
                 cpu_available: cells.known[CPU_VALUE],
                 net_available: cells.known[NET_VALUE],
                 disk_available: cells.known[DISK_ACT_VALUE],
@@ -3228,7 +3270,7 @@ fn is_system_boundary(name: &str) -> bool {
 /// One place, so the header auto-fit measures exactly the string the row
 /// paints — they drifted apart once already, and now that the two iterate a
 /// user-defined order they would drift silently.
-fn value_text(row: &RowData, li: usize) -> String {
+fn value_text(row: &RowData, li: usize) -> Cow<'static, str> {
     value_columns::value_text(li, row.values[li], value_known(row, li))
 }
 
@@ -3313,10 +3355,10 @@ fn make_own_row(p: &ProcessEntry, depth: usize) -> DisplayRow {
         image: p.name.clone(),
         children: false,
         aggregate: false,
-        termination_targets: vec![process_identity(p)],
+        termination_targets: TerminationTargets::Single(process_identity(p)),
         values: cells.display,
         heat: [0.0; VALUE_COLS],
-        cells: std::array::from_fn(|_| String::new()),
+        cells: std::array::from_fn(|_| Cow::Borrowed("")),
         cpu_available: cells.known[CPU_VALUE],
         net_available: cells.known[NET_VALUE],
         disk_available: cells.known[DISK_ACT_VALUE],
@@ -3501,14 +3543,16 @@ fn emit_tree<'a>(
             image: root.name.clone(),
             children: true,
             aggregate: true,
-            termination_targets: members
-                .iter()
-                .filter(|member| !member.synthetic)
-                .map(|member| process_identity(member))
-                .collect(),
+            termination_targets: TerminationTargets::from_vec(
+                members
+                    .iter()
+                    .filter(|member| !member.synthetic)
+                    .map(|member| process_identity(member))
+                    .collect(),
+            ),
             values: cells.display,
             heat: [0.0; VALUE_COLS],
-            cells: std::array::from_fn(|_| String::new()),
+            cells: std::array::from_fn(|_| Cow::Borrowed("")),
             cpu_available: cells.known[CPU_VALUE],
             net_available: cells.known[NET_VALUE],
             disk_available: cells.known[DISK_ACT_VALUE],
@@ -5487,7 +5531,7 @@ mod tests {
         let texts: Vec<String> = state
             .value_order
             .iter()
-            .map(|&li| value_text(&row, li))
+            .map(|&li| value_text(&row, li).into_owned())
             .collect();
         assert_eq!(texts[2], format::format_pct_cell(64.0), "GPU moved left");
     }

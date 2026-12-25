@@ -738,76 +738,79 @@ pub fn process_gpu_view(
     let adapter_of = |luid: Option<AdapterLuid>| {
         luid.and_then(|luid| gpus.iter().find(|g| g.luid == Some(luid)).map(|g| g.id))
     };
-    let engines: Vec<_> = engine_records
-        .iter()
-        .filter_map(|r| Some((adapter_of(Some(r.luid))?, r)))
-        .collect();
-    let mems: Vec<_> = mem_records
-        .iter()
-        .filter(|m| adapter_of(m.luid).is_some())
-        .collect();
     // One ordinal per physical engine, shared by every process on it.
     let mut ordinals: std::collections::HashMap<(usize, EngineKey<'_>), u32> =
         std::collections::HashMap::new();
-    for &(adapter, r) in &engines {
+    let mut engines_by_pid: std::collections::HashMap<
+        u32,
+        Vec<(usize, u32, &crate::win::perfcounters::GpuEngineRecord)>,
+    > = std::collections::HashMap::new();
+    for r in engine_records {
+        let Some(adapter) = adapter_of(Some(r.luid)) else {
+            continue;
+        };
         let next = ordinals.len() as u32;
-        ordinals
+        let ordinal = *ordinals
             .entry((
                 adapter,
                 (r.phys_index, r.engine_index, r.engine_type.as_str()),
             ))
             .or_insert(next);
+        if let Some(pid) = r.pid {
+            engines_by_pid
+                .entry(pid)
+                .or_default()
+                .push((adapter, ordinal, r));
+        }
     }
-    let mut pids: Vec<u32> = engines
-        .iter()
-        .filter_map(|(_, r)| r.pid)
-        .chain(mems.iter().filter_map(|m| m.pid))
+    let mut mems_by_pid: std::collections::HashMap<u32, (u64, u64)> =
+        std::collections::HashMap::new();
+    for m in mem_records {
+        if adapter_of(m.luid).is_none() {
+            continue;
+        }
+        if let Some(pid) = m.pid {
+            let slot = mems_by_pid.entry(pid).or_insert((0, 0));
+            slot.0 += m.dedicated_bytes;
+            slot.1 += m.shared_bytes;
+        }
+    }
+    let mut pids: Vec<u32> = engines_by_pid
+        .keys()
+        .copied()
+        .chain(mems_by_pid.keys().copied())
         .collect();
     pids.sort_unstable();
     pids.dedup();
     pids.into_iter()
         .map(|pid| {
-            let own: Vec<_> = engines
-                .iter()
-                .filter(|(_, r)| r.pid == Some(pid))
-                .copied()
-                .collect();
+            let own = engines_by_pid.get(&pid).map(Vec::as_slice).unwrap_or(&[]);
             let best = own.iter().copied().max_by(|a, b| {
-                a.1.utilization_pct
-                    .partial_cmp(&b.1.utilization_pct)
+                a.2.utilization_pct
+                    .partial_cmp(&b.2.utilization_pct)
                     .unwrap_or(std::cmp::Ordering::Equal)
             });
+            let (dedicated_bytes, shared_bytes) = mems_by_pid.get(&pid).copied().unwrap_or((0, 0));
             ProcessGpuView {
                 pid,
                 util_pct: own
                     .iter()
-                    .map(|(_, r)| r.utilization_pct)
+                    .map(|&(_, _, r)| r.utilization_pct)
                     .fold(0.0f32, f32::max)
                     .clamp(0.0, 100.0),
                 dominant_engine: best
-                    .map(|(adapter, r)| format!("GPU {adapter} - {}", r.engine_type)),
+                    .map(|(adapter, _, r)| format!("GPU {adapter} - {}", r.engine_type)),
                 engines: own
                     .iter()
-                    .filter(|(_, r)| r.utilization_pct > 0.0)
-                    .map(|&(adapter, r)| GpuEngineShare {
+                    .filter(|&&(_, _, r)| r.utilization_pct > 0.0)
+                    .map(|&(adapter, ordinal, r)| GpuEngineShare {
                         adapter,
-                        engine: ordinals[&(
-                            adapter,
-                            (r.phys_index, r.engine_index, r.engine_type.as_str()),
-                        )],
+                        engine: ordinal,
                         util_pct: r.utilization_pct,
                     })
                     .collect(),
-                dedicated_bytes: mems
-                    .iter()
-                    .filter(|m| m.pid == Some(pid))
-                    .map(|m| m.dedicated_bytes)
-                    .sum(),
-                shared_bytes: mems
-                    .iter()
-                    .filter(|m| m.pid == Some(pid))
-                    .map(|m| m.shared_bytes)
-                    .sum(),
+                dedicated_bytes,
+                shared_bytes,
             }
         })
         .collect()

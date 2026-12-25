@@ -65,6 +65,23 @@ impl Derived {
     }
 }
 
+/// Cached filtered+sorted row indices so idle/hover/scroll frames on Startup
+/// avoid re-filtering and re-sorting every repaint.
+#[derive(Default)]
+pub struct ViewCache {
+    key: Option<(Instant, u64, u64, String, tablekit::SortState, i18n::Lang)>,
+    indices: Vec<usize>,
+}
+
+fn enabled_fingerprint(items: &[StartupItem]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for item in items {
+        h ^= u64::from(item.enabled);
+        h = h.wrapping_mul(0x1000_0000_01b3);
+    }
+    h
+}
+
 fn columns() -> Vec<TmColumn> {
     vec![
         TmColumn::text("name", i18n::tr(K::ColName), 280.0),
@@ -252,15 +269,39 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
 
     let q = crate::search::Query::new(&app.search);
     let mut table = app.make_table("startup", columns());
-    let mut visible: Vec<usize> = items
-        .iter()
-        .enumerate()
-        .filter(|(_, it)| matches_search(&q, it))
-        .map(|(i, _)| i)
-        .collect();
     let sort = app.startup_sort;
-    let impact = |item: &StartupItem| derived.shown_impact(app, item);
-    visible.sort_by(|a, b| compare_items(&items[*a], &items[*b], sort, &impact));
+    let lang = app.lang();
+    let enabled_fp = enabled_fingerprint(items);
+    let ticks = app.ticks_seen;
+    let mut view = std::mem::take(&mut app.startup_view);
+    let cache_hit = view.key.as_ref().is_some_and(|k| {
+        k.0 == fetched_at
+            && k.1 == enabled_fp
+            && k.2 == ticks
+            && k.3 == app.search
+            && k.4 == sort
+            && k.5 == lang
+    });
+    if !cache_hit {
+        let mut indices: Vec<usize> = items
+            .iter()
+            .enumerate()
+            .filter(|(_, it)| matches_search(&q, it))
+            .map(|(i, _)| i)
+            .collect();
+        let impact = |item: &StartupItem| derived.shown_impact(app, item);
+        indices.sort_by(|a, b| compare_items(&items[*a], &items[*b], sort, &impact));
+        view.indices = indices;
+        view.key = Some((
+            fetched_at,
+            enabled_fp,
+            ticks,
+            app.search.clone(),
+            sort,
+            lang,
+        ));
+    }
+    let visible = &view.indices;
 
     // Warm the icons of the rows this rebuild just produced. The page
     // re-derives `visible` from the fetched list every frame, so `IconPrefetch`
@@ -271,7 +312,7 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
         // a row without one paints the platform's default application icon and
         // has no key.
         let mut paths: Vec<Option<&str>> = Vec::with_capacity(visible.len());
-        for &index in &visible {
+        for &index in visible {
             let target = derived.targets.get(&items[index].id);
             paths.push(target.map(|(path, _)| path.as_str()));
         }
@@ -340,7 +381,7 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
             .iter()
             .map(|c| tablekit::text_width(ui, c.label, tablekit::FONT_HDR_LABEL) + 28.0)
             .collect();
-        for &i in &visible {
+        for &i in visible {
             let item = &items[i];
             let status = if item.enabled {
                 i18n::tr(K::EnabledWord)
@@ -502,6 +543,7 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
         app.persist_sort("startup", ids[column], app.startup_sort.ascending);
     }
     app.persist_table(&table);
+    app.startup_view = view;
 }
 
 fn compare_items(

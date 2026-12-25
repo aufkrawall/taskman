@@ -12,32 +12,46 @@
 //! Elevated columns of every protected process blank.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, OnceLock, RwLock};
 use windows::Win32::Globalization::GetUserDefaultUILanguage;
 use windows::Win32::Storage::FileSystem::{
     GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
 };
 use windows::core::PCWSTR;
 
-static CACHE: Mutex<Option<HashMap<String, [String; 2]>>> = Mutex::new(None);
+static CACHE: OnceLock<RwLock<HashMap<String, Arc<[String; 2]>>>> = OnceLock::new();
+
+fn cache() -> &'static RwLock<HashMap<String, Arc<[String; 2]>>> {
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// Shared `(file description, company name)` for an executable; empty strings
+/// when unavailable. Results are cached process-wide behind an `RwLock` so
+/// concurrent readers do not serialize or clone strings on cache hits.
+pub fn query_arc(path: &str) -> Arc<[String; 2]> {
+    {
+        let guard = cache()
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(v) = guard.get(path) {
+            return Arc::clone(v);
+        }
+    }
+    let result = Arc::new(query_uncached(path));
+    let mut guard = cache()
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    Arc::clone(
+        guard
+            .entry(path.to_string())
+            .or_insert_with(|| Arc::clone(&result)),
+    )
+}
 
 /// (file description, company name) for an executable; empty strings when
 /// unavailable. Results are cached process-wide.
 pub fn query(path: &str) -> [String; 2] {
-    {
-        let guard = tm_core::sync::lock(&CACHE);
-        if let Some(map) = guard.as_ref()
-            && let Some(v) = map.get(path)
-        {
-            return v.clone();
-        }
-    }
-    let result = query_uncached(path);
-    let mut guard = tm_core::sync::lock(&CACHE);
-    guard
-        .get_or_insert_with(HashMap::new)
-        .insert(path.to_string(), result.clone());
-    result
+    (*query_arc(path)).clone()
 }
 
 /// Candidate `StringFileInfo` blocks for one version resource, best first.
