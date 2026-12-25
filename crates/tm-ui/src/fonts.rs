@@ -548,36 +548,53 @@ fn fontconfig_match_face(pattern: &str) -> Option<(String, u32)> {
 
 fn load_first_face(paths: &[(String, u32)]) -> Option<(&'static [u8], u32)> {
     for (path, index) in paths {
-        let Some(bytes) = font_file(path) else {
-            continue;
-        };
         // epaint panics on a face it cannot parse, and Fontconfig can answer
-        // with PCF, Type 1 or other non-sfnt files; try the next candidate.
-        if is_loadable_font_face(bytes, *index) {
-            return Some((bytes, *index));
+        // with PCF, Type 1 or other non-sfnt files; validate before keeping
+        // the mapping or allocation for the process lifetime.
+        match load_validated_font_file(path, *index) {
+            FontLoad::Loaded(bytes) => return Some((bytes, *index)),
+            FontLoad::Invalid => tracing::warn!(
+                path = %path,
+                index = *index,
+                "skipping font that is not a loadable TrueType/OpenType face"
+            ),
+            FontLoad::Unreadable => {}
         }
-        tracing::warn!(
-            path = %path,
-            index = *index,
-            "skipping font that is not a loadable TrueType/OpenType face"
-        );
     }
     None
 }
 
-/// The bytes of a font file for the rest of the process.
+enum FontLoad {
+    Loaded(&'static [u8]),
+    Invalid,
+    Unreadable,
+}
+
+/// The bytes of a validated font file for the rest of the process.
 ///
 /// Windows shares the pages with everyone who uses the font, instead of 4.5 MB of copies
 /// for ours. Elsewhere a mapped file can be shortened under us, which would crash the
-/// program, so there it is a copy.
-fn font_file(path: &str) -> Option<&'static [u8]> {
+/// program, so there it is a copy. Rejected candidates are unmapped/freed immediately.
+fn load_validated_font_file(path: &str, index: u32) -> FontLoad {
     #[cfg(target_os = "windows")]
     {
-        tm_platform::win::mapped_file::map_for_process_lifetime(path.as_ref()).ok()
+        match tm_platform::win::mapped_file::map_for_process_lifetime_if(path.as_ref(), |bytes| {
+            is_loadable_font_face(bytes, index)
+        }) {
+            Ok(Some(bytes)) => FontLoad::Loaded(bytes),
+            Ok(None) => FontLoad::Invalid,
+            Err(_) => FontLoad::Unreadable,
+        }
     }
     #[cfg(not(target_os = "windows"))]
     {
-        std::fs::read(path).ok().map(|bytes| &*bytes.leak())
+        let Ok(bytes) = std::fs::read(path) else {
+            return FontLoad::Unreadable;
+        };
+        if !is_loadable_font_face(&bytes, index) {
+            return FontLoad::Invalid;
+        }
+        FontLoad::Loaded(Box::leak(bytes.into_boxed_slice()))
     }
 }
 

@@ -1,3 +1,22 @@
+## 2026-12-25 - 7-day code review fixes and Sharp default restored
+
+- Reverted the default `TextSmoothing` profile back to `Sharp` (`tm-core/src/settings.rs`,
+  `tm-ui/src/theme.rs`), keeping the 2026-12-24 quarter-pixel placement and native blend work.
+- `win/drivers.rs`: catalog verification now probes SHA-256 (`CryptCATAdminAcquireContext2` /
+  `CryptCATAdminCalcHashFromFileHandle2`) before legacy SHA-1, iterates all matching catalogs from
+  `CryptCATAdminEnumCatalogFromHash`, passes the uppercase hex hash as `pcwsz_member_tag`, uses
+  `offset_of!(RtlProcessModules, modules)` for bounds checking, and keys `META_CACHE`
+  case-insensitively.
+- `win/titlebar.rs`: `resolve_hover` now checks `WindowFromPoint` + `GetAncestor(..., GA_ROOT)` to
+  avoid ghost caption hover through overlapping windows, and excludes the top resize strip on
+  restored windows to stay in sync with `WM_NCHITTEST`.
+- `tabs/drivers.rs`: routes Start through `services::dispatch_control`, gates Start/Stop/Restart on
+  `service_control_busy()`, uses high-contrast theme-aware colors (and red for Unsigned), fixes the
+  context menu label (`K::CopyPath`), and adds `table.describe_row`.
+- `win/mapped_file.rs` + `tm-ui/src/fonts.rs`: validates font candidates before leaking mappings or
+  allocations (`map_for_process_lifetime_if`).
+- `linux/drm.rs` + `linux/mod.rs`: guards `process_gpu`'s NVML check behind `drm::has_nvidia_card()`.
+
 ## 2026-12-24 - text matches native text
 
 - See render-pipeline.md, "Text profiles". Three causes, by size: glyphs rounded to whole pixels, a

@@ -390,9 +390,9 @@ GPUs without dual-source blending) uses the same correction with the grayscale c
 
 | profile | LCD filter without a platform choice | gamma and contrasts | hinting |
 | --- | --- | --- | --- |
-| `Standard` (default) | `LIGHT`, which is DirectWrite's own | the platform's | epaint's default; Fontconfig's `hintstyle` on Linux |
+| `Standard` | `LIGHT`, which is DirectWrite's own | the platform's | epaint's default; Fontconfig's `hintstyle` on Linux |
 | `Smooth` | `FREETYPE_DEFAULT` | the platform's | epaint's default |
-| `Sharp` | `LIGHT` | dark theme: gamma x 0.72, no contrast; light theme: both contrasts - 0.5 | without vertical smoothing; `hintslight` is respected |
+| `Sharp` (default) | `LIGHT` | dark theme: gamma x 0.72, no contrast; light theme: both contrasts - 0.5 | without vertical smoothing; `hintslight` is respected |
 
 - In grayscale, `Smooth` looks like `Standard` on Windows, because only the LCD filter differs.
 - On Linux, `Sharp` has the weight of `Standard`. There is no correction to take away.
@@ -400,8 +400,9 @@ GPUs without dual-source blending) uses the same correction with the grayscale c
   `Standard` did until 2026-12-24, put gaps off by up to 0.93 px at 13 px. It was the largest
   difference to native text. The exception is Fontconfig's `hintmedium` and `hintfull`: that hinting
   puts stems on whole pixels, so glyphs stay there too.
-- `Sharp` was the default until then, and every saved `config.ini` names the profile. So existing
-  installations keep it.
+- `Sharp` is the default again (changed to `Standard` briefly in 0.1.46, then reverted on 2026-12-25
+  while keeping quarter-pixel placement and the DirectWrite/plain blend improvements). Every saved
+  `config.ini` names the profile explicitly, so existing installations keep their choice.
 
 **Measured against native Windows text.** `dwrite_reference.rs` draws the string with DirectWrite and
 Direct2D (software target, no window) in the same face, size, colours and advances, with Windows'

@@ -595,7 +595,7 @@ fn control(app: &mut TaskManApp, ctx: &egui::Context, action: tm_platform::actio
 /// in, not read from the Services selection: a parked Stop/Restart can belong
 /// to a driver (Drivers tab), and confirming it must not retarget the
 /// Services tab's selection.
-fn dispatch_control(
+pub(crate) fn dispatch_control(
     app: &mut TaskManApp,
     ctx: &egui::Context,
     name: String,

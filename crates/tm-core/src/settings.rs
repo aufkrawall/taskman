@@ -111,10 +111,10 @@ impl UpdateSpeed {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum TextSmoothing {
     /// Thinner strokes than other apps have.
+    #[default]
     Sharp,
     /// Like the platform's own text: the display's parameters on Windows, plain blending as in
     /// FreeType with cairo on Linux.
-    #[default]
     Standard,
     /// Standard with a wider sub-pixel filter: less colour, softer edges.
     Smooth,
@@ -1644,7 +1644,7 @@ perf_selected_key={long}
     }
 
     #[test]
-    fn text_smoothing_round_trips_and_defaults_to_standard() {
+    fn text_smoothing_round_trips_and_defaults_to_sharp() {
         for mode in [
             TextSmoothing::Sharp,
             TextSmoothing::Standard,
@@ -1652,7 +1652,7 @@ perf_selected_key={long}
         ] {
             assert_eq!(TextSmoothing::from_cfg(mode.as_cfg()), Some(mode));
         }
-        assert_eq!(Settings::default().text_smoothing, TextSmoothing::Standard);
+        assert_eq!(Settings::default().text_smoothing, TextSmoothing::Sharp);
         let s = Settings::from_ini_text(
             "[general]
 text_smoothing=smooth
@@ -1665,7 +1665,7 @@ text_smoothing=smooth
 text_smoothing=banana
 ",
         );
-        assert_eq!(s.text_smoothing, TextSmoothing::Standard);
+        assert_eq!(s.text_smoothing, TextSmoothing::Sharp);
     }
     use super::*;
 

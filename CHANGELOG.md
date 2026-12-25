@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **Font smoothing:** the default is **Sharp** again, matching the thinner look used before 0.1.46 while keeping the even quarter-pixel spacing and native blend improvements. **Standard** remains available in Settings.
+
+### Fixed
+
+- **Driver signature verification:** catalog-signed Windows 10/11 drivers that only store SHA-256 hashes (or appear in multiple catalogs) are now verified properly instead of being flagged as **Unsigned** or **Unknown**.
+- **Integrated title bar hover:** hovering over an overlapping foreground window no longer highlights caption buttons behind it, and hovering the top resize strip on a restored window no longer lights up caption buttons while the resize cursor is active.
+- **Drivers tab controls, contrast, and accessibility:** **Start** now uses the shared service-control queue (consistent completion toasts and concurrency gating alongside **Stop** and **Restart**), status and signature colors stay readable in Light theme (with **Unsigned** in red rather than blue heat-cell tint), the context menu labels path copying as **Copy path**, and rows expose AccessKit metadata.
+- **Font file validation and Linux NVML:** unparseable font candidates are no longer leaked before validation, and non-NVIDIA Linux hosts no longer spawn the background NVML loader thread.
+
 ## 0.1.46 - 2026-12-25
 
 ### Improved

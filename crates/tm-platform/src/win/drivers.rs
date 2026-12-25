@@ -172,9 +172,13 @@ struct WintrustCatalogInfo {
 }
 
 type CryptCATAdminAcquireContextFn = unsafe extern "system" fn(*mut isize, *const GUID, u32) -> i32;
+type CryptCATAdminAcquireContext2Fn =
+    unsafe extern "system" fn(*mut isize, *const GUID, PCWSTR, *const c_void, u32) -> i32;
 type CryptCATAdminReleaseContextFn = unsafe extern "system" fn(isize, u32) -> i32;
 type CryptCATAdminCalcHashFromFileHandleFn =
     unsafe extern "system" fn(HANDLE, *mut u32, *mut u8, u32) -> i32;
+type CryptCATAdminCalcHashFromFileHandle2Fn =
+    unsafe extern "system" fn(isize, HANDLE, *mut u32, *mut u8, u32) -> i32;
 type CryptCATAdminEnumCatalogFromHashFn =
     unsafe extern "system" fn(isize, *mut u8, u32, u32, *mut isize) -> isize;
 type CryptCATAdminReleaseCatalogContextFn = unsafe extern "system" fn(isize, isize, u32) -> i32;
@@ -183,8 +187,10 @@ type CryptCATCatalogInfoFromContextFn =
 
 struct CatApis {
     acquire: CryptCATAdminAcquireContextFn,
+    acquire2: Option<CryptCATAdminAcquireContext2Fn>,
     release: CryptCATAdminReleaseContextFn,
     calc_hash: CryptCATAdminCalcHashFromFileHandleFn,
+    calc_hash2: Option<CryptCATAdminCalcHashFromFileHandle2Fn>,
     enum_cat: CryptCATAdminEnumCatalogFromHashFn,
     release_cat: CryptCATAdminReleaseCatalogContextFn,
     cat_info: CryptCATCatalogInfoFromContextFn,
@@ -201,6 +207,12 @@ fn cat_apis() -> Option<&'static CatApis> {
             unsafe extern "system" fn() -> isize,
             CryptCATAdminAcquireContextFn,
         >(GetProcAddress(lib, s!("CryptCATAdminAcquireContext"))?);
+        let acquire2 = GetProcAddress(lib, s!("CryptCATAdminAcquireContext2")).map(|proc| {
+            std::mem::transmute::<
+                unsafe extern "system" fn() -> isize,
+                CryptCATAdminAcquireContext2Fn,
+            >(proc)
+        });
         let release = std::mem::transmute::<
             unsafe extern "system" fn() -> isize,
             CryptCATAdminReleaseContextFn,
@@ -212,6 +224,13 @@ fn cat_apis() -> Option<&'static CatApis> {
             lib,
             s!("CryptCATAdminCalcHashFromFileHandle"),
         )?);
+        let calc_hash2 =
+            GetProcAddress(lib, s!("CryptCATAdminCalcHashFromFileHandle2")).map(|proc| {
+                std::mem::transmute::<
+                    unsafe extern "system" fn() -> isize,
+                    CryptCATAdminCalcHashFromFileHandle2Fn,
+                >(proc)
+            });
         let enum_cat = std::mem::transmute::<
             unsafe extern "system" fn() -> isize,
             CryptCATAdminEnumCatalogFromHashFn,
@@ -229,8 +248,10 @@ fn cat_apis() -> Option<&'static CatApis> {
         >(GetProcAddress(lib, s!("CryptCATCatalogInfoFromContext"))?);
         Some(CatApis {
             acquire,
+            acquire2,
             release,
             calc_hash,
+            calc_hash2,
             enum_cat,
             release_cat,
             cat_info,
@@ -429,6 +450,176 @@ fn classify_signature(outcome: Option<VerifyOutcome>) -> DriverSignatureStatus {
     }
 }
 
+/// Encode a calculated file hash as the NUL-terminated uppercase hex member tag
+/// that Windows catalog files (`Inf2Cat`/`MakeCat`) store.
+fn hash_member_tag_wide(hash: &[u8]) -> Vec<u16> {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut wide = Vec::with_capacity(hash.len() * 2 + 1);
+    for &byte in hash {
+        wide.push(u16::from(HEX[(byte >> 4) as usize]));
+        wide.push(u16::from(HEX[(byte & 0x0f) as usize]));
+    }
+    wide.push(0);
+    wide
+}
+
+enum CatalogProbe {
+    /// At least one catalog contained the hash and verified cleanly.
+    Verified(Option<String>),
+    /// A catalog contained the hash, and verification returned a hard failure
+    /// (revoked, tampered digest, explicit distrust) that must not be laundered
+    /// by trying a weaker hash algorithm.
+    HardInvalid,
+    /// One or more catalogs contained the hash, but none validated cleanly.
+    Invalid { last_status: i32 },
+    /// No catalog contained the file's hash for this algorithm.
+    NotFound,
+    /// Transient API failure (could not acquire context or compute hash).
+    Failed,
+}
+
+/// Probe all catalogs matching `h_file` under one hash algorithm (`sha256` or
+/// legacy SHA-1).
+fn probe_catalog_algorithm(
+    apis: &CatApis,
+    verify: WinVerifyTrustFn,
+    h_file: HANDLE,
+    wide_path: &[u16],
+    sha256: bool,
+) -> CatalogProbe {
+    let mut cat_admin: isize = 0;
+    let acquired = if sha256 {
+        let Some(acquire2) = apis.acquire2 else {
+            return CatalogProbe::NotFound;
+        };
+        unsafe {
+            acquire2(
+                &mut cat_admin,
+                std::ptr::null(),
+                w!("SHA256"),
+                std::ptr::null(),
+                0,
+            )
+        }
+    } else {
+        unsafe { (apis.acquire)(&mut cat_admin, std::ptr::null(), 0) }
+    };
+    if acquired == 0 {
+        return CatalogProbe::Failed;
+    }
+
+    let mut hash_len: u32 = 0;
+    if sha256 {
+        let Some(calc_hash2) = apis.calc_hash2 else {
+            unsafe {
+                (apis.release)(cat_admin, 0);
+            }
+            return CatalogProbe::NotFound;
+        };
+        let _ = unsafe { calc_hash2(cat_admin, h_file, &mut hash_len, std::ptr::null_mut(), 0) };
+    } else {
+        let _ = unsafe { (apis.calc_hash)(h_file, &mut hash_len, std::ptr::null_mut(), 0) };
+    }
+    if hash_len == 0 || hash_len > 256 {
+        unsafe {
+            (apis.release)(cat_admin, 0);
+        }
+        return CatalogProbe::Failed;
+    }
+
+    let mut hash = vec![0u8; hash_len as usize];
+    let hashed = if sha256 {
+        let calc_hash2 = apis.calc_hash2.expect("checked above");
+        unsafe { calc_hash2(cat_admin, h_file, &mut hash_len, hash.as_mut_ptr(), 0) }
+    } else {
+        unsafe { (apis.calc_hash)(h_file, &mut hash_len, hash.as_mut_ptr(), 0) }
+    };
+    if hashed == 0 {
+        unsafe {
+            (apis.release)(cat_admin, 0);
+        }
+        return CatalogProbe::Failed;
+    }
+    hash.truncate(hash_len as usize);
+    let member_tag = hash_member_tag_wide(&hash);
+
+    let mut prev_cat: isize = 0;
+    let mut saw_catalog = false;
+    let mut last_status: i32 = 0;
+    let mut probe_result = CatalogProbe::NotFound;
+
+    loop {
+        // Passing a non-zero `prev_cat` frees that previous handle inside
+        // `CryptCATAdminEnumCatalogFromHash`; only an early break needs an
+        // explicit `CryptCATAdminReleaseCatalogContext`.
+        let cat_ctx =
+            unsafe { (apis.enum_cat)(cat_admin, hash.as_mut_ptr(), hash_len, 0, &mut prev_cat) };
+        if cat_ctx == 0 {
+            break;
+        }
+        saw_catalog = true;
+        let mut ci: CatalogInfo = unsafe { zeroed() };
+        ci.cb_struct = size_of::<CatalogInfo>() as u32;
+        if unsafe { (apis.cat_info)(cat_ctx, &mut ci, 0) } != 0 {
+            let mut cat_info = WintrustCatalogInfo {
+                cb_struct: size_of::<WintrustCatalogInfo>() as u32,
+                dw_catalog_version: 0,
+                pcwsz_catalog_file_path: ci.wsz_catalog_file.as_ptr(),
+                pcwsz_member_tag: member_tag.as_ptr(),
+                pcwsz_member_file_path: wide_path.as_ptr(),
+                h_member_file: h_file,
+                pb_calculated_file_hash: hash.as_mut_ptr(),
+                cb_calculated_file_hash: hash_len,
+                pc_catalog_context: std::ptr::null_mut(),
+                h_cat_admin: cat_admin,
+            };
+            let mut data: WintrustData = unsafe { zeroed() };
+            data.cb_struct = size_of::<WintrustData>() as u32;
+            data.dw_ui_choice = WTD_UI_NONE;
+            data.fdw_revocation_checks = WTD_REVOKE_NONE;
+            data.dw_union_choice = WTD_CHOICE_CATALOG;
+            data.p_file = (&raw mut cat_info).cast();
+            data.dw_state_action = WTD_STATEACTION_VERIFY;
+            data.dw_prov_flags = WTD_CACHE_ONLY_URL_RETRIEVAL;
+
+            let action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+            let status = unsafe { verify(HWND::default(), &action, (&raw mut data).cast()) };
+            if status == ERROR_SUCCESS.0 as i32 {
+                let signer = extract_verified_signer(data.h_wvt_state_data);
+                data.dw_state_action = WTD_STATEACTION_CLOSE;
+                unsafe {
+                    let _ = verify(HWND::default(), &action, (&raw mut data).cast());
+                    (apis.release_cat)(cat_admin, cat_ctx, 0);
+                }
+                probe_result = CatalogProbe::Verified(signer);
+                break;
+            }
+            data.dw_state_action = WTD_STATEACTION_CLOSE;
+            unsafe {
+                let _ = verify(HWND::default(), &action, (&raw mut data).cast());
+            }
+            last_status = status;
+            if is_hard_trust_failure(status) {
+                unsafe {
+                    (apis.release_cat)(cat_admin, cat_ctx, 0);
+                }
+                probe_result = CatalogProbe::HardInvalid;
+                break;
+            }
+        }
+        prev_cat = cat_ctx;
+    }
+
+    unsafe {
+        (apis.release)(cat_admin, 0);
+    }
+
+    match probe_result {
+        CatalogProbe::NotFound if saw_catalog => CatalogProbe::Invalid { last_status },
+        other => other,
+    }
+}
+
 fn verify_catalog_signature_offline(
     path: &str,
     wide_path: &[u16],
@@ -440,106 +631,60 @@ fn verify_catalog_signature_offline(
     let file = std::fs::File::open(path).ok()?;
     let h_file = HANDLE(file.as_raw_handle());
 
-    let mut cat_admin: isize = 0;
-    if unsafe { (apis.acquire)(&mut cat_admin, std::ptr::null(), 0) } == 0 {
+    // Modern Windows 10/11 and WHQL driver catalogs store SHA-256 hashes only;
+    // try SHA-256 first and fall back to legacy SHA-1 only if no SHA-256
+    // catalog validated (or matched).
+    let mut saw_invalid: Option<i32> = None;
+    let mut saw_failure = false;
+    for sha256 in [true, false] {
+        match probe_catalog_algorithm(apis, verify, h_file, wide_path, sha256) {
+            CatalogProbe::Verified(signer) => return Some(VerifyOutcome::Verified { signer }),
+            CatalogProbe::HardInvalid => {
+                tracing::warn!(
+                    path,
+                    embedded_status = format_args!("{embedded_status:#010x}"),
+                    "driver catalog signature hard trust failure"
+                );
+                return Some(VerifyOutcome::Invalid);
+            }
+            CatalogProbe::Invalid { last_status } => {
+                saw_invalid = Some(last_status);
+            }
+            CatalogProbe::NotFound => {}
+            CatalogProbe::Failed => {
+                saw_failure = true;
+            }
+        }
+    }
+
+    if let Some(status) = saw_invalid {
+        // The file IS in a catalog, but no matching catalog validated.
+        // Honest bucket: Unknown, with the codes logged for diagnosability.
+        tracing::warn!(
+            path,
+            status = format_args!("{status:#010x}"),
+            embedded_status = format_args!("{embedded_status:#010x}"),
+            "driver catalog signature did not verify"
+        );
+        return Some(VerifyOutcome::Invalid);
+    }
+    if saw_failure {
         return None;
     }
-
-    let mut hash_len: u32 = 0;
-    let _ = unsafe { (apis.calc_hash)(h_file, &mut hash_len, std::ptr::null_mut(), 0) };
-    if hash_len == 0 || hash_len > 256 {
-        unsafe {
-            (apis.release)(cat_admin, 0);
-        }
-        return None;
+    // No catalog contains this file hash. "Unsigned" is only honest when
+    // the embedded check also positively reported "no signature present";
+    // any other embedded failure means the file may be signed but not
+    // validating, which is Unknown, not Unsigned.
+    if embedded_status == TRUST_E_NOSIGNATURE {
+        Some(VerifyOutcome::Unsigned)
+    } else {
+        tracing::warn!(
+            path,
+            embedded_status = format_args!("{embedded_status:#010x}"),
+            "driver signature present but not validating (no catalog entry)"
+        );
+        Some(VerifyOutcome::Invalid)
     }
-
-    let mut hash = vec![0u8; hash_len as usize];
-    if unsafe { (apis.calc_hash)(h_file, &mut hash_len, hash.as_mut_ptr(), 0) } == 0 {
-        unsafe {
-            (apis.release)(cat_admin, 0);
-        }
-        return None;
-    }
-
-    let mut prev_cat: isize = 0;
-    let cat_ctx =
-        unsafe { (apis.enum_cat)(cat_admin, hash.as_mut_ptr(), hash_len, 0, &mut prev_cat) };
-    if cat_ctx == 0 {
-        unsafe {
-            (apis.release)(cat_admin, 0);
-        }
-        // No catalog contains this file hash. "Unsigned" is only honest when
-        // the embedded check also positively reported "no signature present";
-        // any other embedded failure means the file may be signed but not
-        // validating, which is Unknown, not Unsigned.
-        return if embedded_status == TRUST_E_NOSIGNATURE {
-            Some(VerifyOutcome::Unsigned)
-        } else {
-            tracing::warn!(
-                path,
-                embedded_status = format_args!("{embedded_status:#010x}"),
-                "driver signature present but not validating (no catalog entry)"
-            );
-            Some(VerifyOutcome::Invalid)
-        };
-    }
-
-    let mut ci: CatalogInfo = unsafe { zeroed() };
-    ci.cb_struct = size_of::<CatalogInfo>() as u32;
-    let ci_ok = unsafe { (apis.cat_info)(cat_ctx, &mut ci, 0) } != 0;
-    let mut outcome = None;
-    if ci_ok {
-        let mut cat_info = WintrustCatalogInfo {
-            cb_struct: size_of::<WintrustCatalogInfo>() as u32,
-            dw_catalog_version: 0,
-            pcwsz_catalog_file_path: ci.wsz_catalog_file.as_ptr(),
-            pcwsz_member_tag: wide_path.as_ptr(),
-            pcwsz_member_file_path: wide_path.as_ptr(),
-            h_member_file: h_file,
-            pb_calculated_file_hash: hash.as_mut_ptr(),
-            cb_calculated_file_hash: hash_len,
-            pc_catalog_context: std::ptr::null_mut(),
-            h_cat_admin: cat_admin,
-        };
-        let mut data: WintrustData = unsafe { zeroed() };
-        data.cb_struct = size_of::<WintrustData>() as u32;
-        data.dw_ui_choice = WTD_UI_NONE;
-        data.fdw_revocation_checks = WTD_REVOKE_NONE;
-        data.dw_union_choice = WTD_CHOICE_CATALOG;
-        data.p_file = (&raw mut cat_info).cast();
-        data.dw_state_action = WTD_STATEACTION_VERIFY;
-        data.dw_prov_flags = WTD_CACHE_ONLY_URL_RETRIEVAL;
-
-        let action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
-        let status = unsafe { verify(HWND::default(), &action, (&raw mut data).cast()) };
-        if status == ERROR_SUCCESS.0 as i32 {
-            let signer = extract_verified_signer(data.h_wvt_state_data);
-            outcome = Some(VerifyOutcome::Verified { signer });
-        } else {
-            // The file IS in a catalog, but that catalog did not verify.
-            // (A NOSIGNATURE here means the catalog itself is unsigned or
-            // unreadable, not that the file is unsigned.) Honest bucket:
-            // Unknown, with the codes logged for diagnosability.
-            tracing::warn!(
-                path,
-                status = format_args!("{status:#010x}"),
-                embedded_status = format_args!("{embedded_status:#010x}"),
-                "driver catalog signature did not verify"
-            );
-            outcome = Some(VerifyOutcome::Invalid);
-        }
-        data.dw_state_action = WTD_STATEACTION_CLOSE;
-        unsafe {
-            let _ = verify(HWND::default(), &action, (&raw mut data).cast());
-        }
-    }
-
-    unsafe {
-        (apis.release_cat)(cat_admin, cat_ctx, 0);
-        (apis.release)(cat_admin, 0);
-    }
-    outcome
 }
 
 fn is_local_driver_path(path: &str) -> bool {
@@ -650,12 +795,17 @@ type MetaCache = HashMap<String, (Option<FileStamp>, CachedDriverMeta)>;
 
 static META_CACHE: Mutex<Option<MetaCache>> = Mutex::new(None);
 
+fn meta_cache_key(path: &str) -> String {
+    path.to_ascii_lowercase()
+}
+
 fn lookup_or_probe_meta(path: &str) -> CachedDriverMeta {
     // Taken before the probe: a file replaced meanwhile is probed again.
     let stamp = file_stamp(path);
+    let key = meta_cache_key(path);
     {
         let guard = tm_core::sync::lock(&META_CACHE);
-        if let Some((cached_stamp, cached)) = guard.as_ref().and_then(|map| map.get(path))
+        if let Some((cached_stamp, cached)) = guard.as_ref().and_then(|map| map.get(&key))
             && *cached_stamp == stamp
         {
             return cached.clone();
@@ -673,7 +823,7 @@ fn lookup_or_probe_meta(path: &str) -> CachedDriverMeta {
         let mut guard = tm_core::sync::lock(&META_CACHE);
         guard
             .get_or_insert_with(HashMap::new)
-            .insert(path.to_string(), (stamp, meta.clone()));
+            .insert(key, (stamp, meta.clone()));
     }
     meta
 }
@@ -789,8 +939,8 @@ fn query_system_modules(win_dir: &str) -> Vec<LoadedKernelModule> {
     let header = unsafe { &*base.cast::<RtlProcessModules>() };
     let count = header.number_of_modules as usize;
     let modules_ptr = std::ptr::addr_of!(header.modules).cast::<RtlProcessModuleInformation>();
-    let max_fit =
-        (buf.len() * 8).saturating_sub(size_of::<u32>()) / size_of::<RtlProcessModuleInformation>();
+    let max_fit = (buf.len() * 8).saturating_sub(std::mem::offset_of!(RtlProcessModules, modules))
+        / size_of::<RtlProcessModuleInformation>();
     let count = count.min(max_fit);
 
     for i in 0..count {
@@ -1441,6 +1591,29 @@ mod tests {
                 signer: Some("microsoft-verify.example.com".to_string())
             })),
             Signed
+        );
+    }
+
+    #[test]
+    fn catalog_member_tag_is_uppercase_hex_utf16_with_nul() {
+        let tag = hash_member_tag_wide(&[0x00, 0x0a, 0x9f, 0xff]);
+        let expected: Vec<u16> = "000A9FFF\0".encode_utf16().collect();
+        assert_eq!(tag, expected);
+    }
+
+    #[test]
+    fn meta_cache_keys_are_case_insensitive_for_windows_paths() {
+        assert_eq!(
+            meta_cache_key(r"C:\Windows\System32\drivers\ACPI.sys"),
+            meta_cache_key(r"c:\windows\system32\drivers\acpi.sys")
+        );
+    }
+
+    #[test]
+    fn rtl_process_modules_offset_accounts_for_alignment_padding() {
+        assert_eq!(
+            std::mem::offset_of!(RtlProcessModules, modules),
+            std::mem::align_of::<RtlProcessModuleInformation>()
         );
     }
 }

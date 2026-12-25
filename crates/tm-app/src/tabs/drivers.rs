@@ -142,16 +142,11 @@ impl State {
     }
 }
 
-/// Start `service` on the executor and ask the Drivers tab to refresh once the
-/// start has completed.
+/// Start `service` through the shared service-control path so it serializes
+/// with other service actions, toasts completion/errors consistently, and
+/// signals the Drivers tab to refresh once the start finishes.
 fn start_driver(app: &mut TaskManApp, ctx: &egui::Context, service: String) {
-    let actions = app.actions.clone();
-    let done = app.drivers.action_done_signal();
-    app.run_shell_action(ctx, move || {
-        let result = actions.control_service(&service, ServiceAction::Start);
-        done.store(true, AtomicOrdering::Release);
-        result
-    });
+    crate::tabs::services::dispatch_control(app, ctx, service, ServiceAction::Start);
 }
 
 fn driver_key(d: &KernelDriver) -> String {
@@ -184,20 +179,38 @@ fn sig_label(sig: DriverSignatureStatus) -> &'static str {
     }
 }
 
-fn sig_color(sig: DriverSignatureStatus, pal: &theme::Palette) -> egui::Color32 {
+fn sig_color(sig: DriverSignatureStatus, pal: &theme::Palette, dark: bool) -> egui::Color32 {
     match sig {
-        DriverSignatureStatus::Microsoft => egui::Color32::from_rgb(90, 210, 120),
-        DriverSignatureStatus::Signed => egui::Color32::from_rgb(100, 180, 255),
-        DriverSignatureStatus::Unsigned => pal.heat_high,
+        DriverSignatureStatus::Microsoft => pal.ok_green,
+        DriverSignatureStatus::Signed => {
+            if dark {
+                pal.accent
+            } else {
+                egui::Color32::from_rgb(0x00, 0x67, 0xc0)
+            }
+        }
+        DriverSignatureStatus::Unsigned => {
+            if dark {
+                egui::Color32::from_rgb(0xff, 0x6b, 0x6b)
+            } else {
+                egui::Color32::from_rgb(0xc4, 0x2b, 0x1c)
+            }
+        }
         DriverSignatureStatus::Unknown => pal.text_dim,
     }
 }
 
-fn status_color(status: ServiceStatus, pal: &theme::Palette) -> egui::Color32 {
+fn status_color(status: ServiceStatus, pal: &theme::Palette, dark: bool) -> egui::Color32 {
     match status {
-        ServiceStatus::Running => egui::Color32::from_rgb(90, 210, 120),
+        ServiceStatus::Running => pal.ok_green,
         ServiceStatus::Stopped => pal.text_dim,
-        _ => egui::Color32::from_rgb(235, 185, 70),
+        _ => {
+            if dark {
+                pal.warn_orange
+            } else {
+                egui::Color32::from_rgb(0x9a, 0x5b, 0x00)
+            }
+        }
     }
 }
 
@@ -344,6 +357,7 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
             })
     });
     let can_control_svc = app.actions.capabilities().services_control;
+    let busy = app.shared.service_control_busy();
 
     crate::app_ui::tab_header(
         app,
@@ -360,7 +374,7 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
                         &pal,
                         Icon::Play,
                         i18n::tr(K::StartService),
-                        is_stopped,
+                        is_stopped && !busy,
                     ) {
                         start_driver(app, ui.ctx(), drv.service_name.clone());
                     }
@@ -369,7 +383,7 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
                         &pal,
                         Icon::StopSquare,
                         i18n::tr(K::StopService),
-                        is_running && drv.can_stop,
+                        is_running && drv.can_stop && !busy,
                         (is_running && !drv.can_stop).then_some(i18n::tr(K::DriverNotStoppable)),
                     ) {
                         app.pending_service_control =
@@ -591,11 +605,13 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
         focus_row,
         None,
         |ui, table, _avail, _content_w, range| {
+            let dark = ui.visuals().dark_mode;
             for ri in range {
                 let d = rows[ri];
                 let row_key = driver_key(d);
                 let selected = app.drivers.selected.as_deref() == Some(row_key.as_str());
                 let (rect, resp) = table.row(ui, &pal, selected, &row_key);
+                table.describe_row(ui, &resp, &d.name, ri);
 
                 if d.signature == DriverSignatureStatus::Unsigned && !selected {
                     ui.painter().rect_filled(
@@ -612,7 +628,7 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
                     egui::Align2::LEFT_CENTER,
                     status_label(lang, d.status),
                     egui::FontId::proportional(tablekit::FONT_ROW),
-                    status_color(d.status, &pal),
+                    status_color(d.status, &pal, dark),
                 );
                 table.text_cell(ui, rect, 2, &d.startup_type, &pal, false);
                 let desc_trunc = table.text_cell(
@@ -645,7 +661,7 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
                     egui::Align2::LEFT_CENTER,
                     sig_label(d.signature),
                     egui::FontId::proportional(tablekit::FONT_ROW),
-                    sig_color(d.signature, &pal),
+                    sig_color(d.signature, &pal, dark),
                 );
                 let base_str = if d.base_address == 0 {
                     "—".to_string()
@@ -715,12 +731,16 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
                     && !dialog_open;
                 menu::context_menu_kb(&resp, keyboard_open, |ui| {
                     if !svc_name.is_empty() && can_control_svc {
-                        if is_stopped && menu::item(ui, i18n::tr(K::StartService)).clicked() {
+                        if is_stopped
+                            && !busy
+                            && menu::item(ui, i18n::tr(K::StartService)).clicked()
+                        {
                             svc_action = Some((svc_name.clone(), ServiceAction::Start));
                             ui.close();
                         }
                         if is_running
                             && can_stop
+                            && !busy
                             && menu::item(ui, i18n::tr(K::StopService)).clicked()
                         {
                             svc_action = Some((svc_name.clone(), ServiceAction::Stop));
@@ -728,6 +748,7 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
                         }
                         if is_running
                             && can_stop
+                            && !busy
                             && menu::item(ui, i18n::tr(K::RestartService)).clicked()
                         {
                             svc_action = Some((svc_name.clone(), ServiceAction::Restart));
@@ -750,7 +771,7 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
                         ui.ctx().copy_text(copy_line.clone());
                         ui.close();
                     }
-                    if !path.is_empty() && menu::item(ui, i18n::tr(K::ColDriverPath)).clicked() {
+                    if !path.is_empty() && menu::item(ui, i18n::tr(K::CopyPath)).clicked() {
                         ui.ctx().copy_text(path.clone());
                         ui.close();
                     }
@@ -1010,5 +1031,52 @@ mod tests {
                 ServiceStatus::Unknown,
             ]
         );
+    }
+
+    #[test]
+    fn signature_and_status_colors_stay_readable_in_both_themes() {
+        fn luminance(c: egui::Color32) -> f64 {
+            let lin = |u: u8| {
+                let s = f64::from(u) / 255.0;
+                if s <= 0.03928 {
+                    s / 12.92
+                } else {
+                    ((s + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+        }
+        fn contrast(a: egui::Color32, b: egui::Color32) -> f64 {
+            let (la, lb) = (luminance(a), luminance(b));
+            (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+        }
+
+        for (dark, pal) in [(true, theme::DARK), (false, theme::LIGHT)] {
+            for sig in [
+                DriverSignatureStatus::Microsoft,
+                DriverSignatureStatus::Signed,
+                DriverSignatureStatus::Unsigned,
+                DriverSignatureStatus::Unknown,
+            ] {
+                let c = sig_color(sig, &pal, dark);
+                assert!(
+                    contrast(c, pal.panel_bg) >= 4.5,
+                    "dark={dark} sig={sig:?} color={c:?} contrast={:.2}",
+                    contrast(c, pal.panel_bg)
+                );
+            }
+            for status in [
+                ServiceStatus::Running,
+                ServiceStatus::Stopped,
+                ServiceStatus::StartPending,
+            ] {
+                let c = status_color(status, &pal, dark);
+                assert!(
+                    contrast(c, pal.panel_bg) >= 4.5,
+                    "dark={dark} status={status:?} color={c:?} contrast={:.2}",
+                    contrast(c, pal.panel_bg)
+                );
+            }
+        }
     }
 }

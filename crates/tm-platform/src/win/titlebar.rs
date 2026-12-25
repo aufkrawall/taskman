@@ -51,14 +51,14 @@ use windows::Win32::UI::Shell::{
     APPBARDATA, DefSubclassProc, RemoveWindowSubclass, SHAppBarMessage, SetWindowSubclass,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, GetCursorPos, GetForegroundWindow, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
-    HTCAPTION, HTCLIENT, HTCLOSE, HTLEFT, HTMAXBUTTON, HTMINBUTTON, HTRIGHT, HTTOP, HTTOPLEFT,
-    HTTOPRIGHT, IsIconic, IsWindowVisible, IsZoomed, NCCALCSIZE_PARAMS, PostMessageW, SM_CXFRAME,
-    SM_CXPADDEDBORDER, SM_CYFRAME, SPI_SETWORKAREA, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
-    ShowWindow, WM_ACTIVATE, WM_CLOSE, WM_DISPLAYCHANGE, WM_NCACTIVATE, WM_NCCALCSIZE,
-    WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE,
-    WM_SETTINGCHANGE, WM_SHOWWINDOW, WM_SIZE,
+    GA_ROOT, GetAncestor, GetClientRect, GetCursorPos, GetForegroundWindow, HTBOTTOM, HTBOTTOMLEFT,
+    HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTCLOSE, HTLEFT, HTMAXBUTTON, HTMINBUTTON, HTRIGHT, HTTOP,
+    HTTOPLEFT, HTTOPRIGHT, IsIconic, IsWindowVisible, IsZoomed, NCCALCSIZE_PARAMS, PostMessageW,
+    SM_CXFRAME, SM_CXPADDEDBORDER, SM_CYFRAME, SPI_SETWORKAREA, SW_MAXIMIZE, SW_MINIMIZE,
+    SW_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SetWindowPos, ShowWindow, WM_ACTIVATE, WM_CLOSE, WM_DISPLAYCHANGE, WM_NCACTIVATE,
+    WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE,
+    WM_NCMOUSEMOVE, WM_SETTINGCHANGE, WM_SHOWWINDOW, WM_SIZE, WindowFromPoint,
 };
 use windows::core::{s, w};
 
@@ -350,21 +350,26 @@ fn btn_from_hit(hit: isize) -> u8 {
 }
 
 /// The caption button covering `point`, given the client area, both in egui
-/// points. A button under one of the `overlays` cannot be reached.
+/// points. A button under one of the `overlays` or inside the top resize strip
+/// (`point[1] < top_resize_pt` on a non-maximized window) cannot be reached.
 ///
 /// Pure on purpose: the hover must ask the question `WM_NCHITTEST` answers, or
-/// the app paints a highlight on a spot Windows hands to the caption. A point
-/// outside the client area hovers nothing — the cursor is over another window
-/// or over the shell — which is what keeps a layout that is one frame behind a
-/// resize, or a hover that survived a hide, from painting a button the cursor
-/// is nowhere near.
+/// the app paints a highlight on a spot Windows hands to the caption or resize
+/// border. A point outside the client area hovers nothing — the cursor is over
+/// another window or over the shell — which is what keeps a layout that is one
+/// frame behind a resize, or a hover that survived a hide, from painting a
+/// button the cursor is nowhere near.
 fn caption_button_at(
     layout: &TitlebarLayout,
     overlays: &[[f32; 4]],
     client: [f32; 2],
     point: [f32; 2],
+    top_resize_pt: f32,
 ) -> Option<CaptionButton> {
-    let inside = point[0] >= 0.0 && point[1] >= 0.0 && point[0] < client[0] && point[1] < client[1];
+    let inside = point[0] >= 0.0
+        && point[1] >= top_resize_pt
+        && point[0] < client[0]
+        && point[1] < client[1];
     if !inside || is_covered(overlays, point) {
         return None;
     }
@@ -393,7 +398,7 @@ fn client_hit(
     client: [f32; 2],
     point: [f32; 2],
 ) -> u32 {
-    if let Some(button) = caption_button_at(layout, overlays, client, point) {
+    if let Some(button) = caption_button_at(layout, overlays, client, point, 0.0) {
         return hit_code_of(button);
     }
     let on_bar = point[1] >= 0.0 && point[1] < layout.bar_height;
@@ -402,6 +407,23 @@ fn client_hit(
     } else {
         HTCLIENT
     }
+}
+
+/// Height of the top resize strip in physical pixels (0 when maximized).
+fn top_resize_px(hwnd: HWND) -> i32 {
+    if unsafe { IsZoomed(hwnd) }.as_bool() {
+        0
+    } else {
+        let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+        unsafe { GetSystemMetricsForDpi(SM_CYFRAME, dpi) }.max(4)
+    }
+}
+
+/// Whether `hwnd` is the top-level window actually exposed to the pointer at
+/// `screen_pt` (not covered by another application, menu or shell popup).
+fn window_is_exposed_at(hwnd: HWND, screen_pt: POINT) -> bool {
+    let hit = unsafe { WindowFromPoint(screen_pt) };
+    !hit.0.is_null() && unsafe { GetAncestor(hit, GA_ROOT) } == hwnd
 }
 
 /// Pixels per egui point, falling back to the window DPI while the app has not
@@ -435,6 +457,11 @@ fn resolve_hover(hwnd: HWND) -> Option<CaptionButton> {
     if unsafe { GetCursorPos(&mut point) }.is_err() {
         return None;
     }
+    // Another window (or a shell popup such as Snap Layouts) sitting over the
+    // corner owns the pointer: do not paint a ghost hover behind it.
+    if !window_is_exposed_at(hwnd, point) {
+        return None;
+    }
     if !unsafe { ScreenToClient(hwnd, &mut point) }.as_bool() {
         return None;
     }
@@ -443,11 +470,13 @@ fn resolve_hover(hwnd: HWND) -> Option<CaptionButton> {
         return None;
     }
     let scale = scale_for(hwnd, &layout);
+    let top_resize_pt = top_resize_px(hwnd) as f32 / scale;
     caption_button_at(
         &layout,
         &overlays,
         client_points(client, scale),
         [point.x as f32 / scale, point.y as f32 / scale],
+        top_resize_pt,
     )
 }
 
@@ -603,18 +632,12 @@ unsafe extern "system" fn titlebar_subclass_proc(
                 let state = tm_core::sync::lock(&STATE);
                 (state.layout.unwrap_or_default(), state.overlays.clone())
             };
-            let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
             let scale = scale_for(hwnd, &layout);
             let lx = pt.x as f32 / scale;
             let ly = pt.y as f32 / scale;
 
-            let zoomed = unsafe { IsZoomed(hwnd) }.as_bool();
-            let resize_px = if zoomed {
-                0
-            } else {
-                unsafe { GetSystemMetricsForDpi(SM_CYFRAME, dpi) }.max(4)
-            };
-            if !zoomed && pt.y >= 0 && pt.y < resize_px {
+            let resize_px = top_resize_px(hwnd);
+            if resize_px > 0 && pt.y >= 0 && pt.y < resize_px {
                 if pt.x < resize_px * 2 {
                     return LRESULT(HTTOPLEFT as isize);
                 }
@@ -724,15 +747,34 @@ mod tests {
     fn each_caption_button_hit_tests_to_itself() {
         let layout = layout();
         assert_eq!(
-            caption_button_at(&layout, &[], CLIENT, [920.0, 21.0]),
+            caption_button_at(&layout, &[], CLIENT, [920.0, 21.0], 0.0),
             Some(CaptionButton::Minimize)
         );
         assert_eq!(
-            caption_button_at(&layout, &[], CLIENT, [970.0, 21.0]),
+            caption_button_at(&layout, &[], CLIENT, [970.0, 21.0], 0.0),
             Some(CaptionButton::Maximize)
         );
         assert_eq!(
-            caption_button_at(&layout, &[], CLIENT, [1010.0, 21.0]),
+            caption_button_at(&layout, &[], CLIENT, [1010.0, 21.0], 0.0),
+            Some(CaptionButton::Close)
+        );
+    }
+
+    #[test]
+    fn top_resize_strip_does_not_hover_caption_buttons() {
+        let layout = layout();
+        // On a restored window, the top resize strip belongs to HTTOP/HTTOPRIGHT.
+        assert_eq!(
+            caption_button_at(&layout, &[], CLIENT, [1010.0, 2.0], 4.0),
+            None
+        );
+        assert_eq!(
+            caption_button_at(&layout, &[], CLIENT, [1010.0, 4.0], 4.0),
+            Some(CaptionButton::Close)
+        );
+        // When maximized (`top_resize_pt == 0.0`), the very top pixel is Close.
+        assert_eq!(
+            caption_button_at(&layout, &[], CLIENT, [1010.0, 0.0], 0.0),
             Some(CaptionButton::Close)
         );
     }
@@ -741,12 +783,18 @@ mod tests {
     fn the_caption_strip_and_the_search_box_are_not_buttons() {
         let layout = layout();
         // Drag region between the title and the buttons.
-        assert_eq!(caption_button_at(&layout, &[], CLIENT, [200.0, 21.0]), None);
+        assert_eq!(
+            caption_button_at(&layout, &[], CLIENT, [200.0, 21.0], 0.0),
+            None
+        );
         // Inside the search box, which is a client area.
-        assert_eq!(caption_button_at(&layout, &[], CLIENT, [500.0, 21.0]), None);
+        assert_eq!(
+            caption_button_at(&layout, &[], CLIENT, [500.0, 21.0], 0.0),
+            None
+        );
         // Below the bar.
         assert_eq!(
-            caption_button_at(&layout, &[], CLIENT, [1000.0, 60.0]),
+            caption_button_at(&layout, &[], CLIENT, [1000.0, 60.0], 0.0),
             None
         );
     }
@@ -759,7 +807,10 @@ mod tests {
         let dialog = [[100.0, 5.0, 1020.0, 700.0]];
         for covered in [[200.0, 21.0], [500.0, 21.0], [1010.0, 21.0]] {
             assert_eq!(client_hit(&layout, &dialog, CLIENT, covered), HTCLIENT);
-            assert_eq!(caption_button_at(&layout, &dialog, CLIENT, covered), None);
+            assert_eq!(
+                caption_button_at(&layout, &dialog, CLIENT, covered, 0.0),
+                None
+            );
         }
         // Beside the dialog the title bar works as before.
         for (point, hit) in [
@@ -912,22 +963,22 @@ mod tests {
         let layout = layout();
         // Over the taskbar, below the window.
         assert_eq!(
-            caption_button_at(&layout, &[], CLIENT, [1010.0, 900.0]),
+            caption_button_at(&layout, &[], CLIENT, [1010.0, 900.0], 0.0),
             None
         );
         // Above the window.
         assert_eq!(
-            caption_button_at(&layout, &[], CLIENT, [1010.0, -4.0]),
+            caption_button_at(&layout, &[], CLIENT, [1010.0, -4.0], 0.0),
             None
         );
         // Right of the window, where the old layout still has a close rect.
         assert_eq!(
-            caption_button_at(&layout, &[], CLIENT, [1100.0, 21.0]),
+            caption_button_at(&layout, &[], CLIENT, [1100.0, 21.0], 0.0),
             None
         );
         // Exactly on the bottom edge, which is outside.
         assert_eq!(
-            caption_button_at(&layout, &[], CLIENT, [1010.0, CLIENT[1]]),
+            caption_button_at(&layout, &[], CLIENT, [1010.0, CLIENT[1]], 0.0),
             None
         );
     }
@@ -939,9 +990,61 @@ mod tests {
         let layout = layout();
         let shrunk = [900.0, 800.0];
         assert_eq!(
-            caption_button_at(&layout, &[], shrunk, [1010.0, 21.0]),
+            caption_button_at(&layout, &[], shrunk, [1010.0, 21.0], 0.0),
             None
         );
-        assert_eq!(caption_button_at(&layout, &[], shrunk, [870.0, 21.0]), None);
+        assert_eq!(
+            caption_button_at(&layout, &[], shrunk, [870.0, 21.0], 0.0),
+            None
+        );
+    }
+
+    /// A window covered by another at a screen point is not exposed there, so
+    /// repaints while another window is in front cannot paint a ghost hover.
+    #[test]
+    fn an_occluded_window_is_not_exposed_at_the_covered_point() {
+        use windows::Win32::Foundation::HINSTANCE;
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, HWND_TOPMOST, SW_SHOWNOACTIVATE, WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW, WS_POPUP,
+        };
+
+        struct Destroy(HWND);
+        impl Drop for Destroy {
+            fn drop(&mut self) {
+                let _ = unsafe { DestroyWindow(self.0) };
+            }
+        }
+
+        let module = unsafe { GetModuleHandleW(None) }.expect("module handle");
+        let make = |x: i32, y: i32| {
+            unsafe {
+                CreateWindowExW(
+                    WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                    w!("STATIC"),
+                    w!("Titlebar occlusion"),
+                    WS_POPUP,
+                    x,
+                    y,
+                    80,
+                    80,
+                    None,
+                    None,
+                    Some(HINSTANCE(module.0)),
+                    None,
+                )
+            }
+            .expect("test window")
+        };
+        let back = Destroy(make(40, 40));
+        let front = Destroy(make(40, 40));
+        unsafe {
+            let _ = ShowWindow(back.0, SW_SHOWNOACTIVATE);
+            let _ = ShowWindow(front.0, SW_SHOWNOACTIVATE);
+            let _ = SetWindowPos(front.0, Some(HWND_TOPMOST), 40, 40, 80, 80, SWP_NOACTIVATE);
+        }
+        let point = POINT { x: 80, y: 80 };
+        assert!(!window_is_exposed_at(back.0, point));
     }
 }

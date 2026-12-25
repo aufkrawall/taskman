@@ -974,7 +974,7 @@ impl SystemCollector for LinuxCollector {
                 interval_s,
                 started,
                 providers.process_gpu,
-                nvml(),
+                drm::has_nvidia_card() && nvml(),
             );
         } else {
             self.process_gpu.forget();

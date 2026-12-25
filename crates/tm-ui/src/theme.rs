@@ -148,8 +148,8 @@ const SMOOTHING_AT_START: u8 = 0;
 
 fn smoothing_code(v: TextSmoothing) -> u8 {
     match v {
-        TextSmoothing::Standard => 0,
-        TextSmoothing::Sharp => 1,
+        TextSmoothing::Sharp => 0,
+        TextSmoothing::Standard => 1,
         TextSmoothing::Smooth => 2,
     }
 }
@@ -163,9 +163,9 @@ pub fn set_text_smoothing(v: TextSmoothing) -> bool {
 
 pub fn text_smoothing() -> TextSmoothing {
     match SMOOTHING.load(Ordering::Relaxed) {
-        1 => TextSmoothing::Sharp,
+        1 => TextSmoothing::Standard,
         2 => TextSmoothing::Smooth,
-        _ => TextSmoothing::Standard,
+        _ => TextSmoothing::Sharp,
     }
 }
 

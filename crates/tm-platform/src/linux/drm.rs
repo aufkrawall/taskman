@@ -139,6 +139,14 @@ pub fn gpus(measure: bool, nvml: impl FnOnce() -> bool) -> Vec<GpuInfo> {
         .collect()
 }
 
+/// Whether the cached DRM enumeration saw at least one NVIDIA card.
+pub fn has_nvidia_card() -> bool {
+    let guard = tm_core::sync::lock(card_cache());
+    guard
+        .as_ref()
+        .is_some_and(|cache| cache.cards.iter().any(|card| is_nvidia_card(&card.facts)))
+}
+
 /// Enumerate the adapters, once per [`IDENTITY_TTL`] window.
 ///
 /// `None` when `/sys/class/drm` cannot be listed: that is "unknown", not "no GPU".
