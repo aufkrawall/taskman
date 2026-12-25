@@ -1298,11 +1298,13 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
         app.details_state.view_generation,
     );
     let mut cache = app.details_state.cache.take();
-    let stale = cache.as_ref().is_none_or(|c| c.key != key);
+    let stale = cache
+        .as_ref()
+        .is_none_or(|c| c.key != key || !Arc::ptr_eq(&c.snap, &snap));
     if stale {
         let reuse_cells = cache
             .as_mut()
-            .filter(|c| c.key.0 == key.0 && c.key.1 == key.1)
+            .filter(|c| Arc::ptr_eq(&c.snap, &snap) && c.key.1 == key.1)
             .map(|c| std::mem::take(&mut c.cells))
             .unwrap_or_default();
         let rows = build_rows(&snap, &key.2, key.3, key.4, &app.details_state.collapsed);

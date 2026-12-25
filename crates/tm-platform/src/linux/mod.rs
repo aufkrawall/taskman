@@ -251,13 +251,33 @@ const PRIVATE_WS_SLOW_READ_THRESHOLD: std::time::Duration = std::time::Duration:
 /// subsequent ticks instead of stalling the sampling engine.
 const PRIVATE_WS_TICK_BUDGET: std::time::Duration = std::time::Duration::from_millis(25);
 const STATUS_MEM_BASE_TTL_SECS: u64 = 5;
+const PROC_META_UID_TTL_SECS: u64 = 5;
 const CMDLINE_NONE_RETRY_TTL: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[derive(Clone)]
 struct ProcMetaEntry {
     start_ticks: i64,
+    /// Last observed `/proc/<pid>/stat` `comm`; `execve()` preserves `pid` and
+    /// `start_ticks`, so a `comm` change immediately invalidates cached
+    /// `exe_path`, `uid`, `cmdline`, and ELF class.
+    comm: String,
     uid: Option<u32>,
     exe_path: Option<std::path::PathBuf>,
+    sampled_at: Instant,
+}
+
+fn proc_meta_matches_identity(entry: &ProcMetaEntry, start_ticks: i64, comm: &str) -> bool {
+    entry.start_ticks == start_ticks && entry.comm == comm
+}
+
+fn proc_meta_uid_refresh_needed(
+    entry: &ProcMetaEntry,
+    pid: u32,
+    now: Instant,
+    background: bool,
+) -> bool {
+    !background
+        && now.duration_since(entry.sampled_at) >= staggered_ttl(PROC_META_UID_TTL_SECS, pid, 5)
 }
 
 #[derive(Clone)]
@@ -486,52 +506,104 @@ impl SystemCollector for LinuxCollector {
             else {
                 continue;
             };
-            live_pids.insert(pid_u);
             let boot_start_ticks = Some(parsed.start_ticks);
             let is_kthread = parsed.is_kthread;
             let name = parsed.comm;
-            let proc_cpu = parsed.cpu_ticks.map(|cpu_ticks| {
-                self.process_cpu.observe(
-                    pid_u,
-                    process_cpu::PidCpuStat {
-                        cpu_ticks,
-                        start_ticks: parsed.start_ticks,
-                    },
-                )
-            });
 
-            // Resolve cached immutable generation metadata (`uid`, `exe_path`)
-            // and check `/proc/<pid>/fd` in one pass. On a new `(pid, start_ticks)`,
-            // one `/proc/<pid>/status` read supplies UID, `VmHWM`, `VmData`, and
-            // `PR_SET_DUMPABLE=0` verification without touching `readlink("exe")`
-            // for kernel threads or non-dumpable processes.
-            let (proc_uid, exe_path, fd_handles, is_non_dumpable) = if let Some(cached) = self
+            // Resolve cached generation metadata (`uid`, `exe_path`) and check
+            // `/proc/<pid>/fd` in one pass. `execve()` preserves `pid` and
+            // `start_ticks` on Linux, so a `comm` change invalidates immediately
+            // and a staggered TTL piggybacks on the `/proc/<pid>/status` cadence
+            // to catch `setuid()` privilege drops without touching
+            // `readlink("exe")` for kernel threads or non-dumpable processes.
+            let (proc_uid, exe_path, fd_handles, is_non_dumpable) = if is_kthread {
+                let fresh = self
+                    .proc_meta
+                    .get(&pid_u)
+                    .is_some_and(|m| proc_meta_matches_identity(m, parsed.start_ticks, &name));
+                if !fresh {
+                    self.proc_meta.insert(
+                        pid_u,
+                        ProcMetaEntry {
+                            start_ticks: parsed.start_ticks,
+                            comm: name.clone(),
+                            uid: Some(0),
+                            exe_path: None,
+                            sampled_at: started,
+                        },
+                    );
+                }
+                (Some(0), None, None, false)
+            } else if let Some(cached) = self
                 .proc_meta
                 .get(&pid_u)
-                .filter(|m| m.start_ticks == parsed.start_ticks)
+                .filter(|m| proc_meta_matches_identity(m, parsed.start_ticks, &name))
+                .cloned()
             {
-                let uid = cached.uid;
-                let exe = cached.exe_path.clone();
-                let (handles, non_dumpable) = if is_kthread {
-                    (None, false)
-                } else {
-                    fd_info(
+                if proc_meta_uid_refresh_needed(&cached, pid_u, started, self.background) {
+                    let status_ok = read_proc_string(pid_u, "status", &mut text_buf).is_ok();
+                    let summary = if status_ok {
+                        linux_telemetry::parse_proc_status_summary(&text_buf)
+                    } else {
+                        linux_telemetry::ProcStatusSummary::default()
+                    };
+                    let uid = summary.real_uid.or(cached.uid);
+                    let uid_changed = summary.real_uid.is_some() && summary.real_uid != cached.uid;
+                    let (handles, non_dumpable) = fd_info(
                         pid_u,
                         uid,
                         current_uid,
+                        if status_ok {
+                            StatusSource::Prefetched(&text_buf)
+                        } else {
+                            StatusSource::Scratch(&mut text_buf)
+                        },
+                    );
+                    let exe = if uid_changed {
+                        if non_dumpable {
+                            None
+                        } else {
+                            read_proc_exe(pid_u)
+                        }
+                    } else {
+                        cached.exe_path
+                    };
+                    if status_ok {
+                        self.status_mem.insert(
+                            pid_u,
+                            StatusMemEntry {
+                                start_ticks: parsed.start_ticks,
+                                peak_bytes: summary.peak_bytes,
+                                commit_bytes: summary.commit_bytes,
+                                sampled_at: started,
+                            },
+                        );
+                    }
+                    self.proc_meta.insert(
+                        pid_u,
+                        ProcMetaEntry {
+                            start_ticks: parsed.start_ticks,
+                            comm: name.clone(),
+                            uid,
+                            exe_path: exe.clone(),
+                            sampled_at: started,
+                        },
+                    );
+                    (uid, exe, handles, non_dumpable)
+                } else {
+                    let (handles, non_dumpable) = fd_info(
+                        pid_u,
+                        cached.uid,
+                        current_uid,
                         StatusSource::Scratch(&mut text_buf),
-                    )
-                };
-                (uid, exe, handles, non_dumpable)
-            } else if is_kthread {
-                let meta = ProcMetaEntry {
-                    start_ticks: parsed.start_ticks,
-                    uid: Some(0),
-                    exe_path: None,
-                };
-                self.proc_meta.insert(pid_u, meta);
-                (Some(0), None, None, false)
+                    );
+                    (cached.uid, cached.exe_path, handles, non_dumpable)
+                }
             } else {
+                let exec_in_place = self
+                    .proc_meta
+                    .get(&pid_u)
+                    .is_some_and(|m| m.start_ticks == parsed.start_ticks && m.comm != name);
                 let status_ok = read_proc_string(pid_u, "status", &mut text_buf).is_ok();
                 let summary = if status_ok {
                     linux_telemetry::parse_proc_status_summary(&text_buf)
@@ -554,34 +626,50 @@ impl SystemCollector for LinuxCollector {
                 } else {
                     read_proc_exe(pid_u)
                 };
-                // Verify the PID did not recycle during the first-sight reads
-                // before committing to the per-generation caches. Steady-state
-                // ticks hit `proc_meta` above and never take this branch.
+                // Verify the PID did not exit or recycle during the first-sight
+                // reads before emitting a row or committing to caches.
                 let still_same = linux_proc_start_ticks_into(pid_u, &mut verify_stat_buf)
                     == Some(parsed.start_ticks);
-                if still_same {
-                    self.proc_meta.insert(
+                if !still_same {
+                    continue;
+                }
+                if exec_in_place {
+                    self.cmdlines.remove(&pid_u);
+                    self.elf_classes.remove(&pid_u);
+                }
+                self.proc_meta.insert(
+                    pid_u,
+                    ProcMetaEntry {
+                        start_ticks: parsed.start_ticks,
+                        comm: name.clone(),
+                        uid,
+                        exe_path: exe.clone(),
+                        sampled_at: started,
+                    },
+                );
+                if status_ok {
+                    self.status_mem.insert(
                         pid_u,
-                        ProcMetaEntry {
+                        StatusMemEntry {
                             start_ticks: parsed.start_ticks,
-                            uid,
-                            exe_path: exe.clone(),
+                            peak_bytes: summary.peak_bytes,
+                            commit_bytes: summary.commit_bytes,
+                            sampled_at: started,
                         },
                     );
-                    if status_ok {
-                        self.status_mem.insert(
-                            pid_u,
-                            StatusMemEntry {
-                                start_ticks: parsed.start_ticks,
-                                peak_bytes: summary.peak_bytes,
-                                commit_bytes: summary.commit_bytes,
-                                sampled_at: started,
-                            },
-                        );
-                    }
                 }
                 (uid, exe, handles, non_dumpable)
             };
+            live_pids.insert(pid_u);
+            let proc_cpu = parsed.cpu_ticks.map(|cpu_ticks| {
+                self.process_cpu.observe(
+                    pid_u,
+                    process_cpu::PidCpuStat {
+                        cpu_ticks,
+                        start_ticks: parsed.start_ticks,
+                    },
+                )
+            });
             let desktop_evidence = if is_kthread {
                 let mut evidence = desktop_session::DesktopEvidence::default();
                 evidence.role = Some(classify::DesktopRoleEvidence::System);
@@ -4854,5 +4942,29 @@ mod tests {
         assert!(!is_same_uid_non_dumpable_owner(Some(0), 0, 0));
         // Unknown UID stays conservative.
         assert!(!is_same_uid_non_dumpable_owner(None, 0, 1000));
+    }
+
+    #[test]
+    fn proc_meta_invalidates_on_execve_comm_change_and_uid_ttl() {
+        let t0 = Instant::now();
+        let entry = ProcMetaEntry {
+            start_ticks: 12345,
+            comm: "sh".to_string(),
+            uid: Some(0),
+            exe_path: Some(std::path::PathBuf::from("/usr/bin/sh")),
+            sampled_at: t0,
+        };
+        assert!(proc_meta_matches_identity(&entry, 12345, "sh"));
+        // execve() keeps (pid, start_ticks) identical while replacing comm.
+        assert!(!proc_meta_matches_identity(&entry, 12345, "nginx"));
+        // PID recycling changes start_ticks.
+        assert!(!proc_meta_matches_identity(&entry, 99999, "sh"));
+
+        // UID refresh stays quiet within the staggered TTL and in background mode,
+        // then triggers in foreground once the TTL elapses (catching setuid drops).
+        assert!(!proc_meta_uid_refresh_needed(&entry, 42, t0, false));
+        let after_ttl = t0 + staggered_ttl(PROC_META_UID_TTL_SECS, 42, 5);
+        assert!(proc_meta_uid_refresh_needed(&entry, 42, after_ttl, false));
+        assert!(!proc_meta_uid_refresh_needed(&entry, 42, after_ttl, true));
     }
 }

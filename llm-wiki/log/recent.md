@@ -1,3 +1,18 @@
+## 2026-12-25 - Review follow-up fixes and `egui-clearcpu` `0.38.1-clearcpu.7`
+
+- Bumped all egui fork patches and `egui_software` to `0.38.1-clearcpu.7` (`52a2cbbfc`): fixes
+  `DamageTracker::plan` evicting the oldest history entry before ORing `MAX_BUFFER_AGE - 1`
+  frames, preserves additive premultiplied blending (`a == 0`, non-zero RGB) across span/raster
+  paths, caps `coalesce_dirty_rects` pairwise merging at 64 strips, adds coordinate/UV/stroke
+  bounds guards, and updates `Context` AccessKit atomic mirrors under the write lock.
+- `tm-platform/src/linux/mod.rs`: `ProcMetaEntry` now stores `comm` and `sampled_at` so `execve()`
+  (`comm` change with unchanged `(pid, start_ticks)`) invalidates cached `exe_path`, `uid`,
+  `cmdlines`, and `elf_classes` immediately, and a staggered 5 s foreground TTL piggybacks on the
+  `/proc/<pid>/status` cadence to pick up `setuid()` privilege drops; first-sight PIDs failing the
+  post-read `still_same` check are skipped instead of emitting mixed-generation rows.
+- `tm-app/src/tabs/details.rs`: gate `Cache` staleness and `cells` reuse on `Arc::ptr_eq(&c.snap, &snap)`
+  so `proc_idx`-keyed formatted cell strings can never cross distinct snapshots sharing a timestamp.
+
 ## 2026-12-25 - UI, table, and platform sampler performance pass
 
 Measured with `frame_cost` (busy 300-process snapshot, 2241×1680 px @ 150% DPI, release)
