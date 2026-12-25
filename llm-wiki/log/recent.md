@@ -1,3 +1,16 @@
+## 2026-12-25 - Bumped `egui-clearcpu` to `0.38.1-clearcpu.8`
+
+- Bumped all egui fork patches and `egui_software` to `0.38.1-clearcpu.8` (`8bb2f4e5f`), picking up
+  all review fixes across `eframe` (consume-on-present `FrameBuffer` fixing macOS CoreGraphics black
+  frames, Frame 1 error guards, `wasm32` feature cfg, `handle_platform_output_with_event_loop`,
+  `RepaintNext` on reveal from `App::logic`, `Occluded` wakeups), `egui_software` (dirty
+  `forget_last_frame` invalidation, additive uniform fills, `paint_text` curve-cache invalidation,
+  wide-feathering/overflow/NaN guards), `egui` & `egui-winit` (desktop mouse-button bitmask,
+  viewport-scoped hover/stable-rect/`hit_test_last_pass_for`, pointer-frame pacing, finalized
+  modal focus clamping + Shift+Tab wrap, AccessKit ancestor resolution), `egui-wgpu` (lockstep
+  `TextureSnapshots` drain sync, topmost `prepare` fallback, `Suboptimal` reconfigure), and
+  `epaint` (in-place blend-only `TextOptions` updates, `NaN` guards, bounded glyph scratch).
+
 ## 2026-12-25 - Review follow-up fixes and `egui-clearcpu` `0.38.1-clearcpu.7`
 
 - Bumped all egui fork patches and `egui_software` to `0.38.1-clearcpu.7` (`52a2cbbfc`): fixes
