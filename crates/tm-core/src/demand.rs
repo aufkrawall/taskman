@@ -38,6 +38,9 @@ impl TelemetryDemand {
     /// hidden surface (tray) never sets it. Deliberately NOT part of
     /// [`Self::all()`]: a diagnostic run must not trigger a privacy prompt.
     pub const WIFI_DETAILS: Self = Self(1 << 10);
+    /// Physical disk temperature, identity, and NVMe S.M.A.R.T. health
+    /// (Performance page only).
+    pub const DISK_HEALTH: Self = Self(1 << 11);
 
     /// Union.
     pub fn union(self, other: Self) -> Self {
@@ -112,6 +115,7 @@ impl TelemetryDemand {
             .union(Self::PROCESS_GPU_MEMORY)
             .union(Self::CPU_SPEED)
             .union(Self::PROCESS_DISK)
+            .union(Self::DISK_HEALTH)
     }
 }
 
@@ -155,6 +159,7 @@ mod tests {
             ("DISK_RATE", TelemetryDemand::DISK_RATE),
             ("CPU_SPEED", TelemetryDemand::CPU_SPEED),
             ("WIFI_DETAILS", TelemetryDemand::WIFI_DETAILS),
+            ("DISK_HEALTH", TelemetryDemand::DISK_HEALTH),
         ] {
             assert!(!hidden.wants(bit), "hidden() must not keep {name} warm");
         }
@@ -187,12 +192,13 @@ mod tests {
             ("TOKEN_SECURITY", TelemetryDemand::TOKEN_SECURITY),
             ("CPU_SPEED", TelemetryDemand::CPU_SPEED),
             ("PROCESS_DISK", TelemetryDemand::PROCESS_DISK),
+            ("DISK_HEALTH", TelemetryDemand::DISK_HEALTH),
         ] {
             assert!(all.wants(bit), "all() is missing {name}");
         }
         // Every exercised bit and nothing beyond the declared ones (the
-        // 11th declared bit is the consent-gated WIFI_DETAILS below).
-        assert_eq!(all.bits().count_ones(), 10);
+        // 12th declared bit is the consent-gated WIFI_DETAILS below).
+        assert_eq!(all.bits().count_ones(), 11);
         assert!(all.any_gpu());
         let wifi = TelemetryDemand::WIFI_DETAILS;
         assert!(

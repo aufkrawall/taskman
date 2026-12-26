@@ -1552,6 +1552,11 @@ impl Sampler {
                 .map(|&i| disk_id_for_mount(&volumes[i].0))
                 .collect();
             let first = members.first().map(|&i| &volumes[i]);
+            let probe = if self.demand.wants(TelemetryDemand::DISK_HEALTH) {
+                super::storage_temp::read_disk_smart(number)
+            } else {
+                super::storage_temp::DiskProbeResult::default()
+            };
             disks.push(DiskInfo {
                 id: if letters.is_empty() {
                     number.to_string()
@@ -1578,8 +1583,10 @@ impl Sampler {
                 avg_resp_ms: perf.avg_resp_ms,
                 total_read_bytes: 0,
                 total_written_bytes: 0,
-                model: String::new(),
+                model: probe.model,
                 volumes: Vec::new(),
+                temperature_c: probe.smart.as_ref().and_then(|s| s.temperature_c),
+                smart: probe.smart.map(|b| *b),
             });
         }
         for (i, (mount, media, total_bytes, free_bytes)) in volumes.into_iter().enumerate() {
@@ -1606,6 +1613,8 @@ impl Sampler {
                 total_written_bytes: 0,
                 model: String::new(),
                 volumes: Vec::new(),
+                temperature_c: None,
+                smart: None,
             });
         }
         (disks, volume_infos)

@@ -617,9 +617,14 @@ fn build_resource_list_from(snap: &tm_core::model::Snapshot) -> Vec<ResourceEntr
             key: d.mount.clone(),
             title: format!("{} {}", i18n::tr(K::DiskTitle), d.id),
             subtitle: disk_media_label(d),
-            value_line: d
-                .active_pct
-                .map_or_else(|| "\u{2014}".into(), format::format_pct_hdr),
+            value_line: format!(
+                "{}{}",
+                d.active_pct
+                    .map_or_else(|| "\u{2014}".into(), format::format_pct_hdr),
+                d.temperature_c
+                    .map(|t| format!("  ({t:.0} °C)"))
+                    .unwrap_or_default()
+            ),
         });
     }
 
@@ -2495,29 +2500,42 @@ fn disk_page(app: &mut TaskManApp, ui: &mut egui::Ui, pal: &Palette, entry: &Res
                 // Either way the platform's 0.0 placeholder must not print as
                 // "0 B/s".
                 let counters_measured = disk.rates_measured;
-                big_stat(
-                    ui,
-                    pal,
-                    i18n::tr(K::StatActiveTime),
-                    &disk
-                        .active_pct
-                        .map_or_else(|| "\u{2014}".into(), format::format_pct_hdr),
-                    w,
-                );
-                big_stat(
-                    ui,
-                    pal,
-                    i18n::tr(K::StatRead),
-                    &rate_or_dash(counters_measured, disk.read_bps),
-                    w,
-                );
-                big_stat(
-                    ui,
-                    pal,
-                    i18n::tr(K::StatWrite),
-                    &rate_or_dash(counters_measured, disk.write_bps),
-                    w,
-                );
+                ui.horizontal_top(|ui| {
+                    big_stat(
+                        ui,
+                        pal,
+                        i18n::tr(K::StatActiveTime),
+                        &disk
+                            .active_pct
+                            .map_or_else(|| "\u{2014}".into(), format::format_pct_hdr),
+                        w,
+                    );
+                    if let Some(t) = disk.temperature_c {
+                        big_stat(
+                            ui,
+                            pal,
+                            i18n::tr(K::StatTemperature),
+                            &format!("{t:.0} °C"),
+                            w,
+                        );
+                    }
+                });
+                ui.horizontal_top(|ui| {
+                    big_stat(
+                        ui,
+                        pal,
+                        i18n::tr(K::StatRead),
+                        &rate_or_dash(counters_measured, disk.read_bps),
+                        w,
+                    );
+                    big_stat(
+                        ui,
+                        pal,
+                        i18n::tr(K::StatWrite),
+                        &rate_or_dash(counters_measured, disk.write_bps),
+                        w,
+                    );
+                });
             });
         },
         |ui| {
@@ -2558,6 +2576,200 @@ fn disk_page(app: &mut TaskManApp, ui: &mut egui::Ui, pal: &Palette, entry: &Res
                         &format::format_bytes_loc(disk.free_bytes),
                     );
                 }
+                if let Some(smart) = &disk.smart
+                    && (smart.has_health_data()
+                        || !smart.serial.is_empty()
+                        || !smart.firmware.is_empty()
+                        || !smart.interface_name.is_empty()
+                        || !smart.standard.is_empty())
+                {
+                    ui.add_space(8.0);
+                    ui.label(
+                        egui::RichText::new(i18n::tr(K::SmartHeading))
+                            .size(12.0)
+                            .strong()
+                            .color(pal.text_dim),
+                    );
+                    // Keep only essentials visible above the fold.
+                    if let Some(health) = smart.health_pct {
+                        let warning = smart.critical_warning != 0
+                            || health <= 10
+                            || smart.media_errors.is_some_and(|e| e > 0)
+                            || smart
+                                .available_spare_pct
+                                .zip(smart.available_spare_threshold_pct)
+                                .is_some_and(|(spare, thresh)| spare <= thresh);
+                        let status = if warning {
+                            i18n::trf(K::SmartHealthWarning, &[&health.to_string()])
+                        } else {
+                            i18n::trf(K::SmartHealthGood, &[&health.to_string()])
+                        };
+                        kv_row(ui, pal, i18n::tr(K::KvSmartHealth), &status);
+                    }
+                    if let Some(hours) = smart.power_on_hours {
+                        kv_row(
+                            ui,
+                            pal,
+                            i18n::tr(K::KvPowerOnHours),
+                            &format!("{} h", format::format_thousands(hours)),
+                        );
+                    }
+                    if let Some(writes) = smart.total_host_written_bytes {
+                        kv_row(
+                            ui,
+                            pal,
+                            i18n::tr(K::KvTotalHostWrites),
+                            &format::format_bytes_loc(writes),
+                        );
+                    }
+
+                    let attrs = smart.nvme_attributes();
+                    let has_details = !attrs.is_empty()
+                        || !smart.firmware.is_empty()
+                        || !smart.serial.is_empty()
+                        || !smart.interface_name.is_empty()
+                        || !smart.standard.is_empty()
+                        || smart.total_host_read_bytes.is_some()
+                        || smart.power_cycles.is_some()
+                        || smart.available_spare_pct.is_some()
+                        || smart.unsafe_shutdowns.is_some()
+                        || smart.media_errors.is_some()
+                        || smart.error_log_entries.is_some();
+                    if has_details {
+                        ui.add_space(6.0);
+                        let toggle_id = ui.make_persistent_id(("smart-attrs-open", &disk.mount));
+                        let mut open = ui
+                            .ctx()
+                            .data(|d| d.get_temp::<bool>(toggle_id).unwrap_or(false));
+                        let btn_label = if open {
+                            i18n::tr(K::SmartHideDetails)
+                        } else {
+                            i18n::tr(K::SmartShowDetails)
+                        };
+                        let btn_icon = if open {
+                            crate::icons::Icon::ChevronDown
+                        } else {
+                            crate::icons::Icon::ChevronRight
+                        };
+                        if flat_smart_toggle_button(ui, pal, toggle_id, btn_icon, btn_label) {
+                            open = !open;
+                            ui.ctx().data_mut(|d| d.insert_temp(toggle_id, open));
+                        }
+                        if open {
+                            ui.add_space(4.0);
+                            if !smart.firmware.is_empty() {
+                                kv_row(ui, pal, i18n::tr(K::KvFirmware), &smart.firmware);
+                            }
+                            if !smart.serial.is_empty() {
+                                kv_row(ui, pal, i18n::tr(K::KvSerialNumber), &smart.serial);
+                            }
+                            if !smart.interface_name.is_empty() {
+                                kv_row(ui, pal, i18n::tr(K::KvInterface), &smart.interface_name);
+                            }
+                            if !smart.standard.is_empty() {
+                                kv_row(ui, pal, i18n::tr(K::KvStandard), &smart.standard);
+                            }
+                            if let Some(reads) = smart.total_host_read_bytes {
+                                kv_row(
+                                    ui,
+                                    pal,
+                                    i18n::tr(K::KvTotalHostReads),
+                                    &format::format_bytes_loc(reads),
+                                );
+                            }
+                            if let Some(cycles) = smart.power_cycles {
+                                kv_row(
+                                    ui,
+                                    pal,
+                                    i18n::tr(K::KvPowerCycles),
+                                    &format::format_thousands(cycles),
+                                );
+                            }
+                            if let Some(spare) = smart.available_spare_pct {
+                                let text = match smart.available_spare_threshold_pct {
+                                    Some(thresh) => i18n::trf(
+                                        K::SmartSpareThreshold,
+                                        &[&spare.to_string(), &thresh.to_string()],
+                                    ),
+                                    None => format!("{spare} %"),
+                                };
+                                kv_row(ui, pal, i18n::tr(K::KvAvailableSpare), &text);
+                            }
+                            if let Some(unsafe_sd) = smart.unsafe_shutdowns {
+                                kv_row(
+                                    ui,
+                                    pal,
+                                    i18n::tr(K::KvUnsafeShutdowns),
+                                    &format::format_thousands(unsafe_sd),
+                                );
+                            }
+                            if let Some(media_err) = smart.media_errors {
+                                kv_row(
+                                    ui,
+                                    pal,
+                                    i18n::tr(K::KvMediaErrors),
+                                    &format::format_thousands(media_err),
+                                );
+                            }
+                            if let Some(err_entries) = smart.error_log_entries {
+                                kv_row(
+                                    ui,
+                                    pal,
+                                    i18n::tr(K::KvErrorLogEntries),
+                                    &format::format_thousands(err_entries),
+                                );
+                            }
+                            if !attrs.is_empty() {
+                                ui.add_space(6.0);
+                                egui::Grid::new(("smart-attrs-grid", &disk.mount))
+                                    .striped(true)
+                                    .spacing([14.0, 3.0])
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            egui::RichText::new(i18n::tr(K::SmartColId))
+                                                .strong()
+                                                .color(pal.text_dim),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(i18n::tr(K::SmartColAttribute))
+                                                .strong()
+                                                .color(pal.text_dim),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(i18n::tr(K::SmartColRawHex))
+                                                .strong()
+                                                .color(pal.text_dim),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(i18n::tr(K::SmartColDecimal))
+                                                .strong()
+                                                .color(pal.text_dim),
+                                        );
+                                        ui.end_row();
+                                        for attr in &attrs {
+                                            ui.label(
+                                                egui::RichText::new(format!("{:02X}", attr.id))
+                                                    .monospace()
+                                                    .color(pal.text_dim),
+                                            );
+                                            ui.label(attr.name);
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "{:016X}",
+                                                    attr.raw_value
+                                                ))
+                                                .monospace(),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new(&attr.decimal).monospace(),
+                                            );
+                                            ui.end_row();
+                                        }
+                                    });
+                            }
+                        }
+                    }
+                }
             });
         },
     );
@@ -2568,6 +2780,49 @@ fn disk_page(app: &mut TaskManApp, ui: &mut egui::Ui, pal: &Palette, entry: &Res
 }
 
 // ---------------------------------------------------------------- Network page
+
+fn flat_smart_toggle_button(
+    ui: &mut egui::Ui,
+    pal: &Palette,
+    id: egui::Id,
+    icon: crate::icons::Icon,
+    label: &str,
+) -> bool {
+    let font = egui::FontId::proportional(13.0);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font.clone(), pal.text);
+    let w = 28.0 + galley.size().x + 8.0;
+    let h = 28.0;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::hover());
+    let resp = ui.interact(rect, id, egui::Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::same(4), pal.card_bg_hover);
+    }
+    if resp.has_focus() {
+        ui.painter().rect_stroke(
+            rect.expand(2.0),
+            6.0,
+            egui::Stroke::new(1.5, pal.accent),
+            egui::StrokeKind::Outside,
+        );
+    }
+    let icon_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + 14.0, rect.center().y),
+        egui::vec2(14.0, 14.0),
+    );
+    crate::icons::draw(ui, icon, icon_rect, pal.text);
+    ui.painter().text(
+        egui::pos2(rect.left() + 28.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        font,
+        pal.text,
+    );
+    resp.clicked()
+}
 
 fn network_page(app: &mut TaskManApp, ui: &mut egui::Ui, pal: &Palette, entry: &ResourceEntry) {
     // Proof for the demand model: this is the only surface that shows the

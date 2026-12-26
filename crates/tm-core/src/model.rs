@@ -208,6 +208,210 @@ pub struct VolumeInfo {
     pub free_bytes: u64,
 }
 
+/// One row in the expandable CrystalDiskInfo-style S.M.A.R.T. attribute table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SmartAttributeRow {
+    pub id: u8,
+    pub name: &'static str,
+    pub raw_value: u64,
+    pub decimal: String,
+}
+
+/// Optional NVMe / S.M.A.R.T. health telemetry, populated without kernel
+/// drivers or administrator rights on NVMe drives via
+/// `IOCTL_STORAGE_QUERY_PROPERTY`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DiskSmartInfo {
+    /// Static drive identity fields (re-queried whenever the drive changes).
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub serial: String,
+    #[serde(default)]
+    pub firmware: String,
+    #[serde(default)]
+    pub interface_name: String,
+    #[serde(default)]
+    pub standard: String,
+    /// Derived drive health percentage (`100 - percentage_used`), when reported.
+    pub health_pct: Option<u8>,
+    /// NVMe critical warning bitfield (0 = healthy).
+    pub critical_warning: u8,
+    pub available_spare_pct: Option<u8>,
+    pub available_spare_threshold_pct: Option<u8>,
+    pub percentage_used: Option<u8>,
+    pub temperature_c: Option<f32>,
+    /// Raw NVMe Composite Temperature in Kelvin (`0x02` log bytes 1..3).
+    #[serde(default)]
+    pub temperature_k: Option<u16>,
+    /// Cumulative host reads in data units (`* 512_000` bytes).
+    #[serde(default)]
+    pub data_units_read: Option<u64>,
+    /// Cumulative host writes in data units (`* 512_000` bytes).
+    #[serde(default)]
+    pub data_units_written: Option<u64>,
+    /// Cumulative host reads in bytes (`data_units_read * 512_000`).
+    pub total_host_read_bytes: Option<u64>,
+    /// Cumulative host writes in bytes (`data_units_written * 512_000`).
+    pub total_host_written_bytes: Option<u64>,
+    #[serde(default)]
+    pub host_read_commands: Option<u64>,
+    #[serde(default)]
+    pub host_write_commands: Option<u64>,
+    #[serde(default)]
+    pub controller_busy_minutes: Option<u64>,
+    pub power_cycles: Option<u64>,
+    pub power_on_hours: Option<u64>,
+    pub unsafe_shutdowns: Option<u64>,
+    pub media_errors: Option<u64>,
+    pub error_log_entries: Option<u64>,
+}
+
+impl DiskSmartInfo {
+    /// Returns true when the drive reported actual health/SMART counters (as
+    /// opposed to identity fields alone).
+    pub fn has_health_data(&self) -> bool {
+        self.health_pct.is_some()
+            || self.power_on_hours.is_some()
+            || self.total_host_read_bytes.is_some()
+            || self.total_host_written_bytes.is_some()
+    }
+
+    /// Returns all populated NVMe SMART/Health attributes (`01`..`0F`) for
+    /// the expandable table view (hex raw value + decimal representation).
+    pub fn nvme_attributes(&self) -> Vec<SmartAttributeRow> {
+        let mut rows = Vec::with_capacity(15);
+        if self.percentage_used.is_none()
+            && self.power_on_hours.is_none()
+            && self.data_units_read.is_none()
+        {
+            return rows;
+        }
+        rows.push(SmartAttributeRow {
+            id: 0x01,
+            name: "Critical Warning",
+            raw_value: self.critical_warning as u64,
+            decimal: crate::format::format_thousands(self.critical_warning as u64),
+        });
+        if let Some(k) = self.temperature_k {
+            let dec = self
+                .temperature_c
+                .map_or_else(|| format!("{k} K"), |c| format!("{k} K ({c:.0} °C)"));
+            rows.push(SmartAttributeRow {
+                id: 0x02,
+                name: "Composite Temperature",
+                raw_value: k as u64,
+                decimal: dec,
+            });
+        }
+        if let Some(v) = self.available_spare_pct {
+            rows.push(SmartAttributeRow {
+                id: 0x03,
+                name: "Available Spare",
+                raw_value: v as u64,
+                decimal: format!("{v} %"),
+            });
+        }
+        if let Some(v) = self.available_spare_threshold_pct {
+            rows.push(SmartAttributeRow {
+                id: 0x04,
+                name: "Available Spare Threshold",
+                raw_value: v as u64,
+                decimal: format!("{v} %"),
+            });
+        }
+        if let Some(v) = self.percentage_used {
+            rows.push(SmartAttributeRow {
+                id: 0x05,
+                name: "Percentage Used",
+                raw_value: v as u64,
+                decimal: format!("{v} %"),
+            });
+        }
+        if let Some(v) = self.data_units_read {
+            rows.push(SmartAttributeRow {
+                id: 0x06,
+                name: "Data Units Read",
+                raw_value: v,
+                decimal: crate::format::format_thousands(v),
+            });
+        }
+        if let Some(v) = self.data_units_written {
+            rows.push(SmartAttributeRow {
+                id: 0x07,
+                name: "Data Units Written",
+                raw_value: v,
+                decimal: crate::format::format_thousands(v),
+            });
+        }
+        if let Some(v) = self.host_read_commands {
+            rows.push(SmartAttributeRow {
+                id: 0x08,
+                name: "Host Read Commands",
+                raw_value: v,
+                decimal: crate::format::format_thousands(v),
+            });
+        }
+        if let Some(v) = self.host_write_commands {
+            rows.push(SmartAttributeRow {
+                id: 0x09,
+                name: "Host Write Commands",
+                raw_value: v,
+                decimal: crate::format::format_thousands(v),
+            });
+        }
+        if let Some(v) = self.controller_busy_minutes {
+            rows.push(SmartAttributeRow {
+                id: 0x0A,
+                name: "Controller Busy Time",
+                raw_value: v,
+                decimal: format!("{} min", crate::format::format_thousands(v)),
+            });
+        }
+        if let Some(v) = self.power_cycles {
+            rows.push(SmartAttributeRow {
+                id: 0x0B,
+                name: "Power Cycles",
+                raw_value: v,
+                decimal: crate::format::format_thousands(v),
+            });
+        }
+        if let Some(v) = self.power_on_hours {
+            rows.push(SmartAttributeRow {
+                id: 0x0C,
+                name: "Power On Hours",
+                raw_value: v,
+                decimal: format!("{} h", crate::format::format_thousands(v)),
+            });
+        }
+        if let Some(v) = self.unsafe_shutdowns {
+            rows.push(SmartAttributeRow {
+                id: 0x0D,
+                name: "Unsafe Shutdowns",
+                raw_value: v,
+                decimal: crate::format::format_thousands(v),
+            });
+        }
+        if let Some(v) = self.media_errors {
+            rows.push(SmartAttributeRow {
+                id: 0x0E,
+                name: "Media and Data Integrity Errors",
+                raw_value: v,
+                decimal: crate::format::format_thousands(v),
+            });
+        }
+        if let Some(v) = self.error_log_entries {
+            rows.push(SmartAttributeRow {
+                id: 0x0F,
+                name: "Number of Error Information Log Entries",
+                raw_value: v,
+                decimal: crate::format::format_thousands(v),
+            });
+        }
+        rows
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DiskInfo {
     /// Stable per-boot identifier, e.g. Windows "0 (C: D:)", Linux "nvme0n1", macOS "disk0".
@@ -254,6 +458,12 @@ pub struct DiskInfo {
     /// reported.
     #[serde(default)]
     pub volumes: Vec<String>,
+    /// Current drive temperature in °C when reported by the platform.
+    #[serde(default)]
+    pub temperature_c: Option<f32>,
+    /// Optional S.M.A.R.T. / NVMe health log attributes.
+    #[serde(default)]
+    pub smart: Option<DiskSmartInfo>,
 }
 
 /// One physical disk's active time spent on one process.
