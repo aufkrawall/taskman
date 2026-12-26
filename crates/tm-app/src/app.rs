@@ -2174,6 +2174,7 @@ fn demand_for(
         Tab::Performance => {
             d = d
                 .union(TelemetryDemand::DISK_RATE)
+                .union(TelemetryDemand::DISK_HEALTH)
                 .union(TelemetryDemand::GPU_ADAPTER)
                 .union(TelemetryDemand::CPU_SPEED);
             // SSID/signal strength — the one demand bit whose provider is
@@ -4133,6 +4134,7 @@ mod tests {
                 ("PROCESS_NET", TelemetryDemand::PROCESS_NET),
                 ("PROCESS_DISK", TelemetryDemand::PROCESS_DISK),
                 ("DISK_RATE", TelemetryDemand::DISK_RATE),
+                ("DISK_HEALTH", TelemetryDemand::DISK_HEALTH),
                 ("PROCESS_GPU", TelemetryDemand::PROCESS_GPU),
                 ("GPU_ADAPTER", TelemetryDemand::GPU_ADAPTER),
                 ("CPU_SPEED", TelemetryDemand::CPU_SPEED),

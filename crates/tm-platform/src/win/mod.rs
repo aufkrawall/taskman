@@ -23,6 +23,7 @@ mod module_etw;
 mod net_etw;
 mod net_info;
 mod package;
+mod storage_temp;
 
 /// Test-only handles into the ETW network trace, so integration tests can
 /// tell "no events" apart from "pruned away" without exposing the module.

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Disk temperature, identity, and NVMe S.M.A.R.T. health on Windows:** `Performance → Disk` now queries drives without kernel drivers or administrator privileges (`IOCTL_STORAGE_QUERY_PROPERTY`, `dwDesiredAccess = 0` with `GENERIC_READ` fallback) only while the Performance page is visible (`TelemetryDemand::DISK_HEALTH`). Shows disk temperature on the sidebar card and detail view, preserves drive model names even when temperature/health are unavailable, displays essential health/power-on hours/total writes above the fold, and provides a keyboard-accessible expandable section with drive details (including serial number) and all 15 NVMe SMART/Health log attributes.
+
 ## 0.1.47 - 2026-12-25
 
 ### Improved

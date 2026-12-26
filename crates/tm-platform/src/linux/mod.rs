@@ -1682,6 +1682,8 @@ fn collect_disks(
             total_written_bytes: ds.map(|s| s.write_sectors * 512).unwrap_or(0),
             model: disk.model.clone(),
             volumes: on_disk.mounts,
+            temperature_c: None,
+            smart: None,
         });
     }
     (out, volume_infos)
