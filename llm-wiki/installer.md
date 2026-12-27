@@ -123,7 +123,10 @@ Deliberate constraints:
   enroll the administrator instead of the desktop user. Only setup's existing
   debug privilege is enabled to open another account's shell token; no global
   debugger settings change. Without a shell, the calling account owns enrollment
-  and shortcuts.
+  and shortcuts. Everything in that user's folders happens through
+  `InstallUser::act`, with the user's rights: they can redirect those folders or put
+  links there, and setup's own rights would follow. `win::shortcut` therefore only
+  returns the contents of a `.lnk` file.
   **Launch eligibility comes from the token, not from "elevated or not"**
   (`launchable`/`require_launchable`): an unelevated token is always fine; an
   elevated token is fine only if it came from the shell *and* is not a UAC-split

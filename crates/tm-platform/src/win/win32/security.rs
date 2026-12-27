@@ -2,23 +2,29 @@
 
 use windows::Win32::Foundation::{ERROR_SUCCESS, HANDLE, HLOCAL, LUID, LocalFree};
 use windows::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-    ConvertStringSidToSidW, SDDL_REVISION_1,
+    ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertSidToStringSidW,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW, GetSecurityInfo,
+    SDDL_REVISION_1, SE_FILE_OBJECT,
 };
 use windows::Win32::Security::{
-    AdjustTokenPrivileges, GetLengthSid, GetTokenInformation, LUID_AND_ATTRIBUTES,
-    LookupAccountSidW, LookupPrivilegeValueW, OBJECT_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
-    PSID, SE_PRIVILEGE_ENABLED, SECURITY_ATTRIBUTES, SID_NAME_USE, SetFileSecurityW,
-    SetTokenInformation, TOKEN_ADJUST_PRIVILEGES, TOKEN_ELEVATION, TOKEN_INFORMATION_CLASS,
-    TOKEN_PRIVILEGES, TOKEN_PRIVILEGES_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    AdjustTokenPrivileges, DACL_SECURITY_INFORMATION, GetLengthSid, GetTokenInformation,
+    ImpersonateLoggedOnUser, LUID_AND_ATTRIBUTES, LookupAccountSidW, LookupPrivilegeValueW,
+    OBJECT_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+    RevertToSelf, SE_PRIVILEGE_ENABLED, SECURITY_ATTRIBUTES, SID_AND_ATTRIBUTES, SID_NAME_USE,
+    SetFileSecurityW, SetTokenInformation, TOKEN_ADJUST_PRIVILEGES, TOKEN_ELEVATION, TOKEN_GROUPS,
+    TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL, TOKEN_PRIVILEGES, TOKEN_PRIVILEGES_ATTRIBUTES,
+    TOKEN_QUERY, TOKEN_USER, TokenGroups, TokenIntegrityLevel, TokenUser,
 };
+use windows::Win32::System::Pipes::ImpersonateNamedPipeClient;
+use windows::Win32::System::SystemServices::SE_GROUP_ENABLED;
+use windows::Win32::System::Threading::OpenThreadToken;
 use windows::core::{Error, PCWSTR, PWSTR, Result};
 
-use super::api::{GetCurrentProcess, GetLastError};
+use super::api::{GetCurrentProcess, GetCurrentThread, GetLastError};
 use super::buffer::{AlignedBuf, Pod, pod, zeroed};
-use super::handle::{RawWin32, open_process_token};
+use super::handle::{OwnedHandle, RawWin32, open_process_token, own};
 
-pod! { TOKEN_ELEVATION, TOKEN_USER }
+pod! { SID_AND_ATTRIBUTES, TOKEN_ELEVATION, TOKEN_MANDATORY_LABEL, TOKEN_USER }
 
 /// The largest SID Windows defines: 8 header bytes and 15 sub-authorities.
 const MAX_SID_BYTES: usize = 8 + 15 * 4;
@@ -71,6 +77,12 @@ impl Sid {
 
     fn as_psid(&self) -> PSID {
         PSID(self.0.0.as_ptr().cast_mut().cast())
+    }
+
+    /// The last number, which is the level in a mandatory-label SID.
+    fn last_part(&self) -> Option<u32> {
+        // The first two words are the header.
+        self.0.0.get(2..)?.last().copied()
     }
 
     /// The text form, such as `S-1-5-18`.
@@ -182,6 +194,181 @@ pub fn token_user(token: HANDLE) -> Result<Sid> {
                 "the token user has no valid SID",
             )
         })
+}
+
+/// `GetTokenInformation` for a class whose size varies.
+fn token_records(token: HANDLE, class: TOKEN_INFORMATION_CLASS) -> Result<AlignedBuf> {
+    let mut needed = 0u32;
+    loop {
+        let mut buf = AlignedBuf::zeroed(needed as usize);
+        // SAFETY: the pointer and the length describe the buffer, which may be
+        // empty.
+        let result = unsafe {
+            GetTokenInformation(
+                token,
+                class,
+                (needed != 0).then(|| buf.as_mut_ptr().cast()),
+                needed,
+                &mut needed,
+            )
+        };
+        match result {
+            Ok(()) => return Ok(buf),
+            // The size is new information only if it grew.
+            Err(_) if needed as usize > buf.len() => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn invalid_sid(what: &str) -> Error {
+    Error::new(
+        windows::Win32::Foundation::ERROR_INVALID_SID.to_hresult(),
+        what,
+    )
+}
+
+/// How a token holds a group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupState {
+    Absent,
+    /// Listed, but only to deny access. This is how UAC leaves Administrators
+    /// in the everyday token of an administrator.
+    Disabled,
+    Enabled,
+}
+
+pub fn token_group(token: HANDLE, group: &Sid) -> Result<GroupState> {
+    let buf = token_records(token, TokenGroups)?;
+    let count: u32 = *buf
+        .record(0)
+        .ok_or_else(|| invalid_sid("the token lists no groups"))?;
+    let first = std::mem::offset_of!(TOKEN_GROUPS, Groups);
+    for index in 0..count as usize {
+        let entry = buf
+            .record::<SID_AND_ATTRIBUTES>(first + index * size_of::<SID_AND_ATTRIBUTES>())
+            .ok_or_else(|| invalid_sid("the token's group list is cut off"))?;
+        let sid = buf
+            .tail(entry.Sid.0.cast_const().cast())
+            .and_then(Sid::from_bytes)
+            .ok_or_else(|| invalid_sid("a token group has no valid SID"))?;
+        if sid == *group {
+            return Ok(if entry.Attributes & SE_GROUP_ENABLED as u32 != 0 {
+                GroupState::Enabled
+            } else {
+                GroupState::Disabled
+            });
+        }
+    }
+    Ok(GroupState::Absent)
+}
+
+/// The integrity level of a token, as one of the `SECURITY_MANDATORY_*_RID`
+/// values.
+pub fn token_integrity(token: HANDLE) -> Result<u32> {
+    let buf = token_records(token, TokenIntegrityLevel)?;
+    buf.record::<TOKEN_MANDATORY_LABEL>(0)
+        .and_then(|label| buf.tail(label.Label.Sid.0.cast_const().cast()))
+        .and_then(Sid::from_bytes)
+        .and_then(|sid| sid.last_part())
+        .ok_or_else(|| invalid_sid("the token has no integrity level"))
+}
+
+/// While this exists, the thread that made it acts as somebody else.
+struct Impersonation(std::marker::PhantomData<*const ()>);
+
+impl Drop for Impersonation {
+    fn drop(&mut self) {
+        // SAFETY: no arguments.
+        if unsafe { RevertToSelf() }.is_err() {
+            // Everything after this would run with the wrong rights.
+            std::process::abort();
+        }
+    }
+}
+
+/// The token of the client at the other end of a named pipe, as it was when the
+/// client connected. Something must have been read from the pipe already.
+pub fn pipe_client_token(pipe: HANDLE) -> Result<OwnedHandle> {
+    // SAFETY: the kernel checks the handle.
+    unsafe { ImpersonateNamedPipeClient(pipe)? };
+    let _client = Impersonation(std::marker::PhantomData);
+    let mut token = HANDLE::default();
+    // The access check runs as this process: the client may not be allowed to
+    // open its own token this way.
+    // SAFETY: `token` is a live output; success stores a new handle in it.
+    unsafe {
+        OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, true, &mut token).map(|()| own(token))
+    }
+}
+
+/// Run `job` with the rights of the user `token` belongs to.
+pub fn as_user<T>(token: HANDLE, job: impl FnOnce() -> T) -> Result<T> {
+    // SAFETY: the kernel checks the handle.
+    unsafe { ImpersonateLoggedOnUser(token)? };
+    let _user = Impersonation(std::marker::PhantomData);
+    Ok(job())
+}
+
+/// Whether only administrators, SYSTEM and Windows' own installer have any
+/// right to an open file or directory, its owner included.
+pub fn only_administrators_can_open(file: HANDLE) -> Result<bool> {
+    let parts = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+    let mut descriptor = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: `descriptor` is a live output. On success it points to a
+    // descriptor on the local heap, which `SecurityDescriptor` frees.
+    let descriptor = unsafe {
+        GetSecurityInfo(
+            file,
+            SE_FILE_OBJECT,
+            parts,
+            None,
+            None,
+            None,
+            None,
+            Some(&mut descriptor),
+        )
+        .ok()?;
+        SecurityDescriptor(descriptor)
+    };
+    let mut text = PWSTR::null();
+    // SAFETY: the descriptor is valid. On success `text` is a NUL-terminated
+    // string on the local heap, which is copied and then freed exactly once.
+    let sddl = unsafe {
+        ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            descriptor.0,
+            SDDL_REVISION_1,
+            parts,
+            &mut text,
+            None,
+        )?;
+        let copy = text.to_string();
+        let _ = LocalFree(Some(HLOCAL(text.0.cast())));
+        copy?
+    };
+    Ok(names_only_administrators(&sddl))
+}
+
+/// Reads only the plain form, and takes everything else for unsafe.
+fn names_only_administrators(sddl: &str) -> bool {
+    const TRUSTED_INSTALLER: &str =
+        "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+    let trusted = |sid: &str| matches!(sid, "SY" | "BA" | TRUSTED_INSTALLER);
+    let Some((owner, acl)) = sddl
+        .strip_prefix("O:")
+        .and_then(|rest| rest.split_once("D:"))
+    else {
+        return false;
+    };
+    // A missing list, unlike an empty one, lets everybody in.
+    if !trusted(owner) || acl.contains("NO_ACCESS_CONTROL") {
+        return false;
+    }
+    let entries = acl.find('(').map_or("", |start| &acl[start..]);
+    entries.split_terminator(')').all(|entry| {
+        let fields: Vec<&str> = entry.trim_start_matches('(').split(';').collect();
+        matches!(fields.as_slice(), ["A" | "D", _, _, _, _, sid] if trusted(sid))
+    })
 }
 
 /// Turn a privilege of this process's token on or off.
@@ -324,6 +511,81 @@ mod tests {
         let user = token_user(token.raw()).expect("token user");
         assert!(user.to_text().expect("text").starts_with("S-1-5-"));
         assert!(!user.account().expect("account").name.is_empty());
+    }
+
+    #[test]
+    fn the_own_token_has_groups_and_an_integrity_level() {
+        let token = open_process_token(GetCurrentProcess(), TOKEN_QUERY).expect("own token");
+        let state = |sid| token_group(token.raw(), &Sid::parse(sid).expect("SID")).expect("groups");
+        assert_eq!(state("S-1-1-0"), GroupState::Enabled, "Everyone");
+        assert_eq!(state("S-1-5-21-1-2-3-4"), GroupState::Absent);
+        let level = token_integrity(token.raw()).expect("integrity");
+        assert!((0x1000..=0x4000).contains(&level), "{level:#x}");
+        // Only an administrator's token names the group at all.
+        if super::super::super::is_elevated() {
+            assert_eq!(state("S-1-5-32-544"), GroupState::Enabled);
+            assert!(level >= 0x3000);
+        } else {
+            assert_ne!(state("S-1-5-32-544"), GroupState::Enabled);
+        }
+    }
+
+    #[test]
+    fn only_a_list_of_administrators_counts_as_protected() {
+        for protected in [
+            "O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)",
+            "O:SYD:P",
+            "O:BAD:(D;;FA;;;SY)",
+        ] {
+            assert!(names_only_administrators(protected), "{protected}");
+        }
+        for open in [
+            "",
+            "D:PAI(A;OICI;FA;;;SY)",
+            "O:S-1-5-21-1-2-3-1001D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)",
+            "O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;BU)",
+            "O:BAD:(A;;FA;;;SY)(A;OICIIO;GA;;;CO)",
+            "O:BAD:NO_ACCESS_CONTROL",
+            "O:BAD:(XA;;FA;;;SY;(Member_of {SID(BU)}))",
+        ] {
+            assert!(!names_only_administrators(open), "{open}");
+        }
+    }
+
+    #[test]
+    fn protection_is_read_from_the_open_object() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        let open = |path: &std::path::Path| {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(BACKUP_SEMANTICS)
+                .open(path)
+                .expect("open")
+        };
+        let own = open(&std::env::temp_dir());
+        assert!(!only_administrators_can_open(own.raw()).expect("own folder"));
+        let system = open(std::path::Path::new(r"C:\Windows"));
+        assert!(!only_administrators_can_open(system.raw()).expect("users may read this"));
+    }
+
+    #[test]
+    fn work_as_a_user_ends_with_the_job() {
+        use windows::Win32::Security::{TOKEN_DUPLICATE, TOKEN_IMPERSONATE};
+        let access = TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_IMPERSONATE;
+        let token = open_process_token(GetCurrentProcess(), access).expect("own token");
+        let impersonating = || {
+            let mut token = HANDLE::default();
+            // SAFETY: `token` is a live output; success stores a new handle.
+            unsafe {
+                OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, true, &mut token)
+                    .map(|()| own(token))
+            }
+            .is_ok()
+        };
+        assert!(!impersonating());
+        assert_eq!(as_user(token.raw(), impersonating), Ok(true));
+        assert!(!impersonating());
     }
 
     #[test]

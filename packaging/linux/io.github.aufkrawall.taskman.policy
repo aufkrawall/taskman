@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<!--
+  What the protected core service asks polkit before it does more than the user
+  could do anyway. Starting and stopping units is not listed: the service uses
+  systemd's own org.freedesktop.systemd1.manage-units for that.
+-->
+<policyconfig>
+  <vendor>TRusty Task Man</vendor>
+  <vendor_url>https://github.com/aufkrawall/taskman</vendor_url>
+  <icon_name>io.github.aufkrawall.Taskman</icon_name>
+
+  <action id="io.github.aufkrawall.taskman.manage-processes">
+    <description>End, suspend or reprioritize processes of other users</description>
+    <message>Authentication is required to change a process of another user.</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
+
+  <!-- Asked only where kernel.yama.ptrace_scope is 1. -->
+  <action id="io.github.aufkrawall.taskman.dump-process">
+    <description>Write the memory of your own processes to a file</description>
+    <message>Authentication is required to write a memory dump of a process.</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_self_keep</allow_active>
+    </defaults>
+  </action>
+</policyconfig>

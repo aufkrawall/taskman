@@ -84,6 +84,7 @@ use super::super::{
     process_modules, process_start_for_read, process_threads, process_tree, send_signal_checked,
     sensors, services, set_affinity_direct, set_efficiency_mode_direct, set_priority_direct,
 };
+use super::approval::{self, Step};
 
 /// Version this build reports; the workspace version, so a status answer names
 /// the release the service binary came from.
@@ -236,6 +237,8 @@ pub fn run_service(dev: bool) -> Result<(), String> {
         file_trace_wake: Arc::clone(&trace_wake),
         code_samples: Arc::new(LinuxCodeSamples::new()),
         units_in_flight: Mutex::new(HashSet::new()),
+        slow_users: Mutex::new(HashSet::new()),
+        slow_threads: Mutex::new(Vec::new()),
         requests_served: AtomicU64::new(0),
         refusals: AtomicU64::new(0),
     });
@@ -300,12 +303,17 @@ pub fn run_service(dev: bool) -> Result<(), String> {
         "linux core service listening"
     );
 
-    let result = accept_loop(&listener, wake_fd.as_fd(), &state, &work_tx);
+    let result = accept_loop(&listener, wake_fd, &state, &work_tx);
     // Dropping the only sender ends both workers' `recv`, so a clean stop does
     // not abandon a privileged thread mid-flight.
     drop(work_tx);
     for worker in workers {
         let _ = worker.join();
+    }
+    // The stop pipe ends their wait for approval, and a dump looks at the stop
+    // flag, so these finish on their own.
+    for slow in std::mem::take(&mut *tm_core::sync::lock(&state.slow_threads)) {
+        let _ = slow.join();
     }
     if let Some(worker) = trace_worker {
         *tm_core::sync::lock(&trace_stop.0) = true;
@@ -454,6 +462,9 @@ struct ServiceState {
     /// Unit names with a verb in flight, so one unit's action can never be
     /// started twice by two clients.
     units_in_flight: Mutex<HashSet<String>>,
+    /// Users with a request that waits for approval or writes a dump.
+    slow_users: Mutex<HashSet<u32>>,
+    slow_threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
     requests_served: AtomicU64,
     refusals: AtomicU64,
 }
@@ -829,6 +840,29 @@ struct UnitFlight<'a> {
 impl Drop for UnitFlight<'_> {
     fn drop(&mut self) {
         tm_core::sync::lock(self.in_flight).remove(&self.unit);
+    }
+}
+
+/// One user's place among the slow requests.
+struct SlowSlot {
+    state: Arc<ServiceState>,
+    uid: u32,
+}
+
+impl SlowSlot {
+    fn claim(state: &Arc<ServiceState>, uid: u32) -> Option<Self> {
+        tm_core::sync::lock(&state.slow_users)
+            .insert(uid)
+            .then(|| Self {
+                state: Arc::clone(state),
+                uid,
+            })
+    }
+}
+
+impl Drop for SlowSlot {
+    fn drop(&mut self) {
+        tm_core::sync::lock(&self.state.slow_users).remove(&self.uid);
     }
 }
 
@@ -1490,6 +1524,9 @@ static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 /// Write end of the self-pipe, set before the handler is installed and never
 /// closed.
 static WAKE_WRITE_END: OnceLock<OwnedFd> = OnceLock::new();
+/// Read end, never read from: once a stop arrives it stays readable for
+/// everyone who polls it.
+static WAKE_READ_END: OnceLock<OwnedFd> = OnceLock::new();
 
 extern "C" fn on_stop_signal(_signal: libc::c_int) {
     // Only what a signal handler may do: two atomic accesses and one `write`,
@@ -1510,13 +1547,14 @@ extern "C" fn on_stop_signal(_signal: libc::c_int) {
 /// syscall in the accept thread returns `EINTR` instead of being resumed. That
 /// does NOT bound a worker: `read_frame` retries `Interrupted`, so a worker's
 /// socket read is bounded by `REQUEST_TIMEOUT`, not by the signal.
-fn install_stop_signal() -> Result<OwnedFd, String> {
+fn install_stop_signal() -> Result<BorrowedFd<'static>, String> {
     use rustix::pipe::{PipeFlags, pipe_with};
     let (read_end, write_end) = pipe_with(PipeFlags::CLOEXEC | PipeFlags::NONBLOCK)
         .map_err(|error| format!("could not create the signal wake pipe: {error}"))?;
     WAKE_WRITE_END
         .set(write_end)
         .map_err(|_| "the stop signals are already installed".to_string())?;
+    let read_end = WAKE_READ_END.get_or_init(|| read_end);
     // SAFETY: all zeros is a valid `sigaction`, and its fields are filled in
     // below. Casting the handler through `*const ()` keeps the address `rustc`'s
     // `function_casts_as_integer` lint objects to a single, explicit step.
@@ -1536,7 +1574,7 @@ fn install_stop_signal() -> Result<OwnedFd, String> {
             ));
         }
     }
-    Ok(read_end)
+    Ok(read_end.as_fd())
 }
 
 // --------------------------------------------------------------- accept loop
@@ -1656,6 +1694,17 @@ fn enqueue(
     {
         tracing::warn!(%error, "could not mark an accepted connection close-on-exec");
     }
+    // Any local account can connect, so one without a grant gets its answer and
+    // is gone: no look at its image, and no time spent draining what it sends.
+    if peer.uid != 0 && !state.manifest.authorized_uids.contains(&peer.uid) {
+        let code = Refusal::UnauthorizedUser;
+        let detail = auth_refusal_detail(code, &peer, None);
+        log_refusal(code, &detail);
+        let mut stream = stream;
+        let _ = stream.set_nonblocking(true);
+        send_response(state, &mut stream, Response::error(code, detail));
+        return Ok(());
+    }
     // uid 0 needs no grant, so an image it cannot be resolved for (a task that
     // just exec'd away, a kernel thread) must not lock the superuser out; for
     // everyone else an unresolvable image is the refusal itself.
@@ -1711,7 +1760,7 @@ fn enqueue(
     }
 }
 
-fn run_worker(receiver: &Mutex<Receiver<ClientWork>>, state: &ServiceState) {
+fn run_worker(receiver: &Mutex<Receiver<ClientWork>>, state: &Arc<ServiceState>) {
     loop {
         // The guard is a temporary of this statement, so the lock is released
         // before the request is handled: the workers, not the queue, are the
@@ -1730,7 +1779,7 @@ fn run_worker(receiver: &Mutex<Receiver<ClientWork>>, state: &ServiceState) {
 ///
 /// Peer resolution and the authorization decision happened in [`enqueue`], so a
 /// worker only ever carries traffic that has already been granted.
-fn handle_client(work: ClientWork, state: &ServiceState) {
+fn handle_client(work: ClientWork, state: &Arc<ServiceState>) {
     let ClientWork { mut stream, peer } = work;
     // Bounded before the first write (a refusal path writes before it reads) so
     // no client that never drains its socket can park a worker.
@@ -1788,11 +1837,78 @@ fn handle_client(work: ClientWork, state: &ServiceState) {
         return;
     }
 
-    let label = envelope.request.label();
-    let is_action = matches!(&envelope.request, Request::Action { .. });
-    let is_dump = matches!(&envelope.request, Request::CreateProcessDump { .. });
+    let request = envelope.request;
+    let question = match approval::step_for(&peer, &request) {
+        Step::Serve => None,
+        Step::Ask(question) => Some(question),
+        Step::Refuse(refusal) => {
+            state.count_request();
+            send_response(state, &mut stream, refusal);
+            return;
+        }
+    };
+    if question.is_none() && !matches!(request, Request::CreateProcessDump { .. }) {
+        answer(state, stream, &peer, request, attached_fd);
+        return;
+    }
+
+    // People take their time with a password, and a dump takes as long as the
+    // disk does. Neither may keep the two workers from everybody else.
+    let Some(slot) = SlowSlot::claim(state, peer.uid) else {
+        send_response(
+            state,
+            &mut stream,
+            Response::error(
+                Refusal::Busy,
+                "another action is still waiting for approval or writing a dump",
+            ),
+        );
+        return;
+    };
+    let serve = move || {
+        let state = &slot.state;
+        if let Some(question) = question {
+            let answered = match WAKE_READ_END.get() {
+                Some(stop) => approval::ask(&question, &peer, &stream, stop.as_fd()),
+                None => Err(Response::error(
+                    Refusal::NotAuthorized,
+                    "the service is still starting",
+                )),
+            };
+            if let Err(refusal) = answered {
+                send_response(state, &mut stream, refusal);
+                return;
+            }
+        }
+        answer(state, stream, &peer, request, attached_fd);
+    };
+    match std::thread::Builder::new()
+        .name("tm-broker-slow".into())
+        .spawn(serve)
+    {
+        Ok(thread) => {
+            let mut threads = tm_core::sync::lock(&state.slow_threads);
+            threads.retain(|thread| !thread.is_finished());
+            threads.push(thread);
+        }
+        // The connection went with the closure, so the client sees it close.
+        Err(error) => tracing::error!(%error, "could not start a thread for a slow request"),
+    }
+}
+
+/// Do what an approved or harmless request asks for, and answer it.
+fn answer(
+    state: &ServiceState,
+    mut stream: UnixStream,
+    peer: &PeerCredentials,
+    request: Request,
+    attached_fd: Option<OwnedFd>,
+) {
+    let label = request.label();
+    let is_action = matches!(&request, Request::Action { .. });
+    let is_dump = matches!(&request, Request::CreateProcessDump { .. });
     state.count_request();
-    let response = dispatch(state, &peer, envelope.request, attached_fd);
+    let response = dispatch(state, peer, request, attached_fd);
     tracing::debug!(
         peer_uid = peer.uid,
         request = label,
@@ -1986,11 +2102,19 @@ fn create_process_dump_response(
             "dump target must be a regular file owned by the caller",
         );
     }
-    // Early answer only; `write_core_dump` repeats the check on the stopped
-    // process, which is the one that counts.
-    if let Err(error) = process_dump::check_same_uid_dumpable(pid, caller_uid) {
-        return Response::error(Refusal::Rejected, error.to_string());
-    }
+    let deadline = Instant::now() + Duration::from_millis(DUMP_DEADLINE_MS);
+    let keep_going = || {
+        if STOP_REQUESTED.load(Ordering::Acquire) {
+            Err(TmError::platform("create dump", "the service is stopping"))
+        } else if Instant::now() >= deadline {
+            Err(TmError::platform(
+                "create dump",
+                "writing the dump took too long",
+            ))
+        } else {
+            Ok(())
+        }
+    };
     let dt = match dump_type {
         WireDumpType::Minimal => DumpType::Minimal,
         WireDumpType::Limited => DumpType::Limited,
@@ -2000,7 +2124,10 @@ fn create_process_dump_response(
     match process_dump::write_core_dump(
         pid,
         Some(start_ticks),
-        Some(caller_uid),
+        Some(process_dump::OnBehalfOf {
+            uid: caller_uid,
+            keep_going: &keep_going,
+        }),
         dt,
         &mut file,
         None,
@@ -2451,27 +2578,8 @@ fn run_action(state: &ServiceState, peer_pid: u32, action: ActionRequest) -> Res
             }
         }
         ActionRequest::Service { unit, verb } => {
-            // The same rule pkexec uses, so a unit name can never become a
-            // systemctl option or reach outside `*.service`.
-            if let Err(problem) = crate::linux_action_support::validate_service_unit(&unit) {
-                return Response::error(Refusal::Rejected, problem);
-            }
-            // systemd accepts an escaped backslash, so `foo\x2dbar.service` and
-            // `foo-bar.service` name ONE unit. The in-flight claim is keyed by
-            // the string as sent, so admitting both would let two mutations of
-            // the same unit run at once. A name needing an escape is refused
-            // rather than normalized: no packaged unit has one.
-            if unit.contains('\\') {
-                return Response::error(
-                    Refusal::Rejected,
-                    "systemd escape sequences in a unit name are not accepted",
-                );
-            }
-            if unit == SERVICE_UNIT {
-                return Response::error(
-                    Refusal::Rejected,
-                    "the broker does not control its own unit",
-                );
+            if let Some(refusal) = service_unit_refusal(&unit) {
+                return refusal;
             }
             // One verb per unit at a time. A second request for the same unit
             // answers `Busy` without starting anything, so a client that gave up
@@ -2495,8 +2603,35 @@ fn run_action(state: &ServiceState, peer_pid: u32, action: ActionRequest) -> Res
     }
 }
 
+/// Refusals that apply to every unit, before anyone is asked about it.
+pub(super) fn service_unit_refusal(unit: &str) -> Option<Response> {
+    // The same rule pkexec uses, so a unit name can never become a systemctl
+    // option or reach outside `*.service`.
+    if let Err(problem) = crate::linux_action_support::validate_service_unit(unit) {
+        return Some(Response::error(Refusal::Rejected, problem));
+    }
+    // systemd accepts an escaped backslash, so `foo\x2dbar.service` and
+    // `foo-bar.service` name ONE unit. The in-flight claim is keyed by the
+    // string as sent, so admitting both would let two mutations of the same
+    // unit run at once. A name needing an escape is refused rather than
+    // normalized: no packaged unit has one.
+    if unit.contains('\\') {
+        return Some(Response::error(
+            Refusal::Rejected,
+            "systemd escape sequences in a unit name are not accepted",
+        ));
+    }
+    if unit == SERVICE_UNIT {
+        return Some(Response::error(
+            Refusal::Rejected,
+            "the broker does not control its own unit",
+        ));
+    }
+    None
+}
+
 /// Refusals that apply to every process mutation, before any syscall.
-fn mutation_target_refusal(pid: u32, peer_pid: u32) -> Option<Response> {
+pub(super) fn mutation_target_refusal(pid: u32, peer_pid: u32) -> Option<Response> {
     if pid <= 1 {
         return Some(Response::error(
             Refusal::Rejected,
@@ -2522,7 +2657,7 @@ fn mutation_target_refusal(pid: u32, peer_pid: u32) -> Option<Response> {
 ///
 /// Only a real `Ok(())` from an action produces `Response::Done`; everything
 /// else is a refusal, so a client never believes a mutation happened.
-fn error_response(error: TmError) -> Response {
+pub(super) fn error_response(error: TmError) -> Response {
     match error {
         TmError::ProcessNotFound { pid } => Response::error(
             Refusal::NotFound,
@@ -2716,7 +2851,7 @@ fn cut_last_line(text: &str) -> String {
 
 /// One slot per [`Refusal`] variant, so each kind gets its own window instead of
 /// one noisy kind silencing the rest.
-const REFUSAL_KIND_COUNT: usize = 11;
+const REFUSAL_KIND_COUNT: usize = 12;
 static REFUSAL_LOG_AT_MS: [AtomicU64; REFUSAL_KIND_COUNT] =
     [const { AtomicU64::new(0) }; REFUSAL_KIND_COUNT];
 static BROKER_WARNING_AT_MS: AtomicU64 = AtomicU64::new(0);
@@ -2734,6 +2869,7 @@ fn refusal_index(code: Refusal) -> usize {
         Refusal::Rejected => 8,
         Refusal::Failed => 9,
         Refusal::Busy => 10,
+        Refusal::NotAuthorized => 11,
     }
 }
 
@@ -3051,6 +3187,7 @@ mod tests {
             Refusal::Rejected,
             Refusal::Failed,
             Refusal::Busy,
+            Refusal::NotAuthorized,
         ];
         let mut seen = std::collections::BTreeSet::new();
         for code in codes {

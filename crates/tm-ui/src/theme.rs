@@ -364,6 +364,10 @@ pub fn install_visuals(ctx: &egui::Context) {
             .into();
             style.visuals.window_corner_radius = CornerRadius::same(8);
             style.visuals.menu_corner_radius = CornerRadius::same(8);
+            // No grip: it would lie on top of the button in a dialog's lower
+            // right corner. Dialogs resize at every edge and corner, and the
+            // pointer and the highlighted edge show it.
+            style.visuals.resize_corner_size = 0.0;
             // Allow tooltip delay to rely on a single scheduled repaint after
             // `tooltip_delay` rather than calling `request_repaint()` every
             // frame while the pointer moves over a tooltipped widget.

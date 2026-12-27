@@ -50,6 +50,7 @@ readonly PAYLOAD_FILES=(
   io.github.aufkrawall.Taskman.desktop
   io.github.aufkrawall.Taskman.svg
   io.github.aufkrawall.Taskman.metainfo.xml
+  io.github.aufkrawall.taskman.policy
   README.md
 )
 

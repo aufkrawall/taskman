@@ -29,7 +29,9 @@ license=('MIT')
 #   libxkbcommon      libxkbcommon.so.0 (keymap, opened with expect())
 #   libxkbcommon-x11  libxkbcommon-x11.so.0 (the X11 half of that keymap)
 #   wayland           libwayland-client.so.0 (the Wayland backend)
-depends=('glibc' 'libx11' 'libxcursor' 'libxi' 'libxkbcommon' 'libxkbcommon-x11' 'wayland')
+# polkit is what the core service asks before it changes anything that is not
+# the user's own.
+depends=('glibc' 'libx11' 'libxcursor' 'libxi' 'libxkbcommon' 'libxkbcommon-x11' 'wayland' 'polkit')
 # The `rust` package ships cargo; there is no separate `cargo` package in the
 # official repositories.
 makedepends=('rust')

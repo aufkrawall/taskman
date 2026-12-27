@@ -49,6 +49,7 @@ DEB_DEPENDS = (
     "libxkbcommon-x11-0",
     "libwayland-client0",
     "systemd",
+    "polkitd | policykit-1",
 )
 # Sonames instead of package names: Fedora/RHEL/openSUSE split these libraries
 # differently, a soname capability resolves on all of them.
@@ -61,6 +62,7 @@ RPM_REQUIRES = (
     "libxkbcommon-x11.so.0()(64bit)",
     "libwayland-client.so.0()(64bit)",
     "systemd",
+    "polkit",
 )
 
 DEB_POSTINST = f"""#!/bin/sh

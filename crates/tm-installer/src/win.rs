@@ -402,10 +402,10 @@ pub fn stop_running_gui(image: &Path) -> Result<usize> {
 fn with_shell_link<T>(
     job: impl FnOnce(
         &windows::Win32::UI::Shell::IShellLinkW,
-        &windows::Win32::System::Com::IPersistFile,
-    ) -> Result<T>,
+        &windows::Win32::System::Com::IPersistStream,
+    ) -> windows::core::Result<T>,
 ) -> Result<T> {
-    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, IPersistFile};
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, IPersistStream};
     use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
     use windows::core::Interface;
 
@@ -414,60 +414,65 @@ fn with_shell_link<T>(
     // SAFETY: both interfaces are locals declared after the guard, so they are
     // released before it, and `job` only borrows them.
     let _com = unsafe { com::Apartment::enter(COINIT_APARTMENTTHREADED) };
-    let link: IShellLinkW =
-        com::create(&ShellLink).map_err(|error| err("create shortcut", error.to_string()))?;
-    let persist: IPersistFile = link
-        .cast()
-        .map_err(|error| err("shortcut persistence", error.to_string()))?;
-    job(&link, &persist)
+    let failed = |error: windows::core::Error| err("shortcut", error.to_string());
+    let link: IShellLinkW = com::create(&ShellLink).map_err(failed)?;
+    let persist: IPersistStream = link.cast().map_err(failed)?;
+    job(&link, &persist).map_err(failed)
 }
 
-/// Create a `.lnk` shortcut.
-pub fn create_shortcut(
-    lnk: &Path,
+/// The contents of a `.lnk` file.
+///
+/// Reading and writing the file is up to the caller, because that has to
+/// happen with the rights of the user whose folder it is in.
+pub fn shortcut(
     target: &Path,
     working_dir: &Path,
     icon: &Path,
     description: &str,
-) -> Result<()> {
-    let target_w = wide(target);
-    let work_w = wide(working_dir);
-    let icon_w = wide(icon);
-    let desc_w = wide(description);
-    let lnk_w = wide(lnk);
-    // SAFETY: live interfaces, and NUL-terminated strings that outlive the calls.
+) -> Result<Vec<u8>> {
+    use windows::Win32::Foundation::E_FAIL;
+    use windows::Win32::System::Com::{STATFLAG_NONAME, STATSTG, STREAM_SEEK_SET};
+    use windows::Win32::UI::Shell::SHCreateMemStream;
+    let target = wide(target);
+    let working_dir = wide(working_dir);
+    let icon = wide(icon);
+    let description = wide(description);
+    // SAFETY: live interfaces, and NUL-terminated strings that outlive the
+    // calls. The read is given the length of the buffer it fills.
     with_shell_link(|link, persist| unsafe {
-        link.SetPath(PCWSTR(target_w.as_ptr()))
-            .map_err(|error| err("shortcut target", error.to_string()))?;
-        link.SetWorkingDirectory(PCWSTR(work_w.as_ptr()))
-            .map_err(|error| err("shortcut workdir", error.to_string()))?;
-        link.SetIconLocation(PCWSTR(icon_w.as_ptr()), 0)
-            .map_err(|error| err("shortcut icon", error.to_string()))?;
-        link.SetDescription(PCWSTR(desc_w.as_ptr()))
-            .map_err(|error| err("shortcut description", error.to_string()))?;
-        persist
-            .Save(PCWSTR(lnk_w.as_ptr()), true)
-            .map_err(|error| err("write shortcut", error.to_string()))
+        link.SetPath(PCWSTR(target.as_ptr()))?;
+        link.SetWorkingDirectory(PCWSTR(working_dir.as_ptr()))?;
+        link.SetIconLocation(PCWSTR(icon.as_ptr()), 0)?;
+        link.SetDescription(PCWSTR(description.as_ptr()))?;
+        let stream = SHCreateMemStream(None).ok_or(E_FAIL)?;
+        persist.Save(&stream, true)?;
+        let mut about = STATSTG::default();
+        stream.Stat(&mut about, STATFLAG_NONAME)?;
+        let mut contents = vec![0u8; about.cbSize as usize];
+        stream.Seek(0, STREAM_SEEK_SET, None)?;
+        let mut read = 0u32;
+        stream
+            .Read(
+                contents.as_mut_ptr().cast(),
+                contents.len() as u32,
+                Some(&mut read),
+            )
+            .ok()?;
+        contents.truncate(read as usize);
+        Ok(contents)
     })
 }
 
-/// Whether `lnk` is a shortcut to `target`. Anything unreadable is not.
-pub fn shortcut_points_to(lnk: &Path, target: &Path) -> bool {
-    use windows::Win32::System::Com::STGM_READ;
-    use windows::Win32::UI::Shell::SLGP_RAWPATH;
-    if !lnk.is_file() {
-        return false;
-    }
-    let lnk_w = wide(lnk);
+/// Whether `contents` is a shortcut to `target`. Anything unreadable is not.
+pub fn shortcut_points_to(contents: &[u8], target: &Path) -> bool {
+    use windows::Win32::Foundation::E_FAIL;
+    use windows::Win32::UI::Shell::{SHCreateMemStream, SLGP_RAWPATH};
     let mut path = [0u16; 1024];
-    // SAFETY: as above; the slice carries its own length, and the find data is
-    // optional.
+    // SAFETY: live interfaces; the slices carry their own lengths, and the find
+    // data is optional.
     let read = with_shell_link(|link, persist| unsafe {
-        persist
-            .Load(PCWSTR(lnk_w.as_ptr()), STGM_READ)
-            .map_err(|error| err("read shortcut", error.to_string()))?;
+        persist.Load(&SHCreateMemStream(Some(contents)).ok_or(E_FAIL)?)?;
         link.GetPath(&mut path, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32)
-            .map_err(|error| err("read shortcut target", error.to_string()))
     });
     let len = path.iter().position(|unit| *unit == 0).unwrap_or(0);
     read.is_ok()

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use tm_core::error::{Result, TmError};
 use tm_platform::win::win32::api::{GetCurrentProcess, GetShellWindow, GetWindowThreadProcessId};
-use tm_platform::win::win32::security::token_information;
+use tm_platform::win::win32::security::{as_user, token_information};
 use tm_platform::win::win32::{OwnedHandle, RawWin32, handle, wide};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Security::{
@@ -69,6 +69,19 @@ impl InstallUser {
             &windows::Win32::UI::Shell::FOLDERID_Desktop,
             Some(self.token.raw()),
         )
+    }
+
+    /// Run `job` with the rights of the desktop user.
+    ///
+    /// The user can point their Desktop and Start menu folders anywhere, or put
+    /// a link there. With setup's own rights that would write to, or delete
+    /// from, places the user has no access to.
+    pub fn act<T>(&self, job: impl FnOnce() -> T) -> Result<T> {
+        if !self.from_shell {
+            // Setup's own account is the user, and the token its own.
+            return Ok(job());
+        }
+        as_user(self.token.raw(), job).map_err(|e| error("act as the desktop user", e))
     }
 
     pub fn ensure_launchable(&self) -> Result<()> {
@@ -307,6 +320,9 @@ mod tests {
         assert!(user.sid().unwrap().starts_with("S-1-"));
         assert!(user.start_menu_dir().unwrap().is_absolute());
         assert!(user.desktop_dir().unwrap().is_absolute());
+        // The own files stay reachable, and so does the result.
+        let own = std::env::temp_dir();
+        assert!(user.act(|| std::fs::read_dir(&own).is_ok()).unwrap());
         // An interactive desktop may be unelevated (standard interactive
         // session), UAC-disabled (launchable native token) or consent-elevated
         // (refused, with the reason). Never an unexplained failure.

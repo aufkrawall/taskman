@@ -1053,4 +1053,32 @@ mod tests {
         let result = list_process_file_io(999_999_999, None);
         assert!(result.is_err());
     }
+
+    /// Most queries on a synchronous pipe wait until a read that is running on
+    /// it ends, which can be never. The type of the handle has to come first,
+    /// and must not be one of them.
+    #[test]
+    fn a_target_waiting_on_a_pipe_does_not_block_the_walk() {
+        use std::process::{Command, Stdio};
+        let mut child = Command::new("findstr.exe")
+            .arg("x")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("findstr");
+        let pid = child.id();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            // Long enough for the program to have started reading.
+            let started = std::time::Instant::now();
+            while started.elapsed() < std::time::Duration::from_millis(500) {
+                let _ = list_process_file_io(pid, None).map(|files| files.files.len());
+            }
+            let _ = sender.send(());
+        });
+        let finished = receiver.recv_timeout(std::time::Duration::from_secs(10));
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(finished.is_ok(), "the walk hung on the pipe");
+    }
 }

@@ -12,13 +12,22 @@
 
 ### Fixed
 
+- **Resizable dialogs:** The resize grip in the lower right corner no longer lies on top of the button there. Dialogs still resize at every edge and corner.
 - **Data read from Windows and Linux:** Process, CPU, token, version and tracing data is read with checked sizes and alignment. In several places an unusual answer could have led to reading past it, among them setup's check of who started it, CPU topology and file version details. Copying a program's icon and closing the app during a second launch could also touch objects that were already in use or closed.
-- **CPU renderer, Windows (`egui-clearcpu` `0.38.1-clearcpu.9`):** Painting waits until Windows has finished presenting the previous frame, so a queued present can no longer show parts of the next one.
+- **CPU renderer, Windows (`egui-clearcpu` `0.38.1-clearcpu.10`):** Painting waits until Windows has finished presenting the previous frame, so a queued present can no longer show parts of the next one.
 
 ### Security
 
 - **System DLLs:** The title bar, taskbar monitor and tray menu theme load their Windows DLLs from the system folder only.
 - **D-Bus library (Linux):** TaskMan's own D-Bus connections use `zbus` 6.9.0, which fixes RUSTSEC-2026-0724. The screen-reader bridge still depends on an older version without a fix.
+
+- **Linux service, approval through polkit:** Starting, stopping or restarting a systemd service, and changing processes that are not your own, now needs polkit's approval, usually your administrator password once every few minutes. Before, any program running as an authorized user could do this through the core service without being asked, including starting services that open a root shell. Your own processes work as before. The packages now depend on `polkit`.
+- **Linux process dumps:** Where the kernel keeps your programs from reading each other's memory (`kernel.yama.ptrace_scope`), a dump through the service asks for your password. The service also refuses dumps that do not fit on the disk and ends one that takes longer than two minutes.
+- **Windows service, data folder:** The service only trusts `%ProgramData%\TaskMan` if an administrator created it. Before, a user who created that folder ahead of the first installation could later authorize another account. Setup moves such a folder out of the way.
+- **Windows service, callers:** The service checks the account behind each connection, refuses sandboxed programs, and lets standard users change only their own processes and session. Administrators see no difference. A program that stops talking in the middle of a request no longer blocks the service.
+- **Task Manager replacement:** Only the installed program can replace the Windows Task Manager. A portable copy could be exchanged by any program, and would then have run for every user.
+- **Setup shortcuts:** Setup creates and removes shortcuts with the rights of the desktop user instead of its own administrator rights.
+- **DLL search:** The app and the service load the Windows DLLs they are linked to from the system folder only, never from their own folder.
 
 ## 0.1.47 - 2026-12-25
 

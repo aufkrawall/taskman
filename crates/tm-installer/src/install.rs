@@ -119,23 +119,52 @@ pub fn describe(opts: &Options) -> Vec<String> {
         .collect()
 }
 
+/// The shortcut to the installed GUI, as the contents of its file.
+#[cfg(windows)]
+fn gui_shortcut(gui: &std::path::Path) -> Result<Vec<u8>> {
+    win::shortcut(gui, gui.parent().unwrap_or(gui), gui, tm_core::APP_NAME)
+}
+
+/// Whether the file at `path` is a shortcut to the installed GUI.
+#[cfg(windows)]
+fn is_our_shortcut(
+    user: &crate::user::InstallUser,
+    path: &std::path::Path,
+    gui: &std::path::Path,
+) -> Result<bool> {
+    // Shortcuts take a few KB. The file is the user's and may be anything.
+    const LIMIT: u64 = 1024 * 1024;
+    let read = || -> std::io::Result<Vec<u8>> {
+        use std::io::Read;
+        let mut contents = Vec::new();
+        std::fs::File::open(path)?
+            .take(LIMIT)
+            .read_to_end(&mut contents)?;
+        Ok(contents)
+    };
+    Ok(user
+        .act(read)?
+        .is_ok_and(|contents| win::shortcut_points_to(&contents, gui)))
+}
+
 /// Replace our shortcut of the old name in `dir`, if there is one. A shortcut
 /// of that name to anything else, such as Windows' own Task Manager, stays.
 #[cfg(windows)]
-fn rename_old_shortcut(dir: &std::path::Path, gui: &std::path::Path) -> Result<bool> {
+fn rename_old_shortcut(
+    user: &crate::user::InstallUser,
+    dir: &std::path::Path,
+    gui: &std::path::Path,
+) -> Result<bool> {
     let old = dir.join(OLD_SHORTCUT_NAME);
-    if !win::shortcut_points_to(&old, gui) {
+    if !is_our_shortcut(user, &old, gui)? {
         return Ok(false);
     }
-    let work_dir = gui.parent().unwrap_or(gui);
-    win::create_shortcut(
-        &dir.join(SHORTCUT_NAME),
-        gui,
-        work_dir,
-        gui,
-        tm_core::APP_NAME,
-    )?;
-    std::fs::remove_file(&old).map_err(|error| fail("remove old shortcut", error.to_string()))?;
+    let contents = gui_shortcut(gui)?;
+    user.act(|| {
+        std::fs::write(dir.join(SHORTCUT_NAME), contents)?;
+        std::fs::remove_file(&old)
+    })?
+    .map_err(|error| fail("rename old shortcut", error.to_string()))?;
     Ok(true)
 }
 
@@ -305,7 +334,7 @@ pub fn install(opts: &Options, emit: Sink<'_>) -> Result<()> {
             .into_iter()
             .flatten()
         {
-            match rename_old_shortcut(&dir, &gui) {
+            match rename_old_shortcut(&user, &dir, &gui) {
                 Ok(true) => note.push_str("; renamed the old shortcut"),
                 Ok(false) => {}
                 Err(error) => note.push_str(&format!("; old shortcut kept: {error}")),
@@ -325,13 +354,16 @@ pub fn install(opts: &Options, emit: Sink<'_>) -> Result<()> {
         // 5. Shortcuts belong to the desktop user, not the UAC administrator.
         if opts.start_menu || opts.desktop {
             step(at, StepState::Running, "writing shortcuts".into());
+            let contents = gui_shortcut(&gui)?;
+            let write = |dir: PathBuf| -> Result<()> {
+                user.act(|| std::fs::write(dir.join(SHORTCUT_NAME), &contents))?
+                    .map_err(|error| fail("write shortcut", error.to_string()))
+            };
             if opts.start_menu {
-                let lnk = user.start_menu_dir()?.join(SHORTCUT_NAME);
-                win::create_shortcut(&lnk, &gui, &install_dir, &gui, tm_core::APP_NAME)?;
+                write(user.start_menu_dir()?)?;
             }
             if opts.desktop {
-                let lnk = user.desktop_dir()?.join(SHORTCUT_NAME);
-                win::create_shortcut(&lnk, &gui, &install_dir, &gui, tm_core::APP_NAME)?;
+                write(user.desktop_dir()?)?;
             }
             step(at, StepState::Done, "shortcuts created".into());
             at += 1;
@@ -448,12 +480,14 @@ pub fn uninstall(opts: &Options, emit: Sink<'_>) -> Result<()> {
             .into_iter()
             .flatten()
         {
-            if std::fs::remove_file(dir.join(SHORTCUT_NAME)).is_ok() {
-                removed += 1;
-            }
+            // A leftover shortcut is no reason to stop half way.
+            let remove = |path: &std::path::Path| {
+                matches!(user.act(|| std::fs::remove_file(path)), Ok(Ok(())))
+            };
+            removed += usize::from(remove(&dir.join(SHORTCUT_NAME)));
             let old = dir.join(OLD_SHORTCUT_NAME);
-            if win::shortcut_points_to(&old, &installed_gui) && std::fs::remove_file(&old).is_ok() {
-                removed += 1;
+            if is_our_shortcut(&user, &old, &installed_gui).unwrap_or(false) {
+                removed += usize::from(remove(&old));
             }
         }
         step(
@@ -574,15 +608,24 @@ mod tests {
         let dir = temp.path();
         let (gui, other) = (dir.join(APP_EXE), dir.join("Taskmgr.exe"));
         let (old, new) = (dir.join(OLD_SHORTCUT_NAME), dir.join(SHORTCUT_NAME));
-        assert!(!rename_old_shortcut(dir, &gui).unwrap(), "nothing there");
+        let user = crate::user::InstallUser::resolve().unwrap();
+        assert!(
+            !rename_old_shortcut(&user, dir, &gui).unwrap(),
+            "nothing there"
+        );
 
-        win::create_shortcut(&old, &other, dir, &other, "Task Manager").unwrap();
-        assert!(!rename_old_shortcut(dir, &gui).unwrap());
+        let shortcut_to =
+            |target| std::fs::write(&old, win::shortcut(target, dir, target, "x").unwrap());
+        shortcut_to(&other).unwrap();
+        assert!(!rename_old_shortcut(&user, dir, &gui).unwrap());
         assert!(old.exists() && !new.exists());
 
-        win::create_shortcut(&old, &gui, dir, &gui, "Task Manager").unwrap();
-        assert!(rename_old_shortcut(dir, &gui).unwrap());
-        assert!(!old.exists() && win::shortcut_points_to(&new, &gui));
+        std::fs::write(&old, b"not a shortcut").unwrap();
+        assert!(!rename_old_shortcut(&user, dir, &gui).unwrap());
+
+        shortcut_to(&gui).unwrap();
+        assert!(rename_old_shortcut(&user, dir, &gui).unwrap());
+        assert!(!old.exists() && is_our_shortcut(&user, &new, &gui).unwrap());
     }
 
     #[test]

@@ -133,6 +133,7 @@ pub fn set_direct_for_exe(enabled: bool, exe: &Path) -> Result<()> {
             ));
         }
         validate_target(exe)?;
+        require_installed_copy(exe)?;
         write_debugger(&own_command_for(exe))
     } else {
         match current {
@@ -204,6 +205,22 @@ fn validate_target(exe: &Path) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// The registration applies to every user of the computer, and Windows starts
+/// Task Manager elevated for administrators. So it may only name a file that
+/// ordinary programs cannot replace.
+pub(super) fn require_installed_copy(exe: &Path) -> Result<()> {
+    let installed = super::core_service::expected_installed_gui_path()?;
+    if normalize_command(&exe.to_string_lossy()) == normalize_command(&installed.to_string_lossy())
+    {
+        return Ok(());
+    }
+    Err(TmError::platform(
+        "Task Manager replacement",
+        "only the installed TRusty Task Man can replace the Task Manager, because any program \
+         could exchange a portable copy; run the setup first",
+    ))
 }
 
 fn own_command_for(exe: &Path) -> String {
@@ -406,6 +423,9 @@ mod tests {
     fn a_registration_that_would_break_the_hotkey_is_refused() {
         let own_exe = std::env::current_exe().expect("test executable");
         assert!(validate_target(&own_exe).is_ok());
+        assert!(require_installed_copy(&own_exe).is_err(), "a build folder");
+        let installed = super::super::core_service::expected_installed_gui_path().unwrap();
+        assert!(require_installed_copy(&installed).is_ok());
         assert!(validate_target(&own_exe.with_file_name("TaskMgr.exe")).is_err());
         assert!(validate_target(&own_exe.with_file_name("nothing-here.exe")).is_err());
         assert!(validate_target(Path::new(r#"C:\dir\we"ird.exe"#)).is_err());

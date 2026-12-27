@@ -49,7 +49,8 @@ use tm_core::model::PriorityClass;
 /// `SensorSnapshot::memory_hardware`, and `Request::CreateProcessDump` (`SCM_RIGHTS`).
 /// v8 adds `Request::SyncFileIoTracking` so the GUI can hold a `WhileRunning`
 /// session lease or persist boot-time `Always` eBPF per-file I/O tracking.
-pub const PROTOCOL_VERSION: u32 = 8;
+/// v9 adds `Refusal::NotAuthorized`; a request may now wait for polkit.
+pub const PROTOCOL_VERSION: u32 = 9;
 
 /// Root-owned runtime directory that systemd creates for the service.
 pub const SOCKET_DIR: &str = "/run/taskman";
@@ -113,7 +114,11 @@ pub const CLIENT_DEADLINE_MS: u64 = 3_000;
 /// process or a heavily loaded broker cannot freeze the sampling cadence.
 pub const TELEMETRY_DEADLINE_MS: u64 = 400;
 
-/// How long a client waits for a privileged ACTION.
+/// How long an authentication dialog may stay unanswered. A client waits this
+/// much longer for any request that can bring one up.
+pub const APPROVAL_DEADLINE_MS: u64 = 120_000;
+
+/// How long a client waits for a privileged ACTION, once it is approved.
 ///
 /// `systemctl restart` may take tens of seconds (the service's own control
 /// deadline is 30 s). A client that gave up at the read deadline would classify
@@ -398,6 +403,8 @@ pub enum Refusal {
     NotFound,
     /// The action was refused by the service's own checks.
     Rejected,
+    /// The action needs an approval that polkit or the user did not give.
+    NotAuthorized,
     /// The action failed; the detail carries the OS error.
     Failed,
     /// The bounded worker pool is full.
@@ -416,6 +423,7 @@ impl Refusal {
             Self::Unsupported => "unsupported operation",
             Self::NotFound => "target not found",
             Self::Rejected => "rejected",
+            Self::NotAuthorized => "not authorized",
             Self::Failed => "failed",
             Self::Busy => "busy",
         }

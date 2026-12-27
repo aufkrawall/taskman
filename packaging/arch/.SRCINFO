@@ -14,6 +14,7 @@ pkgbase = taskman
 	depends = libxkbcommon
 	depends = libxkbcommon-x11
 	depends = wayland
+	depends = polkit
 	options = !lto
 	options = !debug
 	options = !strip

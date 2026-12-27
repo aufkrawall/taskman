@@ -1,3 +1,28 @@
+## 2026-12-27 - Core service: privilege-escalation audit and fixes
+
+- Read-only audit of the GUI/service split on both systems. No request ran a caller's own
+  code as SYSTEM or root; the gaps below are closed. Details: `core-service.md`,
+  `linux-core-service.md` (section Approval).
+- Linux: polkit decides about units, foreign processes and dumps; dumps are bounded; unenrolled
+  uids are refused first.
+- Windows: `%ProgramData%\TaskMan` has to come from an administrator; the caller's token decides,
+  not only the image path; standard users reach only their own processes; pipe I/O has a deadline;
+  only the installed GUI can become the Task Manager replacement.
+- Setup handles shortcuts as the desktop user (`InstallUser::act`). App and service link with
+  `/DEPENDENTLOADFLAG:0x800`, so static imports come from System32.
+- The first pipe deadline used `CancelSynchronousIo` from a watchdog thread. The gate hung on
+  it: a debugger showed the read and the cancel both stuck in the kernel. `ServerPipe` uses
+  overlapped I/O instead (360 repeated runs under load).
+- The Linux broker ran end to end in WSL with a stand-in for `pkcheck`; the exit codes of
+  the real one (polkit 128) match. Building the Arch package now needs `polkit` installed.
+- Checked and not a problem: `GetFileType` on a pipe with a pending read returns at once
+  (`a_target_waiting_on_a_pipe_does_not_block_the_walk`).
+- Not tested live: a real polkit dialog, an elevated install over a planted folder, and a
+  standard user as the enrolled account. These need a VM.
+- Dialogs: `resize_corner_size = 0`, the grip covered the button in the corner.
+- `egui-clearcpu` `0.38.1-clearcpu.10`: `.9` without a build I/O change that was published by
+  mistake. Same library code.
+
 ## 2026-12-27 - `unsafe` audit and reduction, `egui-clearcpu` `0.38.1-clearcpu.9`
 
 - Production `unsafe` blocks went from 993 to 374, all with a `SAFETY:` comment (before: about

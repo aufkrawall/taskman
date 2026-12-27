@@ -1,6 +1,7 @@
 //! Windows backend.
 
 mod autostart;
+mod broker_caller;
 pub mod core_service;
 mod cpu_info;
 pub(crate) mod cpu_load;
@@ -258,6 +259,30 @@ pub fn prioritize_control_plane() {
     }
     opt_out_of_process_power_throttling();
     prioritize_current_thread();
+}
+
+/// Make the service refuse to follow links that somebody other than an
+/// administrator created, wherever it opens a path. Windows versions without
+/// this setting are left as they are.
+pub fn distrust_user_links() {
+    use windows::Win32::System::SystemServices::PROCESS_MITIGATION_REDIRECTION_TRUST_POLICY;
+    use windows::Win32::System::Threading::{
+        ProcessRedirectionTrustPolicy, SetProcessMitigationPolicy,
+    };
+    let mut policy = PROCESS_MITIGATION_REDIRECTION_TRUST_POLICY::default();
+    // Bit 0 is `EnforceRedirectionTrust`.
+    policy.Anonymous.Flags = 1;
+    // SAFETY: the pointer and the size describe `policy`, which is only read.
+    let result = unsafe {
+        SetProcessMitigationPolicy(
+            ProcessRedirectionTrustPolicy,
+            (&raw const policy).cast(),
+            size_of_val(&policy),
+        )
+    };
+    if let Err(error) = result {
+        tracing::warn!(%error, "links created by ordinary users are still followed");
+    }
 }
 
 /// Disable Windows 11 EcoQoS / execution-speed power throttling for the
@@ -782,6 +807,11 @@ impl PlatformActions for WinActions {
         }
         let exe = std::env::current_exe()
             .map_err(|e| tm_core::TmError::platform("current_exe", e.to_string()))?;
+        if enabled {
+            // The helper would refuse too, but only after a UAC prompt, and
+            // where nobody sees it.
+            taskmgr_replacement::require_installed_copy(&exe)?;
+        }
         let action = if enabled { "enable" } else { "disable" };
         process_ops::run_new_task(
             &format!(
@@ -800,6 +830,9 @@ impl PlatformActions for WinActions {
         }
         let exe = std::env::current_exe()
             .map_err(|e| tm_core::TmError::platform("current_exe", e.to_string()))?;
+        if taskmgr_replacement::require_installed_copy(&exe).is_err() {
+            return Ok(false);
+        }
         taskmgr_replacement::set_direct_for_exe(true, &exe)?;
         Ok(true)
     }

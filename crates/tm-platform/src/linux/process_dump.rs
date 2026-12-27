@@ -211,17 +211,44 @@ impl Drop for PtraceGuard {
     }
 }
 
+/// Limits for a dump that a more privileged process writes for a user.
+pub(super) struct OnBehalfOf<'a> {
+    /// The target must pass [`check_same_uid_dumpable`] for this user while all
+    /// its threads are stopped. A check made earlier proves nothing, because PID
+    /// and start time survive an `exec` of a setuid program.
+    pub(super) uid: u32,
+    /// Asked before every chunk. The target stays stopped until the dump ends,
+    /// so somebody has to be able to end it.
+    pub(super) keep_going: &'a dyn Fn() -> Result<()>,
+}
+
+/// Left free on the file system a privileged dump goes to.
+const DUMP_SPACE_RESERVE: u64 = 64 * 1024 * 1024;
+
+/// Refuse a dump the user could not have written without the service, which may
+/// use the blocks a file system reserves for root.
+fn check_space(out: &File, needed: u64) -> Result<()> {
+    let space = rustix::fs::fstatvfs(out)
+        .map_err(|error| TmError::platform("check free space", error.to_string()))?;
+    let available = space.f_bavail.saturating_mul(space.f_frsize);
+    if needed.saturating_add(DUMP_SPACE_RESERVE) > available {
+        return Err(TmError::platform(
+            "create dump",
+            format!(
+                "the dump needs {} MiB, but only {} MiB are free",
+                needed.div_ceil(1024 * 1024),
+                available / (1024 * 1024)
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Write an ELF64 `ET_CORE` dump of `pid` to `out`.
-/// Write a core dump of `pid` to `out`.
-///
-/// `required_uid` is for a caller that may read more than the user it acts
-/// for: the target must pass [`check_same_uid_dumpable`] for that user while
-/// all its threads are stopped. A check made earlier proves nothing, because
-/// PID and start time survive an `exec` of a setuid program.
 pub(super) fn write_core_dump(
     pid: u32,
     expected_start_ticks: Option<i64>,
-    required_uid: Option<u32>,
+    on_behalf_of: Option<OnBehalfOf<'_>>,
     dump_type: DumpType,
     out: &mut File,
     progress: Option<&dyn Fn(u64, u64)>,
@@ -252,8 +279,8 @@ pub(super) fn write_core_dump(
     }
     // Every register read above succeeded, so every thread is still stopped and
     // the process stays the program it is now. Nothing has been written yet.
-    if let Some(uid) = required_uid {
-        check_same_uid_dumpable(pid, uid)?;
+    if let Some(user) = &on_behalf_of {
+        check_same_uid_dumpable(pid, user.uid)?;
     }
 
     let maps_text = std::fs::read_to_string(format!("/proc/{pid}/maps"))
@@ -298,6 +325,9 @@ pub(super) fn write_core_dump(
         .map_err(|e| TmError::platform("seek dump file", e.to_string()))?;
     out.set_len(0)
         .map_err(|e| TmError::platform("truncate dump file", e.to_string()))?;
+    if on_behalf_of.is_some() {
+        check_space(out, data_offset.saturating_add(total_bytes))?;
+    }
 
     let ehdr = build_elf64_ehdr(phnum_u16);
     out.write_all(&ehdr)
@@ -341,6 +371,9 @@ pub(super) fn write_core_dump(
         }
         let mut addr = vma.start;
         while addr < vma.end {
+            if let Some(user) = &on_behalf_of {
+                (user.keep_going)()?;
+            }
             let chunk_len = ((vma.end - addr) as usize).min(CHUNK_SIZE);
             let slice = &mut buf[..chunk_len];
             read_target_memory(pid, mem_file.as_ref(), addr, slice);
@@ -750,7 +783,10 @@ ffffffffff600000-ffffffffff601000 --xp 00000000 00:00 0 [vsyscall]\n\
         let refused = write_core_dump(
             pid,
             Some(start_ticks),
-            Some(uid + 1),
+            Some(OnBehalfOf {
+                uid: uid + 1,
+                keep_going: &|| Ok(()),
+            }),
             DumpType::Full,
             &mut file,
             None,
@@ -762,10 +798,31 @@ ffffffffff600000-ffffffffff601000 --xp 00000000 00:00 0 [vsyscall]\n\
         );
         assert_eq!(file.metadata().expect("core file").len(), 0);
 
+        let stopped = write_core_dump(
+            pid,
+            Some(start_ticks),
+            Some(OnBehalfOf {
+                uid,
+                keep_going: &|| Err(TmError::platform("create dump", "out of time")),
+            }),
+            DumpType::Full,
+            &mut file,
+            None,
+        );
+        assert!(
+            stopped.is_err_and(|error| error.to_string().contains("out of time")),
+            "the service has to be able to end a dump"
+        );
+        assert!(check_space(&file, 0).is_ok());
+        assert!(check_space(&file, u64::MAX).is_err());
+
         write_core_dump(
             pid,
             Some(start_ticks),
-            Some(uid),
+            Some(OnBehalfOf {
+                uid,
+                keep_going: &|| Ok(()),
+            }),
             DumpType::Minimal,
             &mut file,
             None,

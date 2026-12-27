@@ -310,7 +310,13 @@ run it under a debugger) and thereby issue broker requests with that GUI's
 identity. The broker's client check is image-path based; the pipe DACL is the
 authorization boundary and it authorizes the user, not the binary. Mitigating
 this needs Authenticode signing plus a code-integrity/process-trust policy
-(and possibly a signed service-side allowlist), not another path check. The
+(and possibly a signed service-side allowlist), not another path check. Since
+2026-12-27 it is limited to what the user could get anyway: a standard user's
+requests reach only that user's own processes and session, and an administrator
+is one UAC consent away from more. The same applies to installing the service from a
+portable copy: whoever can exchange `taskman-service.exe` there can exchange
+`taskman.exe` too, so checking one against the other adds nothing without
+signatures. The
 2026-09-08 security pass additionally requires the authorized SID to be a
 user account (`SidTypeUser`) and decouples file logging from broker startup;
 see `core-service.md`.
@@ -335,10 +341,9 @@ remain follow-up rather than being simulated in headless tests:
   add explicit per-user enrollment/revocation and auditability; broadening the
   DACL to `Authenticated Users` is not acceptable.
 - Two workers, queue depth 16, 64 KiB requests / 512 KiB responses, and 20
-  pipe instances bound broker resource growth, but service-side I/O is
-  synchronous. An authenticated client can stall both workers. The GUI's
-  telemetry worker has a bounded response wait; slow control operations and
-  server-side cancellation still require VM fault injection.
+  pipe instances bound broker resource growth, but each worker
+  serves one request at a time. Pipe transfers end after 5 s, so a silent client
+  cannot hold a worker; a slow control operation still can.
 - Service-only removal (`--core-service=uninstall`) removes the service
   registration but deliberately keeps binaries/data and the Task Manager
   replacement. Full setup uninstall restores an owned replacement pointing at
@@ -348,13 +353,6 @@ remain follow-up rather than being simulated in headless tests:
 
 - **Open from the 2026-10-03 audit (verified, not yet fixed; need a VM or a
   design decision rather than a local patch):**
-  - `%ProgramData%\TaskMan` / `broker.json`: an existing directory is reused
-    after a share-mode pin and a DACL rewrite, but a handle opened earlier with
-    `WRITE_DAC`/`WRITE_OWNER` keeps those rights, and `load_manifest` does not
-    check the manifest's owner/DACL. Fix direction: refuse or move aside a
-    pre-existing directory not owned by SYSTEM/Administrators, verify owner
-    and DACL through the open handle, and compare the client token's SID with
-    `authorized_user_sid` (`ImpersonateNamedPipeClient`).
   - `instance.rs`: all launches share the auto-reset Show/Shown events, so two
     quick launches against an elevated primary can merge acknowledgements and
     one of them starts a second, unregistered instance after its ~5.5 s wait.
@@ -435,17 +433,19 @@ remain follow-up rather than being simulated in headless tests:
   `linux/shell.rs` invokes `org.freedesktop.FileManager1` (`ShowItems` /
   `ShowItemProperties`) over session D-Bus (2 s timeout) and falls back to
   opening the containing directory via `xdg-open` when unavailable.
-- **Privileged process actions need a protected helper.** A portable install
+- **Privileged process actions need the core service.** A portable install
   deliberately refuses to elevate the mutable TaskMan image, so kill/suspend/
   resume, priority and affinity remain limited to processes the same user may
-  already control. A packaged deployment needs a root-owned helper and,
-  optionally, a narrowly scoped TaskMan Polkit action.
+  already control. With the service, polkit decides (`linux-core-service.md`).
+- **A reused uid inherits its enrollment.** The manifest lists uids, and nothing
+  removes one when its account is deleted. What it still grants is reading process
+  facts; changes go through polkit.
 - **Linux has no elevated GUI relaunch.** A portable install hides and rejects
   that action instead of executing its own user-writable image as root. The
   current Settings elevation block therefore reports status only.
-- **There is no TaskMan-specific service-control policy.** The active Polkit
-  path invokes trusted `systemctl`, so authorization follows the desktop's
-  normal systemd unit-management policy. No installer or daemon is required.
+- **There is no TaskMan-specific service-control policy.** Both the core service and
+  the path without it ask for systemd's own `org.freedesktop.systemd1.manage-units`,
+  so authorization follows the desktop's normal unit-management policy.
 
 ### 2026-11-22 reliability-review residuals
 

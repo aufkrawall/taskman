@@ -17,10 +17,10 @@ use crate::actions::{
     ServiceAction, TcpState, ThreadState,
 };
 use crate::linux_core_service::{
-    ACTION_DEADLINE_MS, CLIENT_DEADLINE_MS, Refusal, Request, Response, ServiceFailure,
-    ServiceStatusInfo, ServiceVerb, TELEMETRY_DEADLINE_MS, WireCodeSamples, WireConnection,
-    WireFileIo, WireFileIoAccounting, WireFileIoEntry, WireFileIoState, WireModule, WireThread,
-    WireThreadState, WireThreads,
+    ACTION_DEADLINE_MS, APPROVAL_DEADLINE_MS, CLIENT_DEADLINE_MS, DUMP_DEADLINE_MS, Refusal,
+    Request, Response, ServiceFailure, ServiceStatusInfo, ServiceVerb, TELEMETRY_DEADLINE_MS,
+    WireCodeSamples, WireConnection, WireFileIo, WireFileIoAccounting, WireFileIoEntry,
+    WireFileIoState, WireModule, WireThread, WireThreadState, WireThreads,
 };
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
@@ -254,8 +254,8 @@ fn file_io_entry_from_wire(wire: WireFileIoEntry) -> ProcessFileIo {
 /// must never park a sampling tick.
 pub(crate) fn request_deadline(request: &Request) -> Duration {
     let millis = match request {
-        Request::Action { .. } => ACTION_DEADLINE_MS,
-        Request::CreateProcessDump { .. } => crate::linux_core_service::DUMP_DEADLINE_MS,
+        Request::Action { .. } => APPROVAL_DEADLINE_MS + ACTION_DEADLINE_MS,
+        Request::CreateProcessDump { .. } => APPROVAL_DEADLINE_MS + DUMP_DEADLINE_MS,
         Request::ProcessTelemetry { .. } => TELEMETRY_DEADLINE_MS,
         Request::SyncFileIoTracking {
             action: crate::linux_core_service::WireFileIoTrackingAction::ReleaseLease,
@@ -775,6 +775,7 @@ mod tests {
             Refusal::MalformedRequest,
             Refusal::NotFound,
             Refusal::Rejected,
+            Refusal::NotAuthorized,
         ] {
             let error = service_failure_to_client_error(failure(code, "identity changed"));
             assert_eq!(
@@ -915,7 +916,7 @@ mod tests {
         for request in every_action() {
             assert_eq!(
                 request_deadline(&request),
-                Duration::from_millis(ACTION_DEADLINE_MS),
+                Duration::from_millis(APPROVAL_DEADLINE_MS + ACTION_DEADLINE_MS),
                 "{request:?}"
             );
         }

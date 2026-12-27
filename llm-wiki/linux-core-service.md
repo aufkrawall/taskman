@@ -1,6 +1,6 @@
 # Linux Elevated Core Service and Desktop Integration
 
-Last cross-checked: 2026-12-11
+Last cross-checked: 2026-12-27
 
 Primary sources:
 
@@ -9,6 +9,7 @@ Primary sources:
 - `crates/tm-platform/src/linux/code_samples.rs` (per-thread `perf_event_open` sampler)
 - `crates/tm-platform/src/linux_core_bridge.rs` (wire types to platform types)
 - `crates/tm-platform/src/linux/core_service/` (root-side server, GUI-side client)
+- `crates/tm-platform/src/linux/core_service/approval.rs` (what needs polkit)
 - `crates/tm-platform/src/linux/sensors.rs` (sysfs + NVML collection)
 - `crates/tm-service/src/main.rs` (the `taskman-service` binary)
 - `crates/tm-app/src/main.rs` (tray lifecycle), `crates/tm-app/src/tray/`
@@ -57,8 +58,35 @@ The Linux core service closes that gap with the same shape:
    installer never sets it), the peer's `/proc/<pid>/exe` must be a manifest
    client path, owned by root and not writable by group or others.
 5. uid 0 is always accepted: it already possesses everything the broker can do.
+   Any other uid that is not enrolled is refused before anything about it is looked up,
+   without draining its request.
 6. The service binary must live below `/usr/lib/taskman` and be root-owned and
    non-writable. A user-writable image is never executed as root.
+
+## Approval
+
+Rules 1 to 5 show that a program of an enrolled user is asking, not that the user wants
+it: `LD_PRELOAD`, or connecting and then `exec`ing the real GUI, passes all of them. So
+`approval.rs` puts everything the user could not do anyway to polkit (since 2026-12-27):
+
+| Request | polkit action |
+| --- | --- |
+| `service` | `org.freedesktop.systemd1.manage-units`, with `unit` and `verb` as systemd passes them |
+| process actions on anything but the user's own processes (all four uids; for a tree, every descendant) | `io.github.aufkrawall.taskman.manage-processes` |
+| `CreateProcessDump` with `kernel.yama.ptrace_scope` 1 | `io.github.aufkrawall.taskman.dump-process` (the user's own password) |
+| the same with a stricter scope | `io.github.aufkrawall.taskman.manage-processes` |
+
+- The two own actions are declared in `packaging/linux/io.github.aufkrawall.taskman.policy`.
+  Packages depend on polkit; without `pkcheck` these requests are refused.
+- The broker runs `pkcheck` for the client's pid, start time and uid. The dialog may
+  stay open for `APPROVAL_DEADLINE_MS` (120 s), which the client's deadline includes.
+  It is withdrawn when the client disconnects, so an approval that nobody waits
+  for starts nothing.
+- Requests that wait for approval, and all dumps, run on a thread of their own, one per
+  user at a time (`SlowSlot`). A second one is answered `busy`.
+- A denial is `Refusal::NotAuthorized` and, like every refusal, final.
+- A dump stops at `DUMP_DEADLINE_MS` or when the service stops, and is refused if it does
+  not fit into the space free for ordinary users: the service could use root's reserve.
 
 ## Protocol
 
@@ -69,7 +97,7 @@ authorization decisions are unit-tested there.
   file descriptor on `CreateProcessDump`). Requests are capped at 64 KiB,
   responses at 2 MiB. `RequestEnvelope { protocol, request }` and
   `ResponseEnvelope { protocol, response }` make a version mismatch an explicit
-  error instead of a misread field (`PROTOCOL_VERSION = 8`).
+  error instead of a misread field (`PROTOCOL_VERSION = 9`).
 - One request per connection: the server drops the stream after writing the
   response, and `client.rs` opens a fresh local socket per exchange rather than
   reusing a closed descriptor.
@@ -102,8 +130,8 @@ authorization decisions are unit-tested there.
   recycled pid cannot address a different process.
 - Refusals are typed (`Refusal`): `unauthorized-user`, `missing-client-image`,
   `client-not-listed`, `unprotected-client`, `protocol-mismatch`,
-  `malformed-request`, `unsupported`, `not-found`, `rejected`, `failed`,
-  `busy`. Only transport failure (no socket, timeout) allows a fallback.
+  `malformed-request`, `unsupported`, `not-found`, `rejected`, `not-authorized` (v9),
+  `failed`, `busy`. Only transport failure (no socket, timeout) allows a fallback.
 - Sampled code execution is a protocol-5 request pair: the request is
   `Request::ProcessCodeSamples { pid, start_ticks }` and the answer is
   `Response::CodeSamples(Option<Box<WireCodeSamples>>)` — one drained window
@@ -206,6 +234,7 @@ NVML access lives in `linux/sensors.rs`.
     (one scalable icon: both KDE and GNOME's icon themes load SVG, and it
     needs no raster size table; `*.png` stays gitignored in this repository)
   - `/usr/share/metainfo/io.github.aufkrawall.Taskman.metainfo.xml`
+  - `/usr/share/polkit-1/actions/io.github.aufkrawall.taskman.policy`
   - `/run/taskman` via the unit's `RuntimeDirectory=`, and `/var/log/taskman`
     via `LogsDirectory=` (the unit runs with `ProtectSystem=strict`, so the
     service cannot create that directory itself)

@@ -144,6 +144,17 @@ fn kill_process_tracked(
     force(&targets, &survivors, delivered)
 }
 
+/// Every process below `pid` that a tree kill would reach, as (pid, start
+/// ticks). Nothing is signalled.
+pub(super) fn descendant_generations(pid: u32, start_ticks: i64) -> Result<Vec<(u32, i64)>> {
+    let targets = termination_targets(pid, Some(start_ticks), true)?;
+    Ok(targets
+        .descendants
+        .iter()
+        .map(|descendant| (descendant.link.pid, descendant.link.start_ticks))
+        .collect())
+}
+
 /// Resolve the generations to signal. Nothing is signalled here.
 fn termination_targets(
     pid: u32,

@@ -17,6 +17,7 @@ installer that owns the layout. The design contract is
 | `/usr/share/applications/io.github.aufkrawall.Taskman.desktop` | 0644 | root:root | application menu entry |
 | `/usr/share/icons/hicolor/scalable/apps/io.github.aufkrawall.Taskman.svg` | 0644 | root:root | scalable icon |
 | `/usr/share/metainfo/io.github.aufkrawall.Taskman.metainfo.xml` | 0644 | root:root | AppStream metadata |
+| `/usr/share/polkit-1/actions/io.github.aufkrawall.taskman.policy` | 0644 | root:root | polkit actions the core service asks about |
 | `/run/taskman/core.sock` | 0666 | root:root | socket, created by the service in the unit's `RuntimeDirectory=` |
 | `/var/log/taskman/` | 0755 | root:root | the broker's log directory, created by the unit's `LogsDirectory=` |
 

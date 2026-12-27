@@ -13,27 +13,28 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tm_core::error::{Result, TmError};
 use tm_core::model::PriorityClass;
-use windows::Win32::Foundation::{ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED};
+use windows::Win32::Foundation::{
+    ERROR_ALREADY_EXISTS, ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
+};
 use windows::Win32::Security::{
     DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
     PROTECTED_DACL_SECURITY_INFORMATION, SidTypeUser, TOKEN_QUERY,
 };
 use windows::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAGS_AND_ATTRIBUTES,
-    FILE_SHARE_READ, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, PIPE_ACCESS_DUPLEX,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, MOVEFILE_REPLACE_EXISTING,
+    MOVEFILE_WRITE_THROUGH, READ_CONTROL, SECURITY_IDENTIFICATION,
 };
-use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
-    PIPE_TYPE_BYTE, PIPE_WAIT, WaitNamedPipeW,
-};
+use windows::Win32::System::Pipes::WaitNamedPipeW;
 use windows::Win32::System::Threading::{PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::core::{PCWSTR, PWSTR};
 
+use super::broker_caller::{Caller, Reach};
 use super::win32::api::{
     GetCurrentProcess, GetFileInformationByHandle, GetNamedPipeClientProcessId,
     GetNamedPipeServerProcessId,
 };
+use super::win32::pipe::ServerPipe;
 use super::win32::security::{self, SecurityDescriptor, Sid};
 use super::win32::{RawWin32, file, handle, registry, wide};
 use crate::actions::{
@@ -113,6 +114,8 @@ const PIPE_REARM_BACKOFF: std::time::Duration = std::time::Duration::from_millis
 /// as unavailable, and the per-attempt `WaitNamedPipeW` bound inside that.
 const PIPE_BUSY_RETRY: std::time::Duration = std::time::Duration::from_millis(1000);
 const PIPE_BUSY_WAIT_MS: u32 = 250;
+/// How long a client may take to send its request, and to read the answer.
+const CLIENT_IO_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
 const MANIFEST_SCHEMA: u32 = 1;
 pub(super) const CLIENT_REGISTRY_KEY: &str = r"Software\TaskMan";
 pub(super) const CLIENT_REGISTRY_VALUE: &str = "CoreServiceGui";
@@ -129,6 +132,11 @@ pub(super) const CLIENT_REGISTRY_VALUE: &str = "CoreServiceGui";
 const USER_PIPE_ACCESS: u32 = 0x0010_0083;
 const INSTALL_SDDL: &str = "O:BAG:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;BU)";
 const SERVICE_DATA_SDDL: &str = "O:BAG:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+
+/// Answer to a standard user who asked for something only an administrator may
+/// do. It decides nothing about the target, so the GUI may still try with the
+/// user's own rights: Windows grants some users single services, for example.
+const NEEDS_ADMINISTRATOR_DETAIL: &str = "this needs an administrator account";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -425,6 +433,16 @@ impl std::fmt::Display for BrokerCallError {
     }
 }
 
+impl BrokerCallError {
+    fn from_refusal(detail: String) -> Self {
+        if detail == NEEDS_ADMINISTRATOR_DETAIL {
+            Self::Unavailable(detail)
+        } else {
+            Self::Rejected(detail)
+        }
+    }
+}
+
 fn normalized_path(path: &Path) -> std::io::Result<String> {
     let canonical = std::fs::canonicalize(path)?;
     let value = canonical.to_string_lossy();
@@ -678,6 +696,13 @@ fn validate_manifest(manifest: &BrokerManifest) -> Result<()> {
 fn load_manifest() -> Result<BrokerManifest> {
     let path = manifest_path()?;
     let mut file = pinned_source(&path)?;
+    // It names the account this service obeys.
+    if !is_protected(&file)? {
+        return Err(TmError::platform(
+            MANIFEST_CONTEXT,
+            "somebody other than an administrator could have written the manifest",
+        ));
+    }
     let length = file.metadata()?.len();
     if length > 64 * 1024 {
         return Err(TmError::platform(MANIFEST_CONTEXT, "manifest is too large"));
@@ -736,7 +761,7 @@ impl BrokerClient {
                 "service protocol version changed during request".into(),
             ));
         }
-        response.value.map_err(BrokerCallError::Rejected)
+        response.value.map_err(BrokerCallError::from_refusal)
     }
 }
 
@@ -1770,6 +1795,8 @@ fn open_pipe_client(name: &str) -> std::io::Result<File> {
     std::fs::OpenOptions::new()
         .access_mode(USER_PIPE_ACCESS)
         .share_mode(0)
+        // Whoever serves the pipe may see who is calling, not act as the caller.
+        .security_qos_flags(SECURITY_IDENTIFICATION.0)
         .open(name)
 }
 
@@ -1874,7 +1901,7 @@ fn verify_pipe_server(
     Ok(paths_match(Path::new(configured), expected))
 }
 
-fn client_pid(pipe: &File) -> Result<u32> {
+fn client_pid(pipe: &ServerPipe) -> Result<u32> {
     let mut pid = 0;
     GetNamedPipeClientProcessId(pipe.raw(), &mut pid)
         .map_err(|error| TmError::platform("named-pipe client PID", error.to_string()))?;
@@ -1887,41 +1914,24 @@ fn client_pid(pipe: &File) -> Result<u32> {
     Ok(pid)
 }
 
-fn create_pipe_instance(pipe_name: &str, sddl: &str, first: bool) -> Result<File> {
+fn create_pipe_instance(pipe_name: &str, sddl: &str, first: bool) -> Result<ServerPipe> {
     let descriptor = security_descriptor(sddl)?;
-    let attributes = descriptor.attributes();
-    let name = wide(pipe_name);
-    let mut open_mode = PIPE_ACCESS_DUPLEX.0;
-    if first {
-        open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE.0;
-    }
-    // SAFETY: `name` is NUL-terminated, and `attributes` carries its own size
-    // and points to a descriptor that outlives the call.
-    let handle = unsafe {
-        CreateNamedPipeW(
-            PCWSTR(name.as_ptr()),
-            FILE_FLAGS_AND_ATTRIBUTES(open_mode),
-            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-            PIPE_INSTANCE_CAP,
-            PIPE_BUFFER_BYTES,
-            PIPE_BUFFER_BYTES,
-            250,
-            Some(&attributes),
-        )
-    };
-    if handle.is_invalid() {
-        let error = std::io::Error::last_os_error();
+    ServerPipe::create(
+        pipe_name,
+        &descriptor,
+        first,
+        PIPE_INSTANCE_CAP,
+        PIPE_BUFFER_BYTES,
+    )
+    .map_err(|error| {
         // Kept as the raw OS error so the accept loop can tell back-pressure
         // (`is_pipe_busy`) from a real fault.
-        if error.raw_os_error() == Some(ERROR_PIPE_BUSY.0 as i32) {
-            return Err(TmError::Io(error));
+        if error.code() == ERROR_PIPE_BUSY.to_hresult() {
+            TmError::Io(std::io::Error::from_raw_os_error(ERROR_PIPE_BUSY.0 as i32))
+        } else {
+            TmError::platform("CreateNamedPipeW", error.to_string())
         }
-        return Err(TmError::platform("CreateNamedPipeW", error.to_string()));
-    }
-    // SAFETY: `handle` is the fresh, validity-checked result of
-    // `CreateNamedPipeW` above (the invalid case returned early), so there is
-    // no second owner.
-    Ok(File::from(unsafe { handle::own(handle) }))
+    })
 }
 
 /// Every one of the pipe's `PIPE_INSTANCE_CAP` instances is in use.
@@ -1940,10 +1950,8 @@ enum AcceptOutcome {
     Failed(TmError),
 }
 
-fn connect_pipe(pipe: &File) -> AcceptOutcome {
-    // SAFETY: a synchronous pipe needs no `OVERLAPPED`, and this one was
-    // created without `FILE_FLAG_OVERLAPPED`.
-    match unsafe { ConnectNamedPipe(pipe.raw(), None) } {
+fn connect_pipe(pipe: &mut ServerPipe) -> AcceptOutcome {
+    match pipe.connect() {
         Ok(()) => AcceptOutcome::Connected,
         Err(error) if error.code() == ERROR_PIPE_CONNECTED.to_hresult() => AcceptOutcome::Connected,
         // ERROR_NO_DATA means the client end was already closed when we got
@@ -1961,7 +1969,7 @@ fn connect_pipe(pipe: &File) -> AcceptOutcome {
 }
 
 struct ClientWork {
-    pipe: File,
+    pipe: ServerPipe,
     client_pid: u32,
 }
 
@@ -1988,20 +1996,108 @@ fn broker_warning_allowed() -> bool {
     }
 }
 
-fn handle_client(work: ClientWork, actions: &super::WinActions) {
+/// What `request` changes. Everything it does not name is a read.
+fn reach_of(request: &BrokerRequest) -> Reach {
+    use BrokerRequest as R;
+    match *request {
+        R::KillProcess {
+            pid,
+            expected_start_epoch_s: created,
+            tree,
+        } => Reach::Process { pid, created, tree },
+        R::SuspendProcess {
+            pid,
+            expected_start_epoch_s: created,
+            ..
+        }
+        | R::SetPriority {
+            pid,
+            expected_start_epoch_s: created,
+            ..
+        }
+        | R::SetAffinity {
+            pid,
+            expected_start_epoch_s: created,
+            ..
+        }
+        | R::SetEfficiencyMode {
+            pid,
+            expected_start_epoch_s: created,
+            ..
+        }
+        | R::SetUacVirtualization {
+            pid,
+            expected_start_epoch_s: created,
+            ..
+        }
+        | R::UnloadModule {
+            pid,
+            expected_start_epoch_s: created,
+            ..
+        } => Reach::Process {
+            pid,
+            created,
+            tree: false,
+        },
+        R::ControlUserSession { session_id, .. } => Reach::Session(session_id),
+        R::ControlService { .. } | R::SetTaskManagerReplacement { .. } => Reach::Machine,
+        // A read, but one Windows itself reserves for administrators: it undoes
+        // the kernel's address randomization.
+        R::KernelModuleBases => Reach::Machine,
+        R::Ping
+        | R::ProcessNetworkCounters
+        | R::ProcessDiskCounters
+        | R::ProcessSecurityInfo { .. }
+        | R::ProcessIdentity { .. }
+        | R::ProcessModules { .. }
+        | R::ProcessModuleCodeSamples { .. }
+        | R::ProcessThreadDetails { .. }
+        | R::ProcessFileIo { .. }
+        | R::GetAffinity { .. }
+        | R::TaskManagerReplacementState
+        | R::SyncFileIoTracking { .. } => Reach::Harmless,
+    }
+}
+
+fn answer_request(
+    pipe: &ServerPipe,
+    payload: &[u8],
+    client_pid: u32,
+    enrolled: &str,
+    actions: &super::WinActions,
+) -> Result<BrokerValue> {
+    // Not before the first read: the kernel knows the client's token only then.
+    let caller = Caller::identify(pipe, enrolled)?;
+    let request: BrokerRequest = serde_json::from_slice(payload)?;
+    if !caller.may(reach_of(&request)) {
+        return Err(TmError::Unsupported(NEEDS_ADMINISTRATOR_DETAIL));
+    }
+    dispatch(actions, request, client_pid)
+}
+
+fn handle_client(work: ClientWork, actions: &super::WinActions, enrolled: &str) {
     let ClientWork {
         mut pipe,
         client_pid,
     } = work;
     let result = (|| -> Result<()> {
+        pipe.set_deadline(std::time::Instant::now() + CLIENT_IO_LIMIT);
         let payload = read_frame(&mut pipe, FRAME_REQUEST, MAX_REQUEST_BYTES)?;
-        let request: BrokerRequest = serde_json::from_slice(&payload)?;
-        let value = dispatch(actions, request, client_pid).map_err(|error| error.to_string());
+        let value =
+            answer_request(&pipe, &payload, client_pid, enrolled, actions).map_err(|error| {
+                match error {
+                    TmError::Unsupported(NEEDS_ADMINISTRATOR_DETAIL) => {
+                        NEEDS_ADMINISTRATOR_DETAIL.to_string()
+                    }
+                    error => error.to_string(),
+                }
+            });
         let response = BrokerResponse {
             protocol_version: PROTOCOL_VERSION,
             value,
         };
         let payload = serde_json::to_vec(&response)?;
+        pipe.set_deadline(std::time::Instant::now() + CLIENT_IO_LIMIT);
         write_frame(&mut pipe, FRAME_RESPONSE, &payload, MAX_RESPONSE_BYTES)?;
         Ok(())
     })();
@@ -2017,7 +2113,10 @@ fn handle_client(work: ClientWork, actions: &super::WinActions) {
     // closes.
 }
 
-fn reject_client(mut pipe: File, detail: impl Into<String>) {
+fn reject_client(mut pipe: ServerPipe, detail: impl Into<String>) {
+    // The answer fits into the empty pipe, so this does not wait. It runs on the
+    // accept thread, which must not wait for a client in any case.
+    pipe.set_deadline(std::time::Instant::now());
     let response = BrokerResponse {
         protocol_version: PROTOCOL_VERSION,
         value: Err(detail.into()),
@@ -3687,6 +3786,7 @@ pub fn run_broker(
     let work_rx = Arc::new(std::sync::Mutex::new(work_rx));
     for index in 0..WORKER_COUNT {
         let receiver = work_rx.clone();
+        let manifest = manifest.clone();
         std::thread::Builder::new()
             .name(format!("tm-broker-{index}"))
             .spawn(move || {
@@ -3695,7 +3795,7 @@ pub fn run_broker(
                 loop {
                     let next = tm_core::sync::lock(&receiver).recv();
                     match next {
-                        Ok(work) => handle_client(work, &actions),
+                        Ok(work) => handle_client(work, &actions, &manifest.authorized_user_sid),
                         Err(_) => break,
                     }
                 }
@@ -3722,7 +3822,7 @@ pub fn run_broker(
     }
     let mut consecutive_failures = 0u32;
     while !stopped.load(std::sync::atomic::Ordering::Acquire) {
-        let pipe = match listener.take() {
+        let mut pipe = match listener.take() {
             Some(pipe) => pipe,
             None => match create_pipe_instance(PIPE_NAME, &sddl, false) {
                 Ok(pipe) => pipe,
@@ -3757,7 +3857,7 @@ pub fn run_broker(
             *tm_core::sync::lock(state) = true;
             changed.notify_one();
         }
-        let accepted = connect_pipe(&pipe);
+        let accepted = connect_pipe(&mut pipe);
         *tm_core::sync::lock(&listener_ready.0) = false;
         if stopped.load(std::sync::atomic::Ordering::Acquire) {
             break;
@@ -4135,7 +4235,7 @@ fn client_redirect_marker() -> Option<PathBuf> {
 // Installation and lifecycle helpers are below the transport so protocol
 // tests can exercise framing without touching SCM or machine-wide files.
 
-fn expected_installed_gui_path() -> Result<PathBuf> {
+pub(super) fn expected_installed_gui_path() -> Result<PathBuf> {
     Ok(install_dir()?.join(GUI_EXE_NAME))
 }
 
@@ -4251,7 +4351,7 @@ fn move_into_place(temporary: &Path, destination: &Path) -> windows::core::Resul
 
 fn save_service_policy(policy: &ServicePolicy) -> Result<()> {
     let dir = service_data_dir()?;
-    ensure_secure_directory(&dir, SERVICE_DATA_SDDL)?;
+    ensure_data_directory(&dir, Foreign::Refuse)?;
     let destination = dir.join("service-policy.json");
     save_service_policy_to(&destination, policy, true)
 }
@@ -4280,12 +4380,12 @@ pub fn service_data_dir() -> Result<PathBuf> {
 /// become a privileged write primitive.
 pub fn prepare_service_log_dir() -> Result<Option<PathBuf>> {
     let data = service_data_dir()?;
-    if let Err(error) = ensure_secure_directory(&data, SERVICE_DATA_SDDL) {
+    if let Err(error) = ensure_data_directory(&data, Foreign::Refuse) {
         tracing::warn!(%error, "service data directory cannot be secured; file logging disabled");
         return Ok(None);
     }
     let logs = data.join("logs");
-    if let Err(error) = ensure_secure_directory(&logs, SERVICE_DATA_SDDL) {
+    if let Err(error) = ensure_data_directory(&logs, Foreign::Refuse) {
         tracing::warn!(%error, "service log directory cannot be secured; file logging disabled");
         return Ok(None);
     }
@@ -4368,8 +4468,8 @@ fn ensure_secure_directory(path: &Path, sddl: &str) -> Result<()> {
         std::fs::create_dir(path)?;
     }
     // Pin the final path against conflicting writers/deleters before changing
-    // its security. This catches a user-precreated ProgramData directory with
-    // a live mutation handle instead of trusting a path-only metadata check.
+    // its security. Only for places users cannot create folders in: see
+    // `ensure_data_directory` for the other kind.
     let directory = std::fs::OpenOptions::new()
         .read(true)
         .share_mode(FILE_SHARE_READ.0)
@@ -4384,6 +4484,86 @@ fn ensure_secure_directory(path: &Path, sddl: &str) -> Result<()> {
         ));
     }
     set_path_security(path, sddl)
+}
+
+/// What to do about a data directory somebody else made.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Foreign {
+    Refuse,
+    /// Rename it and start over. For setup, which has to succeed.
+    SetAside,
+}
+
+fn is_protected(file: &File) -> Result<bool> {
+    security::only_administrators_can_open(file.raw())
+        .map_err(|error| TmError::platform("read file protection", error.to_string()))
+}
+
+/// Make sure `path` is a directory that only administrators and SYSTEM ever had
+/// access to.
+///
+/// Any user may create folders in `%ProgramData%`. Fixing the permissions of
+/// such a folder is not enough: a handle its creator opened before keeps the
+/// rights it was opened with, the one to change the permissions back included.
+/// So a directory is either created protected or found protected.
+fn ensure_data_directory(path: &Path, foreign: Foreign) -> Result<()> {
+    let descriptor = security_descriptor(SERVICE_DATA_SDDL)?;
+    for _ in 0..3 {
+        let error = match file::create_directory(path, &descriptor) {
+            Ok(()) => return Ok(()),
+            Err(error) => error,
+        };
+        if error.code() != ERROR_ALREADY_EXISTS.to_hresult() {
+            return Err(TmError::platform(
+                "core service data directory",
+                format!("{}: {error}", path.display()),
+            ));
+        }
+        let directory = std::fs::OpenOptions::new()
+            .access_mode(READ_CONTROL.0 | FILE_READ_ATTRIBUTES.0)
+            .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
+            .open(path)?;
+        let metadata = directory.metadata()?;
+        let plain =
+            metadata.is_dir() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0;
+        if plain && is_protected(&directory)? {
+            return Ok(());
+        }
+        drop(directory);
+        if foreign == Foreign::Refuse {
+            break;
+        }
+        set_aside(path)?;
+    }
+    Err(TmError::platform(
+        "core service data directory",
+        format!(
+            "{} was not created by an administrator; reinstall TRusty Task Man to replace it",
+            path.display()
+        ),
+    ))
+}
+
+fn set_aside(path: &Path) -> Result<()> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |time| time.as_nanos());
+    let aside = path.with_extension(format!("untrusted-{stamp}"));
+    file::move_file(path, Some(&aside), MOVEFILE_WRITE_THROUGH).map_err(|error| {
+        TmError::platform(
+            "core service data directory",
+            format!(
+                "{} was not created by an administrator and is in use, so it could not be \
+                 replaced; restart Windows and try again ({error})",
+                path.display()
+            ),
+        )
+    })?;
+    tracing::warn!(
+        aside = %aside.display(),
+        "replaced a data directory that no administrator had created"
+    );
+    Ok(())
 }
 
 fn set_path_security(path: &Path, sddl: &str) -> Result<()> {
@@ -4728,11 +4908,12 @@ fn install(authorized_user_sid: &str) -> Result<()> {
     let install_dir = install_dir()?;
     let data_dir = service_data_dir()?;
     ensure_secure_directory(&install_dir, INSTALL_SDDL)?;
-    ensure_secure_directory(&data_dir, SERVICE_DATA_SDDL)?;
     // Stop an installed generation before replacing its image. This avoids
     // relying on executable-section sharing behavior during upgrades and
-    // releases the active rolling-log handle before retained logs are pinned.
+    // releases the active rolling-log handle, which would keep the data
+    // directory from being replaced and retained logs from being pinned.
     stop_existing_service_before_copy()?;
+    ensure_data_directory(&data_dir, Foreign::SetAside)?;
     let _ = prepare_service_log_dir()?;
 
     let installed_gui = expected_installed_gui_path()?;
@@ -6090,19 +6271,115 @@ mod tests {
         assert!(create_pipe_instance(&name, &sddl, false).is_ok());
     }
 
+    /// One request through a real pipe, served as the broker does.
+    fn exchange(
+        test: &str,
+        enrolled: &str,
+        request: &BrokerRequest,
+    ) -> std::result::Result<BrokerValue, String> {
+        let sid = current_user_sid().expect("current user SID");
+        let sddl = pipe_sddl(&sid).expect("pipe sddl");
+        let name = format!(r"\\.\pipe\Taskman.Core.{test}.{}", std::process::id());
+        let mut pipe = create_pipe_instance(&name, &sddl, true).expect("listening instance");
+        let mut client = open_pipe_client(&name).expect("client end");
+        assert!(matches!(connect_pipe(&mut pipe), AcceptOutcome::Connected));
+        let payload = serde_json::to_vec(request).expect("request");
+        write_frame(&mut client, FRAME_REQUEST, &payload, MAX_REQUEST_BYTES).expect("send");
+        handle_client(
+            ClientWork {
+                pipe,
+                client_pid: std::process::id(),
+            },
+            &crate::win::WinActions,
+            enrolled,
+        );
+        let answer = read_frame(&mut client, FRAME_RESPONSE, MAX_RESPONSE_BYTES).expect("answer");
+        serde_json::from_slice::<BrokerResponse>(&answer)
+            .expect("response")
+            .value
+    }
+
+    /// The pipe hands out only the client's identity, and that is enough to
+    /// check the account. The image path alone would accept anybody's GUI.
+    #[test]
+    fn the_broker_checks_the_account_behind_the_connection() {
+        let own = current_user_sid().expect("current user SID");
+        let answer = exchange("own", &own, &BrokerRequest::Ping);
+        assert!(matches!(answer, Ok(BrokerValue::Pong { .. })), "{answer:?}");
+
+        let other = exchange("other", "S-1-5-21-1-2-3-1001", &BrokerRequest::Ping);
+        if crate::win::is_elevated() {
+            assert!(other.is_ok(), "administrators may always ask");
+        } else {
+            let refusal = other.expect_err("another account is enrolled");
+            assert!(refusal.contains("not authorized"), "{refusal}");
+        }
+    }
+
+    #[test]
+    fn a_standard_users_refusal_leaves_their_own_rights_to_try() {
+        let refused = |detail: &str| BrokerCallError::from_refusal(detail.into());
+        assert!(matches!(
+            refused(NEEDS_ADMINISTRATOR_DETAIL),
+            BrokerCallError::Unavailable(_)
+        ));
+        assert!(matches!(
+            refused("critical process"),
+            BrokerCallError::Rejected(_)
+        ));
+        let service = BrokerRequest::ControlService {
+            name: "Spooler".into(),
+            action: ServiceAction::Stop,
+        };
+        assert_eq!(reach_of(&service), Reach::Machine);
+        assert_eq!(reach_of(&BrokerRequest::KernelModuleBases), Reach::Machine);
+        assert_eq!(reach_of(&BrokerRequest::Ping), Reach::Harmless);
+    }
+
+    /// Anybody may create `%ProgramData%\TaskMan` before the first install, and
+    /// keep a handle that outlives any later change of its permissions.
+    #[test]
+    fn a_data_directory_somebody_else_made_is_refused_or_replaced() {
+        let parent = std::env::temp_dir().join(format!("tm-data-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&parent);
+        let path = parent.join("TaskMan");
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("broker.json"), b"{}").unwrap();
+
+        let refused = ensure_data_directory(&path, Foreign::Refuse);
+        assert!(refused.is_err());
+        assert!(
+            path.join("broker.json").exists(),
+            "refusing changes nothing"
+        );
+
+        // Only an administrator can create the protected replacement, but the
+        // planted directory is out of the way before that.
+        let replaced = ensure_data_directory(&path, Foreign::SetAside);
+        assert_eq!(replaced.is_ok(), crate::win::is_elevated(), "{replaced:?}");
+        assert!(!path.join("broker.json").exists());
+        let aside = std::fs::read_dir(&parent)
+            .unwrap()
+            .filter_map(std::result::Result::ok)
+            .find(|entry| entry.file_name().to_string_lossy().contains("untrusted"))
+            .expect("the planted directory was kept");
+        assert!(aside.path().join("broker.json").exists());
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
     #[test]
     fn a_client_that_closes_before_accept_is_not_a_broker_failure() {
         let sid = current_user_sid().expect("current user SID");
         let sddl = pipe_sddl(&sid).expect("pipe sddl");
         let name = format!(r"\\.\pipe\Taskman.Core.test.{}", std::process::id());
-        let pipe = create_pipe_instance(&name, &sddl, true).expect("listening instance");
+        let mut pipe = create_pipe_instance(&name, &sddl, true).expect("listening instance");
 
         // Open and immediately close a client end, exactly as a cancelled
         // call does.
         drop(open_pipe_client(&name).expect("client end"));
 
         assert!(
-            matches!(connect_pipe(&pipe), AcceptOutcome::ClientVanished),
+            matches!(connect_pipe(&mut pipe), AcceptOutcome::ClientVanished),
             "a vanished client must be reported as spent, never as a failure"
         );
     }

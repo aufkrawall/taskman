@@ -13,6 +13,7 @@
 #   /usr/share/applications/io.github.aufkrawall.Taskman.desktop
 #   /usr/share/icons/hicolor/scalable/apps/io.github.aufkrawall.Taskman.svg
 #   /usr/share/metainfo/io.github.aufkrawall.Taskman.metainfo.xml
+#   /usr/share/polkit-1/actions/io.github.aufkrawall.taskman.policy
 #   /run/taskman                                             by the unit's RuntimeDirectory=
 #
 # Why one script instead of a file list in each package: the tarball, the Arch
@@ -30,6 +31,7 @@ readonly GUI_BINARY=taskman
 readonly SERVICE_BINARY=taskman-service
 readonly UNIT_NAME=taskman-core.service
 readonly DESKTOP_ID=io.github.aufkrawall.Taskman
+readonly POLICY_NAME=io.github.aufkrawall.taskman.policy
 readonly MANIFEST_NAME=core-service.json
 
 # Absolute paths on the target system; --root prefixes them for package
@@ -41,6 +43,7 @@ readonly CONF_DIR=/etc/taskman
 readonly DESKTOP_DIR=/usr/share/applications
 readonly ICON_DIR=/usr/share/icons/hicolor/scalable/apps
 readonly METAINFO_DIR=/usr/share/metainfo
+readonly POLKIT_DIR=/usr/share/polkit-1/actions
 readonly RUNTIME_DIR=/run/taskman
 
 # Manifest constants mirrored from crates/tm-platform/src/linux_core_service.rs.
@@ -48,7 +51,7 @@ readonly RUNTIME_DIR=/run/taskman
 # also queried from `taskman-service --version` when runnable on the host so a
 # script and binary on the target system cannot drift, and a crate unit test
 # pins the fallback value below.
-PROTOCOL_VERSION=8
+PROTOCOL_VERSION=9
 readonly SOCKET_PATH=/run/taskman/core.sock
 readonly SENSOR_CACHE_MS=500
 
@@ -657,7 +660,8 @@ validate_packaging_files() {
     "$MANIFEST_NAME.in" \
     "$DESKTOP_ID.desktop" \
     "$DESKTOP_ID.svg" \
-    "$DESKTOP_ID.metainfo.xml"; do
+    "$DESKTOP_ID.metainfo.xml" \
+    "$POLICY_NAME"; do
     if [ ! -f "$SCRIPT_DIR/$name" ]; then
       die "missing packaging file: $SCRIPT_DIR/$name (this payload is incomplete and cannot be installed)"
     fi
@@ -672,6 +676,7 @@ stage_files() {
   ensure_dir "$ROOT$DESKTOP_DIR" 0755
   ensure_dir "$ROOT$ICON_DIR" 0755
   ensure_dir "$ROOT$METAINFO_DIR" 0755
+  ensure_dir "$ROOT$POLKIT_DIR" 0755
 
   # The service image goes first and is verified before any user-visible path is
   # touched: a failed install must not leave a new GUI talking to an old broker.
@@ -688,6 +693,7 @@ stage_files() {
     "$ROOT$ICON_DIR/$DESKTOP_ID.svg" 0644
   install_owned "$SCRIPT_DIR/$DESKTOP_ID.metainfo.xml" \
     "$ROOT$METAINFO_DIR/$DESKTOP_ID.metainfo.xml" 0644
+  install_owned "$SCRIPT_DIR/$POLICY_NAME" "$ROOT$POLKIT_DIR/$POLICY_NAME" 0644
 }
 
 owned_files() {
@@ -700,6 +706,7 @@ owned_files() {
     "$ROOT$DESKTOP_DIR/$DESKTOP_ID.desktop"
     "$ROOT$ICON_DIR/$DESKTOP_ID.svg"
     "$ROOT$METAINFO_DIR/$DESKTOP_ID.metainfo.xml"
+    "$ROOT$POLKIT_DIR/$POLICY_NAME"
     "$ROOT$CONF_DIR/$MANIFEST_NAME"
     "$ROOT$CONF_DIR/$MANIFEST_NAME.bak"
     "$ROOT$CONF_DIR/$MANIFEST_NAME.pacnew"

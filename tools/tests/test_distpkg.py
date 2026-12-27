@@ -52,6 +52,9 @@ class DistPackages(unittest.TestCase):
         self.assertIn("usr/lib/taskman/taskman-service", paths)
         self.assertIn("usr/lib/systemd/system/taskman-core.service", paths)
         self.assertIn("etc/taskman/core-service.json", paths)
+        self.assertIn(
+            "usr/share/polkit-1/actions/io.github.aufkrawall.taskman.policy", paths
+        )
         self.assertNotIn("usr", paths)
         self.assertNotIn("etc", paths)
 

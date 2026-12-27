@@ -114,3 +114,14 @@ fn resource_header(size: u32, kind: u16, name: u16, language: u16) -> Vec<u8> {
     header.extend([0; 8]); // version, characteristics
     header
 }
+
+/// Have Windows look for the DLLs an executable is linked to in System32 only.
+/// By default its own folder comes first, where a portable copy could find a
+/// DLL somebody else put there, also when it runs elevated.
+#[allow(dead_code)]
+fn load_dlls_from_system32_only() {
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        // LOAD_LIBRARY_SEARCH_SYSTEM32
+        println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
+    }
+}

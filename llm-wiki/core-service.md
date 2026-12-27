@@ -1,10 +1,12 @@
 # Protected Core Service
 
-Last cross-checked: 2026-12-11
+Last cross-checked: 2026-12-27
 
 Primary sources:
 
 - `crates/tm-platform/src/win/core_service.rs`
+- `crates/tm-platform/src/win/broker_caller.rs` (who is asking, and what for)
+- `crates/tm-platform/src/win/win32/pipe.rs` (the server end of the pipe)
 - `crates/tm-platform/src/win/process_ops.rs`
 - `crates/tm-service/src/main.rs`
 - `crates/tm-app/src/main.rs`
@@ -62,6 +64,24 @@ contract.
   windows-service keeps them) must be the protected path.
   `live_service_identity_verifies_without_elevation` covers this against a
   running service and self-skips when the pipe is unreachable.
+- The worker then identifies the account from the token the kernel attached to
+  the connection (`ImpersonateNamedPipeClient`, `broker_caller.rs`), after the first
+  read, because Windows knows it only then. The client connects with
+  `SECURITY_IDENTIFICATION`, which shows the token without letting the server act
+  as the user, and the service needs no `SeImpersonatePrivilege` for it. Served are
+  the enrolled SID, elevated administrators and SYSTEM; never an AppContainer or a
+  token below medium integrity.
+- `reach_of` states for every request what it changes. For a caller who is not in
+  Administrators (a UAC-filtered administrator still counts as one), only their own
+  processes up to their own integrity level and their own session are within reach.
+  Service control, the Task Manager replacement and kernel addresses are not. That
+  refusal (`NEEDS_ADMINISTRATOR_DETAIL`) is the one the client treats like an absent
+  service: the GUI then tries with the user's own rights, which is all an attacker
+  would have as well.
+- A client has 5 s to send its request and 5 s to read the answer (`CLIENT_IO_LIMIT`).
+  The server end uses overlapped I/O for that (`ServerPipe`). Do not replace it with blocking I/O
+  and `CancelSynchronousIo`: that call deadlocked in the kernel with the read it was to end
+  (2026-12-27, once in a handful of test runs).
 - After writing a response (or a rejection) the broker drops its pipe handle
   without `DisconnectNamedPipe`: disconnecting discards outbound bytes the
   client has not read yet, which raced the client's read and made roughly
@@ -314,6 +334,14 @@ UAC credentials).
 
 - `%ProgramFiles%\TaskMan` has a protected inherited DACL: System and
   Administrators full control; Built-in Users read/execute only.
+- `ensure_data_directory` only accepts `%ProgramData%\TaskMan` and its `logs` if it
+  created them or finds them owned by and open to administrators and SYSTEM alone. Any user
+  can create folders in `%ProgramData%`, and repairing the DACL of such a folder does
+  not help: a handle opened before keeps `WRITE_DAC`. Setup renames a foreign folder to
+  `TaskMan.untrusted-<time>`; the service refuses it. `load_manifest` checks the
+  manifest's own owner and DACL through its open handle.
+- The service enforces redirection trust (`distrust_user_links`): it does not follow
+  junctions that ordinary users created.
 - `%ProgramData%\TaskMan` has a protected DACL granting only System and
   Administrators full control, with protected Administrator owner/group. The
   installer/service pins each directory against conflicting write/delete

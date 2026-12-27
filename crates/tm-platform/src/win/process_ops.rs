@@ -1505,6 +1505,57 @@ pub(crate) fn kill_process_excluding(
     root_result.and(err.map_or(Ok(()), Err))
 }
 
+/// Whether a process, and everything below it if `tree` is set, belongs to
+/// `sid` and has no higher integrity level than `integrity`.
+pub(crate) fn runs_as(
+    pid: u32,
+    expected_start_epoch_s: Option<i64>,
+    tree: bool,
+    sid: &super::win32::security::Sid,
+    integrity: u32,
+) -> Result<bool> {
+    use super::win32::security;
+    let owned = |pid: u32, created: Option<i64>| -> Result<bool> {
+        let created = created.ok_or(TmError::ProcessNotFound { pid })?;
+        let process =
+            open_process_verified(pid, th::PROCESS_QUERY_LIMITED_INFORMATION, Some(created))?;
+        let read = |error: windows::core::Error| {
+            TmError::platform("read process owner", error.to_string())
+        };
+        let token =
+            handle::open_process_token(process.raw(), windows::Win32::Security::TOKEN_QUERY)
+                .map_err(read)?;
+        Ok(security::token_user(token.raw()).map_err(read)? == *sid
+            && security::token_integrity(token.raw()).map_err(read)? <= integrity)
+    };
+    if !owned(pid, expected_start_epoch_s)? {
+        return Ok(false);
+    }
+    if !tree {
+        return Ok(true);
+    }
+    let root = open_process_verified(
+        pid,
+        th::PROCESS_QUERY_LIMITED_INFORMATION,
+        expected_start_epoch_s,
+    )?;
+    let children = creation_filetime_from_handle(root.raw())
+        .and_then(|birth| collect_children_with_births(pid, birth))
+        .ok_or_else(|| {
+            TmError::platform("read process owner", "could not enumerate the process tree")
+        })?;
+    for (child, created) in children {
+        match owned(child, created) {
+            Ok(true) => {}
+            // Gone, so the action will not reach it either.
+            Err(TmError::ProcessNotFound { .. }) if created.is_some() => {}
+            Ok(false) => return Ok(false),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(true)
+}
+
 /// Every descendant of `root` (created at FILETIME `root_birth`) with its
 /// creation time in Unix seconds, in BFS order. `None` when the kernel
 /// process table could not be read — the caller must not guess a tree.

@@ -34,6 +34,7 @@ fn main() -> windows_service::Result<()> {
         };
     }
 
+    tm_platform::win::distrust_user_links();
     tm_platform::win::prioritize_control_plane();
     service::run_dispatcher()
 }

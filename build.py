@@ -96,6 +96,7 @@ LINUX_PAYLOAD_FILES = (
     "io.github.aufkrawall.Taskman.desktop",
     "io.github.aufkrawall.Taskman.svg",
     "io.github.aufkrawall.Taskman.metainfo.xml",
+    "io.github.aufkrawall.taskman.policy",
     "README.md",
 )
 # The static musl fallback is headless-only: no `dlopen`, so winit cannot load
