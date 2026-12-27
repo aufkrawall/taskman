@@ -9,6 +9,9 @@ license.workspace = true
 [features]
 dbus = ["dep:zbus"]
 
+[lints]
+workspace = true
+
 [dependencies]
 tm-core = { workspace = true }
 sysinfo = { workspace = true }
@@ -91,11 +94,24 @@ windows = { workspace = true, features = [
 ] }
 raw-cpuid = "11"
 windows-numerics = "0.101"
+# Safe registry access, from the same project and release as `windows`.
+windows-registry = "0.101"
 windows-service = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 x11rb = { version = "0.14", default-features = false, features = ["res"] }
 x11rb-protocol = { version = "0.14", default-features = false, features = ["std"] }
+rustix = { version = "1.1", features = [
+    "event",
+    "fs",
+    "mm",
+    "net",
+    "param",
+    "pipe",
+    "process",
+    "thread",
+    "time",
+] }
 zbus = { version = "6", default-features = false, features = ["default-rt"], optional = true }
 
 [target.'cfg(unix)'.dependencies]

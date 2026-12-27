@@ -21,13 +21,13 @@
 
 use std::collections::HashMap;
 use std::ffi::CString;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use super::btf::{self, KernelLayout};
 use super::process_io::{self, HandleCoverage, OpenHandleRow, ProcessIoCounters};
+use super::sys::{self, SharedMemory};
 use crate::actions::{
     FileIoAccounting, FileIoAccountingState, ProcessFileIo, ProcessFileIoSnapshot,
 };
@@ -782,8 +782,14 @@ fn emit_vfs_fexit_program(
 
 // ------------------------------------------------------------------ syscalls
 
-fn sys_bpf<T>(cmd: libc::c_long, attr: &mut T) -> std::io::Result<libc::c_long> {
-    // SAFETY: `attr` is a `#[repr(C)]` kernel UAPI buffer of size `size_of::<T>()`.
+/// # Safety
+///
+/// `attr` must be the kernel's `bpf_attr` for `cmd`, every address in it must be
+/// valid for what the command reads or writes there, and what it writes must be
+/// a valid value of the type behind the address. For a map that means buffers
+/// of the key and value sizes the map was created with.
+unsafe fn sys_bpf<T>(cmd: libc::c_long, attr: &mut T) -> std::io::Result<libc::c_long> {
+    // SAFETY: the size is that of `attr`; the rest is promised by the caller.
     let ret = unsafe {
         libc::syscall(
             libc::SYS_bpf,
@@ -825,7 +831,8 @@ fn create_map(
         map_name: copy_obj_name(name),
         _tail: [0; 116],
     };
-    let fd = sys_bpf(BPF_MAP_CREATE, &mut attr).map_err(|error| {
+    // SAFETY: the attributes hold no address.
+    let fd = unsafe { sys_bpf(BPF_MAP_CREATE, &mut attr) }.map_err(|error| {
         tm_core::TmError::platform("bpf map create", format!("{name}: {error}"))
     })?;
     // SAFETY: `BPF_MAP_CREATE` returns a new owned file descriptor on >= 0.
@@ -863,7 +870,9 @@ fn load_and_attach_tracing(
         attach_btf_obj_fd: 0,
         _tail: [0; 44],
     };
-    let prog_fd = match sys_bpf(BPF_PROG_LOAD, &mut attr) {
+    // SAFETY: `insns` holds as many instructions as declared, the license is
+    // NUL-terminated, both outlive the call, and there is no log buffer.
+    let prog_fd = match unsafe { sys_bpf(BPF_PROG_LOAD, &mut attr) } {
         Ok(fd) => fd,
         Err(first_err) => {
             // Re-run once with verifier logging so failures explain themselves.
@@ -871,7 +880,8 @@ fn load_and_attach_tracing(
             attr.log_level = 1;
             attr.log_size = log_buf.len() as u32;
             attr.log_buf = log_buf.as_mut_ptr() as u64;
-            let _ = sys_bpf(BPF_PROG_LOAD, &mut attr);
+            // SAFETY: as above, and the log buffer is as long as declared.
+            let _ = unsafe { sys_bpf(BPF_PROG_LOAD, &mut attr) };
             let nul = log_buf
                 .iter()
                 .position(|b| *b == 0)
@@ -903,7 +913,8 @@ fn load_and_attach_tracing(
         target_btf_id: 0,
         _tail: [0; 140],
     };
-    let link_fd = match sys_bpf(BPF_LINK_CREATE, &mut link_attr) {
+    // SAFETY: the attributes hold no address.
+    let link_fd = match unsafe { sys_bpf(BPF_LINK_CREATE, &mut link_attr) } {
         Ok(fd) => fd,
         Err(_) => {
             // Fallback for kernels 5.5-5.6 where tracing links used BPF_RAW_TRACEPOINT_OPEN.
@@ -914,7 +925,8 @@ fn load_and_attach_tracing(
                 cookie: 0,
                 _tail: [0; 136],
             };
-            sys_bpf(BPF_RAW_TRACEPOINT_OPEN, &mut raw_attr).map_err(|error| {
+            // SAFETY: the name is null, as for a program that names its own target.
+            unsafe { sys_bpf(BPF_RAW_TRACEPOINT_OPEN, &mut raw_attr) }.map_err(|error| {
                 tm_core::TmError::platform("bpf attach", format!("{name}: {error}"))
             })?
         }
@@ -963,7 +975,11 @@ fn attach_vfs_fexit_programs(
     Ok(progs)
 }
 
-fn map_lookup<K, V: Default>(map_fd: RawFd, key: &K) -> Option<V> {
+/// # Safety
+///
+/// `map_fd` must be a map with keys `K` and values `V`, and every bit pattern
+/// must be a valid `V`.
+unsafe fn map_lookup<K, V: Default>(map_fd: RawFd, key: &K) -> Option<V> {
     let mut value = V::default();
     let mut attr = BpfAttrMapElem {
         map_fd: map_fd as u32,
@@ -973,11 +989,16 @@ fn map_lookup<K, V: Default>(map_fd: RawFd, key: &K) -> Option<V> {
         flags: 0,
         _tail: [0; 128],
     };
-    sys_bpf(BPF_MAP_LOOKUP_ELEM, &mut attr).ok()?;
+    // SAFETY: both addresses are of live values of the map's types.
+    unsafe { sys_bpf(BPF_MAP_LOOKUP_ELEM, &mut attr) }.ok()?;
     Some(value)
 }
 
-fn map_next_key<K: Copy + Default>(map_fd: RawFd, prev: Option<&K>) -> Option<K> {
+/// # Safety
+///
+/// `map_fd` must be a map with keys `K`, and every bit pattern must be a valid
+/// `K`.
+unsafe fn map_next_key<K: Copy + Default>(map_fd: RawFd, prev: Option<&K>) -> Option<K> {
     let mut next = K::default();
     let mut attr = BpfAttrMapElem {
         map_fd: map_fd as u32,
@@ -987,11 +1008,15 @@ fn map_next_key<K: Copy + Default>(map_fd: RawFd, prev: Option<&K>) -> Option<K>
         flags: 0,
         _tail: [0; 128],
     };
-    sys_bpf(BPF_MAP_GET_NEXT_KEY, &mut attr).ok()?;
+    // SAFETY: both addresses are of live keys; null asks for the first one.
+    unsafe { sys_bpf(BPF_MAP_GET_NEXT_KEY, &mut attr) }.ok()?;
     Some(next)
 }
 
-fn map_delete<K>(map_fd: RawFd, key: &K) {
+/// # Safety
+///
+/// `map_fd` must be a map with keys `K`.
+unsafe fn map_delete<K>(map_fd: RawFd, key: &K) {
     let mut attr = BpfAttrMapElem {
         map_fd: map_fd as u32,
         _pad: 0,
@@ -1000,152 +1025,80 @@ fn map_delete<K>(map_fd: RawFd, key: &K) {
         flags: 0,
         _tail: [0; 128],
     };
-    let _ = sys_bpf(BPF_MAP_DELETE_ELEM, &mut attr);
+    // SAFETY: the address is of a live key.
+    let _ = unsafe { sys_bpf(BPF_MAP_DELETE_ELEM, &mut attr) };
 }
 
 // ------------------------------------------------------------------ ringbuf
 
 struct RingBuffer {
-    consumer_ptr: *mut u8,
-    consumer_len: usize,
-    producer_ptr: *const u8,
-    producer_len: usize,
-    data_ptr: *const u8,
+    /// One page this side writes: how far it has read.
+    consumer: SharedMemory,
+    /// One page that says how far the kernel has written, then the data twice
+    /// in a row, so that a record that wraps is contiguous.
+    producer: SharedMemory,
+    data_offset: usize,
     mask: usize,
+    /// The record being handled, copied out of the ring.
+    record: Vec<u8>,
 }
 
-// SAFETY: `RingBuffer` owns private `mmap` regions accessed only while holding the
-// `FileTraceState` mutex.
-unsafe impl Send for RingBuffer {}
-
 impl RingBuffer {
-    fn map(rb_fd: RawFd, ring_bytes: usize) -> Result<Self> {
-        if !ring_bytes.is_power_of_two() || ring_bytes == 0 {
+    fn map(map: impl AsFd, ring_bytes: usize) -> Result<Self> {
+        if !ring_bytes.is_power_of_two() {
             return Err(tm_core::TmError::platform(
                 "ringbuf size",
                 "ring buffer size must be a power of two",
             ));
         }
-        // SAFETY: `sysconf(_SC_PAGESIZE)` has no preconditions.
-        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
-        if page_size == 0 {
-            return Err(tm_core::TmError::platform(
-                "page size",
-                "sysconf(_SC_PAGESIZE) returned 0",
-            ));
-        }
-        // SAFETY: mapping the ringbuf consumer page (`offset = 0`).
-        let consumer_ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                page_size,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                rb_fd,
-                0,
-            )
+        let page = rustix::param::page_size();
+        let failed = |what: &'static str| {
+            move |error: std::io::Error| tm_core::TmError::platform(what, error.to_string())
         };
-        if consumer_ptr == libc::MAP_FAILED {
-            return Err(tm_core::TmError::platform(
-                "mmap ringbuf consumer",
-                std::io::Error::last_os_error().to_string(),
-            ));
-        }
+        let consumer =
+            SharedMemory::map(&map, 0, page, true).map_err(failed("mmap ringbuf consumer"))?;
+        let producer = SharedMemory::map(&map, page, page + ring_bytes * 2, false)
+            .map_err(failed("mmap ringbuf producer"))?;
+        Ok(Self::over(consumer, producer, page))
+    }
 
-        let producer_len = page_size + ring_bytes * 2;
-        // SAFETY: mapping the ringbuf producer page + 2x mirrored data region.
-        let producer_ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                producer_len,
-                libc::PROT_READ,
-                libc::MAP_SHARED,
-                rb_fd,
-                page_size as libc::off_t,
-            )
-        };
-        if producer_ptr == libc::MAP_FAILED {
-            // SAFETY: unmap `consumer_ptr` on failure.
-            unsafe {
-                libc::munmap(consumer_ptr, page_size);
+    fn over(consumer: SharedMemory, producer: SharedMemory, data_offset: usize) -> Self {
+        let mask = (producer.len() - data_offset) / 2 - 1;
+        Self {
+            consumer,
+            producer,
+            data_offset,
+            mask,
+            record: Vec::new(),
+        }
+    }
+
+    fn drain(&mut self, max_records: usize, mut on_record: impl FnMut(&[u8])) {
+        let data_len = (self.mask + 1) * 2;
+        let mut consumed = self.consumer.load(0);
+        let produced = self.producer.load(0);
+        for _ in 0..max_records {
+            let offset = (consumed as usize) & self.mask;
+            if consumed >= produced || !offset.is_multiple_of(8) {
+                break;
             }
-            return Err(tm_core::TmError::platform(
-                "mmap ringbuf producer",
-                std::io::Error::last_os_error().to_string(),
-            ));
+            // The kernel clears the busy bit last, after the record's bytes.
+            let header = self.producer.load_u32(self.data_offset + offset);
+            if header & BPF_RINGBUF_BUSY_BIT != 0 {
+                break;
+            }
+            let len = (header & BPF_RINGBUF_LEN_MASK) as usize;
+            let payload = offset + BPF_RINGBUF_HDR_SZ;
+            if header & BPF_RINGBUF_DISCARD_BIT == 0 && payload + len <= data_len {
+                self.record.resize(len, 0);
+                self.producer
+                    .read(self.data_offset + payload, &mut self.record);
+                on_record(&self.record);
+            }
+            let step = ((BPF_RINGBUF_HDR_SZ + len + 7) & !7) as u64;
+            consumed = consumed.saturating_add(step);
+            self.consumer.store(0, consumed);
         }
-
-        // SAFETY: `data_ptr` points to the mirrored data pages immediately after the producer page.
-        let data_ptr = unsafe { (producer_ptr as *const u8).add(page_size) };
-        Ok(Self {
-            consumer_ptr: consumer_ptr as *mut u8,
-            consumer_len: page_size,
-            producer_ptr: producer_ptr as *const u8,
-            producer_len,
-            data_ptr,
-            mask: ring_bytes - 1,
-        })
-    }
-
-    fn drain<F: FnMut(&[u8])>(&mut self, max_records: usize, mut on_record: F) {
-        // SAFETY: `consumer_ptr` and `producer_ptr` point to page-aligned `AtomicU64`
-        // positions mapped for the lifetime of `RingBuffer`.
-        unsafe {
-            let cons_pos = &*(self.consumer_ptr as *const AtomicU64);
-            let prod_pos = &*(self.producer_ptr as *const AtomicU64);
-            drain_ringbuf_slices(
-                cons_pos,
-                prod_pos,
-                std::slice::from_raw_parts(self.data_ptr, (self.mask + 1) * 2),
-                self.mask,
-                max_records,
-                &mut on_record,
-            );
-        }
-    }
-}
-
-impl Drop for RingBuffer {
-    fn drop(&mut self) {
-        // SAFETY: both pointers were returned by `mmap` with their stored lengths.
-        unsafe {
-            libc::munmap(self.producer_ptr as *mut libc::c_void, self.producer_len);
-            libc::munmap(self.consumer_ptr as *mut libc::c_void, self.consumer_len);
-        }
-    }
-}
-
-fn drain_ringbuf_slices(
-    cons_pos: &AtomicU64,
-    prod_pos: &AtomicU64,
-    mirrored_data: &[u8],
-    mask: usize,
-    max_records: usize,
-    on_record: &mut dyn FnMut(&[u8]),
-) {
-    let mut cons = cons_pos.load(Ordering::Relaxed);
-    let prod = prod_pos.load(Ordering::Acquire);
-    let mut handled = 0usize;
-    while cons < prod && handled < max_records {
-        let offset = (cons as usize) & mask;
-        let Some(hdr) = mirrored_data.get(offset..offset + 4) else {
-            break;
-        };
-        let raw_len = u32::from_ne_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
-        if raw_len & BPF_RINGBUF_BUSY_BIT != 0 {
-            break;
-        }
-        let len = (raw_len & BPF_RINGBUF_LEN_MASK) as usize;
-        let step = ((BPF_RINGBUF_HDR_SZ + len + 7) & !7) as u64;
-        if raw_len & BPF_RINGBUF_DISCARD_BIT == 0
-            && let Some(payload) =
-                mirrored_data.get(offset + BPF_RINGBUF_HDR_SZ..offset + BPF_RINGBUF_HDR_SZ + len)
-        {
-            on_record(payload);
-        }
-        cons = cons.saturating_add(step);
-        cons_pos.store(cons, Ordering::Release);
-        handled += 1;
     }
 }
 
@@ -1177,7 +1130,10 @@ fn for_each_entry(io_map_fd: RawFd, mut visit: impl FnMut(IoKey, IoVal)) {
             flags: 0,
             _tail: [0; 104],
         };
-        let result = sys_bpf(BPF_MAP_LOOKUP_BATCH, &mut attr);
+        // SAFETY: the map is the transfer map, whose keys and values these are
+        // plain numbers of. Both buffers hold the declared count, and both
+        // cursors are live.
+        let result = unsafe { sys_bpf(BPF_MAP_LOOKUP_BATCH, &mut attr) };
         // "No such entry" is how the kernel marks the batch that reached the
         // end of the map; its entries are as valid as any other's.
         let finished = match &result {
@@ -1205,11 +1161,13 @@ fn for_each_entry(io_map_fd: RawFd, mut visit: impl FnMut(IoKey, IoVal)) {
 fn for_each_entry_by_key(io_map_fd: RawFd, mut visit: impl FnMut(IoKey, IoVal)) {
     let mut prev: Option<IoKey> = None;
     for _ in 0..IO_MAP_MAX_ENTRIES {
-        let Some(key) = map_next_key::<IoKey>(io_map_fd, prev.as_ref()) else {
+        // SAFETY: the transfer map, with keys and values of plain numbers.
+        let Some(key) = (unsafe { map_next_key::<IoKey>(io_map_fd, prev.as_ref()) }) else {
             break;
         };
         prev = Some(key);
-        if let Some(value) = map_lookup::<IoKey, IoVal>(io_map_fd, &key) {
+        // SAFETY: as above.
+        if let Some(value) = unsafe { map_lookup::<IoKey, IoVal>(io_map_fd, &key) } {
             visit(key, value);
         }
     }
@@ -1316,7 +1274,7 @@ impl LinuxFileTrace {
             "tm_io_state",
         )?;
         let path_rb_map = create_map(BPF_MAP_TYPE_RINGBUF, 0, 0, RINGBUF_BYTES, "tm_file_paths")?;
-        let ringbuf = RingBuffer::map(path_rb_map.as_raw_fd(), RINGBUF_BYTES as usize)?;
+        let ringbuf = RingBuffer::map(&path_rb_map, RINGBUF_BYTES as usize)?;
 
         let self_pid = std::process::id();
         let io_fd = io_map.as_raw_fd();
@@ -1362,13 +1320,7 @@ impl LinuxFileTrace {
             }
         };
 
-        // SAFETY: `sysconf(_SC_CLK_TCK)` has no preconditions.
-        let clk_tck = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-        let tick_ns = if clk_tck > 0 {
-            1_000_000_000u64 / (clk_tck as u64)
-        } else {
-            10_000_000u64
-        };
+        let tick_ns = 1_000_000_000 / rustix::param::clock_ticks_per_second().max(1);
         let started_boottime_ns = clock_boottime_ns();
         let now = Instant::now();
 
@@ -1412,8 +1364,7 @@ impl LinuxFileTrace {
             return;
         };
         drain_closed_paths(tracer);
-        let stats =
-            map_lookup::<u32, TraceStats>(tracer.state_map.as_raw_fd(), &0).unwrap_or_default();
+        let stats = trace_stats(tracer);
         prune_if_due(tracer, &stats);
         // A refused path event is a file whose bytes can never be named, and
         // "no name" on screen cannot be told apart from a file that has no path
@@ -1471,8 +1422,7 @@ impl LinuxFileTrace {
         };
 
         drain_closed_paths(tracer);
-        let stats =
-            map_lookup::<u32, TraceStats>(tracer.state_map.as_raw_fd(), &0).unwrap_or_default();
+        let stats = trace_stats(tracer);
         prune_if_due(tracer, &stats);
         let target_ticks = u64::try_from(start_ticks).unwrap_or(0);
         let entries =
@@ -1512,18 +1462,13 @@ impl LinuxFileTrace {
 }
 
 fn clock_boottime_ns() -> u64 {
-    let mut ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: `ts` is valid writable storage for `clock_gettime`.
-    if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) } == 0 {
-        (ts.tv_sec.max(0) as u64)
-            .saturating_mul(1_000_000_000)
-            .saturating_add(ts.tv_nsec.max(0) as u64)
-    } else {
-        0
-    }
+    u64::try_from(sys::time_since_boot().as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// The counters the programs keep for the whole trace.
+fn trace_stats(tracer: &ActiveTracer) -> TraceStats {
+    // SAFETY: the state map, whose one value is made of plain numbers.
+    unsafe { map_lookup::<u32, TraceStats>(tracer.state_map.as_raw_fd(), &0) }.unwrap_or_default()
 }
 
 fn drain_closed_paths(tracer: &mut ActiveTracer) {
@@ -1692,7 +1637,8 @@ fn prune_entries(tracer: &mut ActiveTracer) -> usize {
         }
     });
     for key in &exited {
-        map_delete(io_fd, key);
+        // SAFETY: the keys of the transfer map.
+        unsafe { map_delete(io_fd, key) };
     }
     tracer
         .evicted
@@ -1707,10 +1653,12 @@ fn prune_entries(tracer: &mut ActiveTracer) -> usize {
     }
     for (key, _) in &live[..evict] {
         // Read again right before the delete: the batch above is already old.
-        let Some(value) = map_lookup::<IoKey, IoVal>(io_fd, key) else {
+        // SAFETY: the transfer map, with keys and values of plain numbers.
+        let Some(value) = (unsafe { map_lookup::<IoKey, IoVal>(io_fd, key) }) else {
             continue;
         };
-        map_delete(io_fd, key);
+        // SAFETY: as above.
+        unsafe { map_delete(io_fd, key) };
         tracer.closed_paths.remove(key);
         tracer
             .evicted
@@ -2340,8 +2288,9 @@ mod tests {
 
     #[test]
     fn ringbuf_consumer_drains_normal_skips_discarded_and_stops_at_busy() {
-        let cons = AtomicU64::new(0);
-        let prod = AtomicU64::new(0);
+        let page = 4096;
+        let consumer = SharedMemory::private(page);
+        let producer = SharedMemory::private(page + 512);
         let mut ring = vec![0u8; 256];
 
         let write_rec = |buf: &mut [u8], pos: usize, hdr_flags: u32, data: &[u8]| -> usize {
@@ -2356,18 +2305,53 @@ mod tests {
         p += write_rec(&mut ring, p, 0, b"first");
         p += write_rec(&mut ring, p, BPF_RINGBUF_DISCARD_BIT, b"dropped");
         p += write_rec(&mut ring, p, BPF_RINGBUF_BUSY_BIT, b"busy");
-        prod.store(p as u64, Ordering::Release);
-
-        let mut mirrored = ring.clone();
-        mirrored.extend_from_slice(&ring);
+        producer.store(0, p as u64);
+        producer.write(page, &ring);
+        producer.write(page + 256, &ring);
 
         let mut seen = Vec::new();
-        drain_ringbuf_slices(&cons, &prod, &mirrored, 255, 64, &mut |rec| {
-            seen.push(rec.to_vec());
-        });
+        let mut ring = RingBuffer::over(consumer, producer, page);
+        ring.drain(64, |record| seen.push(record.to_vec()));
         assert_eq!(seen, vec![b"first".to_vec()]);
         // Consumer must stop right at the busy record, having consumed first + discarded.
-        assert_eq!(cons.load(Ordering::Acquire), 32);
+        assert_eq!(ring.consumer.load(0), 32);
+    }
+
+    /// The real tracer. It looks at the tracer's own tables and not at a
+    /// process snapshot, because in a PID namespace (WSL, a container) the
+    /// kernel counts under ids this test cannot see.
+    #[test]
+    #[ignore = "attaches eBPF programs; needs root and kernel BTF"]
+    fn a_live_trace_counts_and_names_every_closed_file() {
+        const FILES: usize = 4_000;
+        let dir = std::env::temp_dir().join(format!("tm-file-trace-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let trace = LinuxFileTrace::start().expect("start");
+        let script =
+            format!("i=0; while [ $i -lt {FILES} ]; do echo abc > \"$1/f$i\"; i=$((i+1)); done");
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", &script, "sh", dir.to_str().unwrap()])
+            .spawn()
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+
+        let mut guard = tm_core::sync::lock(&trace.state);
+        let tracer = guard.as_mut().unwrap();
+        drain_closed_paths(tracer);
+        let mut written = HashMap::new();
+        for_each_entry(tracer.io_map.as_raw_fd(), |key, value| {
+            written.insert(key, value.write_bytes);
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        for i in 0..FILES {
+            let path = format!("{}/f{i}", dir.display());
+            let bytes = tracer
+                .closed_paths
+                .iter()
+                .find(|(_, name)| **name == path)
+                .and_then(|(key, _)| written.get(key));
+            assert_eq!(bytes, Some(&4), "{path}");
+        }
     }
 
     #[test]
@@ -2676,7 +2660,8 @@ mod tests {
                 _tail: [0; 128],
             };
             const BPF_MAP_UPDATE_ELEM: libc::c_long = 2;
-            sys_bpf(BPF_MAP_UPDATE_ELEM, &mut attr).expect("insert");
+            // SAFETY: the map was created above with this key and value.
+            unsafe { sys_bpf(BPF_MAP_UPDATE_ELEM, &mut attr) }.expect("insert");
         }
         let collect = |by_key: bool| {
             let mut out: Vec<(u64, u64)> = Vec::new();

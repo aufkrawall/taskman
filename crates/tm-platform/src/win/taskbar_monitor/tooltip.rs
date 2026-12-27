@@ -5,25 +5,23 @@
 //! next update or destruction, and its position is kept outside the owner's
 //! rectangle so the monitor's occlusion policy does not hide the owner.
 
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{
-    DWM_WINDOW_CORNER_PREFERENCE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUNDSMALL,
-    DwmSetWindowAttribute,
+use crate::win::win32::api::{
+    GetClientRect, GetDpiForWindow, GetWindowRect, InvalidateRect, MonitorFromWindow,
 };
-use windows::Win32::Graphics::Gdi::{
-    InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
-};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use crate::win::win32::info::set_window_attribute;
+use crate::win::win32::module::own_instance;
+use crate::win::win32::window::{OwnedWindow, WindowSpec, send};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUNDSMALL};
+use windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST;
 use windows::Win32::UI::Controls::{
-    ICC_WIN95_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, SetWindowTheme, TOOLTIPS_CLASSW,
-    TTF_ABSOLUTE, TTF_IDISHWND, TTF_TRACK, TTM_ADDTOOLW, TTM_GETTOOLCOUNT, TTM_SETMARGIN,
-    TTM_SETMAXTIPWIDTH, TTM_SETTIPBKCOLOR, TTM_SETTIPTEXTCOLOR, TTM_TRACKACTIVATE,
-    TTM_TRACKPOSITION, TTM_UPDATETIPTEXTW, TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW,
+    ICC_WIN95_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, SetWindowTheme, TTF_ABSOLUTE,
+    TTF_IDISHWND, TTF_TRACK, TTM_ADDTOOLW, TTM_GETTOOLCOUNT, TTM_SETMARGIN, TTM_SETMAXTIPWIDTH,
+    TTM_SETTIPBKCOLOR, TTM_SETTIPTEXTCOLOR, TTM_TRACKACTIVATE, TTM_TRACKPOSITION,
+    TTM_UPDATETIPTEXTW, TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW,
 };
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, GetClientRect, GetWindowRect, IsWindow, SendMessageW,
-    WINDOW_STYLE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    SendMessageW, WINDOW_STYLE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{Error, PWSTR};
 
@@ -51,16 +49,38 @@ struct TooltipColors {
 /// Applies the DPI-scaled text margin. Cheap, and repeated on every show so a
 /// monitor DPI change is picked up by the long-lived control.
 fn apply_margin(tooltip: HWND, owner: HWND) {
-    let mut margin = margin_for_dpi(unsafe { GetDpiForWindow(owner) });
-    // SAFETY: `margin` outlives this synchronous message.
+    let mut margin = margin_for_dpi(GetDpiForWindow(owner));
+    // SAFETY: the control reads the rectangle, which outlives the message.
     unsafe {
-        let _ = SendMessageW(
+        SendMessageW(
             tooltip,
             TTM_SETMARGIN,
             None,
-            Some(LPARAM(&mut margin as *mut RECT as isize)),
+            Some(LPARAM(&raw mut margin as isize)),
         );
     }
+}
+
+/// Send the tooltip control a message whose parameters are plain numbers.
+fn set_number(tooltip: HWND, message: NumberMessage, wparam: usize, lparam: isize) {
+    // SAFETY: the messages in `NumberMessage` take no pointer.
+    unsafe {
+        SendMessageW(
+            tooltip,
+            message as u32,
+            Some(WPARAM(wparam)),
+            Some(LPARAM(lparam)),
+        );
+    }
+}
+
+/// The messages that [`set_number`] may send.
+#[repr(u32)]
+enum NumberMessage {
+    Background = TTM_SETTIPBKCOLOR,
+    TextColor = TTM_SETTIPTEXTCOLOR,
+    MaxWidth = TTM_SETMAXTIPWIDTH,
+    Position = TTM_TRACKPOSITION,
 }
 
 impl TooltipColors {
@@ -79,20 +99,9 @@ impl TooltipColors {
     }
 
     fn apply(self, hwnd: HWND) {
-        unsafe {
-            let _ = SendMessageW(
-                hwnd,
-                TTM_SETTIPBKCOLOR,
-                Some(WPARAM(colorref(self.background).0 as usize)),
-                None,
-            );
-            let _ = SendMessageW(
-                hwnd,
-                TTM_SETTIPTEXTCOLOR,
-                Some(WPARAM(colorref(self.text).0 as usize)),
-                None,
-            );
-        }
+        let color = |rgb| colorref(rgb).0 as usize;
+        set_number(hwnd, NumberMessage::Background, color(self.background), 0);
+        set_number(hwnd, NumberMessage::TextColor, color(self.text), 0);
     }
 }
 
@@ -113,9 +122,8 @@ fn colorref([r, g, b]: [u8; 3]) -> COLORREF {
 }
 
 pub(super) struct Tooltip {
-    hwnd: HWND,
+    window: OwnedWindow,
     owner: HWND,
-    instance: HINSTANCE,
     text: Vec<u16>,
     colors: TooltipColors,
     visible: bool,
@@ -128,88 +136,84 @@ pub(super) struct Tooltip {
 
 impl Tooltip {
     pub(super) fn new(owner: HWND, dark: bool) -> Result<Self, String> {
-        unsafe {
-            let controls = INITCOMMONCONTROLSEX {
-                dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
-                dwICC: ICC_WIN95_CLASSES,
-            };
-            if !InitCommonControlsEx(&controls).as_bool() {
-                return Err(format!(
-                    "InitCommonControlsEx failed: {}",
-                    Error::from_thread()
-                ));
-            }
-            let module = GetModuleHandleW(None)
-                .map_err(|error| format!("GetModuleHandleW failed: {error}"))?;
-            let hwnd = CreateWindowExW(
-                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-                TOOLTIPS_CLASSW,
-                windows::core::w!(""),
-                WINDOW_STYLE(WS_POPUP.0 | TTS_ALWAYSTIP | TTS_NOPREFIX),
-                0,
-                0,
-                1,
-                1,
-                Some(owner),
-                None,
-                Some(HINSTANCE(module.0)),
-                None,
-            )
-            .map_err(|error| format!("CreateWindowExW for taskbar tooltip failed: {error}"))?;
-            // Visual styles override the tooltip color messages. Disable them
-            // for this control so the explicit Windows light/dark palette is
-            // what actually reaches the screen instead of the default yellow.
-            let _ = SetWindowTheme(hwnd, windows::core::w!(""), windows::core::w!(""));
-            // Match the small-radius (4 px) corners of Windows 11 tooltips. Best effort: builds that
-            // predate the attribute reject it and keep square corners.
-            let corner = DWMWCP_ROUNDSMALL;
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_WINDOW_CORNER_PREFERENCE,
-                (&corner as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
-                std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
-            );
-            let _ = SendMessageW(
-                hwnd,
-                TTM_SETMAXTIPWIDTH,
-                Some(WPARAM(0)),
-                Some(LPARAM(MAX_TIP_WIDTH as isize)),
-            );
-            let colors = TooltipColors::for_theme(dark);
-            apply_margin(hwnd, owner);
-            let mut tooltip = Self {
-                hwnd,
-                owner,
-                instance: HINSTANCE(module.0),
-                text: " ".encode_utf16().chain(std::iter::once(0)).collect(),
-                colors,
-                visible: false,
-                last_position: None,
-                #[cfg(test)]
-                tracked: Vec::new(),
-            };
-            let mut info = tooltip.tool_info();
-            let added = SendMessageW(
-                hwnd,
-                TTM_ADDTOOLW,
-                None,
-                Some(LPARAM(&mut info as *mut TTTOOLINFOW as isize)),
-            );
-            let count = SendMessageW(hwnd, TTM_GETTOOLCOUNT, None, None);
-            if added.0 == 0 && count.0 == 0 {
-                let error = format!(
-                    "TTM_ADDTOOLW failed (added={}, count={}, cbSize={}): {}",
-                    added.0,
-                    count.0,
-                    info.cbSize,
-                    Error::from_thread()
-                );
-                let _ = DestroyWindow(hwnd);
-                return Err(error);
-            }
-            colors.apply(hwnd);
-            Ok(tooltip)
+        let controls = INITCOMMONCONTROLSEX {
+            dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
+            dwICC: ICC_WIN95_CLASSES,
+        };
+        // SAFETY: `controls` is initialized and carries its size.
+        if !unsafe { InitCommonControlsEx(&controls) }.as_bool() {
+            return Err(format!(
+                "InitCommonControlsEx failed: {}",
+                Error::from_thread()
+            ));
         }
+        let window = OwnedWindow::create(&WindowSpec {
+            class: "tooltips_class32",
+            ex_style: WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            style: WINDOW_STYLE(WS_POPUP.0 | TTS_ALWAYSTIP | TTS_NOPREFIX),
+            place: [0, 0, 1, 1],
+            owner: Some(owner),
+            ..Default::default()
+        })
+        .map_err(|error| format!("CreateWindowExW for taskbar tooltip failed: {error}"))?;
+        let hwnd = window.hwnd();
+        // Visual styles override the tooltip color messages. Disable them
+        // for this control so the explicit Windows light/dark palette is
+        // what actually reaches the screen instead of the default yellow.
+        // SAFETY: both strings are static.
+        let _ = unsafe { SetWindowTheme(hwnd, windows::core::w!(""), windows::core::w!("")) };
+        // Match the small-radius (4 px) corners of Windows 11 tooltips. Best effort: builds that
+        // predate the attribute reject it and keep square corners.
+        let _ = set_window_attribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &DWMWCP_ROUNDSMALL.0);
+        set_number(hwnd, NumberMessage::MaxWidth, 0, MAX_TIP_WIDTH as isize);
+        let colors = TooltipColors::for_theme(dark);
+        apply_margin(hwnd, owner);
+        let mut tooltip = Self {
+            window,
+            owner,
+            text: " ".encode_utf16().chain(std::iter::once(0)).collect(),
+            colors,
+            visible: false,
+            last_position: None,
+            #[cfg(test)]
+            tracked: Vec::new(),
+        };
+        let added = tooltip.send_tool(TTM_ADDTOOLW, 0);
+        let count = send(hwnd, TTM_GETTOOLCOUNT);
+        if added == 0 && count == 0 {
+            return Err(format!(
+                "TTM_ADDTOOLW failed (added={added}, count={count}, \
+                 cbSize={TOOL_INFO_CB_SIZE}): {}",
+                Error::from_thread()
+            ));
+        }
+        colors.apply(hwnd);
+        Ok(tooltip)
+    }
+
+    fn hwnd(&self) -> HWND {
+        self.window.hwnd()
+    }
+
+    /// Send one of the messages that describe the tool of this tooltip.
+    fn send_tool(&mut self, message: u32, wparam: usize) -> isize {
+        debug_assert!(matches!(
+            message,
+            TTM_ADDTOOLW | TTM_UPDATETIPTEXTW | TTM_TRACKACTIVATE
+        ));
+        let mut info = self.tool_info();
+        // SAFETY: these messages take a `TTTOOLINFOW` of the size it carries.
+        // The control uses it only during the message, and keeps its own copy
+        // of the text.
+        unsafe {
+            SendMessageW(
+                self.hwnd(),
+                message,
+                Some(WPARAM(wparam)),
+                Some(LPARAM(&raw mut info as isize)),
+            )
+        }
+        .0
     }
 
     pub(super) fn is_visible(&self) -> bool {
@@ -219,23 +223,13 @@ impl Tooltip {
     pub(super) fn show(&mut self, text: &str, dark: bool) {
         let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
         if !self.visible {
-            apply_margin(self.hwnd, self.owner);
+            apply_margin(self.hwnd(), self.owner);
         }
         let text_changed = self.text != wide;
         self.set_theme(dark);
         if text_changed {
             self.text = wide;
-            unsafe {
-                let mut info = self.tool_info();
-                // SAFETY: `info` and the text buffer remain alive for this
-                // synchronous message; the buffer is owned by `self` afterwards.
-                let _ = SendMessageW(
-                    self.hwnd,
-                    TTM_UPDATETIPTEXTW,
-                    None,
-                    Some(LPARAM(&mut info as *mut TTTOOLINFOW as isize)),
-                );
-            }
+            self.send_tool(TTM_UPDATETIPTEXTW, 0);
         }
 
         if !self.visible {
@@ -246,15 +240,7 @@ impl Tooltip {
             // the pass below moved it. Activate it parked off-screen instead,
             // then place it from its real size.
             self.track(PARKED_POSITION.0, PARKED_POSITION.1);
-            unsafe {
-                let mut info = self.tool_info();
-                let _ = SendMessageW(
-                    self.hwnd,
-                    TTM_TRACKACTIVATE,
-                    Some(WPARAM(1)),
-                    Some(LPARAM(&mut info as *mut TTTOOLINFOW as isize)),
-                );
-            }
+            self.send_tool(TTM_TRACKACTIVATE, 1);
             self.visible = true;
             self.last_position = None;
         }
@@ -269,15 +255,7 @@ impl Tooltip {
             self.last_position = None;
             return;
         }
-        unsafe {
-            let mut info = self.tool_info();
-            let _ = SendMessageW(
-                self.hwnd,
-                TTM_TRACKACTIVATE,
-                Some(WPARAM(0)),
-                Some(LPARAM(&mut info as *mut TTTOOLINFOW as isize)),
-            );
-        }
+        self.send_tool(TTM_TRACKACTIVATE, 0);
         self.visible = false;
         self.last_position = None;
     }
@@ -288,11 +266,9 @@ impl Tooltip {
             return;
         }
         self.colors = colors;
-        colors.apply(self.hwnd);
+        colors.apply(self.hwnd());
         if self.visible {
-            unsafe {
-                let _ = InvalidateRect(Some(self.hwnd), None, true);
-            }
+            let _ = InvalidateRect(Some(self.hwnd()), None, true);
         }
     }
 
@@ -303,16 +279,14 @@ impl Tooltip {
             right: 1,
             bottom: 1,
         };
-        unsafe {
-            let _ = GetClientRect(self.owner, &mut rect);
-        }
+        let _ = GetClientRect(self.owner, &mut rect);
         TTTOOLINFOW {
             cbSize: TOOL_INFO_CB_SIZE,
             uFlags: TTF_IDISHWND | TTF_TRACK | TTF_ABSOLUTE,
             hwnd: self.owner,
             uId: self.owner.0 as usize,
             rect,
-            hinst: self.instance,
+            hinst: own_instance(),
             lpszText: PWSTR(self.text.as_mut_ptr()),
             ..Default::default()
         }
@@ -323,14 +297,7 @@ impl Tooltip {
             return;
         }
         let packed = (x as u32 & 0xffff) | ((y as u32 & 0xffff) << 16);
-        unsafe {
-            let _ = SendMessageW(
-                self.hwnd,
-                TTM_TRACKPOSITION,
-                None,
-                Some(LPARAM(packed as isize)),
-            );
-        }
+        set_number(self.hwnd(), NumberMessage::Position, 0, packed as isize);
         self.last_position = Some((x, y));
         #[cfg(test)]
         self.tracked.push((x, y));
@@ -339,55 +306,44 @@ impl Tooltip {
     /// Place the tooltip from its current window size, so it must already be
     /// sized for the current text (see `show`).
     fn position(&mut self) {
-        unsafe {
-            let mut owner_rect = RECT::default();
-            let mut tip_rect = RECT::default();
-            if GetWindowRect(self.owner, &mut owner_rect).is_err()
-                || GetWindowRect(self.hwnd, &mut tip_rect).is_err()
-            {
-                return;
-            }
-            let width = (tip_rect.right - tip_rect.left).max(1);
-            let height = (tip_rect.bottom - tip_rect.top).max(1);
-            let monitor = MonitorFromWindow(self.owner, MONITOR_DEFAULTTONEAREST);
-            let mut info = MONITORINFO {
-                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            if !windows::Win32::Graphics::Gdi::GetMonitorInfoW(monitor, &mut info).as_bool() {
-                return;
-            }
-            let work = info.rcWork;
-            let max_x = (work.right - width).max(work.left);
-            // Anchor to the widget, not the pointer. A tooltip that follows
-            // every cursor update can move under the pointer and generate a
-            // leave/enter cycle of its own.
-            let x = (owner_rect.left + (owner_rect.right - owner_rect.left - width) / 2)
-                .clamp(work.left, max_x);
-            let above = owner_rect.top - height - 8;
-            let below = owner_rect.bottom + 8;
-            let max_y = (work.bottom - height).max(work.top);
-            let mut y = if above >= work.top { above } else { below };
-            y = y.clamp(work.top, max_y);
-            if intersects(x, y, width, height, owner_rect) {
-                y = below.clamp(work.top, max_y);
-            }
-            if intersects(x, y, width, height, owner_rect) {
-                y = above.clamp(work.top, max_y);
-            }
-            self.track(x, y);
+        let mut owner_rect = RECT::default();
+        let mut tip_rect = RECT::default();
+        if GetWindowRect(self.owner, &mut owner_rect).is_err()
+            || GetWindowRect(self.hwnd(), &mut tip_rect).is_err()
+        {
+            return;
         }
+        let width = (tip_rect.right - tip_rect.left).max(1);
+        let height = (tip_rect.bottom - tip_rect.top).max(1);
+        let monitor = MonitorFromWindow(self.owner, MONITOR_DEFAULTTONEAREST);
+        let Some(info) = crate::win::win32::api::GetMonitorInfoW(monitor) else {
+            return;
+        };
+        let work = info.rcWork;
+        let max_x = (work.right - width).max(work.left);
+        // Anchor to the widget, not the pointer. A tooltip that follows
+        // every cursor update can move under the pointer and generate a
+        // leave/enter cycle of its own.
+        let x = (owner_rect.left + (owner_rect.right - owner_rect.left - width) / 2)
+            .clamp(work.left, max_x);
+        let above = owner_rect.top - height - 8;
+        let below = owner_rect.bottom + 8;
+        let max_y = (work.bottom - height).max(work.top);
+        let mut y = if above >= work.top { above } else { below };
+        y = y.clamp(work.top, max_y);
+        if intersects(x, y, width, height, owner_rect) {
+            y = below.clamp(work.top, max_y);
+        }
+        if intersects(x, y, width, height, owner_rect) {
+            y = above.clamp(work.top, max_y);
+        }
+        self.track(x, y);
     }
 }
 
 impl Drop for Tooltip {
     fn drop(&mut self) {
         self.hide();
-        unsafe {
-            if IsWindow(Some(self.hwnd)).as_bool() {
-                let _ = DestroyWindow(self.hwnd);
-            }
-        }
     }
 }
 
@@ -398,6 +354,23 @@ fn intersects(x: i32, y: i32, width: i32, height: i32, other: RECT) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::win::win32::com;
+    use crate::win::win32::info::window_attribute;
+    use windows::Win32::System::Com::COINIT_APARTMENTTHREADED;
+
+    /// A window in the place of the widget; the test destroys it.
+    fn owner_window() -> HWND {
+        OwnedWindow::create(&WindowSpec {
+            class: "STATIC",
+            title: "Tooltip owner",
+            ex_style: WS_EX_TOOLWINDOW,
+            style: WS_POPUP,
+            place: [100, 100, 320, 48],
+            owner: None,
+        })
+        .expect("owner window")
+        .into_raw()
+    }
 
     #[test]
     fn intersection_rejects_touching_edges() {
@@ -426,68 +399,37 @@ mod tests {
     #[test]
     fn tracking_tooltip_shows_and_hides_a_native_window() {
         use crate::win::taskbar_monitor::test_support::TestWindows;
-        use windows::Win32::System::Com::{
-            COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize,
-        };
+        use crate::win::win32::api::{IsWindowVisible, ShowWindow};
         use windows::Win32::UI::Controls::{TTM_GETMARGIN, TTM_GETTIPBKCOLOR, TTM_GETTIPTEXTCOLOR};
-        use windows::Win32::UI::WindowsAndMessaging::{
-            IsWindowVisible, SW_SHOWNOACTIVATE, ShowWindow,
-        };
-        use windows::core::w;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNOACTIVATE;
 
-        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-        let module = unsafe { GetModuleHandleW(None) }.expect("module handle");
-        let owner = unsafe {
-            CreateWindowExW(
-                WS_EX_TOOLWINDOW,
-                w!("STATIC"),
-                w!("Tooltip owner"),
-                WS_POPUP,
-                100,
-                100,
-                320,
-                48,
-                None,
-                None,
-                Some(HINSTANCE(module.0)),
-                None,
-            )
-        }
-        .expect("owner window");
+        com::ensure(COINIT_APARTMENTTHREADED);
+        let owner = owner_window();
         let _windows = TestWindows(vec![owner]);
-        unsafe {
-            let _ = ShowWindow(owner, SW_SHOWNOACTIVATE);
-        }
+        let _ = ShowWindow(owner, SW_SHOWNOACTIVATE);
 
         let mut tooltip = Tooltip::new(owner, true).expect("tracking tooltip creation");
         // Windows 11 accepts the corner preference; older builds reject it, in
         // which case the readback itself fails and there is nothing to check.
-        let mut corner = DWM_WINDOW_CORNER_PREFERENCE::default();
-        let readback = unsafe {
-            windows::Win32::Graphics::Dwm::DwmGetWindowAttribute(
-                tooltip.hwnd,
-                DWMWA_WINDOW_CORNER_PREFERENCE,
-                (&mut corner as *mut DWM_WINDOW_CORNER_PREFERENCE).cast(),
-                std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
-            )
-        };
-        if readback.is_ok() {
+        if let Ok(corner) = window_attribute::<i32>(tooltip.hwnd(), DWMWA_WINDOW_CORNER_PREFERENCE)
+        {
             assert_eq!(
-                corner, DWMWCP_ROUNDSMALL,
+                corner, DWMWCP_ROUNDSMALL.0,
                 "tooltip must request small rounded corners"
             );
         }
         tooltip.show("C: 49 GB free of 100 GB", true);
         let mut margin = RECT::default();
+        // SAFETY: the control writes one rectangle.
         unsafe {
             SendMessageW(
-                tooltip.hwnd,
+                tooltip.hwnd(),
                 TTM_GETMARGIN,
                 None,
                 Some(LPARAM(&mut margin as *mut RECT as isize)),
             );
         }
-        let expected = margin_for_dpi(unsafe { GetDpiForWindow(owner) });
+        let expected = margin_for_dpi(GetDpiForWindow(owner));
         assert_eq!(
             (margin.left, margin.top, margin.right, margin.bottom),
             (expected.left, expected.top, expected.right, expected.bottom),
@@ -495,29 +437,28 @@ mod tests {
         );
         assert!(tooltip.is_visible());
         assert!(
-            unsafe { IsWindowVisible(tooltip.hwnd) }.as_bool(),
+            IsWindowVisible(tooltip.hwnd()).as_bool(),
             "the native tooltip window must be visible after show"
         );
         assert_eq!(
-            unsafe { SendMessageW(tooltip.hwnd, TTM_GETTIPBKCOLOR, None, None) }.0 as u32,
+            send(tooltip.hwnd(), TTM_GETTIPBKCOLOR) as u32,
             colorref([0x2b, 0x2b, 0x2b]).0
         );
         assert_eq!(
-            unsafe { SendMessageW(tooltip.hwnd, TTM_GETTIPTEXTCOLOR, None, None) }.0 as u32,
+            send(tooltip.hwnd(), TTM_GETTIPTEXTCOLOR) as u32,
             colorref([0xff, 0xff, 0xff]).0
         );
         tooltip.show("C: 49 GB free of 100 GB", false);
         assert_eq!(
-            unsafe { SendMessageW(tooltip.hwnd, TTM_GETTIPBKCOLOR, None, None) }.0 as u32,
+            send(tooltip.hwnd(), TTM_GETTIPBKCOLOR) as u32,
             colorref([0xff, 0xff, 0xff]).0
         );
         assert_eq!(
-            unsafe { SendMessageW(tooltip.hwnd, TTM_GETTIPTEXTCOLOR, None, None) }.0 as u32,
+            send(tooltip.hwnd(), TTM_GETTIPTEXTCOLOR) as u32,
             colorref([0x1a, 0x1a, 0x1a]).0
         );
         tooltip.hide();
-        assert!(!unsafe { IsWindowVisible(tooltip.hwnd) }.as_bool());
-        unsafe { CoUninitialize() };
+        assert!(!IsWindowVisible(tooltip.hwnd()).as_bool());
     }
 
     /// Regression: a freshly created tooltip window is 1x1, and a later show
@@ -528,35 +469,13 @@ mod tests {
     #[test]
     fn first_show_places_tooltip_once_outside_owner() {
         use crate::win::taskbar_monitor::test_support::TestWindows;
-        use windows::Win32::System::Com::{
-            COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize,
-        };
-        use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWNOACTIVATE, ShowWindow};
-        use windows::core::w;
+        use crate::win::win32::api::ShowWindow;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNOACTIVATE;
 
-        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-        let module = unsafe { GetModuleHandleW(None) }.expect("module handle");
-        let owner = unsafe {
-            CreateWindowExW(
-                WS_EX_TOOLWINDOW,
-                w!("STATIC"),
-                w!("Tooltip owner"),
-                WS_POPUP,
-                100,
-                100,
-                320,
-                48,
-                None,
-                None,
-                Some(HINSTANCE(module.0)),
-                None,
-            )
-        }
-        .expect("owner window");
+        com::ensure(COINIT_APARTMENTTHREADED);
+        let owner = owner_window();
         let _windows = TestWindows(vec![owner]);
-        unsafe {
-            let _ = ShowWindow(owner, SW_SHOWNOACTIVATE);
-        }
+        let _ = ShowWindow(owner, SW_SHOWNOACTIVATE);
 
         let mut tooltip = Tooltip::new(owner, true).expect("tracking tooltip creation");
         let text = "C: 49 GB free of 100 GB\nD: 700 GB free of 1000 GB";
@@ -569,10 +488,8 @@ mod tests {
 
             let mut owner_rect = RECT::default();
             let mut tip_rect = RECT::default();
-            unsafe {
-                GetWindowRect(owner, &mut owner_rect).expect("owner rect");
-                GetWindowRect(tooltip.hwnd, &mut tip_rect).expect("tooltip rect");
-            }
+            GetWindowRect(owner, &mut owner_rect).expect("owner rect");
+            GetWindowRect(tooltip.hwnd(), &mut tip_rect).expect("tooltip rect");
             assert_eq!(
                 tooltip.tracked.first(),
                 Some(&PARKED_POSITION),
@@ -600,7 +517,6 @@ mod tests {
                 "tooltip {tip_rect:?} overlaps owner {owner_rect:?}"
             );
         }
-        unsafe { CoUninitialize() };
     }
 
     #[test]
@@ -609,38 +525,14 @@ mod tests {
         use crate::win::taskbar_monitor::SharedState;
         use crate::win::taskbar_monitor::test_support::{TestWindows, test_window_ctx};
         use crate::win::taskbar_monitor::visibility::Visibility;
+        use crate::win::win32::api::{IsWindowVisible, ShowWindow};
         use std::sync::{Arc, Mutex};
-        use windows::Win32::System::Com::{
-            COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize,
-        };
-        use windows::Win32::UI::WindowsAndMessaging::{
-            IsWindowVisible, SW_SHOWNOACTIVATE, ShowWindow,
-        };
-        use windows::core::w;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNOACTIVATE;
 
-        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-        let module = unsafe { GetModuleHandleW(None) }.expect("module handle");
-        let owner = unsafe {
-            CreateWindowExW(
-                WS_EX_TOOLWINDOW,
-                w!("STATIC"),
-                w!("Tooltip owner"),
-                WS_POPUP,
-                100,
-                100,
-                320,
-                48,
-                None,
-                None,
-                Some(HINSTANCE(module.0)),
-                None,
-            )
-        }
-        .expect("owner window");
+        com::ensure(COINIT_APARTMENTTHREADED);
+        let owner = owner_window();
         let _windows = TestWindows(vec![owner]);
-        unsafe {
-            let _ = ShowWindow(owner, SW_SHOWNOACTIVATE);
-        }
+        let _ = ShowWindow(owner, SW_SHOWNOACTIVATE);
 
         const GIB: u64 = 1024 * 1024 * 1024;
         let mut ctx = test_window_ctx(owner, false);
@@ -663,11 +555,10 @@ mod tests {
         ctx.state.visibility = Visibility::Shown;
         ctx.show_tooltip();
         assert!(ctx.tooltip_visible());
-        let tooltip_hwnd = ctx.tooltip.as_ref().expect("tooltip").hwnd;
-        assert!(unsafe { IsWindowVisible(tooltip_hwnd) }.as_bool());
+        let tooltip_hwnd = ctx.tooltip.as_ref().expect("tooltip").hwnd();
+        assert!(IsWindowVisible(tooltip_hwnd).as_bool());
         ctx.hide_tooltip();
-        assert!(!unsafe { IsWindowVisible(tooltip_hwnd) }.as_bool());
+        assert!(!IsWindowVisible(tooltip_hwnd).as_bool());
         drop(ctx);
-        unsafe { CoUninitialize() };
     }
 }

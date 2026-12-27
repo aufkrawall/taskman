@@ -7,6 +7,8 @@
 //! Windows runs it under SCM as LocalSystem. Linux runs it as the
 //! `taskman-core.service` system unit, whose `ExecStart` passes `--run`.
 
+#![forbid(unsafe_code)]
+
 #[cfg(target_os = "linux")]
 fn main() {
     linux_service::main();

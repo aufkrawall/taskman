@@ -33,12 +33,10 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1,
 };
-use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
-use windows::Win32::System::Registry::{
-    HKEY_LOCAL_MACHINE, KEY_READ, REG_BINARY, REG_QWORD, REG_SZ, RegCloseKey, RegOpenKeyExW,
-    RegQueryValueExW,
-};
-use windows::core::{GUID, HRESULT, IUnknown, Interface, PCWSTR, s, w};
+use windows::core::{GUID, HRESULT, IUnknown, Interface};
+
+use super::win32::module::Library;
+use super::win32::registry::{self, LOCAL_MACHINE, Type};
 
 /// Static adapter info (name, VRAM, LUID, PCI/driver/DirectX metadata).
 #[derive(Debug, Clone, Default)]
@@ -131,7 +129,6 @@ struct D3dkmtAdapterPerfData {
     power_state_override: u8,
 }
 
-type FarProc = unsafe extern "system" fn() -> isize;
 type FnOpenAdapterFromLuid = unsafe extern "system" fn(*mut D3dkmtOpenAdapterFromLuid) -> i32;
 type FnQueryAdapterInfo = unsafe extern "system" fn(*const D3dkmtQueryAdapterInfo) -> i32;
 type FnCloseAdapter = unsafe extern "system" fn(*const D3dkmtCloseAdapter) -> i32;
@@ -144,18 +141,17 @@ struct D3dkmtApi {
 
 fn d3dkmt_api() -> Option<&'static D3dkmtApi> {
     static API: OnceLock<Option<D3dkmtApi>> = OnceLock::new();
-    API.get_or_init(|| unsafe {
-        let gdi32 = GetModuleHandleW(w!("gdi32.dll"))
-            .ok()
-            .or_else(|| LoadLibraryW(w!("gdi32.dll")).ok())?;
-        let open = GetProcAddress(gdi32, s!("D3DKMTOpenAdapterFromLuid"))?;
-        let query = GetProcAddress(gdi32, s!("D3DKMTQueryAdapterInfo"))?;
-        let close = GetProcAddress(gdi32, s!("D3DKMTCloseAdapter"))?;
-        Some(D3dkmtApi {
-            open_from_luid: std::mem::transmute::<FarProc, FnOpenAdapterFromLuid>(open),
-            query_adapter_info: std::mem::transmute::<FarProc, FnQueryAdapterInfo>(query),
-            close_adapter: std::mem::transmute::<FarProc, FnCloseAdapter>(close),
-        })
+    API.get_or_init(|| {
+        let gdi32 = Library::load_system("gdi32.dll").ok()?;
+        // SAFETY: each field's type is the documented signature of the export
+        // it is loaded from.
+        unsafe {
+            Some(D3dkmtApi {
+                open_from_luid: gdi32.export(c"D3DKMTOpenAdapterFromLuid")?,
+                query_adapter_info: gdi32.export(c"D3DKMTQueryAdapterInfo")?,
+                close_adapter: gdi32.export(c"D3DKMTCloseAdapter")?,
+            })
+        }
     })
     .as_ref()
 }
@@ -175,6 +171,7 @@ impl D3dkmtAdapter {
             },
             h_adapter: 0,
         };
+        // SAFETY: `arg` is the structure this call reads and completes.
         let status = unsafe { (api.open_from_luid)(&raw mut arg) };
         if status == 0 && arg.h_adapter != 0 {
             Some(Self {
@@ -193,6 +190,8 @@ impl D3dkmtAdapter {
             private_driver_data: (&raw mut *out).cast(),
             private_driver_data_size: std::mem::size_of::<T>() as u32,
         };
+        // SAFETY: the adapter is open, and the data pointer and its size
+        // describe `out`. Every `T` used here is plain integers.
         unsafe { (self.api.query_adapter_info)(&raw const info) == 0 }
     }
 }
@@ -202,6 +201,7 @@ impl Drop for D3dkmtAdapter {
         let close = D3dkmtCloseAdapter {
             h_adapter: self.handle,
         };
+        // SAFETY: the adapter was opened by `open` and is closed once.
         unsafe {
             let _ = (self.api.close_adapter)(&raw const close);
         }
@@ -309,99 +309,34 @@ fn strip_registry_machine_prefix(path: &str) -> &str {
 }
 
 fn read_adapter_reg_details_from_hklm(subkey: &str) -> (Option<i64>, Option<u64>) {
-    let subkey_w: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
-    unsafe {
-        let mut key = Default::default();
-        if RegOpenKeyExW(
-            HKEY_LOCAL_MACHINE,
-            PCWSTR(subkey_w.as_ptr()),
-            None,
-            KEY_READ,
-            &mut key,
-        )
-        .is_err()
-        {
-            return (None, None);
-        }
+    let Ok(key) = LOCAL_MACHINE.open(subkey) else {
+        return (None, None);
+    };
+    let eight_bytes = |name: &str, types: &[Type]| {
+        let value = key.get_value(name).ok()?;
+        let bytes: [u8; 8] = value[..].try_into().ok()?;
+        types
+            .contains(&value.ty())
+            .then_some(u64::from_le_bytes(bytes))
+    };
 
-        let mut date_out = None;
+    // Primary: `DriverDateData` is an 8-byte REG_BINARY FILETIME.
+    // Fallback: `DriverDate` REG_SZ in "MM-DD-YYYY" format.
+    let date = eight_bytes("DriverDateData", &[Type::Bytes])
+        .and_then(filetime_to_epoch_s)
+        .or_else(|| {
+            let value = key.get_value("DriverDate").ok()?;
+            (value.ty() == Type::String)
+                .then(|| parse_driver_date_str(&registry::decode(&value)))
+                .flatten()
+        });
 
-        // Primary: `DriverDateData` is an 8-byte REG_BINARY FILETIME.
-        let mut kind = REG_BINARY;
-        let mut ft_bytes = [0u8; 8];
-        let mut len = ft_bytes.len() as u32;
-        if RegQueryValueExW(
-            key,
-            w!("DriverDateData"),
-            None,
-            Some(&mut kind),
-            Some(ft_bytes.as_mut_ptr()),
-            Some(&mut len),
-        )
-        .is_ok()
-            && kind == REG_BINARY
-            && len == 8
-        {
-            date_out = filetime_to_epoch_s(u64::from_le_bytes(ft_bytes));
-        }
-
-        // Fallback: `DriverDate` REG_SZ in "MM-DD-YYYY" format.
-        if date_out.is_none() {
-            let mut str_kind = REG_SZ;
-            let mut bytes = 0u32;
-            if RegQueryValueExW(
-                key,
-                w!("DriverDate"),
-                None,
-                Some(&mut str_kind),
-                None,
-                Some(&mut bytes),
-            )
-            .is_ok()
-                && str_kind == REG_SZ
-                && (2..=256).contains(&bytes)
-                && bytes.is_multiple_of(2)
-            {
-                let mut raw = vec![0u16; (bytes / 2) as usize];
-                if RegQueryValueExW(
-                    key,
-                    w!("DriverDate"),
-                    None,
-                    Some(&mut str_kind),
-                    Some(raw.as_mut_ptr().cast()),
-                    Some(&mut bytes),
-                )
-                .is_ok()
-                {
-                    date_out = parse_driver_date_str(&utf16_to_string(&raw));
-                }
-            }
-        }
-
-        // Physical VRAM reported by the driver before WDDM/GSP deduction.
-        let mut vram_kind = REG_QWORD;
-        let mut qw_bytes = [0u8; 8];
-        let mut qw_len = qw_bytes.len() as u32;
-        let total_vram = if RegQueryValueExW(
-            key,
-            w!("HardwareInformation.qwMemorySize"),
-            None,
-            Some(&mut vram_kind),
-            Some(qw_bytes.as_mut_ptr()),
-            Some(&mut qw_len),
-        )
-        .is_ok()
-            && (vram_kind == REG_QWORD || vram_kind == REG_BINARY)
-            && qw_len == 8
-        {
-            Some(u64::from_le_bytes(qw_bytes))
-        } else {
-            None
-        };
-
-        let _ = RegCloseKey(key);
-        (date_out, total_vram)
-    }
+    // Physical VRAM reported by the driver before WDDM/GSP deduction.
+    let vram = eight_bytes(
+        "HardwareInformation.qwMemorySize",
+        &[Type::U64, Type::Bytes],
+    );
+    (date, vram)
 }
 
 fn filetime_to_epoch_s(ft: u64) -> Option<i64> {
@@ -447,10 +382,10 @@ type FnD3d12CreateDevice = unsafe extern "system" fn(
 
 fn d3d12_create_device_fn() -> Option<FnD3d12CreateDevice> {
     static FN: OnceLock<Option<FnD3d12CreateDevice>> = OnceLock::new();
-    *FN.get_or_init(|| unsafe {
-        let dll = LoadLibraryW(w!("d3d12.dll")).ok()?;
-        let proc = GetProcAddress(dll, s!("D3D12CreateDevice"))?;
-        Some(std::mem::transmute::<FarProc, FnD3d12CreateDevice>(proc))
+    *FN.get_or_init(|| {
+        let d3d12 = Library::load_system("d3d12.dll").ok()?;
+        // SAFETY: the type is the documented signature.
+        unsafe { d3d12.export(c"D3D12CreateDevice") }
     })
 }
 
@@ -476,6 +411,9 @@ fn query_directx_version(adapter: &IDXGIAdapter1, is_software: bool) -> String {
     let Ok(unk) = adapter.cast::<IUnknown>() else {
         return String::new();
     };
+    // SAFETY: `raw_dev` is a live output that on success holds one reference to
+    // the interface asked for, which `from_raw` takes over. `data` and the
+    // `levels` it points to outlive the query, whose size matches `data`.
     unsafe {
         let mut raw_dev: *mut std::ffi::c_void = std::ptr::null_mut();
         let hr = create_device(
@@ -523,6 +461,7 @@ fn query_directx_version(adapter: &IDXGIAdapter1, is_software: bool) -> String {
 /// ran. [`filter_adapters`] picks the set that is displayed.
 pub fn adapters() -> Vec<AdapterInfo> {
     let mut out = Vec::new();
+    // SAFETY: COM calls on interfaces this function holds a reference to.
     unsafe {
         let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
             tracing::debug!("CreateDXGIFactory1 failed; no adapter info");

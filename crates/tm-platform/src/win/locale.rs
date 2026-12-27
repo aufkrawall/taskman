@@ -7,14 +7,14 @@ use tm_core::locale::{DateOrder, LocaleFmt};
 /// decimal separator, grouping flag and short-date pattern with
 /// `GetLocaleInfoEx`. Returns None when unavailable (falls back to env vars).
 pub fn detect_locale() -> Option<LocaleFmt> {
+    use crate::win::win32::api::GetUserDefaultLocaleName;
     use windows::Win32::Globalization::{
-        GetLocaleInfoEx, GetUserDefaultLocaleName, LOCALE_SDECIMAL, LOCALE_SGROUPING,
-        LOCALE_SSHORTDATE,
+        GetLocaleInfoEx, LOCALE_SDECIMAL, LOCALE_SGROUPING, LOCALE_SSHORTDATE,
     };
     use windows::core::PCWSTR;
 
     let mut buf = [0u16; 85]; // LOCALE_NAME_MAX_LENGTH
-    let len = unsafe { GetUserDefaultLocaleName(&mut buf) };
+    let len = GetUserDefaultLocaleName(&mut buf);
     if len <= 1 {
         return None;
     }
@@ -24,7 +24,9 @@ pub fn detect_locale() -> Option<LocaleFmt> {
 
     let info = |lcid: u32| -> Option<String> {
         let mut out = [0u16; 80];
-        let n = unsafe { GetLocaleInfoEx(PCWSTR::from_raw(name.as_ptr()), lcid, Some(&mut out)) };
+        // SAFETY: `buf` holds the NUL-terminated name, and the slice carries
+        // its own length.
+        let n = unsafe { GetLocaleInfoEx(PCWSTR(buf.as_ptr()), lcid, Some(&mut out)) };
         (n > 0).then(|| String::from_utf16_lossy(&out[..n as usize - 1]))
     };
 

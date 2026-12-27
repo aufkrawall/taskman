@@ -4,41 +4,38 @@
 use crate::actions::{MODULE_UNLOAD_SINGLE_RELEASE_MARKER, ModuleUnloadOutcome, ProcessModule};
 use tm_core::error::{Result, TmError};
 use tm_core::model::PriorityClass;
-use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, FILETIME, HANDLE,
-};
+use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, FILETIME, HANDLE};
 use windows::Win32::System::Threading as th;
 use windows::Win32::UI::Shell::ShellExecuteExW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::PCWSTR;
 
-fn open_process(pid: u32, access: th::PROCESS_ACCESS_RIGHTS) -> Result<HANDLE> {
-    unsafe {
-        let h = th::OpenProcess(access, false, pid).map_err(|e| {
-            // windows-rs reports the Win32 error as an HRESULT (0x80070057),
-            // never as the bare 87 a raw comparison would expect.
-            if e.code() == ERROR_INVALID_PARAMETER.to_hresult() {
-                TmError::ProcessNotFound { pid }
-            } else {
-                TmError::platform("OpenProcess", e.to_string())
-            }
-        })?;
-        Ok(h)
-    }
+use super::win32::api::{self, GetCurrentProcess, WaitForSingleObject};
+use super::win32::module::Library;
+use super::win32::scm::Manager;
+use super::win32::security::{self, Sid};
+use super::win32::{OwnedHandle, RawWin32, from_wide, handle, info, wide};
+
+fn open_process(pid: u32, access: th::PROCESS_ACCESS_RIGHTS) -> Result<OwnedHandle> {
+    handle::open_process(access, pid).map_err(|e| {
+        // windows-rs reports the Win32 error as an HRESULT (0x80070057),
+        // never as the bare 87 a raw comparison would expect.
+        if e.code() == ERROR_INVALID_PARAMETER.to_hresult() {
+            TmError::ProcessNotFound { pid }
+        } else {
+            TmError::platform("OpenProcess", e.to_string())
+        }
+    })
 }
 
 /// Raw 100 ns creation timestamp of the process object a HANDLE refers to.
 fn creation_filetime_from_handle(h: HANDLE) -> Option<u64> {
-    unsafe {
-        let mut create = FILETIME::default();
-        let mut exit = FILETIME::default();
-        let mut kernel = FILETIME::default();
-        let mut user = FILETIME::default();
-        if th::GetProcessTimes(h, &mut create, &mut exit, &mut kernel, &mut user).is_err() {
-            return None;
-        }
-        Some((u64::from(create.dwHighDateTime) << 32) | u64::from(create.dwLowDateTime))
-    }
+    let mut create = FILETIME::default();
+    let mut exit = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    api::GetProcessTimes(h, &mut create, &mut exit, &mut kernel, &mut user).ok()?;
+    Some((u64::from(create.dwHighDateTime) << 32) | u64::from(create.dwLowDateTime))
 }
 
 /// Creation time in 100-ns Unix ticks for matching sampler identities. It is
@@ -53,17 +50,8 @@ pub(crate) fn creation_epoch_of_pid(pid: u32) -> Option<i64> {
     if pid <= 4 {
         return None;
     }
-    unsafe {
-        let handle = windows::Win32::System::Threading::OpenProcess(
-            windows::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION,
-            false,
-            pid,
-        )
-        .ok()?;
-        let created = creation_epoch_from_handle(handle);
-        let _ = windows::Win32::Foundation::CloseHandle(handle);
-        created
-    }
+    let process = open_process(pid, th::PROCESS_QUERY_LIMITED_INFORMATION).ok()?;
+    creation_epoch_from_handle(process.raw())
 }
 
 /// Raw FILETIME -> 100-ns ticks since the Unix epoch.
@@ -94,7 +82,7 @@ fn refuse_critical_handle(pid: u32, process: HANDLE) -> Result<()> {
         ));
     }
     let mut critical = windows::core::BOOL::default();
-    unsafe { th::IsProcessCritical(process, &mut critical) }
+    api::IsProcessCritical(process, &mut critical)
         .map_err(|error| TmError::platform("IsProcessCritical", error.to_string()))?;
     if critical.as_bool() {
         return Err(TmError::platform(
@@ -110,13 +98,10 @@ fn refuse_critical_handle(pid: u32, process: HANDLE) -> Result<()> {
 /// Protected processes refuse the open, but those are core OS images whose
 /// names already classify them (and their handles could not be acted on).
 pub fn is_critical(pid: u32) -> Option<bool> {
-    unsafe {
-        let handle = open_process(pid, th::PROCESS_QUERY_LIMITED_INFORMATION).ok()?;
-        let mut critical = windows::core::BOOL::default();
-        let ok = th::IsProcessCritical(handle, &mut critical).is_ok();
-        let _ = CloseHandle(handle);
-        ok.then(|| critical.as_bool())
-    }
+    let process = open_process(pid, th::PROCESS_QUERY_LIMITED_INFORMATION).ok()?;
+    let mut critical = windows::core::BOOL::default();
+    api::IsProcessCritical(process.raw(), &mut critical).ok()?;
+    Some(critical.as_bool())
 }
 
 /// Refuse a scheduling or lifetime change aimed at TaskMan's own process.
@@ -152,19 +137,14 @@ fn open_destructive_process_verified(
     pid: u32,
     access: th::PROCESS_ACCESS_RIGHTS,
     expected_start_epoch_s: Option<i64>,
-) -> Result<HANDLE> {
+) -> Result<OwnedHandle> {
     let _debug_priv = acquire_debug_privilege();
     let process = open_process_verified(
         pid,
         access | th::PROCESS_QUERY_LIMITED_INFORMATION,
         expected_start_epoch_s,
     )?;
-    if let Err(error) = refuse_critical_handle(pid, process) {
-        unsafe {
-            let _ = CloseHandle(process);
-        }
-        return Err(error);
-    }
+    refuse_critical_handle(pid, process.raw())?;
     Ok(process)
 }
 
@@ -177,16 +157,13 @@ pub(crate) fn open_process_verified(
     pid: u32,
     access: th::PROCESS_ACCESS_RIGHTS,
     expected_start_epoch_s: Option<i64>,
-) -> Result<HANDLE> {
+) -> Result<OwnedHandle> {
     // Query access is needed for the creation-time check; it is grantable
     // wherever the destructive rights below are.
     let h = open_process(pid, access | th::PROCESS_QUERY_LIMITED_INFORMATION)?;
     if let Some(expected) = expected_start_epoch_s {
-        let actual = creation_epoch_from_handle(h);
+        let actual = creation_epoch_from_handle(h.raw());
         if !creation_matches(expected, actual) {
-            unsafe {
-                let _ = CloseHandle(h);
-            }
             return Err(TmError::ProcessNotFound { pid });
         }
     }
@@ -262,17 +239,13 @@ pub struct ProcessParentInfo {
 }
 
 fn process_protection_level(process: HANDLE) -> Option<ProcessProtectionLevel> {
-    let mut info = th::PROCESS_PROTECTION_LEVEL_INFORMATION::default();
-    unsafe {
-        th::GetProcessInformation(
-            process,
-            th::ProcessProtectionLevelInfo,
-            &mut info as *mut _ as *mut std::ffi::c_void,
-            std::mem::size_of::<th::PROCESS_PROTECTION_LEVEL_INFORMATION>() as u32,
-        )
-    }
-    .ok()?;
-    let level = info.ProtectionLevel;
+    let level = info::process_information(
+        process,
+        th::ProcessProtectionLevelInfo,
+        th::PROCESS_PROTECTION_LEVEL_INFORMATION::default(),
+    )
+    .ok()?
+    .ProtectionLevel;
     Some(if level == th::PROTECTION_LEVEL_NONE {
         ProcessProtectionLevel::None
     } else if level == th::PROTECTION_LEVEL_AUTHENTICODE {
@@ -309,17 +282,7 @@ fn process_machine_type(process: HANDLE) -> Option<ProcessMachineType> {
 }
 
 fn mitigation_flags(process: HANDLE, policy: th::PROCESS_MITIGATION_POLICY) -> Option<u32> {
-    let mut flags = 0u32;
-    unsafe {
-        th::GetProcessMitigationPolicy(
-            process,
-            policy,
-            &mut flags as *mut u32 as *mut std::ffi::c_void,
-            std::mem::size_of::<u32>(),
-        )
-    }
-    .ok()
-    .map(|()| flags)
+    info::mitigation_policy(process, policy).ok()
 }
 
 pub(crate) fn is_protected_level(level: Option<ProcessProtectionLevel>) -> bool {
@@ -343,11 +306,7 @@ pub(crate) fn check_protected_process(
         th::PROCESS_QUERY_LIMITED_INFORMATION,
         expected_start_epoch_s,
     ) {
-        Ok(handle) => {
-            let protected = is_protected_level(process_protection_level(handle));
-            let _ = unsafe { CloseHandle(handle) };
-            Ok(protected)
-        }
+        Ok(process) => Ok(is_protected_level(process_protection_level(process.raw()))),
         Err(TmError::ProcessNotFound { pid }) => Err(TmError::ProcessNotFound { pid }),
         Err(_) => Ok(false),
     }
@@ -390,7 +349,7 @@ pub fn process_security_info(
     // targets may grant only LIMITED_INFORMATION, so degrade to that handle
     // and leave unsupported individual fields as None instead of failing the
     // entire dialog.
-    let process = open_process_verified(pid, th::PROCESS_QUERY_INFORMATION, expected_start_epoch_s)
+    let target = open_process_verified(pid, th::PROCESS_QUERY_INFORMATION, expected_start_epoch_s)
         .or_else(|_| {
             open_process_verified(
                 pid,
@@ -398,19 +357,19 @@ pub fn process_security_info(
                 expected_start_epoch_s,
             )
         })?;
-    let result = {
+    let process = target.raw();
+    {
         let protection = process_protection_level(process);
         let machine = process_machine_type(process);
 
         let mut critical = windows::core::BOOL::default();
-        let critical = unsafe { th::IsProcessCritical(process, &mut critical) }
+        let critical = api::IsProcessCritical(process, &mut critical)
             .ok()
             .map(|()| critical.as_bool());
 
         let mut dep_flags = 0u32;
         let mut dep_permanent = windows::core::BOOL::default();
-        let dep_ok =
-            unsafe { th::GetProcessDEPPolicy(process, &mut dep_flags, &mut dep_permanent) }.is_ok();
+        let dep_ok = api::GetProcessDEPPolicy(process, &mut dep_flags, &mut dep_permanent).is_ok();
 
         Ok(ProcessSecurityInfo {
             protection,
@@ -434,9 +393,7 @@ pub fn process_security_info(
             payload_restriction: mitigation_flags(process, th::ProcessPayloadRestrictionPolicy),
             parent: query_process_parent_info(process),
         })
-    };
-    let _ = unsafe { CloseHandle(process) };
-    result
+    }
 }
 
 /// Resolve parent process metadata (executable name, version description, path,
@@ -460,55 +417,28 @@ pub fn resolve_parent_process_info(parent_pid: u32, child_start: Option<i64>) ->
 
     // Try opening parent process with PROCESS_QUERY_LIMITED_INFORMATION
     let parent_handle = open_process(parent_pid, th::PROCESS_QUERY_LIMITED_INFORMATION);
-    if let Ok(ph) = parent_handle {
+    if let Ok(parent) = parent_handle {
+        let ph = parent.raw();
         if !tm_core::model::parent_start_is_plausible(creation_epoch_from_handle(ph), child_start) {
-            unsafe {
-                let _ = CloseHandle(ph);
-            }
             return gone();
         }
         const STILL_ACTIVE: u32 = 259;
         let mut exit_code = 0u32;
-        let alive = unsafe { th::GetExitCodeProcess(ph, &mut exit_code) }.is_ok()
-            && exit_code == STILL_ACTIVE;
+        let alive =
+            api::GetExitCodeProcess(ph, &mut exit_code).is_ok() && exit_code == STILL_ACTIVE;
 
-        // Try standard Win32 path format first
-        let mut buffer = vec![0u16; 32768];
-        let mut length = buffer.len() as u32;
-        let res = unsafe {
-            th::QueryFullProcessImageNameW(
-                ph,
-                Default::default(),
-                windows::core::PWSTR(buffer.as_mut_ptr()),
-                &mut length,
-            )
+        // For a terminated process the Win32 form fails with 0x8007001F
+        // (device not connected), but the native form still works on the
+        // lingering process object.
+        let image = |format| {
+            handle::process_image_path(ph, format)
+                .ok()
+                .filter(|path| !path.is_empty())
         };
-        let path_str = if res.is_ok() && length > 0 {
-            buffer.truncate(length as usize);
-            Some(String::from_utf16_lossy(&buffer))
-        } else {
-            // For terminated processes, standard Win32 query fails with 0x8007001F (device not connected),
-            // but native NT path format (PROCESS_NAME_NATIVE = 1) succeeds on lingering process objects.
-            let mut native_len = buffer.len() as u32;
-            let native_res = unsafe {
-                th::QueryFullProcessImageNameW(
-                    ph,
-                    th::PROCESS_NAME_FORMAT(1),
-                    windows::core::PWSTR(buffer.as_mut_ptr()),
-                    &mut native_len,
-                )
-            };
-            if native_res.is_ok() && native_len > 0 {
-                buffer.truncate(native_len as usize);
-                let nt_path = String::from_utf16_lossy(&buffer);
-                Some(super::image_path::etw_dos_path(&nt_path))
-            } else {
-                None
-            }
-        };
-        unsafe {
-            let _ = CloseHandle(ph);
-        }
+        let path_str = image(th::PROCESS_NAME_WIN32).or_else(|| {
+            image(th::PROCESS_NAME_NATIVE).map(|path| super::image_path::etw_dos_path(&path))
+        });
+        drop(parent);
         if let Some(path_str) = path_str {
             let p = std::path::Path::new(&path_str);
             let name = p.file_name().map(|f| f.to_string_lossy().into_owned());
@@ -568,23 +498,10 @@ pub fn resolve_parent_process_info(parent_pid: u32, child_start: Option<i64>) ->
 /// Query parent PID from an open process handle via `NtQueryInformationProcess(ProcessBasicInformation)`
 /// and resolve its parent process metadata.
 pub(crate) fn query_process_parent_info(process: HANDLE) -> Option<ProcessParentInfo> {
-    use windows::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation};
-    use windows::Win32::System::Threading::PROCESS_BASIC_INFORMATION;
-
-    let mut basic = std::mem::MaybeUninit::<PROCESS_BASIC_INFORMATION>::uninit();
-    let status = unsafe {
-        NtQueryInformationProcess(
-            process,
-            ProcessBasicInformation,
-            basic.as_mut_ptr().cast(),
-            std::mem::size_of::<PROCESS_BASIC_INFORMATION>() as u32,
-            std::ptr::null_mut(),
-        )
-    };
-    if status.0 != 0 {
-        return None;
-    }
-    let basic = unsafe { basic.assume_init() };
+    let basic: th::PROCESS_BASIC_INFORMATION = info::nt_process(
+        process,
+        windows::Wdk::System::Threading::ProcessBasicInformation,
+    )?;
     let parent_pid = basic.InheritedFromUniqueProcessId as u32;
     if parent_pid == 0 {
         return None;
@@ -603,88 +520,42 @@ pub(crate) fn query_process_parent_info(process: HANDLE) -> Option<ProcessParent
 /// safety telemetry as permission.
 pub(crate) fn refuse_critical_process(pid: u32) -> Result<()> {
     let process = open_process(pid, th::PROCESS_QUERY_LIMITED_INFORMATION)?;
-    let result = refuse_critical_handle(pid, process);
-    unsafe {
-        let _ = CloseHandle(process);
-    }
-    result
+    refuse_critical_handle(pid, process.raw())
 }
 
 // ------------------------------------------------------------------ modules
-
-fn wide_array_to_string(value: &[u16]) -> String {
-    let end = value
-        .iter()
-        .position(|unit| *unit == 0)
-        .unwrap_or(value.len());
-    String::from_utf16_lossy(&value[..end])
-}
 
 /// Snapshot all executable modules mapped into `pid`. Tool Help can briefly
 /// report ERROR_BAD_LENGTH while the loader list changes, so retry that one
 /// documented transient error without adding timing sleeps.
 fn module_snapshot(pid: u32) -> Result<Vec<ProcessModule>> {
-    use windows::Win32::Foundation::{ERROR_BAD_LENGTH, ERROR_NO_MORE_FILES};
-    use windows::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, MODULEENTRY32W, Module32FirstW, Module32NextW, TH32CS_SNAPMODULE,
-        TH32CS_SNAPMODULE32,
-    };
+    use windows::Win32::Foundation::ERROR_BAD_LENGTH;
 
+    const OPERATION: &str = "CreateToolhelp32Snapshot(modules)";
     let snapshot = {
-        let mut final_error = None;
-        let mut handle = None;
-        for _ in 0..8 {
-            match unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid) }
-            {
-                Ok(value) => {
-                    handle = Some(value);
-                    break;
-                }
+        let mut attempt = handle::ModuleSnapshot::of(pid);
+        for _ in 1..8 {
+            match &attempt {
                 Err(error) if error.code() == ERROR_BAD_LENGTH.to_hresult() => {
-                    final_error = Some(error);
+                    attempt = handle::ModuleSnapshot::of(pid);
                 }
-                Err(error) => {
-                    return Err(TmError::platform(
-                        "CreateToolhelp32Snapshot(modules)",
-                        error.to_string(),
-                    ));
-                }
+                _ => break,
             }
         }
-        handle.ok_or_else(|| {
-            TmError::platform(
-                "CreateToolhelp32Snapshot(modules)",
-                final_error.map_or_else(|| "module list kept changing".into(), |e| e.to_string()),
-            )
-        })?
+        attempt.map_err(|error| TmError::platform(OPERATION, error.to_string()))?
     };
-
-    let result = (|| {
-        let mut entry = MODULEENTRY32W {
-            dwSize: std::mem::size_of::<MODULEENTRY32W>() as u32,
-            ..Default::default()
-        };
-        unsafe { Module32FirstW(snapshot, &mut entry) }
-            .map_err(|error| TmError::platform("Module32FirstW", error.to_string()))?;
-        let mut modules = Vec::new();
-        loop {
-            modules.push(ProcessModule {
-                name: wide_array_to_string(&entry.szModule),
-                path: wide_array_to_string(&entry.szExePath),
-                base_address: entry.modBaseAddr as usize as u64,
-                size_bytes: entry.modBaseSize.into(),
-            });
-            if let Err(error) = unsafe { Module32NextW(snapshot, &mut entry) } {
-                if error.code() == ERROR_NO_MORE_FILES.to_hresult() {
-                    break;
-                }
-                return Err(TmError::platform("Module32NextW", error.to_string()));
-            }
-        }
-        Ok(modules)
-    })();
-    let _ = unsafe { CloseHandle(snapshot) };
-    result
+    let modules = snapshot
+        .modules()
+        .map_err(|error| TmError::platform("Module32NextW", error.to_string()))?;
+    Ok(modules
+        .iter()
+        .map(|entry| ProcessModule {
+            name: from_wide(&entry.szModule),
+            path: from_wide(&entry.szExePath),
+            base_address: entry.modBaseAddr as usize as u64,
+            size_bytes: entry.modBaseSize.into(),
+        })
+        .collect())
 }
 
 pub fn list_process_modules(
@@ -701,13 +572,10 @@ pub fn list_process_modules(
         th::PROCESS_QUERY_LIMITED_INFORMATION,
         expected_start_epoch_s,
     )?;
-    let opened_creation = creation_filetime_from_handle(process);
-    let result = module_snapshot(pid).and_then(|modules| {
-        verify_pid_still_refers_to(pid, opened_creation)?;
-        Ok(modules)
-    });
-    let _ = unsafe { CloseHandle(process) };
-    result
+    let opened_creation = creation_filetime_from_handle(process.raw());
+    let modules = module_snapshot(pid)?;
+    verify_pid_still_refers_to(pid, opened_creation)?;
+    Ok(modules)
 }
 
 /// Tool Help enumerates by PID rather than by our already-open handle. Check
@@ -715,8 +583,7 @@ pub fn list_process_modules(
 /// cannot make the inspector display an unrelated process's module list.
 fn verify_pid_still_refers_to(pid: u32, opened_creation: Option<u64>) -> Result<()> {
     let current = open_process(pid, th::PROCESS_QUERY_LIMITED_INFORMATION)?;
-    let current_creation = creation_filetime_from_handle(current);
-    let _ = unsafe { CloseHandle(current) };
+    let current_creation = creation_filetime_from_handle(current.raw());
     let Some(opened_creation) = opened_creation else {
         return Err(TmError::ProcessNotFound { pid });
     };
@@ -743,17 +610,15 @@ type IsWow64Process2Fn =
 /// exact architecture match, so resolve `IsWow64Process2` dynamically and
 /// fail closed if Windows cannot establish it.
 fn process_machine(process: HANDLE) -> Result<u16> {
-    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
-
-    let kernel32_w: Vec<u16> = "kernel32.dll\0".encode_utf16().collect();
-    let kernel32 = unsafe { GetModuleHandleW(PCWSTR::from_raw(kernel32_w.as_ptr())) }
+    let kernel32 = Library::loaded("kernel32.dll")
         .map_err(|error| TmError::platform("GetModuleHandleW", error.to_string()))?;
-    let address = unsafe { GetProcAddress(kernel32, windows::core::s!("IsWow64Process2")) }.ok_or(
+    // SAFETY: the type is the documented signature of this export.
+    let query = unsafe { kernel32.export::<IsWow64Process2Fn>(c"IsWow64Process2") }.ok_or(
         TmError::Unsupported("module unload requires IsWow64Process2"),
     )?;
-    let query = unsafe { std::mem::transmute::<usize, IsWow64Process2Fn>(address as usize) };
     let mut process_machine = 0u16;
     let mut native_machine = 0u16;
+    // SAFETY: both outputs are live; the kernel validates the handle.
     let ok = unsafe { query(process, &mut process_machine, &mut native_machine) };
     if !ok.as_bool() {
         return Err(TmError::platform(
@@ -794,7 +659,6 @@ pub fn unload_process_module(
     expected_path: &str,
 ) -> Result<ModuleUnloadOutcome> {
     use windows::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
-    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 
     // New GUIs append a capability marker so an older v2 service cannot
     // accidentally execute its former multi-release implementation. Current
@@ -832,7 +696,7 @@ pub fn unload_process_module(
     // already hold, and the guard drops it immediately once the handle is
     // opened / used.
     let _debug_priv = acquire_debug_privilege();
-    let process = open_destructive_process_verified(
+    let target = open_destructive_process_verified(
         pid,
         th::PROCESS_CREATE_THREAD
             | th::PROCESS_QUERY_INFORMATION
@@ -841,10 +705,11 @@ pub fn unload_process_module(
             | th::PROCESS_VM_READ,
         Some(expected_start_epoch_s),
     )?;
-    let result = (|| {
+    let process = target.raw();
+    {
         let opened_creation = creation_filetime_from_handle(process);
         let target_machine = process_machine(process)?;
-        let own_machine = process_machine(unsafe { th::GetCurrentProcess() })?;
+        let own_machine = process_machine(GetCurrentProcess())?;
         if own_machine != target_machine {
             return Err(TmError::Unsupported(
                 "cross-architecture module unload is not supported",
@@ -866,13 +731,10 @@ pub fn unload_process_module(
             ));
         }
 
-        let kernel32_w: Vec<u16> = "kernel32.dll\0".encode_utf16().collect();
-        let local_kernel32 = unsafe { GetModuleHandleW(PCWSTR::from_raw(kernel32_w.as_ptr())) }
-            .map_err(|error| TmError::platform("GetModuleHandleW", error.to_string()))?;
-        let free_library =
-            unsafe { GetProcAddress(local_kernel32, windows::core::s!("FreeLibrary")) }
-                .ok_or_else(|| TmError::platform("GetProcAddress", "FreeLibrary was not found"))?;
-        let local_proc = free_library as usize;
+        let local_proc = Library::loaded("kernel32.dll")
+            .map_err(|error| TmError::platform("GetModuleHandleW", error.to_string()))?
+            .address_of(c"FreeLibrary")
+            .ok_or_else(|| TmError::platform("GetProcAddress", "FreeLibrary was not found"))?;
 
         // Kernel32 exports can be forwarded into KernelBase. Locate the image
         // that ACTUALLY owns the local address, then require the target to
@@ -915,15 +777,15 @@ pub fn unload_process_module(
             .ok()
             .and_then(|base| base.checked_add(offset))
             .ok_or_else(|| TmError::platform("unload module", "remote address overflow"))?;
+        // SAFETY: `remote_proc` is remote_base + (local_FreeLibrary −
+        // local_base), where both images were proven to be the SAME
+        // loader runtime (name, path AND size) and the offset was bounds-
+        // checked against the remote image above — so the address lands on
+        // the target's FreeLibrary entry point, which has exactly this
+        // system-call signature (`LPTHREAD_START_ROUTINE`). The address is
+        // only ever passed to `CreateRemoteThread` as a start routine; it
+        // is never called locally.
         let start: th::LPTHREAD_START_ROUTINE = Some(unsafe {
-            // SAFETY: `remote_proc` is remote_base + (local_FreeLibrary −
-            // local_base), where both images were proven to be the SAME
-            // loader runtime (name, path AND size) and the offset was bounds-
-            // checked against the remote image above — so the address lands on
-            // the target's FreeLibrary entry point, which has exactly this
-            // system-call signature (`LPTHREAD_START_ROUTINE`). The address is
-            // only ever passed to `CreateRemoteThread` as a start routine; it
-            // is never called locally.
             std::mem::transmute::<usize, unsafe extern "system" fn(*mut core::ffi::c_void) -> u32>(
                 remote_proc,
             )
@@ -931,6 +793,9 @@ pub fn unload_process_module(
         let remote_module = usize::try_from(base_address)
             .map_err(|_| TmError::platform("unload module", "module address is out of range"))?;
 
+        // SAFETY: `start` is the target's own FreeLibrary (see above) and its
+        // argument a module that was just seen mapped there. Nothing in this
+        // process is touched, and success returns a new handle.
         let thread = unsafe {
             th::CreateRemoteThread(
                 process,
@@ -941,10 +806,11 @@ pub fn unload_process_module(
                 0,
                 None,
             )
+            .map(|thread| handle::own(thread))
         }
         .map_err(|error| TmError::platform("CreateRemoteThread", error.to_string()))?;
-        let remote_result = (|| {
-            let wait = unsafe { th::WaitForSingleObject(thread, 15_000) };
+        {
+            let wait = WaitForSingleObject(thread.raw(), 15_000);
             if wait == WAIT_TIMEOUT {
                 return Err(TmError::platform(
                     "unload module",
@@ -958,7 +824,7 @@ pub fn unload_process_module(
                 ));
             }
             let mut exit_code = 0u32;
-            unsafe { th::GetExitCodeThread(thread, &mut exit_code) }
+            api::GetExitCodeThread(thread.raw(), &mut exit_code)
                 .map_err(|error| TmError::platform("GetExitCodeThread", error.to_string()))?;
             if exit_code == 0 {
                 return Err(TmError::platform(
@@ -966,10 +832,7 @@ pub fn unload_process_module(
                     "target rejected the unload request",
                 ));
             }
-            Ok(())
-        })();
-        let _ = unsafe { CloseHandle(thread) };
-        remote_result?;
+        }
 
         // FreeLibrary returning TRUE means the release request completed; it
         // does NOT mean the image left. Re-enumerate and report only what can
@@ -991,41 +854,32 @@ pub fn unload_process_module(
             }
         };
         Ok(ModuleUnloadOutcome { still_mapped })
-    })();
-    let _ = unsafe { CloseHandle(process) };
-    result
+    }
 }
 
 // ------------------------------------------------------------------ status queries
 
 pub fn session_id_of(pid: u32) -> Option<u32> {
-    use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
     let mut sid: u32 = 0;
-    unsafe { ProcessIdToSessionId(pid, &mut sid).ok()? };
+    api::ProcessIdToSessionId(pid, &mut sid).ok()?;
     Some(sid)
 }
 
 pub fn handle_count(pid: u32) -> Option<u32> {
-    unsafe {
-        let h = open_process(pid, th::PROCESS_QUERY_LIMITED_INFORMATION).ok()?;
-        let mut count: u32 = 0;
-        let ok = th::GetProcessHandleCount(h, &mut count).is_ok();
-        let _ = CloseHandle(h);
-        if ok { Some(count) } else { None }
-    }
+    let process = open_process(pid, th::PROCESS_QUERY_LIMITED_INFORMATION).ok()?;
+    let mut count: u32 = 0;
+    api::GetProcessHandleCount(process.raw(), &mut count).ok()?;
+    Some(count)
 }
 
 pub fn is_wow64(pid: u32) -> Option<bool> {
     if pid == 0 || pid == 4 {
         return Some(false);
     }
-    unsafe {
-        let h = open_process(pid, th::PROCESS_QUERY_LIMITED_INFORMATION).ok()?;
-        let mut wow: windows::core::BOOL = Default::default();
-        let ok = th::IsWow64Process(h, &mut wow).is_ok();
-        let _ = CloseHandle(h);
-        if ok { Some(wow.as_bool()) } else { None }
-    }
+    let process = open_process(pid, th::PROCESS_QUERY_LIMITED_INFORMATION).ok()?;
+    let mut wow = windows::core::BOOL::default();
+    api::IsWow64Process(process.raw(), &mut wow).ok()?;
+    Some(wow.as_bool())
 }
 
 /// Bounded process-wide cache for [`pe_is_wow64`]. An executable's PE Machine
@@ -1119,18 +973,6 @@ pub struct ServiceCatalog {
     /// fails. SCM records the exact command line arguments used to launch the
     /// host process.
     pub command_lines_by_pid: std::collections::HashMap<u32, String>,
-}
-
-/// Copy a NUL-terminated Windows string; empty when the pointer is null.
-unsafe fn pwstr_to_string(p: windows::core::PWSTR) -> String {
-    if p.0.is_null() {
-        return String::new();
-    }
-    let mut len = 0;
-    while unsafe { *p.0.add(len) } != 0 {
-        len += 1;
-    }
-    String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(p.0, len) })
 }
 
 pub fn normalize_service_account(raw: &str) -> String {
@@ -1327,43 +1169,21 @@ fn async_service_catalog() -> &'static AsyncServiceCatalog {
 
 /// Read one service's configuration through an open SCM handle. Failures
 /// leave the fields `None` (and are cached as such until the TTL expires).
-unsafe fn query_service_config(
-    mgr: windows::Win32::System::Services::SC_HANDLE,
-    name: windows::core::PCWSTR,
-) -> ServiceConfig {
-    use windows::Win32::System::Services as scm;
+fn query_service_config(manager: &Manager, name: &str) -> ServiceConfig {
     let mut config = ServiceConfig::default();
-    unsafe {
-        let Ok(svc) = scm::OpenServiceW(mgr, name, scm::SERVICE_QUERY_CONFIG) else {
-            return config;
-        };
-        let mut cfg_needed = 0u32;
-        let _ = scm::QueryServiceConfigW(svc, None, 0, &mut cfg_needed);
-        if cfg_needed > 0 {
-            let mut cfg_buf = super::aligned::AlignedBuf::zeroed(cfg_needed as usize);
-            if scm::QueryServiceConfigW(
-                svc,
-                Some(cfg_buf.as_mut_ptr() as *mut _),
-                cfg_needed,
-                &mut cfg_needed,
-            )
-            .is_ok()
-            {
-                let cfg = &*(cfg_buf.as_slice().as_ptr() as *const scm::QUERY_SERVICE_CONFIGW);
-                if !cfg.lpBinaryPathName.is_null() && !cfg.lpBinaryPathName.0.is_null() {
-                    let raw = pwstr_to_string(cfg.lpBinaryPathName);
-                    config.command_line = normalize_service_command_line(&raw);
-                    config.path = extract_executable_path(&raw);
-                }
-                if !cfg.lpServiceStartName.is_null() && !cfg.lpServiceStartName.0.is_null() {
-                    let raw_account = pwstr_to_string(cfg.lpServiceStartName);
-                    if !raw_account.is_empty() {
-                        config.account = Some(normalize_service_account(&raw_account));
-                    }
-                }
-            }
-        }
-        let _ = scm::CloseServiceHandle(svc);
+    let Some(found) = manager
+        .open(name, windows::Win32::System::Services::SERVICE_QUERY_CONFIG)
+        .ok()
+        .and_then(|service| service.config())
+    else {
+        return config;
+    };
+    let raw = found.text(found.get().lpBinaryPathName);
+    config.command_line = normalize_service_command_line(&raw);
+    config.path = extract_executable_path(&raw);
+    let account = found.text(found.get().lpServiceStartName);
+    if !account.is_empty() {
+        config.account = Some(normalize_service_account(&account));
     }
     config
 }
@@ -1371,39 +1191,29 @@ unsafe fn query_service_config(
 /// Catalog running Windows services: their executable paths and service accounts.
 pub fn service_catalog() -> ServiceCatalog {
     use windows::Win32::System::Services as scm;
-    use windows::core::PCWSTR;
     let mut catalog = ServiceCatalog::default();
     let now = std::time::Instant::now();
     let mut cache = tm_core::sync::lock(&SERVICE_CONFIGS);
     let configs = cache.get_or_insert_with(std::collections::HashMap::new);
-    unsafe {
-        let Ok(mgr) = scm::OpenSCManagerW(
-            PCWSTR::null(),
-            PCWSTR::null(),
-            scm::SC_MANAGER_ENUMERATE_SERVICE | scm::SC_MANAGER_CONNECT,
-        ) else {
-            return catalog;
-        };
+    let Ok(manager) = Manager::connect(scm::SC_MANAGER_ENUMERATE_SERVICE | scm::SC_MANAGER_CONNECT)
+    else {
+        return catalog;
+    };
+    {
         // A failed enumeration leaves the catalog empty for this tick (rows
         // fall back to their own evidence); it is no longer a silent result
-        // of a service registered mid-call (see `services::enum_services`).
-        let listed = super::services::enum_services(mgr, scm::SERVICE_ACTIVE);
-        if let Ok((buf, returned)) = listed {
-            let items = std::slice::from_raw_parts(
-                buf.as_slice().as_ptr() as *const scm::ENUM_SERVICE_STATUS_PROCESSW,
-                returned as usize,
-            );
-            for it in items {
-                let pid = it.ServiceStatusProcess.dwProcessId;
+        // of a service registered mid-call (see `Manager::services`).
+        if let Ok(listed) = manager.services(scm::SERVICE_WIN32, scm::SERVICE_ACTIVE) {
+            for entry in listed.iter() {
+                let pid = entry.status.dwProcessId;
                 // Record the service identity even when the config query
                 // below fails: the name is what lets a user tell two
                 // service hosts apart in the Processes list.
-                let display = pwstr_to_string(it.lpDisplayName);
-                let short = pwstr_to_string(it.lpServiceName);
-                let label = if display.is_empty() {
+                let short = entry.name;
+                let label = if entry.display_name.is_empty() {
                     short.clone()
                 } else {
-                    display
+                    entry.display_name
                 };
                 if pid != 0 && !label.is_empty() {
                     let names = catalog.names_by_pid.entry(pid).or_default();
@@ -1419,7 +1229,7 @@ pub fn service_catalog() -> ServiceCatalog {
                     .get(&short)
                     .is_none_or(|entry| now.saturating_duration_since(entry.fetched_at) >= ttl);
                 if needs_query {
-                    let config = query_service_config(mgr, PCWSTR::from_raw(it.lpServiceName.0));
+                    let config = query_service_config(&manager, &short);
                     configs.insert(
                         short.clone(),
                         CachedServiceConfig {
@@ -1456,7 +1266,6 @@ pub fn service_catalog() -> ServiceCatalog {
                 }
             }
         }
-        let _ = scm::CloseServiceHandle(mgr);
     }
     catalog
 }
@@ -1468,13 +1277,9 @@ pub fn service_exe_paths() -> std::collections::HashMap<u32, std::path::PathBuf>
 }
 
 pub fn priority_class_of(pid: u32) -> PriorityClass {
-    unsafe {
-        let Ok(h) = open_process(pid, th::PROCESS_QUERY_LIMITED_INFORMATION) else {
-            return PriorityClass::Unknown;
-        };
-        let class = th::GetPriorityClass(h);
-        let _ = CloseHandle(h);
-        map_priority(class)
+    match open_process(pid, th::PROCESS_QUERY_LIMITED_INFORMATION) {
+        Ok(process) => map_priority(api::GetPriorityClass(process.raw())),
+        Err(_) => PriorityClass::Unknown,
     }
 }
 
@@ -1512,73 +1317,32 @@ pub fn priority_class_from_base(base_priority: i32) -> PriorityClass {
 /// from its cached process parameters; elevated/protected processes fail to open
 /// without SeDebugPrivilege and yield None.
 pub fn command_line_from_handle(pid: u32) -> Option<String> {
-    use windows::Wdk::System::Threading::{
-        NtQueryInformationProcess, ProcessCommandLineInformation,
-    };
-    use windows::Win32::Foundation::UNICODE_STRING;
+    use super::win32::AlignedBuf;
+    use windows::Wdk::System::Threading::ProcessCommandLineInformation;
+    use windows::Win32::Foundation::{STATUS_INFO_LENGTH_MISMATCH, UNICODE_STRING};
 
     /// Command lines are bounded by the NT RTL (UNICODE_STRING max is 64 KiB);
     /// anything claiming more is a bogus ReturnLength.
-    const MAX_QUERY_BYTES: u32 = 64 * 1024;
-    const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004u32 as i32;
+    const MAX_QUERY_BYTES: usize = 64 * 1024;
 
-    unsafe {
-        let Ok(h) = open_process(pid, th::PROCESS_QUERY_LIMITED_INFORMATION) else {
-            return None;
-        };
-        let out = (|| {
-            // Size probe, then an exact-sized buffer (standard NT pattern).
-            let mut needed: u32 = 0;
-            let status = NtQueryInformationProcess(
-                h,
-                ProcessCommandLineInformation,
-                std::ptr::null_mut(),
-                0,
-                &mut needed,
-            );
-            if status.0 != STATUS_INFO_LENGTH_MISMATCH || needed == 0 {
-                return None;
-            }
-            let needed = needed.min(MAX_QUERY_BYTES);
-            let mut buf = vec![0u8; needed as usize];
-            let mut written: u32 = 0;
-            let status = NtQueryInformationProcess(
-                h,
-                ProcessCommandLineInformation,
-                buf.as_mut_ptr() as _,
-                needed,
-                &mut written,
-            );
-            if status.0 != 0 {
-                return None;
-            }
-            // The kernel writes a UNICODE_STRING whose Buffer points into our
-            // buffer; map it back to an offset and bounds-check strictly.
-            if buf.len() < std::mem::size_of::<UNICODE_STRING>() {
-                return None;
-            }
-            let us = std::ptr::read_unaligned(buf.as_ptr() as *const UNICODE_STRING);
-            let buf_ptr = us.Buffer.0;
-            let len = us.Length as usize;
-            if buf_ptr.is_null() || len == 0 || !len.is_multiple_of(2) {
-                return None;
-            }
-            let base = (buf_ptr as usize).checked_sub(buf.as_ptr() as usize)?;
-            if base.checked_add(len).is_none_or(|end| end > buf.len()) {
-                return None;
-            }
-            let chars = std::slice::from_raw_parts(buf.as_ptr().add(base) as *const u16, len / 2);
-            let s = String::from_utf16_lossy(chars);
-            let s = s.trim_end_matches('\0');
-            if s.is_empty() {
-                None
-            } else {
-                Some(s.to_string())
-            }
-        })();
-        let _ = CloseHandle(h);
-        out
+    let process = open_process(pid, th::PROCESS_QUERY_LIMITED_INFORMATION).ok()?;
+    let query =
+        |buf: &mut _| info::nt_process_bytes(process.raw(), ProcessCommandLineInformation, buf);
+    // Size probe, then an exact-sized buffer (standard NT pattern).
+    let (status, needed) = query(&mut AlignedBuf::zeroed(0));
+    if status != STATUS_INFO_LENGTH_MISMATCH || needed == 0 {
+        return None;
     }
+    let mut buf = AlignedBuf::zeroed(needed.min(MAX_QUERY_BYTES));
+    let (status, _) = query(&mut buf);
+    if status.0 != 0 {
+        return None;
+    }
+    // The kernel writes a UNICODE_STRING whose Buffer points into our buffer.
+    let text: &UNICODE_STRING = buf.record(0)?;
+    let text = buf.text_of(text.Buffer, usize::from(text.Length))?;
+    let text = text.trim_end_matches('\0');
+    (!text.is_empty()).then(|| text.to_string())
 }
 
 /// Full command line for a process. Tries NtQueryInformationProcess with
@@ -1644,15 +1408,14 @@ pub fn kill_single(pid: u32) -> Result<()> {
 /// [`open_process_verified`]). A recycled pid is refused instead of killing
 /// an unrelated process.
 pub fn terminate_verified(pid: u32, expected_start_epoch_s: Option<i64>) -> Result<()> {
-    let h = open_destructive_process_verified(pid, th::PROCESS_TERMINATE, expected_start_epoch_s)?;
-    let result = terminate_handle(h);
-    let _ = unsafe { CloseHandle(h) };
-    result
+    let process =
+        open_destructive_process_verified(pid, th::PROCESS_TERMINATE, expected_start_epoch_s)?;
+    terminate_handle(process.raw())
 }
 
 fn terminate_handle(process: HANDLE) -> Result<()> {
     // Exit code 1 mirrors Task Manager behavior.
-    if let Err(error) = unsafe { th::TerminateProcess(process, 1) } {
+    if let Err(error) = api::TerminateProcess(process, 1) {
         // If the process has already exited or is in the final stages of exiting,
         // TerminateProcess can fail with ERROR_ACCESS_DENIED (0x80070005) because
         // the kernel returns STATUS_PROCESS_IS_TERMINATING (0xC000010A), which maps
@@ -1660,9 +1423,7 @@ fn terminate_handle(process: HANDLE) -> Result<()> {
         // active, the termination goal is already fulfilled.
         let mut exit_code = 0u32;
         const STILL_ACTIVE: u32 = 259;
-        if unsafe { th::GetExitCodeProcess(process, &mut exit_code) }.is_ok()
-            && exit_code != STILL_ACTIVE
-        {
+        if api::GetExitCodeProcess(process, &mut exit_code).is_ok() && exit_code != STILL_ACTIVE {
             return Ok(());
         }
 
@@ -1704,16 +1465,12 @@ pub(crate) fn kill_process_excluding(
     // that the selected root PID had been recycled.
     let root =
         open_destructive_process_verified(pid, th::PROCESS_TERMINATE, expected_start_epoch_s)?;
-    let root_creation = creation_filetime_from_handle(root);
+    let root_creation = creation_filetime_from_handle(root.raw());
     // Descendants, with creation times from the same kernel snapshot as their
     // parent links; terminate_verified re-checks each through its handle.
     let children = root_creation.and_then(|birth| collect_children_with_births(pid, birth));
-    if let Err(error) = verify_pid_still_refers_to(pid, root_creation) {
-        let _ = unsafe { CloseHandle(root) };
-        return Err(error);
-    }
+    verify_pid_still_refers_to(pid, root_creation)?;
     let Some(children) = children else {
-        let _ = unsafe { CloseHandle(root) };
         return Err(TmError::platform(
             "terminate process tree",
             "could not enumerate the process tree",
@@ -1743,8 +1500,7 @@ pub(crate) fn kill_process_excluding(
             }
         }
     }
-    let root_result = terminate_handle(root);
-    let _ = unsafe { CloseHandle(root) };
+    let root_result = terminate_handle(root.raw());
     // The root is what the user selected: its own failure is the headline.
     root_result.and(err.map_or(Ok(()), Err))
 }
@@ -1805,26 +1561,10 @@ fn descendants(
 
 type NtSuspendFn = unsafe extern "system" fn(HANDLE) -> i32;
 
-fn ntdll_fn(name: &str) -> Option<NtSuspendFn> {
-    unsafe {
-        static NTDLL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-        let base = *NTDLL.get_or_init(|| {
-            let wide: Vec<u16> = "ntdll.dll\0".encode_utf16().collect();
-            windows::Win32::System::LibraryLoader::GetModuleHandleW(PCWSTR::from_raw(wide.as_ptr()))
-                .map_or(0, |m| m.0 as usize)
-        });
-        if base == 0 {
-            return None;
-        }
-        let cname = std::ffi::CString::new(name).ok()?;
-        let proc_addr = windows::Win32::System::LibraryLoader::GetProcAddress(
-            windows::Win32::Foundation::HMODULE(base as *mut _),
-            windows::core::PCSTR(cname.as_ptr() as *const u8),
-        )?;
-        Some(std::mem::transmute::<usize, NtSuspendFn>(
-            proc_addr as usize,
-        ))
-    }
+fn ntdll_fn(name: &std::ffi::CStr) -> Option<NtSuspendFn> {
+    // SAFETY: both functions this is called for take one process handle and
+    // return an NTSTATUS.
+    unsafe { Library::loaded("ntdll.dll").ok()?.export(name) }
 }
 
 pub fn suspend_process(pid: u32, suspend: bool) -> Result<()> {
@@ -1842,27 +1582,22 @@ pub fn suspend_process_checked(
         refuse_self("suspend", pid)?;
     }
     let f = ntdll_fn(if suspend {
-        "NtSuspendProcess"
+        c"NtSuspendProcess"
     } else {
-        "NtResumeProcess"
+        c"NtResumeProcess"
     })
     .ok_or(TmError::Unsupported("ntdll suspend/resume"))?;
-    unsafe {
-        let h = open_destructive_process_verified(
-            pid,
-            th::PROCESS_SUSPEND_RESUME,
-            expected_start_epoch_s,
-        )?;
-        let rc = f(h);
-        let _ = CloseHandle(h);
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(TmError::platform(
-                "suspend/resume",
-                format!("NTSTATUS {rc:#x}"),
-            ))
-        }
+    let process =
+        open_destructive_process_verified(pid, th::PROCESS_SUSPEND_RESUME, expected_start_epoch_s)?;
+    // SAFETY: `f` takes a process handle, which is open.
+    let rc = unsafe { f(process.raw()) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(TmError::platform(
+            "suspend/resume",
+            format!("NTSTATUS {rc:#x}"),
+        ))
     }
 }
 
@@ -1942,27 +1677,21 @@ pub fn set_priority_checked(
             "an explicit priority class is required",
         ));
     }
-    unsafe {
-        let h = open_destructive_process_verified(
-            pid,
-            th::PROCESS_SET_INFORMATION,
-            expected_start_epoch_s,
-        )?;
-        // Realtime needs a privilege of its own. Without it Windows sets High
-        // and still reports success, so the result is read back.
-        let r = {
-            let _realtime =
-                (priority == PriorityClass::Realtime).then(acquire_base_priority_privilege);
-            th::SetPriorityClass(h, unmap_priority(priority))
-        }
-        .map_err(|e| TmError::platform("SetPriorityClass", e.to_string()));
-        let actual = map_priority(th::GetPriorityClass(h));
-        let _ = CloseHandle(h);
-        if r.is_ok() {
-            note_attrs_changed(pid);
-        }
-        r.and_then(|()| confirm_priority(priority, actual))
+    let process = open_destructive_process_verified(
+        pid,
+        th::PROCESS_SET_INFORMATION,
+        expected_start_epoch_s,
+    )?;
+    // Realtime needs a privilege of its own. Without it Windows sets High
+    // and still reports success, so the result is read back.
+    {
+        let _realtime = (priority == PriorityClass::Realtime).then(acquire_base_priority_privilege);
+        api::SetPriorityClass(process.raw(), unmap_priority(priority))
     }
+    .map_err(|e| TmError::platform("SetPriorityClass", e.to_string()))?;
+    let actual = map_priority(api::GetPriorityClass(process.raw()));
+    note_attrs_changed(pid);
+    confirm_priority(priority, actual)
 }
 
 /// Fail when Windows granted a lower priority class than was asked for. An
@@ -1984,33 +1713,24 @@ pub fn get_affinity(pid: u32) -> Result<u64> {
 }
 
 pub fn get_affinity_checked(pid: u32, expected_start_epoch_s: Option<i64>) -> Result<u64> {
-    unsafe {
-        let h = open_process_verified(
-            pid,
-            th::PROCESS_QUERY_LIMITED_INFORMATION,
-            expected_start_epoch_s,
-        )?;
-        let mut proc_mask: usize = 0;
-        let mut sys_mask: usize = 0;
-        let r = th::GetProcessAffinityMask(h, &mut proc_mask, &mut sys_mask)
-            .map_err(|e| TmError::platform("GetProcessAffinityMask", e.to_string()))
-            .map(|_| proc_mask as u64);
-        let _ = CloseHandle(h);
-        r
-    }
+    let process = open_process_verified(
+        pid,
+        th::PROCESS_QUERY_LIMITED_INFORMATION,
+        expected_start_epoch_s,
+    )?;
+    let mut process_mask: usize = 0;
+    let mut system_mask: usize = 0;
+    api::GetProcessAffinityMask(process.raw(), &mut process_mask, &mut system_mask)
+        .map_err(|e| TmError::platform("GetProcessAffinityMask", e.to_string()))?;
+    Ok(process_mask as u64)
 }
 
 pub fn system_affinity() -> Result<u64> {
-    unsafe {
-        let h = open_process(std::process::id(), th::PROCESS_QUERY_LIMITED_INFORMATION)?;
-        let mut process_mask: usize = 0;
-        let mut system_mask: usize = 0;
-        let result = th::GetProcessAffinityMask(h, &mut process_mask, &mut system_mask)
-            .map_err(|error| TmError::platform("GetProcessAffinityMask(system)", error.to_string()))
-            .map(|_| system_mask as u64);
-        let _ = CloseHandle(h);
-        result
-    }
+    let mut process_mask: usize = 0;
+    let mut system_mask: usize = 0;
+    api::GetProcessAffinityMask(GetCurrentProcess(), &mut process_mask, &mut system_mask)
+        .map_err(|error| TmError::platform("GetProcessAffinityMask(system)", error.to_string()))?;
+    Ok(system_mask as u64)
 }
 
 pub fn set_affinity(pid: u32, mask: u64) -> Result<()> {
@@ -2031,17 +1751,13 @@ pub fn set_affinity_checked(
             "mask cannot be zero",
         ));
     }
-    unsafe {
-        let h = open_destructive_process_verified(
-            pid,
-            th::PROCESS_SET_INFORMATION,
-            expected_start_epoch_s,
-        )?;
-        let r = th::SetProcessAffinityMask(h, native_mask)
-            .map_err(|e| TmError::platform("SetProcessAffinityMask", e.to_string()));
-        let _ = CloseHandle(h);
-        r
-    }
+    let process = open_destructive_process_verified(
+        pid,
+        th::PROCESS_SET_INFORMATION,
+        expected_start_epoch_s,
+    )?;
+    api::SetProcessAffinityMask(process.raw(), native_mask)
+        .map_err(|e| TmError::platform("SetProcessAffinityMask", e.to_string()))
 }
 
 // ------------------------------------------------------------------ efficiency mode (EcoQoS)
@@ -2062,10 +1778,10 @@ pub fn set_efficiency_mode_checked(
     }
     use windows::Win32::System::Threading::{
         PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-        PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling, SetProcessInformation,
+        PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling,
     };
-    unsafe {
-        let h = open_destructive_process_verified(
+    {
+        let process = open_destructive_process_verified(
             pid,
             th::PROCESS_SET_INFORMATION,
             expected_start_epoch_s,
@@ -2085,18 +1801,10 @@ pub fn set_efficiency_mode_checked(
                 0
             },
         };
-        let r = SetProcessInformation(
-            h,
-            ProcessPowerThrottling,
-            &state as *const _ as *const _,
-            std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
-        )
-        .map_err(|e| TmError::platform("SetProcessInformation(EcoQoS)", e.to_string()));
-        let _ = CloseHandle(h);
-        if r.is_ok() {
-            note_attrs_changed(pid);
-        }
-        r
+        info::set_process_information(process.raw(), ProcessPowerThrottling, &state)
+            .map_err(|e| TmError::platform("SetProcessInformation(EcoQoS)", e.to_string()))?;
+        note_attrs_changed(pid);
+        Ok(())
     }
 }
 
@@ -2108,34 +1816,21 @@ pub fn set_efficiency_mode_checked(
 /// every process report "unknown" and hid the efficiency-mode leaf for the
 /// browsers that actually use EcoQoS.
 pub fn efficiency_mode_state(pid: u32) -> Option<bool> {
-    use windows::Win32::System::Threading::{
-        GetProcessInformation, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
-        ProcessPowerThrottling,
-    };
-    unsafe {
-        let h = open_process(pid, th::PROCESS_QUERY_LIMITED_INFORMATION).ok()?;
-        let mut info = PROCESS_POWER_THROTTLING_STATE {
-            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+    let process = open_process(pid, th::PROCESS_QUERY_LIMITED_INFORMATION).ok()?;
+    let state = info::process_information(
+        process.raw(),
+        th::ProcessPowerThrottling,
+        th::PROCESS_POWER_THROTTLING_STATE {
+            Version: th::PROCESS_POWER_THROTTLING_CURRENT_VERSION,
             ..Default::default()
-        };
-        let ok = GetProcessInformation(
-            h,
-            ProcessPowerThrottling,
-            &mut info as *mut _ as *mut _,
-            std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
-        )
-        .is_ok();
-        let _ = CloseHandle(h);
-        if !ok {
-            return None;
-        }
-        Some(power_throttling_enabled(
-            info.ControlMask,
-            info.StateMask,
-            PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-        ))
-    }
+        },
+    )
+    .ok()?;
+    Some(power_throttling_enabled(
+        state.ControlMask,
+        state.StateMask,
+        th::PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+    ))
 }
 
 fn power_throttling_enabled(control_mask: u32, state_mask: u32, flag: u32) -> bool {
@@ -2152,94 +1847,50 @@ pub struct TokenSecurity {
 }
 
 pub fn token_security(pid: u32) -> TokenSecurity {
-    let empty = TokenSecurity {
-        elevated: None,
-        virtualization: None,
-    };
-    unsafe {
-        let Ok(h) = open_process(pid, th::PROCESS_QUERY_LIMITED_INFORMATION) else {
-            return empty;
-        };
-        let security = match open_query_token(h) {
-            Some(token) => {
-                let out = token_security_of(token);
-                let _ = CloseHandle(token);
-                out
-            }
-            None => empty,
-        };
-        let _ = CloseHandle(h);
-        security
-    }
+    open_process(pid, th::PROCESS_QUERY_LIMITED_INFORMATION)
+        .ok()
+        .and_then(|process| open_query_token(process.raw()))
+        .map_or(
+            TokenSecurity {
+                elevated: None,
+                virtualization: None,
+            },
+            |token| token_security_of(token.raw()),
+        )
 }
 
 /// Open the token of an already-open process handle for a plain query.
 /// `TOKEN_QUERY` is all an identity/elevation read needs, and the process
 /// handle must carry `PROCESS_QUERY_LIMITED_INFORMATION`.
-unsafe fn open_query_token(process: HANDLE) -> Option<HANDLE> {
-    use windows::Win32::Security::TOKEN_QUERY;
-    use windows::Win32::System::Threading::OpenProcessToken;
-
-    let mut token = HANDLE::default();
-    unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) }.ok()?;
-    Some(token)
+fn open_query_token(process: HANDLE) -> Option<OwnedHandle> {
+    handle::open_process_token(process, windows::Win32::Security::TOKEN_QUERY).ok()
 }
 
 /// [`token_security`] for a token that is already open.
-unsafe fn token_security_of(token: HANDLE) -> TokenSecurity {
+fn token_security_of(token: HANDLE) -> TokenSecurity {
     use windows::Win32::Security::{
-        GetTokenInformation, TOKEN_ELEVATION, TokenElevation, TokenVirtualizationAllowed,
-        TokenVirtualizationEnabled,
+        TOKEN_ELEVATION, TokenElevation, TokenVirtualizationAllowed, TokenVirtualizationEnabled,
     };
 
-    let mut out = TokenSecurity {
-        elevated: None,
-        virtualization: None,
+    let elevated = security::token_information::<TOKEN_ELEVATION>(token, TokenElevation)
+        .ok()
+        .map(|elevation| elevation.TokenIsElevated != 0);
+    let allowed = security::token_information::<u32>(token, TokenVirtualizationAllowed).ok();
+    let enabled = security::token_information::<u32>(token, TokenVirtualizationEnabled).ok();
+    let virtualization = match (allowed, enabled) {
+        (Some(a), Some(e)) => Some(if a == 0 {
+            tm_core::model::UacVirtualization::NotAllowed
+        } else if e != 0 {
+            tm_core::model::UacVirtualization::Enabled
+        } else {
+            tm_core::model::UacVirtualization::Disabled
+        }),
+        _ => None,
     };
-    unsafe {
-        // --- elevation ---
-        let mut elev = TOKEN_ELEVATION::default();
-        let mut ret: u32 = 0;
-        if GetTokenInformation(
-            token,
-            TokenElevation,
-            Some(&mut elev as *mut _ as *mut _),
-            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
-            &mut ret,
-        )
-        .is_ok()
-        {
-            out.elevated = Some(elev.TokenIsElevated != 0);
-        }
-
-        // --- UAC virtualization ---
-        let query_dword = |cls: windows::Win32::Security::TOKEN_INFORMATION_CLASS| -> Option<u32> {
-            let mut val: u32 = 0;
-            let mut ret: u32 = 0;
-            GetTokenInformation(
-                token,
-                cls,
-                Some(&mut val as *mut u32 as *mut _),
-                std::mem::size_of::<u32>() as u32,
-                &mut ret,
-            )
-            .ok()?;
-            Some(val)
-        };
-        let allowed = query_dword(TokenVirtualizationAllowed);
-        let enabled = query_dword(TokenVirtualizationEnabled);
-        out.virtualization = match (allowed, enabled) {
-            (Some(a), Some(e)) => Some(if a == 0 {
-                tm_core::model::UacVirtualization::NotAllowed
-            } else if e != 0 {
-                tm_core::model::UacVirtualization::Enabled
-            } else {
-                tm_core::model::UacVirtualization::Disabled
-            }),
-            _ => None,
-        };
+    TokenSecurity {
+        elevated,
+        virtualization,
     }
-    out
 }
 
 /// Token user of a process: the display name plus the string form of the
@@ -2265,53 +1916,17 @@ pub struct TokenIdentity {
 /// Returns `None` when the owner genuinely cannot be determined; callers must
 /// never substitute a guessed account for it.
 pub fn token_identity(pid: u32) -> Option<TokenIdentity> {
-    unsafe {
-        let h = open_process(pid, th::PROCESS_QUERY_LIMITED_INFORMATION).ok()?;
-        let identity = match open_query_token(h) {
-            Some(token) => {
-                let out = token_user_of(token);
-                let _ = CloseHandle(token);
-                out
-            }
-            None => None,
-        };
-        let _ = CloseHandle(h);
-        identity
-    }
+    let process = open_process(pid, th::PROCESS_QUERY_LIMITED_INFORMATION).ok()?;
+    token_user_of(open_query_token(process.raw())?.raw())
 }
 
 /// [`token_identity`] for a token that is already open.
-unsafe fn token_user_of(token: HANDLE) -> Option<TokenIdentity> {
-    use windows::Win32::Security::{GetTokenInformation, TOKEN_USER, TokenUser};
-
-    unsafe {
-        // TOKEN_USER is a fixed header pointing at a variable-length SID that
-        // the kernel appends behind it, so the buffer must be sized by the
-        // first (deliberately failing) call rather than by the struct.
-        let mut needed: u32 = 0;
-        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
-        // `usize` words, not bytes: the buffer is read back as a TOKEN_USER,
-        // which needs pointer alignment that a `Vec<u8>` does not promise.
-        let bytes = needed.clamp(std::mem::size_of::<TOKEN_USER>() as u32, 4096) as usize;
-        let mut buffer = vec![0usize; bytes.div_ceil(std::mem::size_of::<usize>())];
-        let ok = GetTokenInformation(
-            token,
-            TokenUser,
-            Some(buffer.as_mut_ptr().cast()),
-            (buffer.len() * std::mem::size_of::<usize>()) as u32,
-            &mut needed,
-        )
-        .is_ok();
-        if !ok {
-            return None;
-        }
-        let user = &*(buffer.as_ptr() as *const TOKEN_USER);
-        let name = account_name_of_sid(user.User.Sid)?;
-        Some(TokenIdentity {
-            name,
-            sid: sid_to_string(user.User.Sid),
-        })
-    }
+fn token_user_of(token: HANDLE) -> Option<TokenIdentity> {
+    let sid = security::token_user(token).ok()?;
+    Some(TokenIdentity {
+        name: account_name_of_sid(&sid)?,
+        sid: sid.to_text().ok(),
+    })
 }
 
 /// Token identity of one process as the LocalSystem broker answers it: the
@@ -2341,32 +1956,19 @@ pub fn process_identity_checked(
     expected_start_epoch_s: Option<i64>,
 ) -> Result<ProcessTokenIdentity> {
     let read_token = |process: HANDLE| -> Result<ProcessTokenIdentity> {
-        unsafe {
-            match open_query_token(process) {
-                Some(token) => {
-                    let identity = token_user_of(token);
-                    let security = token_security_of(token);
-                    let _ = CloseHandle(token);
-                    identity
-                        .map(|identity| ProcessTokenIdentity {
-                            name: identity.name,
-                            sid: identity.sid,
-                            elevated: security.elevated,
-                            virtualization: security.virtualization,
-                        })
-                        .ok_or_else(|| {
-                            TmError::platform(
-                                "GetTokenInformation",
-                                "the token user cannot be read",
-                            )
-                        })
-                }
-                None => Err(TmError::platform(
-                    "OpenProcessToken",
-                    "the process token cannot be queried",
-                )),
-            }
-        }
+        let token = open_query_token(process).ok_or_else(|| {
+            TmError::platform("OpenProcessToken", "the process token cannot be queried")
+        })?;
+        let identity = token_user_of(token.raw()).ok_or_else(|| {
+            TmError::platform("GetTokenInformation", "the token user cannot be read")
+        })?;
+        let security = token_security_of(token.raw());
+        Ok(ProcessTokenIdentity {
+            name: identity.name,
+            sid: identity.sid,
+            elevated: security.elevated,
+            virtualization: security.virtualization,
+        })
     };
 
     match open_process_verified(
@@ -2375,24 +1977,20 @@ pub fn process_identity_checked(
         expected_start_epoch_s,
     ) {
         Ok(process) => {
-            let first = read_token(process);
+            let first = read_token(process.raw());
             if first.is_ok() {
-                let _ = unsafe { CloseHandle(process) };
                 return first;
             }
             // PPL processes refuse token queries even with SeDebugPrivilege;
             // do not escalate against them.
-            if is_protected_level(process_protection_level(process)) {
-                let _ = unsafe { CloseHandle(process) };
+            if is_protected_level(process_protection_level(process.raw())) {
                 return Err(TmError::platform(
                     "OpenProcessToken",
                     "protected process token cannot be queried",
                 ));
             }
             let _debug_priv = acquire_debug_privilege();
-            let retry = read_token(process);
-            let _ = unsafe { CloseHandle(process) };
-            retry
+            read_token(process.raw())
         }
         Err(TmError::ProcessNotFound { pid }) => Err(TmError::ProcessNotFound { pid }),
         Err(_) => {
@@ -2402,9 +2000,7 @@ pub fn process_identity_checked(
                 th::PROCESS_QUERY_LIMITED_INFORMATION,
                 expected_start_epoch_s,
             )?;
-            let result = read_token(process);
-            let _ = unsafe { CloseHandle(process) };
-            result
+            read_token(process.raw())
         }
     }
 }
@@ -2416,23 +2012,6 @@ pub fn process_identity_checked(
 static SID_NAMES: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<String, Option<String>>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-
-/// String form of a SID ("S-1-5-18"), used as the memo key.
-unsafe fn sid_to_string(sid: windows::Win32::Security::PSID) -> Option<String> {
-    use windows::Win32::Foundation::{HLOCAL, LocalFree};
-    use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
-
-    unsafe {
-        let mut text = windows::core::PWSTR::null();
-        ConvertSidToStringSidW(sid, &mut text).ok()?;
-        if text.is_null() {
-            return None;
-        }
-        let owned = text.to_string().ok();
-        let _ = LocalFree(Some(HLOCAL(text.0.cast())));
-        owned
-    }
-}
 
 /// Canonical English name for a well-known SID. Windows localizes these
 /// accounts ("Lokaler Dienst" on German systems); the User column and the
@@ -2467,26 +2046,16 @@ pub fn account_name_of_sid_string(sid_str: &str) -> Option<String> {
     if let Some(name) = well_known_sid_name(sid_str) {
         return Some(name.to_string());
     }
-    use windows::Win32::Foundation::{HLOCAL, LocalFree};
-    use windows::Win32::Security::Authorization::ConvertStringSidToSidW;
-    use windows::core::PCWSTR;
-
-    let wide: Vec<u16> = sid_str.encode_utf16().chain(std::iter::once(0)).collect();
-    let mut psid = windows::Win32::Security::PSID::default();
-    unsafe {
-        ConvertStringSidToSidW(PCWSTR::from_raw(wide.as_ptr()), &mut psid).ok()?;
-        let name = account_name_of_sid(psid);
-        let _ = LocalFree(Some(HLOCAL(psid.0.cast())));
-        name
-    }
+    account_name_of_sid(&Sid::parse(sid_str)?)
 }
 
 /// Resolve a SID to "DOMAIN\name", dropping the domain for the well-known
 /// local accounts Task Manager shows bare ("SYSTEM", "LOCAL SERVICE",
 /// "NETWORK SERVICE" all live in the pseudo-domain "NT-AUTORITÄT"/"NT
 /// AUTHORITY", which only adds noise to a narrow column).
-unsafe fn account_name_of_sid(sid: windows::Win32::Security::PSID) -> Option<String> {
-    let key = unsafe { sid_to_string(sid) };
+fn account_name_of_sid(sid: &Sid) -> Option<String> {
+    // The memo key.
+    let key = sid.to_text().ok();
     // Well-known accounts get one canonical, locale-independent spelling so
     // a German system does not show "Lokaler Dienst" next to the service
     // catalog's "LOCAL SERVICE".
@@ -2499,7 +2068,7 @@ unsafe fn account_name_of_sid(sid: windows::Win32::Security::PSID) -> Option<Str
     {
         return hit.clone();
     }
-    let resolved = unsafe { lookup_account_name(sid) };
+    let resolved = lookup_account_name(sid);
     if let Some(key) = key
         && let Ok(mut cache) = SID_NAMES.lock()
     {
@@ -2509,49 +2078,16 @@ unsafe fn account_name_of_sid(sid: windows::Win32::Security::PSID) -> Option<Str
 }
 
 /// The uncached `LookupAccountSidW` round trip behind [`account_name_of_sid`].
-unsafe fn lookup_account_name(sid: windows::Win32::Security::PSID) -> Option<String> {
-    use windows::Win32::Security::{LookupAccountSidW, SID_NAME_USE};
-
-    let mut name_len: u32 = 0;
-    let mut domain_len: u32 = 0;
-    let mut kind = SID_NAME_USE::default();
-    unsafe {
-        // First call sizes both output buffers; it always fails.
-        let _ = LookupAccountSidW(
-            PCWSTR::null(),
-            sid,
-            None,
-            &mut name_len,
-            None,
-            &mut domain_len,
-            &mut kind,
-        );
-        if name_len == 0 || name_len > 1024 || domain_len > 1024 {
-            return None;
-        }
-        let mut name = vec![0u16; name_len as usize];
-        let mut domain = vec![0u16; domain_len.max(1) as usize];
-        LookupAccountSidW(
-            PCWSTR::null(),
-            sid,
-            Some(windows::core::PWSTR(name.as_mut_ptr())),
-            &mut name_len,
-            Some(windows::core::PWSTR(domain.as_mut_ptr())),
-            &mut domain_len,
-            &mut kind,
-        )
-        .ok()?;
-        let name = String::from_utf16_lossy(&name[..name_len as usize]);
-        let domain = String::from_utf16_lossy(&domain[..domain_len as usize]);
-        if name.is_empty() {
-            return None;
-        }
-        Some(if domain.is_empty() || is_authority_domain(&domain) {
-            name
-        } else {
-            format!("{domain}\\{name}")
-        })
+fn lookup_account_name(sid: &Sid) -> Option<String> {
+    let security::Account { name, domain, .. } = sid.account().ok()?;
+    if name.is_empty() {
+        return None;
     }
+    Some(if domain.is_empty() || is_authority_domain(&domain) {
+        name
+    } else {
+        format!("{domain}\\{name}")
+    })
 }
 
 /// The NT AUTHORITY pseudo-domain under every locale name it is known by.
@@ -2577,61 +2113,31 @@ pub fn set_uac_virtualization_checked(
     enabled: bool,
 ) -> Result<()> {
     use windows::Win32::Security::{
-        GetTokenInformation, SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_QUERY,
-        TokenVirtualizationAllowed, TokenVirtualizationEnabled,
+        TOKEN_ADJUST_DEFAULT, TOKEN_QUERY, TokenVirtualizationAllowed, TokenVirtualizationEnabled,
     };
-    use windows::Win32::System::Threading::OpenProcessToken;
 
-    unsafe {
-        let process = open_destructive_process_verified(
-            pid,
-            th::PROCESS_QUERY_LIMITED_INFORMATION,
-            expected_start_epoch_s,
-        )?;
-        let mut token = HANDLE::default();
-        let result = (|| -> Result<()> {
-            OpenProcessToken(process, TOKEN_QUERY | TOKEN_ADJUST_DEFAULT, &mut token)
-                .map_err(|error| TmError::platform("OpenProcessToken", error.to_string()))?;
-
-            let mut allowed = 0u32;
-            let mut returned = 0u32;
-            GetTokenInformation(
-                token,
-                TokenVirtualizationAllowed,
-                Some(&mut allowed as *mut u32 as *mut _),
-                std::mem::size_of::<u32>() as u32,
-                &mut returned,
-            )
-            .map_err(|error| {
-                TmError::platform("GetTokenInformation(virtualization)", error.to_string())
-            })?;
-            if allowed == 0 {
-                return Err(TmError::platform(
-                    "UAC virtualization",
-                    "virtualization is not allowed for this process token",
-                ));
-            }
-
-            let value = u32::from(enabled);
-            SetTokenInformation(
-                token,
-                TokenVirtualizationEnabled,
-                &value as *const u32 as *const _,
-                std::mem::size_of::<u32>() as u32,
-            )
-            .map_err(|error| {
-                TmError::platform("SetTokenInformation(virtualization)", error.to_string())
-            })
-        })();
-        if !token.is_invalid() {
-            let _ = CloseHandle(token);
-        }
-        let _ = CloseHandle(process);
-        if result.is_ok() {
-            note_attrs_changed(pid);
-        }
-        result
+    let process = open_destructive_process_verified(
+        pid,
+        th::PROCESS_QUERY_LIMITED_INFORMATION,
+        expected_start_epoch_s,
+    )?;
+    let token = handle::open_process_token(process.raw(), TOKEN_QUERY | TOKEN_ADJUST_DEFAULT)
+        .map_err(|error| TmError::platform("OpenProcessToken", error.to_string()))?;
+    let allowed: u32 = security::token_information(token.raw(), TokenVirtualizationAllowed)
+        .map_err(|error| {
+            TmError::platform("GetTokenInformation(virtualization)", error.to_string())
+        })?;
+    if allowed == 0 {
+        return Err(TmError::platform(
+            "UAC virtualization",
+            "virtualization is not allowed for this process token",
+        ));
     }
+    security::set_token_value(token.raw(), TokenVirtualizationEnabled, enabled.into()).map_err(
+        |error| TmError::platform("SetTokenInformation(virtualization)", error.to_string()),
+    )?;
+    note_attrs_changed(pid);
+    Ok(())
 }
 
 // ------------------------------------------------------------------ elevation / launch
@@ -2681,68 +2187,45 @@ pub(crate) fn run_new_task_wait(
     timeout: std::time::Duration,
 ) -> Result<()> {
     use windows::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
-    use windows::Win32::UI::Shell::{
-        SEE_MASK_FLAG_NO_UI, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
-    };
+    use windows::Win32::UI::Shell::SEE_MASK_FLAG_NO_UI;
 
     let (file, params) = split_command(command_line);
     if file.is_empty() {
         return Err(TmError::platform("run_new_task", "empty command"));
     }
-    let file_w: Vec<u16> = file.encode_utf16().chain([0]).collect();
-    let params_w: Option<Vec<u16>> = params.map(|value| value.encode_utf16().chain([0]).collect());
-    let verb_w: Option<Vec<u16>> = elevate.then(|| "runas\0".encode_utf16().collect());
-    let mut info = SHELLEXECUTEINFOW {
-        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI,
-        lpVerb: verb_w
-            .as_ref()
-            .map_or(PCWSTR::null(), |value| PCWSTR::from_raw(value.as_ptr())),
-        lpFile: PCWSTR::from_raw(file_w.as_ptr()),
-        lpParameters: params_w
-            .as_ref()
-            .map_or(PCWSTR::null(), |value| PCWSTR::from_raw(value.as_ptr())),
-        nShow: SW_SHOWNORMAL.0,
-        ..Default::default()
-    };
-    unsafe {
-        ShellExecuteExW(&mut info).map_err(|error| {
+    let verb = elevate.then_some("runas");
+    let process = shell_execute_ex(verb, &file, params.as_deref(), SEE_MASK_FLAG_NO_UI)
+        .map_err(|error| {
             TmError::platform("ShellExecuteExW", format!("{error} (elevation denied?)"))
+        })?
+        .ok_or_else(|| {
+            TmError::platform("elevated helper", "Windows did not return a process handle")
         })?;
-        if info.hProcess.is_invalid() {
-            return Err(TmError::platform(
+    let timeout_ms = timeout.as_millis().min(u128::from(u32::MAX)) as u32;
+    let wait = WaitForSingleObject(process.raw(), timeout_ms);
+    if wait == WAIT_OBJECT_0 {
+        let mut exit_code = 0u32;
+        match api::GetExitCodeProcess(process.raw(), &mut exit_code) {
+            Err(error) => Err(TmError::platform("elevated helper exit", error.to_string())),
+            Ok(()) if exit_code == 0 => Ok(()),
+            Ok(()) => Err(TmError::platform(
                 "elevated helper",
-                "Windows did not return a process handle",
-            ));
+                format!("helper exited with status {exit_code}"),
+            )),
         }
-        let timeout_ms = timeout.as_millis().min(u128::from(u32::MAX)) as u32;
-        let wait = th::WaitForSingleObject(info.hProcess, timeout_ms);
-        let result = if wait == WAIT_OBJECT_0 {
-            let mut exit_code = 0u32;
-            match th::GetExitCodeProcess(info.hProcess, &mut exit_code) {
-                Err(error) => Err(TmError::platform("elevated helper exit", error.to_string())),
-                Ok(()) if exit_code == 0 => Ok(()),
-                Ok(()) => Err(TmError::platform(
-                    "elevated helper",
-                    format!("helper exited with status {exit_code}"),
-                )),
-            }
-        } else if wait == WAIT_TIMEOUT {
-            Err(TmError::platform(
-                "elevated helper",
-                format!(
-                    "helper did not finish within {} seconds; its final state is unknown",
-                    timeout.as_secs()
-                ),
-            ))
-        } else {
-            Err(TmError::platform(
-                "elevated helper wait",
-                std::io::Error::last_os_error().to_string(),
-            ))
-        };
-        let _ = CloseHandle(info.hProcess);
-        result
+    } else if wait == WAIT_TIMEOUT {
+        Err(TmError::platform(
+            "elevated helper",
+            format!(
+                "helper did not finish within {} seconds; its final state is unknown",
+                timeout.as_secs()
+            ),
+        ))
+    } else {
+        Err(TmError::platform(
+            "elevated helper wait",
+            std::io::Error::last_os_error().to_string(),
+        ))
     }
 }
 
@@ -2780,26 +2263,9 @@ pub fn open_file_location(path: &str) -> Result<()> {
 /// Open the Explorer Properties dialog for `path` (SEE_MASK_INVOKEIDLIST
 /// with the "properties" verb).
 pub fn open_properties(path: &str) -> Result<()> {
-    use windows::Win32::UI::Shell::{
-        SEE_MASK_INVOKEIDLIST, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
-    };
-    let file_w: Vec<u16> = path.encode_utf16().chain([0]).collect();
-    let verb_w: Vec<u16> = "properties\0".encode_utf16().collect();
-    let mut info = SHELLEXECUTEINFOW {
-        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_INVOKEIDLIST,
-        lpVerb: PCWSTR::from_raw(verb_w.as_ptr()),
-        lpFile: PCWSTR::from_raw(file_w.as_ptr()),
-        nShow: SW_SHOWNORMAL.0,
-        ..Default::default()
-    };
-    unsafe {
-        ShellExecuteExW(&mut info)
-            .map_err(|e| TmError::platform("ShellExecuteExW(properties)", e.to_string()))?;
-        if !info.hProcess.is_invalid() {
-            let _ = CloseHandle(info.hProcess);
-        }
-    }
+    use windows::Win32::UI::Shell::SEE_MASK_INVOKEIDLIST;
+    shell_execute_ex(Some("properties"), path, None, SEE_MASK_INVOKEIDLIST)
+        .map_err(|e| TmError::platform("ShellExecuteExW(properties)", e.to_string()))?;
     Ok(())
 }
 
@@ -2889,10 +2355,8 @@ pub fn create_dump_file_with_progress(
     dump_type: tm_core::model::DumpType,
     progress: Option<std::sync::Arc<tm_core::model::DumpProgressTracker>>,
 ) -> Result<()> {
-    use windows::Win32::Storage::FileSystem::{
-        CREATE_ALWAYS, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        GetFileSizeEx,
-    };
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
     use windows::Win32::System::Diagnostics::Debug::{
         CancelCallback, MINIDUMP_CALLBACK_INFORMATION, MINIDUMP_CALLBACK_INPUT,
         MINIDUMP_CALLBACK_OUTPUT, MINIDUMP_TYPE, MiniDumpWriteDump,
@@ -2911,41 +2375,39 @@ pub fn create_dump_file_with_progress(
     // LIMITED variant) is what dbghelp needs to enumerate it. Debug privilege
     // is enabled only for the duration of this operation.
     let _debug_priv = acquire_debug_privilege();
-    let hproc = open_process_verified(
+    let process = open_process_verified(
         pid,
         th::PROCESS_QUERY_INFORMATION | th::PROCESS_VM_READ | th::PROCESS_DUP_HANDLE,
         expected_start_epoch_s,
     )?;
-    let result = (|| {
-        let wide: Vec<u16> = path
-            .as_os_str()
-            .to_string_lossy()
-            .encode_utf16()
-            .chain([0])
-            .collect();
-        let hfile = unsafe {
-            CreateFileW(
-                PCWSTR::from_raw(wide.as_ptr()),
-                windows::Win32::Storage::FileSystem::FILE_GENERIC_WRITE.0,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
-                None,
-                // CREATE_ALWAYS truncates an existing dump; OPEN_ALWAYS could
-                // leave stale trailing bytes when the new dump is shorter.
-                CREATE_ALWAYS,
-                FILE_ATTRIBUTE_NORMAL,
-                None,
-            )
-        }
-        .map_err(|e| TmError::platform("CreateFileW(dump)", e.to_string()))?;
+    // dbghelp is single-threaded: Windows documents every one of its functions
+    // as unsafe to call from two threads at once. The GUI writes one dump at a
+    // time, but that is not this function's to rely on. Taken after the target
+    // is open, so a queued dump still refers to the process it was asked for.
+    static DBGHELP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _dbghelp = tm_core::sync::lock(&DBGHELP);
+    if progress.as_ref().is_some_and(|p| p.is_cancelled()) {
+        return Err(TmError::Canceled);
+    }
+    {
+        // Truncates an existing dump, so a shorter one leaves no stale bytes.
+        // Delete sharing stays off while dbghelp writes.
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
+            .open(path)
+            .map_err(|e| TmError::platform("CreateFileW(dump)", e.to_string()))?;
 
-        struct CallbackContext {
-            hfile: windows::Win32::Foundation::HANDLE,
+        struct CallbackContext<'a> {
+            file: &'a std::fs::File,
             progress: Option<std::sync::Arc<tm_core::model::DumpProgressTracker>>,
             counter: std::sync::atomic::AtomicU32,
         }
 
         let ctx = CallbackContext {
-            hfile,
+            file: &file,
             progress: progress.clone(),
             counter: std::sync::atomic::AtomicU32::new(0),
         };
@@ -2955,8 +2417,16 @@ pub fn create_dump_file_with_progress(
             callback_input: *const MINIDUMP_CALLBACK_INPUT,
             callback_output: *mut MINIDUMP_CALLBACK_OUTPUT,
         ) -> windows::core::BOOL {
-            let ctx = unsafe { &*(callback_param as *const CallbackContext) };
-            let cb_type = unsafe { (*callback_input).CallbackType };
+            // SAFETY: dbghelp passes `CallbackParam`, which is the context that
+            // outlives the call, and valid input and output structures. The
+            // output is an integer union, so any member may be written.
+            let (ctx, cb_type, cancel_state) = unsafe {
+                (
+                    &*callback_param.cast::<CallbackContext>(),
+                    (*callback_input).CallbackType,
+                    &mut (*callback_output).Anonymous.Anonymous2,
+                )
+            };
             if cb_type == CancelCallback.0 as u32 {
                 #[cfg(test)]
                 if CANCEL_FROM_DUMP_CALLBACK.get()
@@ -2964,37 +2434,22 @@ pub fn create_dump_file_with_progress(
                 {
                     tracker.request_cancel();
                 }
-                let cancelled = ctx
-                    .progress
-                    .as_ref()
-                    .map(|p| p.is_cancelled())
-                    .unwrap_or(false);
-                if cancelled {
-                    unsafe {
-                        (*callback_output).Anonymous.Anonymous2.Cancel =
-                            windows::core::BOOL::from(true);
-                    }
-                } else {
-                    unsafe {
-                        (*callback_output).Anonymous.Anonymous2.CheckCancel =
-                            windows::core::BOOL::from(true);
-                        (*callback_output).Anonymous.Anonymous2.Cancel =
-                            windows::core::BOOL::from(false);
-                    }
-                    if let Some(ref tracker) = ctx.progress {
-                        // Sample file size every 32 callbacks to minimize Win32 syscall overhead
-                        // while keeping UI progress updates responsive.
-                        if ctx
+                let cancelled = ctx.progress.as_ref().is_some_and(|p| p.is_cancelled());
+                cancel_state.Cancel = cancelled.into();
+                if !cancelled {
+                    cancel_state.CheckCancel = true.into();
+                    // Sample the file size every 32 callbacks to minimize
+                    // syscall overhead while keeping UI progress updates
+                    // responsive.
+                    if let Some(tracker) = &ctx.progress
+                        && ctx
                             .counter
                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                            % 32
-                            == 0
-                        {
-                            let mut size = 0i64;
-                            if unsafe { GetFileSizeEx(ctx.hfile, &mut size) }.is_ok() && size > 0 {
-                                tracker.set_bytes_written(size as u64);
-                            }
-                        }
+                            .is_multiple_of(32)
+                        && let Ok(written) = ctx.file.metadata().map(|meta| meta.len())
+                        && written > 0
+                    {
+                        tracker.set_bytes_written(written);
                     }
                 }
             }
@@ -3012,54 +2467,42 @@ pub fn create_dump_file_with_progress(
             tm_core::model::DumpType::Normal => DUMP_TYPE_NORMAL,
             tm_core::model::DumpType::Full => DUMP_TYPE_FULL,
         };
-        let mut dump_result = unsafe {
-            MiniDumpWriteDump(
-                hproc,
-                pid,
-                hfile,
-                MINIDUMP_TYPE(flags),
-                None,
-                None,
-                Some(&cb_info),
-            )
+        let write = |flags| {
+            // SAFETY: both handles are open for the whole call, `cb_info` and
+            // the context it points to outlive it, and `DBGHELP` keeps every
+            // other thread out of the library.
+            unsafe {
+                MiniDumpWriteDump(
+                    process.raw(),
+                    pid,
+                    file.raw(),
+                    MINIDUMP_TYPE(flags),
+                    None,
+                    None,
+                    Some(&cb_info),
+                )
+            }
         };
+        let mut dump_result = write(flags);
 
         let is_cancelled = progress.as_ref().is_some_and(|p| p.is_cancelled());
 
         if dump_result.is_err() && !is_cancelled && dump_type != tm_core::model::DumpType::Minimal {
             // Rewind: the failed attempt left a partial file behind, and
             // MiniDumpWriteDump writes from the current position.
-            let _ = unsafe {
-                windows::Win32::Storage::FileSystem::SetFilePointerEx(
-                    hfile,
-                    0,
-                    None,
-                    windows::Win32::Storage::FileSystem::FILE_BEGIN,
-                )
-            };
-            let _ = unsafe { windows::Win32::Storage::FileSystem::SetEndOfFile(hfile) };
-            dump_result = unsafe {
-                MiniDumpWriteDump(
-                    hproc,
-                    pid,
-                    hfile,
-                    MINIDUMP_TYPE(DUMP_TYPE_REDUCED),
-                    None,
-                    None,
-                    Some(&cb_info),
-                )
-            };
+            let _ = std::io::Seek::rewind(&mut &file);
+            let _ = file.set_len(0);
+            dump_result = write(DUMP_TYPE_REDUCED);
         }
 
-        let mut final_size = 0i64;
-        if unsafe { GetFileSizeEx(hfile, &mut final_size) }.is_ok()
+        if let Ok(written) = file.metadata().map(|meta| meta.len())
             && let Some(ref tracker) = progress
-            && final_size > 0
+            && written > 0
         {
-            tracker.set_bytes_written(final_size as u64);
+            tracker.set_bytes_written(written);
         }
 
-        let _ = unsafe { CloseHandle(hfile) };
+        drop(file);
 
         let was_cancelled = is_cancelled || progress.as_ref().is_some_and(|p| p.is_cancelled());
         if dump_result.is_err() || was_cancelled {
@@ -3071,9 +2514,7 @@ pub fn create_dump_file_with_progress(
         }
 
         dump_result.map_err(|e| TmError::platform("MiniDumpWriteDump", e.to_string()))
-    })();
-    let _ = unsafe { CloseHandle(hproc) };
-    result
+    }
 }
 
 // Lets a test cancel a dump that is certainly being written: dbghelp calls back
@@ -3113,11 +2554,8 @@ static BASE_PRIORITY_PRIV_STATE: std::sync::Mutex<PrivilegeRefState> =
 /// `SeSystemProfilePrivilege` disabled instead of permanently enabled.
 pub struct ScopedPrivilege {
     state: &'static std::sync::Mutex<PrivilegeRefState>,
-    name: PCWSTR,
+    name: &'static str,
 }
-
-// SAFETY: `name` always points to a `'static` null-terminated UTF-16 literal.
-unsafe impl Send for ScopedPrivilege {}
 
 impl Drop for ScopedPrivilege {
     fn drop(&mut self) {
@@ -3127,7 +2565,7 @@ impl Drop for ScopedPrivilege {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.active = state.active.saturating_sub(1);
         if state.active == 0 && state.enabled_by_us {
-            let _ = adjust_process_privilege(self.name, false);
+            security::set_own_privilege(self.name, false);
             state.enabled_by_us = false;
         }
     }
@@ -3135,80 +2573,17 @@ impl Drop for ScopedPrivilege {
 
 fn acquire_scoped_privilege(
     state: &'static std::sync::Mutex<PrivilegeRefState>,
-    name: PCWSTR,
+    name: &'static str,
 ) -> ScopedPrivilege {
     let mut guard = state
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if guard.active == 0 {
-        guard.enabled_by_us = adjust_process_privilege(name, true);
+        guard.enabled_by_us = security::set_own_privilege(name, true);
     }
     guard.active = guard.active.saturating_add(1);
     drop(guard);
     ScopedPrivilege { state, name }
-}
-
-/// Enable or disable `privilege_name` on the current process token.
-///
-/// When `enable` is `true`, returns `true` only if the kernel granted the
-/// privilege AND it was previously disabled (so dropping the last guard should
-/// restore it to disabled). When `enable` is `false`, returns `false`.
-fn adjust_process_privilege(privilege_name: PCWSTR, enable: bool) -> bool {
-    use windows::Win32::Foundation::{ERROR_SUCCESS, GetLastError};
-    use windows::Win32::Security::{
-        AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED,
-        TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_PRIVILEGES_ATTRIBUTES, TOKEN_QUERY,
-    };
-    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-
-    unsafe {
-        let mut token = HANDLE::default();
-        if OpenProcessToken(
-            GetCurrentProcess(),
-            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
-            &mut token,
-        )
-        .is_err()
-        {
-            return false;
-        }
-        let mut enabled_from_disabled = false;
-        let mut luid = Default::default();
-        if LookupPrivilegeValueW(PCWSTR::null(), privilege_name, &mut luid).is_ok() {
-            let attributes = if enable {
-                SE_PRIVILEGE_ENABLED
-            } else {
-                TOKEN_PRIVILEGES_ATTRIBUTES(0)
-            };
-            let privileges = TOKEN_PRIVILEGES {
-                PrivilegeCount: 1,
-                Privileges: [LUID_AND_ATTRIBUTES {
-                    Luid: luid,
-                    Attributes: attributes,
-                }],
-            };
-            let mut previous = TOKEN_PRIVILEGES::default();
-            let mut return_len = 0u32;
-            let ok = AdjustTokenPrivileges(
-                token,
-                false,
-                Some(&privileges),
-                std::mem::size_of::<TOKEN_PRIVILEGES>() as u32,
-                Some(&mut previous),
-                Some(&mut return_len),
-            )
-            .is_ok();
-            let last_error = GetLastError();
-            if enable && ok && last_error == ERROR_SUCCESS {
-                // Windows lists only what it changed: no entry means the
-                // privilege was enabled already and is not ours to disable.
-                enabled_from_disabled = previous.PrivilegeCount > 0
-                    && (previous.Privileges[0].Attributes.0 & SE_PRIVILEGE_ENABLED.0) == 0;
-            }
-        }
-        let _ = CloseHandle(token);
-        enabled_from_disabled
-    }
 }
 
 /// Best-effort scoped `SeDebugPrivilege` guard on the current process token.
@@ -3217,64 +2592,71 @@ fn adjust_process_privilege(privilege_name: PCWSTR, enable: bool) -> bool {
 /// ordinary tokens this is a no-op. Overlapping guards keep the privilege
 /// active until the last guard drops.
 pub fn acquire_debug_privilege() -> ScopedPrivilege {
-    use windows::core::w;
-    acquire_scoped_privilege(&DEBUG_PRIV_STATE, w!("SeDebugPrivilege"))
+    acquire_scoped_privilege(&DEBUG_PRIV_STATE, "SeDebugPrivilege")
 }
 
 /// Best-effort scoped `SeSystemProfilePrivilege` guard on the current process
 /// token (used only while starting/enabling an ETW profile session).
 pub(crate) fn acquire_system_profile_privilege() -> ScopedPrivilege {
-    use windows::core::w;
-    acquire_scoped_privilege(&SYSTEM_PROFILE_PRIV_STATE, w!("SeSystemProfilePrivilege"))
+    acquire_scoped_privilege(&SYSTEM_PROFILE_PRIV_STATE, "SeSystemProfilePrivilege")
 }
 
 /// Best-effort scoped `SeIncreaseBasePriorityPrivilege` guard, needed to set
 /// the realtime priority class.
 fn acquire_base_priority_privilege() -> ScopedPrivilege {
-    use windows::core::w;
-    acquire_scoped_privilege(
-        &BASE_PRIORITY_PRIV_STATE,
-        w!("SeIncreaseBasePriorityPrivilege"),
-    )
+    acquire_scoped_privilege(&BASE_PRIORITY_PRIV_STATE, "SeIncreaseBasePriorityPrivilege")
 }
 
 fn shell_execute(file: &str, params: Option<&str>, elevate: bool) -> Result<()> {
-    use windows::Win32::UI::Shell::{
-        SEE_MASK_FLAG_NO_UI, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+    use windows::Win32::UI::Shell::SEE_MASK_FLAG_NO_UI;
+    shell_execute_ex(
+        elevate.then_some("runas"),
+        file,
+        params,
+        SEE_MASK_FLAG_NO_UI,
+    )
+    .map(drop)
+    .map_err(|e| TmError::platform("ShellExecuteExW", format!("{e} (elevation denied?)")))
+}
+
+/// `ShellExecuteExW`, returning the launched process when Windows reports one.
+///
+/// `SEE_MASK_NOCLOSEPROCESS` makes the caller the owner of that handle. Leaking
+/// it would keep the launched process's kernel object alive after it exits (an
+/// unreapable entry whose pid cannot be reused) for as long as this
+/// long-running app lives, once per "Run new task", "Open file location" and
+/// opened URL.
+fn shell_execute_ex(
+    verb: Option<&str>,
+    file: &str,
+    params: Option<&str>,
+    mask: u32,
+) -> windows::core::Result<Option<OwnedHandle>> {
+    use windows::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+
+    let file = wide(file);
+    let params = params.map(wide);
+    let verb = verb.map(wide);
+    let pointer = |text: &Option<Vec<u16>>| {
+        text.as_ref()
+            .map_or(PCWSTR::null(), |text| PCWSTR(text.as_ptr()))
     };
-
-    let file_w: Vec<u16> = file.encode_utf16().chain([0]).collect();
-    let params_w: Option<Vec<u16>> = params.map(|p| p.encode_utf16().chain([0]).collect());
-    let verb_w: Option<Vec<u16>> = elevate.then(|| "runas\0".encode_utf16().collect());
-
     let mut info = SHELLEXECUTEINFOW {
-        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI,
-        lpVerb: verb_w
-            .as_ref()
-            .map_or(PCWSTR::null(), |v| PCWSTR::from_raw(v.as_ptr())),
-        lpFile: PCWSTR::from_raw(file_w.as_ptr()),
-        lpParameters: params_w
-            .as_ref()
-            .map_or(PCWSTR::null(), |p| PCWSTR::from_raw(p.as_ptr())),
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS | mask,
+        lpVerb: pointer(&verb),
+        lpFile: PCWSTR(file.as_ptr()),
+        lpParameters: pointer(&params),
         nShow: SW_SHOWNORMAL.0,
         ..Default::default()
     };
-
+    // SAFETY: `cbSize` matches the structure, every string is NUL-terminated
+    // and outlives the call, and with this mask a process handle in the result
+    // belongs to the caller.
     unsafe {
-        ShellExecuteExW(&mut info).map_err(|e| {
-            TmError::platform("ShellExecuteExW", format!("{e} (elevation denied?)"))
-        })?;
-        // SEE_MASK_NOCLOSEPROCESS makes the caller the owner of the returned
-        // process handle, so it must be closed. Leaking it keeps the launched
-        // process's kernel object alive after it exits (an unreapable entry
-        // whose pid cannot be reused) for as long as this long-running app
-        // lives, once per "Run new task", "Open file location" and opened URL.
-        if !info.hProcess.is_invalid() {
-            let _ = CloseHandle(info.hProcess);
-        }
+        ShellExecuteExW(&mut info)?;
+        Ok((!info.hProcess.is_invalid()).then(|| handle::own(info.hProcess)))
     }
-    Ok(())
 }
 
 /// Split "prog args..." respecting quotes into (file, params).
@@ -3354,8 +2736,7 @@ mod tests {
             .find(|link| link.pid == me)
             .expect("own process is in the table");
         let handle = open_process(me, th::PROCESS_QUERY_LIMITED_INFORMATION).expect("open self");
-        let birth = creation_filetime_from_handle(handle);
-        let _ = unsafe { CloseHandle(handle) };
+        let birth = creation_filetime_from_handle(handle.raw());
         assert_eq!(Some(own.create_time), birth);
         assert_ne!(own.parent_pid, me);
     }
@@ -3930,11 +3311,8 @@ mod tests {
             .spawn()
             .expect("spawn child");
         let result = set_priority_checked(child.id(), None, PriorityClass::Realtime);
-        let actual = open_process(child.id(), th::PROCESS_QUERY_LIMITED_INFORMATION).map(|h| {
-            let class = map_priority(unsafe { th::GetPriorityClass(h) });
-            let _ = unsafe { CloseHandle(h) };
-            class
-        });
+        let actual = open_process(child.id(), th::PROCESS_QUERY_LIMITED_INFORMATION)
+            .map(|h| map_priority(api::GetPriorityClass(h.raw())));
         let _ = child.kill();
         let _ = child.wait();
         assert_eq!(
@@ -3948,28 +3326,24 @@ mod tests {
     /// that was enabled before stays enabled.
     #[test]
     fn enabling_an_enabled_privilege_is_not_a_change() {
-        use windows::core::w;
         // Every token holds this one enabled.
-        assert!(!adjust_process_privilege(
-            w!("SeChangeNotifyPrivilege"),
+        assert!(!security::set_own_privilege(
+            "SeChangeNotifyPrivilege",
             true
         ));
         // Every token holds this one, normally disabled.
-        let name = w!("SeIncreaseWorkingSetPrivilege");
-        adjust_process_privilege(name, false);
-        assert!(adjust_process_privilege(name, true));
-        assert!(!adjust_process_privilege(name, true));
-        adjust_process_privilege(name, false);
+        let name = "SeIncreaseWorkingSetPrivilege";
+        security::set_own_privilege(name, false);
+        assert!(security::set_own_privilege(name, true));
+        assert!(!security::set_own_privilege(name, true));
+        security::set_own_privilege(name, false);
     }
 
     #[test]
     fn query_process_parent_info_for_own_process() {
         let handle = open_process(std::process::id(), th::PROCESS_QUERY_LIMITED_INFORMATION)
             .expect("open own process");
-        let parent = query_process_parent_info(handle);
-        unsafe {
-            let _ = CloseHandle(handle);
-        }
+        let parent = query_process_parent_info(handle.raw());
         assert!(parent.is_some(), "own process must report parent info");
         let parent = parent.unwrap();
         assert!(parent.pid > 0);
@@ -4079,13 +3453,12 @@ mod tests {
 
     #[test]
     fn scoped_privilege_refcount_balances_overlapping_guards() {
-        use windows::core::w;
         static TEST_PRIV_STATE: std::sync::Mutex<PrivilegeRefState> =
             std::sync::Mutex::new(PrivilegeRefState::new());
 
-        let g1 = acquire_scoped_privilege(&TEST_PRIV_STATE, w!("SeDebugPrivilege"));
+        let g1 = acquire_scoped_privilege(&TEST_PRIV_STATE, "SeDebugPrivilege");
         assert_eq!(TEST_PRIV_STATE.lock().unwrap().active, 1);
-        let g2 = acquire_scoped_privilege(&TEST_PRIV_STATE, w!("SeDebugPrivilege"));
+        let g2 = acquire_scoped_privilege(&TEST_PRIV_STATE, "SeDebugPrivilege");
         assert_eq!(TEST_PRIV_STATE.lock().unwrap().active, 2);
         drop(g2);
         assert_eq!(TEST_PRIV_STATE.lock().unwrap().active, 1);

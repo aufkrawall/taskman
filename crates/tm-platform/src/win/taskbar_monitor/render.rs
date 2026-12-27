@@ -3,6 +3,8 @@
 
 use super::PixelRect;
 use crate::taskbar_monitor::{Config, Metrics, volume_label};
+use crate::win::win32::api::{CreateCompatibleDC, MonitorFromWindow};
+use crate::win::win32::registry;
 use tm_core::format::{
     format_taskbar_disk_space, format_taskbar_pct, format_taskbar_rate, taskbar_disk_space_low,
 };
@@ -28,11 +30,9 @@ use windows::Win32::Graphics::DirectWrite::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
-    DeleteDC, DeleteObject, HBITMAP, HDC, HGDIOBJ, MONITOR_DEFAULTTOPRIMARY, MonitorFromWindow,
-    SelectObject,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject,
+    HBITMAP, HDC, HGDIOBJ, MONITOR_DEFAULTTOPRIMARY, SelectObject,
 };
-use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::core::{PCWSTR, w};
 
 pub(super) const MIN_ADAPTIVE_FONT_PT: f32 = 6.5;
@@ -147,6 +147,9 @@ impl DibSurface {
     pub(super) fn new(width: i32, height: i32) -> Option<Self> {
         let width = width.max(1);
         let height = height.max(1);
+        // SAFETY: the header describes the bitmap, `bits` receives the address
+        // of its pixels, and each object is released once: here on failure, in
+        // `Drop` otherwise.
         unsafe {
             let hdc = CreateCompatibleDC(None);
             if hdc.is_invalid() {
@@ -207,12 +210,19 @@ impl DibSurface {
         let len = (self.width.max(0) as usize)
             .saturating_mul(self.height.max(0) as usize)
             .saturating_mul(4);
-        unsafe { std::slice::from_raw_parts(self.bits, len) }
+        // SAFETY: the bitmap has `width` x `height` pixels of 4 bytes and lives
+        // as long as `self`. The flush ends any drawing into it.
+        unsafe {
+            let _ = windows::Win32::Graphics::Gdi::GdiFlush();
+            std::slice::from_raw_parts(self.bits, len)
+        }
     }
 }
 
 impl Drop for DibSurface {
     fn drop(&mut self) {
+        // SAFETY: created by `new` and owned by this value. The bitmap leaves
+        // the device context before it is deleted.
         unsafe {
             if !self.old_obj.is_invalid() {
                 let _ = SelectObject(self.hdc, self.old_obj);
@@ -256,6 +266,9 @@ pub(super) struct Renderer {
 
 impl Renderer {
     pub(super) fn new() -> Option<Self> {
+        // SAFETY: Direct2D and DirectWrite calls on interfaces they just
+        // returned, with arguments that outlive each call. The factory is used
+        // on this thread only.
         unsafe {
             let d2d_factory: ID2D1Factory =
                 D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).ok()?;
@@ -312,6 +325,7 @@ impl Renderer {
         };
         let wide_family: Vec<u16> = family.encode_utf16().chain([0]).collect();
         let dip_size = (font_size_pt.clamp(MIN_ADAPTIVE_FONT_PT, 18.0)) * (96.0 / 72.0);
+        // SAFETY: `wide_family` is NUL-terminated and outlives the call.
         unsafe {
             let fmt = self
                 .dwrite_factory
@@ -354,6 +368,8 @@ impl Renderer {
         tabular_figures: bool,
     ) -> (f32, f32, Option<IDWriteTextLayout>) {
         let wide: Vec<u16> = text.encode_utf16().collect();
+        // SAFETY: live interfaces; the layout copies the text, and `metrics` is
+        // the structure the call fills in.
         unsafe {
             let Ok(layout) = self
                 .dwrite_factory
@@ -431,12 +447,10 @@ impl Renderer {
     }
 
     pub(super) fn apply_text_rendering_params(&mut self, hwnd: Option<isize>) {
-        let monitor_raw = unsafe {
-            MonitorFromWindow(
-                HWND(hwnd.unwrap_or(0) as *mut std::ffi::c_void),
-                MONITOR_DEFAULTTOPRIMARY,
-            )
-        }
+        let monitor_raw = MonitorFromWindow(
+            HWND(hwnd.unwrap_or(0) as *mut std::ffi::c_void),
+            MONITOR_DEFAULTTOPRIMARY,
+        )
         .0 as isize;
         if let Some((cached_mon, _)) = &self.rendering_params
             && *cached_mon == monitor_raw
@@ -449,6 +463,7 @@ impl Renderer {
         } else {
             DWRITE_PIXEL_GEOMETRY_RGB
         };
+        // SAFETY: live interfaces and plain numbers.
         unsafe {
             // UpdateLayeredWindow uses scalar alpha, so D2D grayscale AA must stay active
             // while inheriting the monitor's ClearType gamma/contrast calibration. Natural
@@ -866,6 +881,8 @@ impl Renderer {
         let dpi_f = display.dpi.max(96) as f32;
         let snap_dip = |v: f32| -> f32 { (v * layout.dpi_scale).round() / layout.dpi_scale };
         self.apply_text_rendering_params(hwnd);
+        // SAFETY: live interfaces of this thread. The device context belongs to
+        // `self.surface`, which stays alive during the drawing.
         unsafe {
             self.dc_rt.SetDpi(dpi_f, dpi_f);
             self.dc_rt.BindDC(surface_hdc, &bind_rect).ok()?;
@@ -1288,21 +1305,8 @@ pub(super) fn disk_tooltip(config: &Config, metrics: &Metrics) -> String {
         .join("\n")
 }
 
-pub(super) fn read_hkcu_dword(subkey: PCWSTR, value: PCWSTR) -> Option<u32> {
-    let mut data: u32 = 0;
-    let mut size = std::mem::size_of::<u32>() as u32;
-    let rc = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            subkey,
-            value,
-            RRF_RT_REG_DWORD,
-            None,
-            Some(&mut data as *mut u32 as *mut std::ffi::c_void),
-            Some(&mut size),
-        )
-    };
-    rc.is_ok().then_some(data)
+pub(super) fn read_hkcu_dword(subkey: &str, value: &str) -> Option<u32> {
+    registry::dword(registry::CURRENT_USER, subkey, value)
 }
 
 pub(super) fn is_rgb_light([r, g, b]: [u8; 3]) -> bool {
@@ -1322,17 +1326,16 @@ pub(super) fn resolve_light_taskbar(
 }
 
 pub(super) fn read_taskbar_is_light() -> bool {
-    let personalize = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
-    let dwm = w!("Software\\Microsoft\\Windows\\DWM");
+    let personalize = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
+    let dwm = r"Software\Microsoft\Windows\DWM";
     let system_uses_light =
-        read_hkcu_dword(personalize, w!("SystemUsesLightTheme")).is_some_and(|v| v != 0);
-    let color_prevalence =
-        read_hkcu_dword(personalize, w!("ColorPrevalence")).is_some_and(|v| v != 0);
+        read_hkcu_dword(personalize, "SystemUsesLightTheme").is_some_and(|v| v != 0);
+    let color_prevalence = read_hkcu_dword(personalize, "ColorPrevalence").is_some_and(|v| v != 0);
     // `DWM\AccentColor` is stored as 0xAABBGGRR; `ColorizationColor` is 0xAARRGGBB.
-    let accent_rgb = read_hkcu_dword(dwm, w!("AccentColor"))
+    let accent_rgb = read_hkcu_dword(dwm, "AccentColor")
         .map(|raw| [raw as u8, (raw >> 8) as u8, (raw >> 16) as u8])
         .or_else(|| {
-            read_hkcu_dword(dwm, w!("ColorizationColor"))
+            read_hkcu_dword(dwm, "ColorizationColor")
                 .map(|raw| [(raw >> 16) as u8, (raw >> 8) as u8, raw as u8])
         });
     resolve_light_taskbar(system_uses_light, color_prevalence, accent_rgb)
@@ -1344,17 +1347,18 @@ mod tests {
     use crate::taskbar_monitor::DiskMetric;
     use crate::win::taskbar_monitor::placement::solve_taskbar_placement;
     use crate::win::taskbar_monitor::test_support::rect;
-    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+    use crate::win::win32::com;
+    use windows::Win32::System::Com::COINIT_APARTMENTTHREADED;
 
     /// Regression: `CreateDIBSection` failing is the one exit of `DibSurface::new`
     /// that does not go through `Drop`, and it used to return before the device
     /// context was released, leaving one GDI object behind per refusal.
     #[test]
     fn a_refused_dib_section_does_not_leak_its_device_context() {
-        use windows::Win32::System::Threading::{
-            GR_GDIOBJECTS, GetCurrentProcess, GetGuiResources,
-        };
+        use crate::win::win32::api::GetCurrentProcess;
+        use windows::Win32::System::Threading::{GR_GDIOBJECTS, GetGuiResources};
 
+        // SAFETY: only counts.
         let gdi_objects = || unsafe { GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) };
 
         // Control: a live `DibSurface` owns a device context and a bitmap, so
@@ -1389,7 +1393,7 @@ mod tests {
 
     #[test]
     fn rendered_text_pixels_fall_inside_layered_bitmap_bounds() {
-        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        com::ensure(COINIT_APARTMENTTHREADED);
         let mut renderer = Renderer::new().expect("Direct2D/DirectWrite renderer");
         let cfg = Config {
             enabled: true,
@@ -1462,12 +1466,11 @@ mod tests {
             hi_glyph_pixels >= 100,
             "expected >= 100 rendered glyph pixels at 144 DPI inside {hw}x{hh} bitmap, got {hi_glyph_pixels}"
         );
-        unsafe { CoUninitialize() };
     }
 
     #[test]
     fn cpu_label_position_stays_fixed_across_digit_width_changes() {
-        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        com::ensure(COINIT_APARTMENTTHREADED);
         let mut renderer = Renderer::new().expect("Direct2D/DirectWrite renderer");
         let cfg = Config {
             enabled: true,
@@ -1530,12 +1533,11 @@ mod tests {
             cpu_span <= 42,
             "CPU label + value should stay compact without right-align padding, got {cpu_span}px"
         );
-        unsafe { CoUninitialize() };
     }
 
     #[test]
     fn compact_mode_renders_narrower_bitmap_with_all_quadrants_lit() {
-        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        com::ensure(COINIT_APARTMENTTHREADED);
         let mut renderer = Renderer::new().expect("Direct2D/DirectWrite renderer");
         let cfg = Config {
             enabled: true,
@@ -1580,12 +1582,11 @@ mod tests {
             quadrants.iter().all(|&c| c >= 12),
             "compact layout should render all 4 quadrants cleanly inside {cw}x{ch}, got {quadrants:?}"
         );
-        unsafe { CoUninitialize() };
     }
 
     #[test]
     fn disk_grid_packs_multiple_drives_into_existing_rows() {
-        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        com::ensure(COINIT_APARTMENTTHREADED);
         let mut renderer = Renderer::new().expect("Direct2D/DirectWrite renderer");
         const GIB: u64 = 1024 * 1024 * 1024;
         let cfg = Config {
@@ -1692,12 +1693,11 @@ mod tests {
         renderer
             .render_layout(&normal, normal_layout, None)
             .expect("disk render");
-        unsafe { CoUninitialize() };
     }
 
     #[test]
     fn disk_cell_uses_actual_text_width_without_trailing_reserve() {
-        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        com::ensure(COINIT_APARTMENTTHREADED);
         let mut renderer = Renderer::new().expect("Direct2D/DirectWrite renderer");
         const GIB: u64 = 1024 * 1024 * 1024;
         let cfg = Config {
@@ -1738,7 +1738,6 @@ mod tests {
         renderer
             .render_layout(&display, layout, None)
             .expect("single disk render");
-        unsafe { CoUninitialize() };
     }
 
     #[test]
@@ -1805,7 +1804,7 @@ mod tests {
 
     #[test]
     fn vertical_taskbar_stacks_sections_to_fit_cross_axis_and_rejects_too_narrow() {
-        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        com::ensure(COINIT_APARTMENTTHREADED);
         let mut renderer = Renderer::new().expect("Direct2D/DirectWrite renderer");
         let cfg = Config {
             enabled: true,
@@ -1870,12 +1869,11 @@ mod tests {
             None,
             "oversized widget must hide instead of overflowing left-pinned taskbar"
         );
-        unsafe { CoUninitialize() };
     }
 
     #[test]
     fn small_horizontal_taskbar_clamps_safely_without_panicking() {
-        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        com::ensure(COINIT_APARTMENTTHREADED);
         let mut renderer = Renderer::new().expect("Direct2D/DirectWrite renderer");
         let cfg = Config {
             enabled: true,
@@ -1914,7 +1912,6 @@ mod tests {
             small_layout.px_h,
             small_layout.content_h
         );
-        unsafe { CoUninitialize() };
     }
 
     /// Regression: the box used to be the content plus at most 4 DIP of padding
@@ -1927,7 +1924,7 @@ mod tests {
     /// and bar height.
     #[test]
     fn widget_box_fills_taskbar_cross_axis_across_dpi_and_bar_heights() {
-        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        com::ensure(COINIT_APARTMENTTHREADED);
         let mut renderer = Renderer::new().expect("Direct2D/DirectWrite renderer");
         let cfg = Config {
             enabled: true,
@@ -1999,13 +1996,12 @@ mod tests {
                 }
             }
         }
-        unsafe { CoUninitialize() };
     }
 
     /// A vertical bar's cross axis is its width: the box must fill it exactly.
     #[test]
     fn vertical_widget_box_fills_taskbar_width() {
-        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        com::ensure(COINIT_APARTMENTTHREADED);
         let mut renderer = Renderer::new().expect("Direct2D/DirectWrite renderer");
         let cfg = Config {
             enabled: true,
@@ -2085,7 +2081,6 @@ mod tests {
                 );
             }
         }
-        unsafe { CoUninitialize() };
     }
 
     /// The defect as the user met it: measure the box, place it in the bar, and
@@ -2096,7 +2091,7 @@ mod tests {
     /// rect, only the pixels prove the hit area.
     #[test]
     fn measured_then_placed_box_fills_the_bar_and_keeps_every_pixel_clickable() {
-        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        com::ensure(COINIT_APARTMENTTHREADED);
         let mut renderer = Renderer::new().expect("Direct2D/DirectWrite renderer");
         let cfg = Config {
             enabled: true,
@@ -2209,12 +2204,11 @@ mod tests {
                 }
             }
         }
-        unsafe { CoUninitialize() };
     }
 
     #[test]
     fn empty_taskbar_cross_extent_yields_no_layout() {
-        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        com::ensure(COINIT_APARTMENTTHREADED);
         let mut renderer = Renderer::new().expect("Direct2D/DirectWrite renderer");
         let cfg = Config {
             enabled: true,
@@ -2266,7 +2260,6 @@ mod tests {
                 "a {cross_px}px cross extent must yield no layout"
             );
         }
-        unsafe { CoUninitialize() };
     }
 
     #[test]
@@ -2292,7 +2285,7 @@ mod tests {
 
     #[test]
     fn numeric_layouts_use_tabular_figures_so_digits_have_stable_width() {
-        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        com::ensure(COINIT_APARTMENTTHREADED);
         let renderer = Renderer::new().expect("Direct2D/DirectWrite renderer");
         assert!(
             renderer.tabular_typography.is_some(),
@@ -2307,6 +2300,5 @@ mod tests {
             w_ones, w_eights,
             "tabular figures should keep digit widths equal across 1 and 8"
         );
-        unsafe { CoUninitialize() };
     }
 }

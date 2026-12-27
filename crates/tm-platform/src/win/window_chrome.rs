@@ -10,17 +10,22 @@
 //! attributes need Windows 11 22000, and `SYSTEMBACKDROP_TYPE` needs 22621.
 //! Nothing branches on a build number; each call simply may or may not land.
 
+use crate::win::win32::api::{
+    InvalidateRect, IsIconic, IsWindowVisible, SetWindowPos, UnhookWinEvent,
+};
+use crate::win::win32::info::{set_window_attribute, window_attribute};
+use crate::win::win32::module::Library;
+use crate::win::win32::window::{Message, monitors, on_win_event};
+use crate::win::win32::{Pod, wide};
 use windows::Win32::Foundation::{COLORREF, HWND};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_CLOAK, DWMWA_SYSTEMBACKDROP_TYPE,
-    DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWINDOWATTRIBUTE, DwmSetWindowAttribute,
+    DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWINDOWATTRIBUTE,
 };
-use windows::Win32::Graphics::Gdi::InvalidateRect;
-use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+use windows::Win32::UI::Accessibility::HWINEVENTHOOK;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, HWND_NOTOPMOST, HWND_TOPMOST, IsIconic,
-    IsWindowVisible, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSENDCHANGING, SWP_NOSIZE,
-    SetWindowPos, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSENDCHANGING, SWP_NOSIZE, WINEVENT_SKIPOWNPROCESS,
 };
 
 /// What the caption should look like, in the app's own terms.
@@ -70,16 +75,8 @@ pub(super) fn colorref(rgb: [u8; 3]) -> COLORREF {
     COLORREF(u32::from(rgb[0]) | (u32::from(rgb[1]) << 8) | (u32::from(rgb[2]) << 16))
 }
 
-fn set_attr<T: Copy>(hwnd: HWND, attr: DWMWINDOWATTRIBUTE, value: &T) -> bool {
-    unsafe {
-        DwmSetWindowAttribute(
-            hwnd,
-            attr,
-            (value as *const T).cast(),
-            std::mem::size_of::<T>() as u32,
-        )
-    }
-    .is_ok()
+fn set_attr<T: Pod>(hwnd: HWND, attr: DWMWINDOWATTRIBUTE, value: &T) -> bool {
+    set_window_attribute(hwnd, attr, value).is_ok()
 }
 
 /// Push `look` onto the window. Cheap enough to call whenever it changes;
@@ -132,25 +129,23 @@ fn reassert_strict_topmost() {
         return;
     }
     let hwnd = HWND(raw as *mut std::ffi::c_void);
-    unsafe {
-        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
-            return;
-        }
-        // HWND_TOPMOST is also an insertion point. Reapplying it moves this
-        // window to the front of the topmost band without stealing focus.
-        let _ = SetWindowPos(
-            hwnd,
-            Some(HWND_TOPMOST),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING,
-        );
+    if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+        return;
     }
+    // HWND_TOPMOST is also an insertion point. Reapplying it moves this
+    // window to the front of the topmost band without stealing focus.
+    let _ = SetWindowPos(
+        hwnd,
+        Some(HWND_TOPMOST),
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING,
+    );
 }
 
-unsafe extern "system" fn strict_topmost_event(
+extern "system" fn strict_topmost_event(
     _hook: HWINEVENTHOOK,
     event: u32,
     _event_hwnd: HWND,
@@ -177,9 +172,7 @@ fn remove_strict_topmost_hooks() {
         Err(poisoned) => poisoned.into_inner(),
     };
     for (_, raw) in hooks.drain(..) {
-        unsafe {
-            let _ = UnhookWinEvent(HWINEVENTHOOK(raw as *mut std::ffi::c_void));
-        }
+        let _ = UnhookWinEvent(HWINEVENTHOOK(raw as *mut std::ffi::c_void));
     }
 }
 
@@ -198,7 +191,6 @@ fn install_strict_topmost_hooks() {
         Ok(hooks) => hooks,
         Err(poisoned) => poisoned.into_inner(),
     };
-    let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
     for event in [EVENT_SYSTEM_FOREGROUND, EVENT_OBJECT_SHOW] {
         // Each event is installed or retried on its own. Returning early as
         // soon as one hook existed would turn a first success plus a second
@@ -206,8 +198,12 @@ fn install_strict_topmost_hooks() {
         if hooks.iter().any(|(installed, _)| *installed == event) {
             continue;
         }
-        let hook =
-            unsafe { SetWinEventHook(event, event, None, Some(strict_topmost_event), 0, 0, flags) };
+        let hook = on_win_event(
+            event..=event,
+            strict_topmost_event,
+            0,
+            WINEVENT_SKIPOWNPROCESS,
+        );
         if hook.is_invalid() {
             tracing::warn!(event, "cannot install strict-topmost WinEvent hook");
         } else {
@@ -224,20 +220,28 @@ fn install_strict_topmost_hooks() {
 /// GUI window exists. Call [`clear_topmost_band`] once it does, so child
 /// processes launched by TaskMan do not inherit the setting.
 pub fn request_topmost_band() {
-    unsafe {
-        let _ = windows::Win32::System::Environment::SetEnvironmentVariableW(
-            windows::core::w!("TASKMAN_WINDOW_BAND"),
-            windows::core::w!("16"),
-        );
-    }
+    set_window_band(Some("16"));
 }
 
 /// Stop advertising the band to processes TaskMan launches.
 pub fn clear_topmost_band() {
+    set_window_band(None);
+}
+
+/// The variable through which the window library learns the band. Set through
+/// Win32, whose environment functions lock against each other; the C runtime,
+/// which `std::env::set_var` has to worry about, is not involved.
+fn set_window_band(band: Option<&str>) {
+    let band = band.map(wide);
+    let value = band.as_ref().map_or(windows::core::PCWSTR::null(), |band| {
+        windows::core::PCWSTR(band.as_ptr())
+    });
+    // SAFETY: the name is static, and `value` is null or a NUL-terminated
+    // string that outlives the call.
     unsafe {
         let _ = windows::Win32::System::Environment::SetEnvironmentVariableW(
             windows::core::w!("TASKMAN_WINDOW_BAND"),
-            windows::core::PCWSTR::null(),
+            value,
         );
     }
 }
@@ -266,17 +270,15 @@ pub fn set_strict_topmost(hwnd: isize, enabled: bool) {
         STRICT_TOPMOST_ENABLED.store(false, Ordering::Release);
         STRICT_TOPMOST_HWND.store(0, Ordering::Release);
         remove_strict_topmost_hooks();
-        unsafe {
-            let _ = SetWindowPos(
-                native,
-                Some(HWND_NOTOPMOST),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING,
-            );
-        }
+        let _ = SetWindowPos(
+            native,
+            Some(HWND_NOTOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING,
+        );
     }
 }
 
@@ -354,30 +356,18 @@ pub fn invalidate_client_area(hwnd: isize) {
     if hwnd == 0 {
         return;
     }
-    // SAFETY: `hwnd` is a live window handle on the calling thread (all
-    // callers pass the main window's handle from the window thread); a null
-    // rect invalidates the whole client area.
-    unsafe {
-        let _ = InvalidateRect(Some(HWND(hwnd as *mut std::ffi::c_void)), None, false);
-    }
+    // A null rect is the whole client area.
+    let _ = InvalidateRect(Some(HWND(hwnd as *mut std::ffi::c_void)), None, false);
 }
 
 /// Whether DWM currently cloaks `hwnd` (by any party: this process's restore
 /// cloak, a virtual-desktop switch, or the shell). `false` when it cannot be
 /// read, so an unreadable answer never blocks an uncloak decision.
 pub fn is_cloaked(hwnd: isize) -> bool {
-    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+    use windows::Win32::Graphics::Dwm::DWMWA_CLOAKED;
 
-    let mut value: u32 = 0;
-    let read = unsafe {
-        DwmGetWindowAttribute(
-            HWND(hwnd as *mut std::ffi::c_void),
-            DWMWA_CLOAKED,
-            (&raw mut value).cast(),
-            std::mem::size_of::<u32>() as u32,
-        )
-    };
-    read.is_ok() && value != 0
+    window_attribute::<u32>(HWND(hwnd as *mut std::ffi::c_void), DWMWA_CLOAKED)
+        .is_ok_and(|cloaked| cloaked != 0)
 }
 
 /// Fit `rect` (`[left, top, right, bottom]`, pixels) into `bounds` (the same
@@ -410,49 +400,27 @@ pub(crate) struct MonitorArea {
 /// Enumerate the active monitors. Empty means Windows could not answer;
 /// callers then fall back to the virtual-desktop rectangle.
 fn monitor_areas() -> Vec<MonitorArea> {
-    use windows::Win32::Foundation::{LPARAM, RECT};
-    use windows::Win32::Graphics::Gdi::{
-        EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
-    };
-    use windows::core::BOOL;
+    use crate::win::win32::api::GetMonitorInfoW;
 
-    unsafe extern "system" fn collect(
-        monitor: HMONITOR,
-        _dc: HDC,
-        _clip: *mut RECT,
-        data: LPARAM,
-    ) -> BOOL {
-        // SAFETY: `monitor_areas` passes a pointer to a live `Vec` that
-        // outlives this callback, and Windows calls it synchronously.
-        let out = unsafe { &mut *(data.0 as *mut Vec<MonitorArea>) };
-        let mut info = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
-            out.push(MonitorArea {
-                rect: [
-                    info.rcMonitor.left,
-                    info.rcMonitor.top,
-                    info.rcMonitor.right,
-                    info.rcMonitor.bottom,
-                ],
-                work: [
-                    info.rcWork.left,
-                    info.rcWork.top,
-                    info.rcWork.right,
-                    info.rcWork.bottom,
-                ],
-            });
-        }
-        BOOL(1)
-    }
-
-    let mut areas = Vec::new();
-    unsafe {
-        let _ = EnumDisplayMonitors(None, None, Some(collect), LPARAM((&raw mut areas) as isize));
-    }
-    areas
+    monitors()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(GetMonitorInfoW)
+        .map(|info| MonitorArea {
+            rect: [
+                info.rcMonitor.left,
+                info.rcMonitor.top,
+                info.rcMonitor.right,
+                info.rcMonitor.bottom,
+            ],
+            work: [
+                info.rcWork.left,
+                info.rcWork.top,
+                info.rcWork.right,
+                info.rcWork.bottom,
+            ],
+        })
+        .collect()
 }
 
 fn rects_intersect(a: [i32; 4], b: [i32; 4]) -> bool {
@@ -526,71 +494,68 @@ pub(crate) fn fit_rect_to_monitors(
 /// never touches the cloak, so it cannot reveal a window the
 /// [`super::present_gate`] is holding: a held window is moved like any other.
 pub fn ensure_window_on_screen(hwnd: isize) -> bool {
+    use crate::win::win32::api::{GetSystemMetrics, GetWindowRect, IsZoomed};
     use windows::Win32::Foundation::RECT;
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetSystemMetrics, GetWindowRect, IsZoomed, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-        SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOZORDER,
+        SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+        SWP_NOACTIVATE, SWP_NOZORDER,
     };
 
     let Some(window) = live_window(hwnd) else {
         return false;
     };
-    unsafe {
-        if IsIconic(window).as_bool() || IsZoomed(window).as_bool() {
-            return false;
-        }
-        let mut rect = RECT::default();
-        if GetWindowRect(window, &mut rect).is_err() {
-            return false;
-        }
-        let (left, top) = (
-            GetSystemMetrics(SM_XVIRTUALSCREEN),
-            GetSystemMetrics(SM_YVIRTUALSCREEN),
-        );
-        let (width, height) = (
-            GetSystemMetrics(SM_CXVIRTUALSCREEN),
-            GetSystemMetrics(SM_CYVIRTUALSCREEN),
-        );
-        let desktop = [left, top, left + width.max(0), top + height.max(0)];
-        let current = [rect.left, rect.top, rect.right, rect.bottom];
-        let fitted = fit_rect_to_monitors(current, &monitor_areas(), desktop);
-        if fitted == current {
-            return false;
-        }
-        tracing::info!(
-            ?current,
-            ?fitted,
-            ?desktop,
-            "moving window back onto the screen"
-        );
-        SetWindowPos(
-            window,
-            None,
-            fitted[0],
-            fitted[1],
-            fitted[2] - fitted[0],
-            fitted[3] - fitted[1],
-            SWP_NOZORDER | SWP_NOACTIVATE,
-        )
-        .is_ok()
+    if IsIconic(window).as_bool() || IsZoomed(window).as_bool() {
+        return false;
     }
+    let mut rect = RECT::default();
+    if GetWindowRect(window, &mut rect).is_err() {
+        return false;
+    }
+    let (left, top) = (
+        GetSystemMetrics(SM_XVIRTUALSCREEN),
+        GetSystemMetrics(SM_YVIRTUALSCREEN),
+    );
+    let (width, height) = (
+        GetSystemMetrics(SM_CXVIRTUALSCREEN),
+        GetSystemMetrics(SM_CYVIRTUALSCREEN),
+    );
+    let desktop = [left, top, left + width.max(0), top + height.max(0)];
+    let current = [rect.left, rect.top, rect.right, rect.bottom];
+    let fitted = fit_rect_to_monitors(current, &monitor_areas(), desktop);
+    if fitted == current {
+        return false;
+    }
+    tracing::info!(
+        ?current,
+        ?fitted,
+        ?desktop,
+        "moving window back onto the screen"
+    );
+    SetWindowPos(
+        window,
+        None,
+        fitted[0],
+        fitted[1],
+        fitted[2] - fitted[0],
+        fitted[3] - fitted[1],
+        SWP_NOZORDER | SWP_NOACTIVATE,
+    )
+    .is_ok()
 }
 
 /// Outer window position in physical screen pixels, `None` for a dead,
 /// minimized or maximized window (whose rect is not the restore geometry).
 pub fn window_outer_position_px(hwnd: isize) -> Option<[i32; 2]> {
+    use crate::win::win32::api::{GetWindowRect, IsZoomed};
     use windows::Win32::Foundation::RECT;
-    use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsZoomed};
 
     let window = live_window(hwnd)?;
-    unsafe {
-        if IsIconic(window).as_bool() || IsZoomed(window).as_bool() {
-            return None;
-        }
-        let mut rect = RECT::default();
-        GetWindowRect(window, &mut rect).ok()?;
-        Some([rect.left, rect.top])
+    if IsIconic(window).as_bool() || IsZoomed(window).as_bool() {
+        return None;
     }
+    let mut rect = RECT::default();
+    GetWindowRect(window, &mut rect).ok()?;
+    Some([rect.left, rect.top])
 }
 
 /// Move the window to a physical-pixel position without resizing or
@@ -602,17 +567,15 @@ pub fn set_window_outer_position_px(hwnd: isize, pos: [i32; 2]) {
     let Some(window) = live_window(hwnd) else {
         return;
     };
-    unsafe {
-        let _ = SetWindowPos(
-            window,
-            None,
-            pos[0],
-            pos[1],
-            0,
-            0,
-            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-        );
-    }
+    let _ = SetWindowPos(
+        window,
+        None,
+        pos[0],
+        pos[1],
+        0,
+        0,
+        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+    );
 }
 
 /// Last-resort visibility repair for a window that should be on screen:
@@ -625,7 +588,8 @@ pub fn set_window_outer_position_px(hwnd: isize, pos: [i32; 2]) {
 /// the unpainted window the hold is waiting on. The window *state* is still
 /// repaired; `present_gate::present_gate_release` is the one uncloak.
 pub fn ensure_presentable(hwnd: isize) {
-    use windows::Win32::UI::WindowsAndMessaging::{SW_RESTORE, SW_SHOW, ShowWindowAsync};
+    use crate::win::win32::api::ShowWindowAsync;
+    use windows::Win32::UI::WindowsAndMessaging::{SW_RESTORE, SW_SHOW};
 
     let Some(window) = live_window(hwnd) else {
         return;
@@ -633,12 +597,10 @@ pub fn ensure_presentable(hwnd: isize) {
     if !super::present_gate::present_gate_held() && is_cloaked(hwnd) {
         set_cloaked(hwnd, false);
     }
-    unsafe {
-        if IsIconic(window).as_bool() {
-            let _ = ShowWindowAsync(window, SW_RESTORE);
-        } else if !IsWindowVisible(window).as_bool() {
-            let _ = ShowWindowAsync(window, SW_SHOW);
-        }
+    if IsIconic(window).as_bool() {
+        let _ = ShowWindowAsync(window, SW_RESTORE);
+    } else if !IsWindowVisible(window).as_bool() {
+        let _ = ShowWindowAsync(window, SW_SHOW);
     }
 }
 
@@ -646,17 +608,15 @@ pub fn ensure_presentable(hwnd: isize) {
 /// `WS_EX_TOPMOST` borderless game window that a plain `HWND_TOP` cannot
 /// outrank. Promotes through `HWND_TOPMOST` and, unless always-on-top is on,
 /// demotes straight back so the window does not stay pinned.
-unsafe fn raise_above_topmost(
+fn raise_above_topmost(
     target: HWND,
     extra_flags: windows::Win32::UI::WindowsAndMessaging::SET_WINDOW_POS_FLAGS,
 ) {
     use std::sync::atomic::Ordering;
     let flags = SWP_NOMOVE | SWP_NOSIZE | extra_flags;
-    unsafe {
-        let _ = SetWindowPos(target, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
-        if !STRICT_TOPMOST_ENABLED.load(Ordering::Acquire) {
-            let _ = SetWindowPos(target, Some(HWND_NOTOPMOST), 0, 0, 0, 0, flags);
-        }
+    let _ = SetWindowPos(target, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+    if !STRICT_TOPMOST_ENABLED.load(Ordering::Acquire) {
+        let _ = SetWindowPos(target, Some(HWND_NOTOPMOST), 0, 0, 0, 0, flags);
     }
 }
 
@@ -666,7 +626,7 @@ fn live_window(hwnd: isize) -> Option<HWND> {
         return None;
     }
     let target = HWND(hwnd as *mut std::ffi::c_void);
-    unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(target)) }
+    crate::win::win32::api::IsWindow(Some(target))
         .as_bool()
         .then_some(target)
 }
@@ -691,18 +651,16 @@ fn live_window(hwnd: isize) -> Option<HWND> {
 /// show it generates is exactly what the gate re-cloaks on and turns into a
 /// frame request.
 pub fn force_foreground(hwnd: isize) {
-    use windows::Win32::System::Threading::GetCurrentThreadId;
-    use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsHungAppWindow};
+    use crate::win::win32::api::GetCurrentThreadId;
+    use crate::win::win32::api::{GetWindowThreadProcessId, IsHungAppWindow};
 
     let Some(target) = live_window(hwnd) else {
         return;
     };
-    unsafe {
-        if GetWindowThreadProcessId(target, None) == GetCurrentThreadId() {
-            activate_owned(target);
-        } else if !IsHungAppWindow(target).as_bool() {
-            activate_foreign(target);
-        }
+    if GetWindowThreadProcessId(target, None) == GetCurrentThreadId() {
+        activate_owned(target);
+    } else if !IsHungAppWindow(target).as_bool() {
+        activate_foreign(target);
     }
 }
 
@@ -721,72 +679,66 @@ pub fn force_foreground(hwnd: isize) {
 /// synchronizes winit and egui focus state. Returns whether the window is currently the
 /// active, unminimized foreground window.
 pub fn sync_foreground_focus(hwnd: isize) -> bool {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
-    use windows::Win32::UI::WindowsAndMessaging::{ClipCursor, GetForegroundWindow, IsIconic};
+    use crate::win::win32::api::{ClipCursor, GetForegroundWindow, IsIconic};
+    use crate::win::win32::api::{GetFocus, SetFocus};
 
     let Some(target) = live_window(hwnd) else {
         return false;
     };
-    unsafe {
-        let is_foreground = GetForegroundWindow() == target;
-        if is_foreground && !IsIconic(target).as_bool() {
-            if GetFocus() != target {
-                let _ = SetFocus(Some(target));
-            }
-            let _ = ClipCursor(None);
-            true
-        } else {
-            false
+    let is_foreground = GetForegroundWindow() == target;
+    if is_foreground && !IsIconic(target).as_bool() {
+        if GetFocus() != target {
+            let _ = SetFocus(Some(target));
         }
+        let _ = ClipCursor(None);
+        true
+    } else {
+        false
     }
 }
 
 /// [`force_foreground`] on the window's own thread: nothing here can wait on
 /// anybody else.
-unsafe fn activate_owned(target: HWND) {
-    use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+fn activate_owned(target: HWND) {
+    use crate::win::win32::api::SetFocus;
+    use crate::win::win32::api::{BringWindowToTop, ClipCursor, SetForegroundWindow, ShowWindow};
     use windows::Win32::UI::WindowsAndMessaging::{
-        BringWindowToTop, ClipCursor, HWND_TOP, SW_RESTORE, SW_SHOW, SWP_NOMOVE, SWP_NOSIZE,
-        SWP_SHOWWINDOW, SetForegroundWindow, ShowWindow,
+        HWND_TOP, SW_RESTORE, SW_SHOW, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
     };
 
-    unsafe {
-        let _ = ShowWindow(
-            target,
-            if IsIconic(target).as_bool() {
-                SW_RESTORE
-            } else {
-                SW_SHOW
-            },
-        );
-        let _ = SetWindowPos(
-            target,
-            Some(HWND_TOP),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
-        );
-        raise_above_topmost(target, SWP_NOACTIVATE);
-        let _ = BringWindowToTop(target);
-        let _ = SetForegroundWindow(target);
-        let _ = SetFocus(Some(target));
-        let _ = ClipCursor(None);
+    let _ = ShowWindow(
+        target,
+        if IsIconic(target).as_bool() {
+            SW_RESTORE
+        } else {
+            SW_SHOW
+        },
+    );
+    let _ = SetWindowPos(
+        target,
+        Some(HWND_TOP),
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+    );
+    raise_above_topmost(target, SWP_NOACTIVATE);
+    let _ = BringWindowToTop(target);
+    let _ = SetForegroundWindow(target);
+    let _ = SetFocus(Some(target));
+    let _ = ClipCursor(None);
 
-        if let Ok(user32) =
-            windows::Win32::System::LibraryLoader::GetModuleHandleW(windows::core::w!("user32.dll"))
-            && let Some(proc) = windows::Win32::System::LibraryLoader::GetProcAddress(
-                user32,
-                windows::core::s!("SwitchToThisWindow"),
-            )
-        {
-            type SwitchToThisWindowFn = unsafe extern "system" fn(HWND, windows::core::BOOL);
-            let switch_fn: SwitchToThisWindowFn = std::mem::transmute(proc);
-            switch_fn(target, true.into());
-        }
-        let _ = ClipCursor(None);
+    type SwitchToThisWindow = unsafe extern "system" fn(HWND, windows::core::BOOL);
+    let switch = Library::loaded("user32.dll")
+        .ok()
+        // SAFETY: the documented signature.
+        .and_then(|user32| unsafe { user32.export::<SwitchToThisWindow>(c"SwitchToThisWindow") });
+    if let Some(switch) = switch {
+        // SAFETY: takes a handle and a flag.
+        unsafe { switch(target, true.into()) };
     }
+    let _ = ClipCursor(None);
 }
 
 /// [`force_foreground`] from a thread that does not own the window: the same
@@ -794,36 +746,34 @@ unsafe fn activate_owned(target: HWND) {
 ///
 /// `SwitchToThisWindow` is deliberately absent: it has no asynchronous form,
 /// and everything it adds (restoring, raising) is already queued here.
-unsafe fn activate_foreign(target: HWND) {
+fn activate_foreign(target: HWND) {
+    use crate::win::win32::api::{ClipCursor, SetForegroundWindow, ShowWindowAsync};
     use windows::Win32::UI::WindowsAndMessaging::{
-        ClipCursor, HWND_TOP, SW_RESTORE, SW_SHOW, SWP_ASYNCWINDOWPOS, SWP_NOMOVE, SWP_NOSIZE,
-        SWP_SHOWWINDOW, SetForegroundWindow, ShowWindowAsync,
+        HWND_TOP, SW_RESTORE, SW_SHOW, SWP_ASYNCWINDOWPOS, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
     };
 
-    unsafe {
-        let _ = ShowWindowAsync(
-            target,
-            if IsIconic(target).as_bool() {
-                SW_RESTORE
-            } else {
-                SW_SHOW
-            },
-        );
-        let _ = SetWindowPos(
-            target,
-            Some(HWND_TOP),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS,
-        );
-        raise_above_topmost(target, SWP_ASYNCWINDOWPOS | SWP_NOACTIVATE);
-        // Activating a window of another input queue queues the activation
-        // to that queue; it does not wait for the owner to process it.
-        let _ = SetForegroundWindow(target);
-        let _ = ClipCursor(None);
-    }
+    let _ = ShowWindowAsync(
+        target,
+        if IsIconic(target).as_bool() {
+            SW_RESTORE
+        } else {
+            SW_SHOW
+        },
+    );
+    let _ = SetWindowPos(
+        target,
+        Some(HWND_TOP),
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS,
+    );
+    raise_above_topmost(target, SWP_ASYNCWINDOWPOS | SWP_NOACTIVATE);
+    // Activating a window of another input queue queues the activation
+    // to that queue; it does not wait for the owner to process it.
+    let _ = SetForegroundWindow(target);
+    let _ = ClipCursor(None);
 }
 
 /// Take the foreground for `hwnd` over a fullscreen application by merging
@@ -866,68 +816,63 @@ unsafe fn activate_foreign(target: HWND) {
 ///
 /// Returns whether `SetForegroundWindow` reported success or `target` became foreground.
 pub fn force_foreground_attached(hwnd: isize) -> bool {
-    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
-    use windows::Win32::UI::WindowsAndMessaging::{
-        ClipCursor, DispatchMessageW, GetForegroundWindow, GetWindowThreadProcessId,
-        IsHungAppWindow, IsIconic, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW,
-        QS_ALLINPUT, SetForegroundWindow, TranslateMessage,
+    use crate::win::win32::api::{AttachThreadInput, GetCurrentThreadId};
+    use crate::win::win32::api::{
+        ClipCursor, GetForegroundWindow, GetWindowThreadProcessId, IsHungAppWindow, IsIconic,
+        MsgWaitForMultipleObjects, SetForegroundWindow,
     };
+    use windows::Win32::UI::WindowsAndMessaging::QS_ALLINPUT;
 
     let Some(target) = live_window(hwnd) else {
         return false;
     };
-    unsafe {
-        if IsHungAppWindow(target).as_bool() || IsIconic(target).as_bool() {
-            return false;
-        }
-        let current = GetCurrentThreadId();
-        let target_thread = GetWindowThreadProcessId(target, None);
-        let foreground = GetForegroundWindow();
-        let foreground_thread = if foreground.0.is_null() || IsHungAppWindow(foreground).as_bool() {
-            None
-        } else {
-            let tid = GetWindowThreadProcessId(foreground, None);
-            if tid == 0 { None } else { Some(tid) }
-        };
-        let partner = merge_partner(current, target_thread, foreground_thread);
-        let mut attached_worker = false;
-        let mut attached_target = false;
-        if partner != 0 {
-            attached_worker = AttachThreadInput(current, partner, true).as_bool();
-            if target_thread != 0 && target_thread != partner {
-                attached_target = AttachThreadInput(target_thread, partner, true).as_bool();
-            }
-        }
-        let activated = SetForegroundWindow(target).as_bool();
-        let _ = ClipCursor(None);
-
-        if attached_worker || attached_target {
-            let deadline = windows::Win32::System::SystemInformation::GetTickCount64() + 60;
-            while windows::Win32::System::SystemInformation::GetTickCount64() < deadline {
-                if GetForegroundWindow() == target {
-                    break;
-                }
-                let remaining = deadline
-                    .saturating_sub(windows::Win32::System::SystemInformation::GetTickCount64());
-                let timeout = u32::try_from(remaining).unwrap_or(5).min(5);
-                let _ = MsgWaitForMultipleObjects(None, false, timeout, QS_ALLINPUT);
-                let mut msg = MSG::default();
-                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                    let _ = TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
-                }
-            }
-            if attached_target {
-                let _ = AttachThreadInput(target_thread, partner, false);
-            }
-            if attached_worker {
-                let _ = AttachThreadInput(current, partner, false);
-            }
-        }
-        let _ = ClipCursor(None);
-
-        activated || GetForegroundWindow() == target
+    if IsHungAppWindow(target).as_bool() || IsIconic(target).as_bool() {
+        return false;
     }
+    let current = GetCurrentThreadId();
+    let target_thread = GetWindowThreadProcessId(target, None);
+    let foreground = GetForegroundWindow();
+    let foreground_thread = if foreground.0.is_null() || IsHungAppWindow(foreground).as_bool() {
+        None
+    } else {
+        let tid = GetWindowThreadProcessId(foreground, None);
+        if tid == 0 { None } else { Some(tid) }
+    };
+    let partner = merge_partner(current, target_thread, foreground_thread);
+    let mut attached_worker = false;
+    let mut attached_target = false;
+    if partner != 0 {
+        attached_worker = AttachThreadInput(current, partner, true).as_bool();
+        if target_thread != 0 && target_thread != partner {
+            attached_target = AttachThreadInput(target_thread, partner, true).as_bool();
+        }
+    }
+    let activated = SetForegroundWindow(target).as_bool();
+    let _ = ClipCursor(None);
+
+    if attached_worker || attached_target {
+        let deadline = crate::win::win32::api::GetTickCount64() + 60;
+        while crate::win::win32::api::GetTickCount64() < deadline {
+            if GetForegroundWindow() == target {
+                break;
+            }
+            let remaining = deadline.saturating_sub(crate::win::win32::api::GetTickCount64());
+            let timeout = u32::try_from(remaining).unwrap_or(5).min(5);
+            let _ = MsgWaitForMultipleObjects(None, false, timeout, QS_ALLINPUT);
+            while let Some(msg) = Message::take() {
+                msg.dispatch();
+            }
+        }
+        if attached_target {
+            let _ = AttachThreadInput(target_thread, partner, false);
+        }
+        if attached_worker {
+            let _ = AttachThreadInput(current, partner, false);
+        }
+    }
+    let _ = ClipCursor(None);
+
+    activated || GetForegroundWindow() == target
 }
 
 /// The one thread [`force_foreground_attached`] may merge with, or 0 for none.
@@ -950,28 +895,19 @@ fn merge_partner(current: u32, target: u32, foreground: Option<u32>) -> u32 {
 /// and Windows' own apps drop their material when it is off. Unreadable
 /// registry state counts as "on", matching the Windows default.
 pub fn transparency_effects_enabled() -> bool {
-    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
-    use windows::core::w;
-
-    let mut value: u32 = 1;
-    let mut size = std::mem::size_of::<u32>() as u32;
-    let status = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
-            w!("EnableTransparency"),
-            RRF_RT_REG_DWORD,
-            None,
-            Some((&raw mut value).cast()),
-            Some(&mut size),
-        )
-    };
-    if status.is_err() { true } else { value != 0 }
+    use super::win32::registry;
+    registry::dword(
+        registry::CURRENT_USER,
+        r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+        "EnableTransparency",
+    )
+    .is_none_or(|value| value != 0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::win::win32::window::{OwnedWindow, WindowSpec};
 
     /// COLORREF is byte-reversed against every other color in this codebase.
     /// A wrong order produces a believable colour, not a failure, so it is
@@ -998,29 +934,18 @@ mod tests {
     /// shown, so nothing appears on the desktop while this runs.
     #[test]
     fn a_minimized_window_is_never_activated() {
-        use windows::Win32::UI::WindowsAndMessaging::{
-            CreateWindowExW, DestroyWindow, GetForegroundWindow, WINDOW_EX_STYLE, WS_MINIMIZE,
-            WS_POPUP,
-        };
+        use crate::win::win32::api::GetForegroundWindow;
+        use windows::Win32::UI::WindowsAndMessaging::{WS_MINIMIZE, WS_POPUP};
 
-        let hwnd = unsafe {
-            CreateWindowExW(
-                WINDOW_EX_STYLE(0),
-                windows::core::w!("STATIC"),
-                windows::core::w!(""),
-                WS_POPUP | WS_MINIMIZE,
-                0,
-                0,
-                16,
-                16,
-                None,
-                None,
-                None,
-                None,
-            )
-        }
+        let window = OwnedWindow::create(&WindowSpec {
+            class: "STATIC",
+            style: WS_POPUP | WS_MINIMIZE,
+            place: [0, 0, 16, 16],
+            ..Default::default()
+        })
         .expect("test window");
-        assert!(unsafe { IsIconic(hwnd) }.as_bool());
+        let hwnd = window.hwnd();
+        assert!(IsIconic(hwnd).as_bool());
         assert!(!force_foreground_attached(hwnd.0 as isize));
         // The invariant is that the minimized window itself never becomes the
         // foreground — NOT that the foreground is unchanged across the call:
@@ -1029,10 +954,7 @@ mod tests {
         // else may take the foreground at any moment, and that is not this
         // bug. Asserting equality with a previously read foreground window is
         // what made this test flaky on CI.
-        assert_ne!(unsafe { GetForegroundWindow() }, hwnd);
-        unsafe {
-            let _ = DestroyWindow(hwnd);
-        }
+        assert_ne!(GetForegroundWindow(), hwnd);
     }
 
     #[test]
@@ -1046,62 +968,38 @@ mod tests {
 
     #[test]
     fn sync_foreground_focus_handles_zero_invalid_and_minimized_hwnd() {
-        use windows::Win32::UI::WindowsAndMessaging::{
-            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_MINIMIZE, WS_POPUP,
-        };
+        use windows::Win32::UI::WindowsAndMessaging::{WS_MINIMIZE, WS_POPUP};
 
         assert!(!sync_foreground_focus(0));
         assert!(!sync_foreground_focus(0x12345));
 
-        let hwnd = unsafe {
-            CreateWindowExW(
-                WINDOW_EX_STYLE(0),
-                windows::core::w!("STATIC"),
-                windows::core::w!(""),
-                WS_POPUP | WS_MINIMIZE,
-                0,
-                0,
-                16,
-                16,
-                None,
-                None,
-                None,
-                None,
-            )
-        }
+        let window = OwnedWindow::create(&WindowSpec {
+            class: "STATIC",
+            style: WS_POPUP | WS_MINIMIZE,
+            place: [0, 0, 16, 16],
+            ..Default::default()
+        })
         .expect("test window");
+        let hwnd = window.hwnd();
         assert!(!sync_foreground_focus(hwnd.0 as isize));
-        unsafe {
-            let _ = DestroyWindow(hwnd);
-        }
     }
 
     /// Fullscreen games often confine the mouse cursor with `ClipCursor`.
     /// Activating TaskMan must release the clip so the mouse can reach the entire window.
     #[test]
     fn force_foreground_clears_cursor_clipping() {
+        use crate::win::win32::api::ClipCursor;
         use windows::Win32::Foundation::RECT;
-        use windows::Win32::UI::WindowsAndMessaging::{
-            ClipCursor, CreateWindowExW, DestroyWindow, GetClipCursor, WINDOW_EX_STYLE, WS_POPUP,
-        };
+        use windows::Win32::UI::WindowsAndMessaging::{GetClipCursor, WS_POPUP};
 
-        let hwnd = unsafe {
-            CreateWindowExW(
-                WINDOW_EX_STYLE(0),
-                windows::core::w!("STATIC"),
-                windows::core::w!(""),
-                WS_POPUP,
-                0,
-                0,
-                16,
-                16,
-                None,
-                None,
-                None,
-                None,
-            )
-        }
+        let window = OwnedWindow::create(&WindowSpec {
+            class: "STATIC",
+            style: WS_POPUP,
+            place: [0, 0, 16, 16],
+            ..Default::default()
+        })
         .expect("test window");
+        let hwnd = window.hwnd();
 
         let small = RECT {
             left: 10,
@@ -1109,21 +1007,20 @@ mod tests {
             right: 50,
             bottom: 50,
         };
-        unsafe {
-            let _ = ClipCursor(Some(&small));
-            let mut clipped = RECT::default();
-            let _ = GetClipCursor(&mut clipped);
-            assert_eq!(clipped, small);
+        let _ = ClipCursor(Some(&small));
+        let mut clipped = RECT::default();
+        // SAFETY: writes one rectangle.
+        let _ = unsafe { GetClipCursor(&mut clipped) };
+        assert_eq!(clipped, small);
 
-            force_foreground(hwnd.0 as isize);
+        force_foreground(hwnd.0 as isize);
 
-            let mut after = RECT::default();
-            let _ = GetClipCursor(&mut after);
-            assert_ne!(after, small);
+        let mut after = RECT::default();
+        // SAFETY: as above.
+        let _ = unsafe { GetClipCursor(&mut after) };
+        assert_ne!(after, small);
 
-            let _ = DestroyWindow(hwnd);
-            let _ = ClipCursor(None);
-        }
+        let _ = ClipCursor(None);
     }
 
     /// The work-area fit is the policy behind every "window is off screen"

@@ -3,7 +3,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::io::Read;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -11,6 +11,8 @@ use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use super::sys;
+use rustix::event::{PollFd, PollFlags};
 use tm_core::error::{Result, TmError};
 
 /// Largest single stdio stream this module collects from a helper.
@@ -96,24 +98,15 @@ pub(super) fn wait_for_exit(
     deadline: Instant,
     what: &str,
 ) -> std::io::Result<()> {
-    #[cfg(target_os = "linux")]
+    // Only a pidfd that became readable proves the exit. A readiness that is
+    // not `POLLIN` — `poll` reports an unusable descriptor as `POLLNVAL`
+    // instead of failing — proves nothing, so the bounded `try_wait` loop below
+    // decides instead. Claiming an exit nobody observed would let the caller's
+    // `wait_with_output` block past this deadline.
+    if let Some(fd) = sys::exit_descriptor(child.id())
+        && wait_pidfd(fd.as_fd(), deadline, what)?
     {
-        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id() as libc::pid_t, 0) };
-        if fd >= 0 {
-            let result = wait_pidfd(fd as libc::c_int, deadline, what);
-            unsafe {
-                libc::close(fd as libc::c_int);
-            }
-            // Only a pidfd that became readable proves the exit. A readiness
-            // that is not `POLLIN` — `poll` reports an unusable descriptor as
-            // `POLLNVAL` instead of failing — proves nothing, so the bounded
-            // `try_wait` loop below decides instead. Claiming an exit nobody
-            // observed would let the caller's `wait_with_output` block past
-            // this deadline.
-            if result? {
-                return Ok(());
-            }
-        }
+        return Ok(());
     }
 
     loop {
@@ -133,29 +126,17 @@ pub(super) fn wait_for_exit(
 /// `Ok(true)` means the descriptor became readable, which is the kernel's exit
 /// signal. `Ok(false)` means it cannot be polled for exit at all, and the caller
 /// must prove the exit itself. An error is a passed deadline or a failed poll.
-#[cfg(target_os = "linux")]
-fn wait_pidfd(fd: libc::c_int, deadline: Instant, what: &str) -> std::io::Result<bool> {
+fn wait_pidfd(fd: BorrowedFd<'_>, deadline: Instant, what: &str) -> std::io::Result<bool> {
     loop {
         let now = Instant::now();
         if now >= deadline {
             return Err(deadline_error(what));
         }
-        let remaining_ms = (deadline - now).as_millis().min(i32::MAX as u128) as i32;
-        let mut pollfd = libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let result = unsafe { libc::poll(&mut pollfd, 1, remaining_ms) };
-        if result > 0 {
-            return Ok(pollfd.revents & libc::POLLIN != 0);
-        }
-        if result == 0 {
-            continue;
-        }
-        let error = std::io::Error::last_os_error();
-        if error.kind() != std::io::ErrorKind::Interrupted {
-            return Err(error);
+        match sys::wait(fd, PollFlags::IN, deadline - now) {
+            Ok(ready) if ready.is_empty() => {}
+            Ok(ready) => return Ok(ready.contains(PollFlags::IN)),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
         }
     }
 }
@@ -197,7 +178,7 @@ pub(super) fn wait_with_output(
 }
 
 /// Read both helper streams until each is closed or `deadline` passes.
-fn drain_streams<O: Read + AsRawFd, E: Read + AsRawFd>(
+fn drain_streams<O: Read + AsFd, E: Read + AsFd>(
     stdout: &mut Option<O>,
     stderr: &mut Option<E>,
     out: &mut Vec<u8>,
@@ -210,37 +191,23 @@ fn drain_streams<O: Read + AsRawFd, E: Read + AsRawFd>(
         if now >= deadline {
             return Err(deadline_error(what));
         }
-        let remaining_ms = (deadline - now).as_millis().clamp(1, i32::MAX as u128) as i32;
-        let mut pollfds = [
-            libc::pollfd {
-                fd: stdout.as_ref().map_or(-1, AsRawFd::as_raw_fd),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: stderr.as_ref().map_or(-1, AsRawFd::as_raw_fd),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-        ];
-        // SAFETY: `pollfds` holds two initialized descriptors for the duration of
-        // the call (a negative entry is the closed stream, which `poll` ignores),
-        // and the timeout is bounded.
-        let ready = unsafe { libc::poll(pollfds.as_mut_ptr(), pollfds.len() as _, remaining_ms) };
-        if ready < 0 {
-            let error = std::io::Error::last_os_error();
-            if error.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(error);
+        // A closed stream has no entry, so the entries are matched up again below.
+        let mut polled: Vec<PollFd<'_>> = Vec::with_capacity(2);
+        polled.extend(stdout.iter().map(|pipe| PollFd::new(pipe, PollFlags::IN)));
+        polled.extend(stderr.iter().map(|pipe| PollFd::new(pipe, PollFlags::IN)));
+        match sys::poll(&mut polled, Some(deadline - now)) {
+            Ok(0) => continue,
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
         }
-        if ready == 0 {
-            continue;
-        }
-        if pollfds[0].revents != 0 {
+        let mut ready = polled.iter().map(|entry| !entry.revents().is_empty());
+        let out_ready = stdout.is_some() && ready.next() == Some(true);
+        let err_ready = stderr.is_some() && ready.next() == Some(true);
+        if out_ready {
             read_ready(stdout, out, what)?;
         }
-        if pollfds[1].revents != 0 {
+        if err_ready {
             read_ready(stderr, err, what)?;
         }
     }

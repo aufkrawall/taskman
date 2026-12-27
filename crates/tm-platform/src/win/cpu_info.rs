@@ -67,9 +67,10 @@ impl CpuStatic {
 /// the firmware question. A running hypervisor (Hyper-V, VBS) also counts:
 /// the root partition then sees virtualized CPUID, but the feature is in use.
 fn virtualization_state() -> &'static str {
-    use windows::Win32::System::Threading::{IsProcessorFeaturePresent, PF_VIRT_FIRMWARE_ENABLED};
+    use crate::win::win32::api::IsProcessorFeaturePresent;
+    use windows::Win32::System::Threading::PF_VIRT_FIRMWARE_ENABLED;
 
-    let firmware_enabled = unsafe { IsProcessorFeaturePresent(PF_VIRT_FIRMWARE_ENABLED) }.as_bool();
+    let firmware_enabled = IsProcessorFeaturePresent(PF_VIRT_FIRMWARE_ENABLED).as_bool();
     #[cfg(target_arch = "x86_64")]
     let hypervisor = raw_cpuid::CpuId::new()
         .get_feature_info()
@@ -112,22 +113,7 @@ fn parse_base_from_brand(brand: &str) -> f32 {
 /// firmware that leaves Current Speed unset. Multiple populated sockets use
 /// the largest non-zero nominal value.
 fn smbios_base_mhz() -> f32 {
-    use windows::Win32::System::SystemInformation::{GetSystemFirmwareTable, RSMB};
-
-    unsafe {
-        let size = GetSystemFirmwareTable(RSMB, 0, None);
-        if size == 0 {
-            return 0.0;
-        }
-        let mut buf = vec![0u8; size as usize];
-        let written = GetSystemFirmwareTable(RSMB, 0, Some(&mut buf)) as usize;
-        if written < 8 {
-            return 0.0;
-        }
-        let table_len = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]) as usize;
-        let end = (8 + table_len).min(written);
-        base_mhz_from_smbios_table(&buf[8..end])
-    }
+    super::memory_info::smbios_table().map_or(0.0, |table| base_mhz_from_smbios_table(&table))
 }
 
 fn base_mhz_from_smbios_table(table: &[u8]) -> f32 {
@@ -170,48 +156,48 @@ fn base_mhz_from_smbios_table(table: &[u8]) -> f32 {
     }
 }
 
+super::win32::buffer::pod!(windows::Win32::System::SystemInformation::CACHE_RELATIONSHIP);
+
 fn collect_topology(out: &mut CpuStatic) {
-    unsafe {
-        use windows::Win32::System::SystemInformation::{
-            GetLogicalProcessorInformationEx, RelationAll, RelationCache, RelationProcessorCore,
-            RelationProcessorPackage, SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
-        };
+    use windows::Win32::System::SystemInformation::{
+        CACHE_RELATIONSHIP, GetLogicalProcessorInformationEx, RelationAll, RelationCache,
+        RelationProcessorCore, RelationProcessorPackage,
+    };
+    /// `Relationship` and `Size`, which every entry starts with.
+    const HEADER: usize = 2 * size_of::<u32>();
 
-        let mut len: u32 = 0;
-        let _ = GetLogicalProcessorInformationEx(RelationAll, None, &mut len);
-        if len == 0 {
-            return;
-        }
-        let mut buf = super::aligned::AlignedBuf::zeroed(len as usize);
-        if GetLogicalProcessorInformationEx(RelationAll, Some(buf.as_mut_ptr() as *mut _), &mut len)
-            .is_err()
+    let mut len: u32 = 0;
+    // SAFETY: without a buffer the call only reports the size it needs.
+    let _ = unsafe { GetLogicalProcessorInformationEx(RelationAll, None, &mut len) };
+    if len == 0 {
+        return;
+    }
+    let mut buf = super::win32::AlignedBuf::zeroed(len as usize);
+    // SAFETY: at most `len` bytes are written, and the buffer has them.
+    let filled = unsafe {
+        GetLogicalProcessorInformationEx(RelationAll, Some(buf.as_mut_ptr().cast()), &mut len)
+    };
+    if filled.is_err() {
+        return;
+    }
+
+    // Walk the variable-length entries.
+    let mut offset = 0usize;
+    while let Some(&[relationship, size]) = buf.records::<u32>(offset, 2) {
+        let relationship = relationship.cast_signed();
+        if relationship == RelationProcessorPackage.0 {
+            out.sockets += 1;
+        } else if relationship == RelationProcessorCore.0 {
+            out.physical_cores += 1;
+        } else if relationship == RelationCache.0
+            && let Some(cache) = buf.record::<CACHE_RELATIONSHIP>(offset + HEADER)
         {
-            return;
+            add_cache(out, cache.Level, u64::from(cache.CacheSize));
         }
-
-        // Walk the variable-length entries.
-        let mut offset = 0usize;
-        while offset + std::mem::size_of::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>() <= buf.len() {
-            let entry =
-                &*(buf.as_ptr().add(offset) as *const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX);
-            let relationship = entry.Relationship;
-            let rel_pkg = RelationProcessorPackage.0;
-            let rel_core = RelationProcessorCore.0;
-            let rel_cache = RelationCache.0;
-            match relationship.0 {
-                r if r == rel_pkg => out.sockets += 1,
-                r if r == rel_core => out.physical_cores += 1,
-                r if r == rel_cache => {
-                    let cache = &entry.Anonymous.Cache;
-                    add_cache(out, cache.Level, u64::from(cache.CacheSize));
-                }
-                _ => {}
-            }
-            offset += entry.Size as usize;
-            if entry.Size == 0 {
-                break; // safety against malformed data
-            }
+        if (size as usize) < HEADER {
+            break; // safety against malformed data
         }
+        offset += size as usize;
     }
 }
 

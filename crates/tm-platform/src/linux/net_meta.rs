@@ -296,27 +296,39 @@ fn parse_ipv6_hex(text: &str) -> Option<Ipv6Addr> {
 fn ipv4_addresses() -> HashMap<String, Vec<Ipv4Addr>> {
     let mut out: HashMap<String, Vec<Ipv4Addr>> = HashMap::new();
     let mut first: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: on success, `first` is a list that is freed below.
     if unsafe { libc::getifaddrs(&mut first) } != 0 {
         return out;
     }
     let mut cursor = first;
-    while !cursor.is_null() {
-        let interface = unsafe { &*cursor };
+    // SAFETY: every entry of the list, its NUL-terminated name and its address
+    // stay valid until the list is freed.
+    while let Some(interface) = unsafe { cursor.as_ref() } {
         cursor = interface.ifa_next;
         if interface.ifa_addr.is_null() || interface.ifa_name.is_null() {
             continue;
         }
-        let family = unsafe { (*interface.ifa_addr).sa_family as i32 };
-        if family != libc::AF_INET {
+        // SAFETY: every kind of address begins with its family.
+        if unsafe { (*interface.ifa_addr).sa_family } as i32 != libc::AF_INET {
             continue;
         }
+        // SAFETY: as for the entry.
         let name = unsafe { CStr::from_ptr(interface.ifa_name) }
             .to_string_lossy()
             .into_owned();
-        let sockaddr = unsafe { &*interface.ifa_addr.cast::<libc::sockaddr_in>() };
-        let address = Ipv4Addr::from(sockaddr.sin_addr.s_addr.to_ne_bytes());
+        // SAFETY: an AF_INET address is a `sockaddr_in`. It is copied, because
+        // the pointer promises only the alignment of its family field.
+        let address = unsafe {
+            interface
+                .ifa_addr
+                .cast::<libc::sockaddr_in>()
+                .read_unaligned()
+        };
+        let address = Ipv4Addr::from(address.sin_addr.s_addr.to_ne_bytes());
         out.entry(name).or_default().push(address);
     }
+    // SAFETY: from `getifaddrs`, freed once, and nothing copied out points into
+    // it.
     unsafe { libc::freeifaddrs(first) };
     out
 }

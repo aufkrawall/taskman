@@ -26,24 +26,26 @@
 //! keeps them to this user, Administrators and SYSTEM.
 
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER,
-    ERROR_TIMEOUT, GetLastError, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, WAIT_ABANDONED,
-    WAIT_OBJECT_0, WPARAM,
+    ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, ERROR_TIMEOUT, HWND, WAIT_ABANDONED,
+    WAIT_OBJECT_0,
 };
-use windows::Win32::Security::SECURITY_ATTRIBUTES;
 use windows::Win32::System::Memory::{
-    CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
-    OpenFileMappingW, PAGE_READWRITE, UnmapViewOfFile,
+    FILE_MAP_READ, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, UnmapViewOfFile,
 };
 use windows::Win32::System::Threading::{
-    CreateEventW, CreateMutexW, INFINITE, OpenMutexW, OpenProcess, PROCESS_ACCESS_RIGHTS,
-    ReleaseMutex, ResetEvent, SYNCHRONIZATION_ACCESS_RIGHTS, SetEvent, WaitForSingleObject,
+    INFINITE, PROCESS_ACCESS_RIGHTS, SYNCHRONIZATION_ACCESS_RIGHTS,
 };
-use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, IsWindow, SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW, WM_NULL,
+use windows::Win32::UI::WindowsAndMessaging::{SMTO_ABORTIFHUNG, SMTO_BLOCK, WM_NULL};
+
+use super::win32::api::{
+    AllowSetForegroundWindow, GetLastError, IsWindow, ReleaseMutex, ResetEvent, SetEvent,
+    WaitForSingleObject,
 };
-use windows::core::PCWSTR;
+use super::win32::security::SecurityDescriptor;
+use super::win32::window::send_with_timeout;
+use super::win32::{OwnedHandle, RawWin32, handle};
 
 /// SYNCHRONIZE, the one right needed to prove an object exists.
 const SYNCHRONIZE_ONLY: u32 = 0x0010_0000;
@@ -94,11 +96,8 @@ pub enum Role {
 
 /// Handles the primary instance owns for the lifetime of the process.
 pub struct Primary {
-    mutex: HANDLE,
-    show: HANDLE,
-    ack: HANDLE,
-    mapping: HANDLE,
-    view: MEMORY_MAPPED_VIEW_ADDRESS,
+    mutex: OwnedHandle,
+    show: Arc<OwnedHandle>,
     listener: Option<std::thread::JoinHandle<()>>,
     _hotkey_hook: Option<super::hotkey_hook::HotkeyHook>,
     owns_mutex: bool,
@@ -106,12 +105,13 @@ pub struct Primary {
 
 /// The primary's acknowledgement event, so [`acknowledge_show`] can be called
 /// from the UI thread without threading a handle through the app.
-static ACK_EVENT: AtomicIsize = AtomicIsize::new(0);
-/// Mapped view of the published primary info, owned by the primary instance.
-static INFO_VIEW: AtomicIsize = AtomicIsize::new(0);
+static ACK_EVENT: Mutex<Option<OwnedHandle>> = Mutex::new(None);
+/// The published primary info, owned by the primary instance.
+static INFO: Mutex<Option<InfoView>> = Mutex::new(None);
 /// HWND of the published primary instance, stored locally for quick access.
 static PUBLISHED_HWND: AtomicIsize = AtomicIsize::new(0);
-static SHOW_FALLBACK: AtomicIsize = AtomicIsize::new(0);
+/// The show event when no thread waits for it, see [`show_polling_armed`].
+static SHOW_FALLBACK: Mutex<Option<Arc<OwnedHandle>>> = Mutex::new(None);
 static LISTENER_STOP: AtomicBool = AtomicBool::new(false);
 /// Set once a pre-elevation probe has established that the instance holding
 /// the objects does not answer, so [`acquire`] does not wait a second time.
@@ -148,24 +148,19 @@ struct PrimaryInfo {
 }
 
 struct Names {
-    mutex: Vec<u16>,
-    show: Vec<u16>,
-    ack: Vec<u16>,
-    info: Vec<u16>,
+    mutex: String,
+    show: String,
+    ack: String,
+    info: String,
 }
 
 fn names_for(scope: &str) -> Names {
-    let wide = |name: &str| -> Vec<u16> {
-        format!(r"Local\TaskMan.{name}.v2{scope}")
-            .encode_utf16()
-            .chain([0])
-            .collect()
-    };
+    let object = |name: &str| format!(r"Local\TaskMan.{name}.v2{scope}");
     Names {
-        mutex: wide("Instance"),
-        show: wide("Show"),
-        ack: wide("Shown"),
-        info: wide("Primary"),
+        mutex: object("Instance"),
+        show: object("Show"),
+        ack: object("Shown"),
+        info: object("Primary"),
     }
 }
 
@@ -173,47 +168,26 @@ fn names() -> Names {
     names_for("")
 }
 
-/// Security descriptor plus the attributes block that points at it.
-struct ObjectSecurity {
-    _descriptor: super::core_service::SecurityDescriptor,
-    attributes: SECURITY_ATTRIBUTES,
-}
-
 /// Own the objects as this user (at any integrity level), Administrators and
 /// SYSTEM, and label them low so an unelevated hotkey launch can still reach
 /// an elevated instance. Returns `None` when the descriptor cannot be built;
 /// the caller then falls back to default security, which still works for the
 /// common same-integrity case.
-fn object_security() -> Option<ObjectSecurity> {
+fn object_security() -> Option<SecurityDescriptor> {
     let sid = super::core_service::current_user_sid()
         .inspect_err(|error| tracing::debug!(%error, "no user SID for instance objects"))
         .ok()?;
-    let descriptor = super::core_service::security_descriptor(&format!(
+    super::core_service::security_descriptor(&format!(
         "D:(A;;GA;;;{sid})(A;;GA;;;BA)(A;;GA;;;SY)S:(ML;;NW;;;LW)"
     ))
     .inspect_err(|error| tracing::debug!(%error, "instance object security unavailable"))
-    .ok()?;
-    let attributes = SECURITY_ATTRIBUTES {
-        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: descriptor.0.0,
-        bInheritHandle: false.into(),
-    };
-    Some(ObjectSecurity {
-        _descriptor: descriptor,
-        attributes,
-    })
-}
-
-fn security_ptr(security: &Option<ObjectSecurity>) -> Option<*const SECURITY_ATTRIBUTES> {
-    security
-        .as_ref()
-        .map(|security| &security.attributes as *const SECURITY_ATTRIBUTES)
+    .ok()
 }
 
 /// Wait for `handle`, treating an abandoned owner as success — a dead owner
 /// is exactly the state the waiter wants to inherit.
-fn wait(handle: HANDLE, timeout_ms: u32) -> bool {
-    let result = unsafe { WaitForSingleObject(handle, timeout_ms) };
+fn wait(handle: &OwnedHandle, timeout_ms: u32) -> bool {
+    let result = WaitForSingleObject(handle.raw(), timeout_ms);
     result == WAIT_OBJECT_0 || result == WAIT_ABANDONED
 }
 
@@ -223,19 +197,14 @@ fn process_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
-    let process = match unsafe { OpenProcess(PROCESS_ACCESS_RIGHTS(SYNCHRONIZE_ONLY), false, pid) }
-    {
+    let process = match handle::open_process(PROCESS_ACCESS_RIGHTS(SYNCHRONIZE_ONLY), pid) {
         Ok(process) => process,
         // Only "no such id" proves the process is gone; a refused open (a
         // protected or foreign-user process) means it is very much there.
         Err(error) => return error.code() != ERROR_INVALID_PARAMETER.to_hresult(),
     };
     // A process handle is signaled once the process has exited.
-    let exited = unsafe { WaitForSingleObject(process, 0) } == WAIT_OBJECT_0;
-    unsafe {
-        let _ = CloseHandle(process);
-    }
-    !exited
+    WaitForSingleObject(process.raw(), 0) != WAIT_OBJECT_0
 }
 
 /// Whether the published window still pumps messages — the question the
@@ -248,81 +217,108 @@ fn process_alive(pid: u32) -> bool {
 /// wedged message loop, and only that may cost the instance its request.
 pub(crate) fn window_responds(hwnd: isize) -> Option<bool> {
     let window = HWND(hwnd as *mut core::ffi::c_void);
-    if !unsafe { IsWindow(Some(window)) }.as_bool() {
+    if !IsWindow(Some(window)).as_bool() {
         return None;
     }
-    let result = unsafe {
-        SendMessageTimeoutW(
-            window,
-            WM_NULL,
-            WPARAM(0),
-            LPARAM(0),
-            SMTO_ABORTIFHUNG | SMTO_BLOCK,
-            HUNG_PROBE_MS,
-            None,
-        )
-    };
-    if result.0 != 0 {
+    let flags = SMTO_ABORTIFHUNG | SMTO_BLOCK;
+    if send_with_timeout(window, WM_NULL, flags, HUNG_PROBE_MS) {
         return Some(true);
     }
-    (unsafe { GetLastError() } == ERROR_TIMEOUT).then_some(false)
+    (GetLastError() == ERROR_TIMEOUT).then_some(false)
 }
 
-/// Map the primary's published record, creating it when `security` is given
-/// (primary) or opening it read-only when it is not (later launches).
-fn open_info(names: &Names, create: Option<&Option<ObjectSecurity>>) -> Option<(HANDLE, *mut u8)> {
-    let (mapping, access) = match create {
-        Some(security) => (
-            unsafe {
-                CreateFileMappingW(
-                    // Paging-file backed: the documented "no file" handle,
-                    // not a null one.
-                    INVALID_HANDLE_VALUE,
-                    security_ptr(security),
-                    PAGE_READWRITE,
-                    0,
-                    std::mem::size_of::<SharedInfo>() as u32,
-                    PCWSTR(names.info.as_ptr()),
-                )
-            }
-            .ok()?,
-            FILE_MAP_READ | FILE_MAP_WRITE,
-        ),
-        None => (
-            unsafe { OpenFileMappingW(FILE_MAP_READ.0, false, PCWSTR(names.info.as_ptr())) }
-                .ok()?,
-            FILE_MAP_READ,
-        ),
-    };
-    let view = unsafe { MapViewOfFile(mapping, access, 0, 0, std::mem::size_of::<SharedInfo>()) };
-    if view.Value.is_null() {
-        unsafe {
-            let _ = CloseHandle(mapping);
+/// The mapped record of the primary instance.
+///
+/// Another process of this user can change the record at any time, so it is
+/// only ever accessed through its atomics.
+struct InfoView {
+    view: MEMORY_MAPPED_VIEW_ADDRESS,
+    writable: bool,
+    _section: OwnedHandle,
+}
+
+// SAFETY: the mapping belongs to the process rather than to a thread, and all
+// access to it is atomic.
+unsafe impl Send for InfoView {}
+
+impl InfoView {
+    /// Create the record (primary), or open the one that exists.
+    fn create(names: &Names, security: Option<&SecurityDescriptor>) -> Option<Self> {
+        let size = size_of::<SharedInfo>() as u32;
+        Self::map(
+            handle::named_section(&names.info, security, size).ok()?,
+            true,
+        )
+    }
+
+    /// Open the record read-only (later launches).
+    fn open(names: &Names) -> Option<Self> {
+        Self::map(
+            handle::open_section(FILE_MAP_READ, &names.info).ok()?,
+            false,
+        )
+    }
+
+    fn map(section: OwnedHandle, writable: bool) -> Option<Self> {
+        let access = if writable {
+            FILE_MAP_READ | FILE_MAP_WRITE
+        } else {
+            FILE_MAP_READ
+        };
+        // SAFETY: a new mapping at an address the system chooses. It fails if
+        // the section is smaller than the record.
+        let view = unsafe { MapViewOfFile(section.raw(), access, 0, 0, size_of::<SharedInfo>()) };
+        (!view.Value.is_null()).then_some(Self {
+            view,
+            writable,
+            _section: section,
+        })
+    }
+
+    fn shared(&self) -> &SharedInfo {
+        // SAFETY: the view is page-aligned, covers the record, and stays
+        // mapped while `self` lives. Every bit pattern is a valid record, and
+        // its fields are atomics because other processes write to them.
+        unsafe { &*self.view.Value.cast::<SharedInfo>() }
+    }
+
+    /// `None` for a section this build did not write, or that is not filled in
+    /// yet.
+    fn read(&self) -> Option<PrimaryInfo> {
+        let shared = self.shared();
+        (shared.magic.load(Ordering::Acquire) == INFO_MAGIC).then(|| PrimaryInfo {
+            pid: shared.pid.load(Ordering::Relaxed),
+            hwnd: match shared.hwnd.load(Ordering::Relaxed) {
+                0 => None,
+                handle => Some(handle as isize),
+            },
+        })
+    }
+
+    fn publish(&self, pid: u32, hwnd: u64) {
+        if !self.writable {
+            return;
         }
-        return None;
+        let shared = self.shared();
+        shared.pid.store(pid, Ordering::Relaxed);
+        shared.hwnd.store(hwnd, Ordering::Relaxed);
+        shared.magic.store(INFO_MAGIC, Ordering::Release);
     }
-    Some((mapping, view.Value.cast()))
 }
 
-/// Read the published record. `None` means "no usable record": no section, a
-/// section this build did not write, or one that is not filled in yet.
-fn read_primary_info(names: &Names) -> Option<PrimaryInfo> {
-    let (mapping, view) = open_info(names, None)?;
-    let shared = unsafe { &*view.cast::<SharedInfo>() };
-    let info = (shared.magic.load(Ordering::Acquire) == INFO_MAGIC).then(|| PrimaryInfo {
-        pid: shared.pid.load(Ordering::Relaxed),
-        hwnd: match shared.hwnd.load(Ordering::Relaxed) {
-            0 => None,
-            handle => Some(handle as isize),
-        },
-    });
-    unsafe {
-        let _ = UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
-            Value: view.cast::<core::ffi::c_void>(),
-        });
-        let _ = CloseHandle(mapping);
+impl Drop for InfoView {
+    fn drop(&mut self) {
+        // SAFETY: `map` created the view, and `shared` ties every reference
+        // into it to `self`.
+        unsafe {
+            let _ = UnmapViewOfFile(self.view);
+        }
     }
-    info
+}
+
+/// Read the published record. `None` means "no usable record".
+fn read_primary_info(names: &Names) -> Option<PrimaryInfo> {
+    InfoView::open(names)?.read()
 }
 
 /// Publish this process's window handle so later launches can tell a slow
@@ -332,12 +328,9 @@ fn read_primary_info(names: &Names) -> Option<PrimaryInfo> {
 pub fn publish_window(hwnd: isize) {
     PUBLISHED_HWND.store(hwnd, Ordering::Release);
     super::hotkey_hook::set_target_window(hwnd);
-    let view = INFO_VIEW.load(Ordering::Acquire);
-    if view == 0 {
-        return;
+    if let Some(info) = &*tm_core::sync::lock(&INFO) {
+        info.publish(std::process::id(), hwnd as u64);
     }
-    let shared = unsafe { &*(view as *const SharedInfo) };
-    shared.hwnd.store(hwnd as u64, Ordering::Relaxed);
 }
 
 /// Retrieve the published window handle for this session's primary instance.
@@ -346,12 +339,10 @@ pub fn published_window() -> isize {
     if hwnd != 0 {
         return hwnd;
     }
-    let view = INFO_VIEW.load(Ordering::Acquire);
-    if view == 0 {
-        return 0;
-    }
-    let shared = unsafe { &*(view as *const SharedInfo) };
-    shared.hwnd.load(Ordering::Relaxed) as isize
+    tm_core::sync::lock(&INFO)
+        .as_ref()
+        .and_then(|info| info.read()?.hwnd)
+        .unwrap_or(0)
 }
 
 /// Acknowledge a show request from the UI thread that actually processed it.
@@ -359,12 +350,8 @@ pub fn published_window() -> isize {
 /// waiting launch — or the hotkey worker — needs to know.
 pub fn acknowledge_show() {
     super::hotkey_hook::notify_shown();
-    let ack = ACK_EVENT.load(Ordering::Acquire);
-    if ack == 0 {
-        return;
-    }
-    unsafe {
-        let _ = SetEvent(HANDLE(ack as *mut core::ffi::c_void));
+    if let Some(ack) = &*tm_core::sync::lock(&ACK_EVENT) {
+        let _ = SetEvent(ack.raw());
     }
 }
 
@@ -375,7 +362,7 @@ pub fn acknowledge_show() {
 /// at all: only the process the shell just launched holds the right to give
 /// the foreground away, so the running instance can only raise its window if
 /// this launch hands that right over before asking.
-fn handshake(names: &Names, show: HANDLE, ack: HANDLE) -> Activation {
+fn handshake(names: &Names, show: &OwnedHandle, ack: &OwnedHandle) -> Activation {
     let info = read_primary_info(names);
     if let Some(info) = info
         && !process_alive(info.pid)
@@ -385,16 +372,14 @@ fn handshake(names: &Names, show: HANDLE, ack: HANDLE) -> Activation {
         return Activation::Unresponsive;
     }
     if let Some(info) = info {
-        let _ = unsafe { AllowSetForegroundWindow(info.pid) };
+        let _ = AllowSetForegroundWindow(info.pid);
     }
-    unsafe {
-        // Clear an acknowledgement left over from an earlier launch that
-        // stopped waiting, so a stale signal cannot be mistaken for this
-        // request being handled.
-        let _ = ResetEvent(ack);
-        if SetEvent(show).is_err() {
-            return Activation::Unresponsive;
-        }
+    // Clear an acknowledgement left over from an earlier launch that stopped
+    // waiting, so a stale signal cannot be mistaken for this request being
+    // handled.
+    let _ = ResetEvent(ack.raw());
+    if SetEvent(show.raw()).is_err() {
+        return Activation::Unresponsive;
     }
     if wait(ack, FIRST_ACK_MS) {
         return Activation::Activated;
@@ -461,43 +446,26 @@ pub fn activate_existing() -> Activation {
     activation
 }
 
+/// The show and the acknowledgement event, created if they do not exist.
+fn open_events(
+    names: &Names,
+    security: Option<&SecurityDescriptor>,
+) -> windows::core::Result<(OwnedHandle, OwnedHandle)> {
+    Ok((
+        handle::named_event(&names.show, security)?,
+        handle::named_event(&names.ack, security)?,
+    ))
+}
+
 fn activate_in(names: &Names) -> Activation {
-    match unsafe {
-        OpenMutexW(
-            SYNCHRONIZATION_ACCESS_RIGHTS(SYNCHRONIZE_ONLY),
-            false,
-            PCWSTR(names.mutex.as_ptr()),
-        )
-    } {
+    match handle::open_mutex(
+        SYNCHRONIZATION_ACCESS_RIGHTS(SYNCHRONIZE_ONLY),
+        &names.mutex,
+    ) {
         Ok(mutex) => {
-            unsafe {
-                let _ = CloseHandle(mutex);
-            }
-            let security = object_security();
-            let events = unsafe {
-                let show = CreateEventW(
-                    security_ptr(&security),
-                    false,
-                    false,
-                    PCWSTR(names.show.as_ptr()),
-                );
-                let ack = CreateEventW(
-                    security_ptr(&security),
-                    false,
-                    false,
-                    PCWSTR(names.ack.as_ptr()),
-                );
-                show.and_then(|show| ack.map(|ack| (show, ack)))
-            };
-            match events {
-                Ok((show, ack)) => {
-                    let activation = handshake(names, show, ack);
-                    unsafe {
-                        let _ = CloseHandle(show);
-                        let _ = CloseHandle(ack);
-                    }
-                    activation
-                }
+            drop(mutex);
+            match open_events(names, object_security().as_ref()) {
+                Ok((show, ack)) => handshake(names, &show, &ack),
                 Err(error) => {
                     tracing::warn!(%error, "instance events unavailable");
                     Activation::Unresponsive
@@ -528,99 +496,62 @@ fn activate_in(names: &Names) -> Activation {
 pub fn acquire(elevation_handoff: bool, on_show: impl Fn() + Send + Sync + 'static) -> Role {
     let names = names();
     let security = object_security();
-    let mutex = match unsafe {
-        CreateMutexW(security_ptr(&security), true, PCWSTR(names.mutex.as_ptr()))
-    } {
-        Ok(mutex) => mutex,
+    let (mutex, existed) = match handle::named_mutex(&names.mutex, security.as_ref()) {
+        Ok(created) => created,
         Err(error) => {
             tracing::warn!(%error, "single-instance coordination unavailable");
             return Role::Uncoordinated;
         }
     };
-    let existed = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
-    let events = unsafe {
-        let show = CreateEventW(
-            security_ptr(&security),
-            false,
-            false,
-            PCWSTR(names.show.as_ptr()),
-        );
-        let ack = CreateEventW(
-            security_ptr(&security),
-            false,
-            false,
-            PCWSTR(names.ack.as_ptr()),
-        );
-        show.and_then(|show| ack.map(|ack| (show, ack)))
-    };
-    let (show, ack) = match events {
-        Ok(handles) => handles,
+    let (show, ack) = match open_events(&names, security.as_ref()) {
+        Ok(events) => events,
         Err(error) => {
             tracing::warn!(%error, "single-instance events unavailable");
-            unsafe {
-                let _ = CloseHandle(mutex);
-            }
             return Role::Uncoordinated;
         }
-    };
-    let close_all = || unsafe {
-        let _ = CloseHandle(show);
-        let _ = CloseHandle(ack);
-        let _ = CloseHandle(mutex);
     };
 
     let mut owns_mutex = !existed;
     if existed {
         if elevation_handoff {
-            if !wait(mutex, HANDOFF_MS) {
+            if !wait(&mutex, HANDOFF_MS) {
                 tracing::warn!("the outgoing instance never released ownership");
-                close_all();
                 return Role::Uncoordinated;
             }
             owns_mutex = true;
         } else if PROBE_UNRESPONSIVE.load(Ordering::Acquire) {
             // The pre-elevation probe already waited out this instance.
-            close_all();
             return Role::Uncoordinated;
         } else {
-            match handshake(&names, show, ack) {
-                Activation::Activated => {
-                    close_all();
-                    return Role::Deferred;
-                }
-                _ => {
-                    close_all();
-                    return Role::Uncoordinated;
-                }
-            }
+            return match handshake(&names, &show, &ack) {
+                Activation::Activated => Role::Deferred,
+                _ => Role::Uncoordinated,
+            };
         }
     }
 
     // Publishing is best effort: without it later launches fall back to the
     // acknowledgement alone, which is slower to give up on a wedged instance
     // but never wrong.
-    let published = open_info(&names, Some(&security));
-    if let Some((_, view)) = published {
-        let shared = unsafe { &*view.cast::<SharedInfo>() };
-        shared.pid.store(std::process::id(), Ordering::Relaxed);
-        shared.hwnd.store(0, Ordering::Relaxed);
-        shared.magic.store(INFO_MAGIC, Ordering::Release);
-        INFO_VIEW.store(view as isize, Ordering::Release);
+    let published = InfoView::create(&names, security.as_ref());
+    if let Some(info) = &published {
+        info.publish(std::process::id(), 0);
     }
-    ACK_EVENT.store(show_handle_value(ack), Ordering::Release);
+    *tm_core::sync::lock(&INFO) = published;
+    *tm_core::sync::lock(&ACK_EVENT) = Some(ack);
 
     let on_show = std::sync::Arc::new(on_show);
     let on_show_listener = std::sync::Arc::clone(&on_show);
     let on_show_hook = std::sync::Arc::clone(&on_show);
 
     LISTENER_STOP.store(false, Ordering::Release);
-    let show_raw = show_handle_value(show);
+    let show = Arc::new(show);
+    let show_listener = Arc::clone(&show);
     let listener = match std::thread::Builder::new()
         .name("tm-show-listener".into())
         .spawn(move || {
             loop {
-                let show = HANDLE(show_raw as *mut core::ffi::c_void);
-                if unsafe { WaitForSingleObject(show, INFINITE) } != WAIT_OBJECT_0 {
+                if WaitForSingleObject(show_listener.raw(), INFINITE) != WAIT_OBJECT_0 {
                     break;
                 }
                 if LISTENER_STOP.load(Ordering::Acquire) {
@@ -641,7 +572,7 @@ pub fn acquire(elevation_handoff: bool, on_show: impl Fn() + Send + Sync + 'stat
             // its repaint cadence, so a failed thread allocation does not
             // permanently break the hotkey.
             tracing::warn!(%error, "show listener could not start; using UI polling");
-            SHOW_FALLBACK.store(show_raw, Ordering::Release);
+            *tm_core::sync::lock(&SHOW_FALLBACK) = Some(Arc::clone(&show));
             None
         }
     };
@@ -651,64 +582,40 @@ pub fn acquire(elevation_handoff: bool, on_show: impl Fn() + Send + Sync + 'stat
     Role::Primary(Primary {
         mutex,
         show,
-        ack,
-        mapping: published.map_or(HANDLE(std::ptr::null_mut()), |(mapping, _)| mapping),
-        view: MEMORY_MAPPED_VIEW_ADDRESS {
-            Value: published.map_or(std::ptr::null_mut(), |(_, view)| {
-                view.cast::<core::ffi::c_void>()
-            }),
-        },
         listener,
         _hotkey_hook: hotkey_hook,
         owns_mutex,
     })
 }
 
-fn show_handle_value(handle: HANDLE) -> isize {
-    handle.0 as isize
-}
-
 /// Whether the UI must poll for show requests (the listener thread could not
 /// be created).
 pub fn show_polling_armed() -> bool {
-    SHOW_FALLBACK.load(Ordering::Acquire) != 0
+    tm_core::sync::lock(&SHOW_FALLBACK).is_some()
 }
 
 /// Poll the show event on the UI's own cadence. Only ever true on the
 /// fallback path; otherwise the listener thread delivers the request.
 pub fn poll_show_request() -> bool {
-    let raw = SHOW_FALLBACK.load(Ordering::Acquire);
-    if raw == 0 {
-        return false;
-    }
-    unsafe { WaitForSingleObject(HANDLE(raw as *mut core::ffi::c_void), 0) == WAIT_OBJECT_0 }
+    tm_core::sync::lock(&SHOW_FALLBACK)
+        .as_ref()
+        .is_some_and(|show| WaitForSingleObject(show.raw(), 0) == WAIT_OBJECT_0)
 }
 
 impl Drop for Primary {
     fn drop(&mut self) {
         PUBLISHED_HWND.store(0, Ordering::Release);
         super::hotkey_hook::set_target_window(0);
-        SHOW_FALLBACK.store(0, Ordering::Release);
-        ACK_EVENT.store(0, Ordering::Release);
-        INFO_VIEW.store(0, Ordering::Release);
-        unsafe {
-            if let Some(listener) = self.listener.take() {
-                LISTENER_STOP.store(true, Ordering::Release);
-                let _ = SetEvent(self.show);
-                let _ = listener.join();
-            }
-            if !self.view.Value.is_null() {
-                let _ = UnmapViewOfFile(self.view);
-            }
-            if !self.mapping.is_invalid() {
-                let _ = CloseHandle(self.mapping);
-            }
-            if self.owns_mutex {
-                let _ = ReleaseMutex(self.mutex);
-            }
-            let _ = CloseHandle(self.ack);
-            let _ = CloseHandle(self.show);
-            let _ = CloseHandle(self.mutex);
+        *tm_core::sync::lock(&SHOW_FALLBACK) = None;
+        *tm_core::sync::lock(&ACK_EVENT) = None;
+        *tm_core::sync::lock(&INFO) = None;
+        if let Some(listener) = self.listener.take() {
+            LISTENER_STOP.store(true, Ordering::Release);
+            let _ = SetEvent(self.show.raw());
+            let _ = listener.join();
+        }
+        if self.owns_mutex {
+            let _ = ReleaseMutex(self.mutex.raw());
         }
     }
 }
@@ -720,50 +627,32 @@ mod tests {
     /// Objects for one test, torn down with the guard.
     struct Fixture {
         names: Names,
-        mutex: HANDLE,
-        mapping: Option<HANDLE>,
-        view: *mut u8,
+        mutex: OwnedHandle,
+        info: Option<InfoView>,
     }
 
     impl Fixture {
         fn new(scope: &str) -> Self {
             let names = names_for(scope);
-            let mutex =
-                unsafe { CreateMutexW(None, true, PCWSTR(names.mutex.as_ptr())) }.expect("mutex");
+            let (mutex, _) = handle::named_mutex(&names.mutex, None).expect("mutex");
             Self {
                 names,
                 mutex,
-                mapping: None,
-                view: std::ptr::null_mut(),
+                info: None,
             }
         }
 
         /// Publish a record the way a primary instance would.
         fn publish(&mut self, pid: u32, hwnd: u64) {
-            let (mapping, view) = open_info(&self.names, Some(&None)).expect("section");
-            let shared = unsafe { &*view.cast::<SharedInfo>() };
-            shared.pid.store(pid, Ordering::Relaxed);
-            shared.hwnd.store(hwnd, Ordering::Relaxed);
-            shared.magic.store(INFO_MAGIC, Ordering::Release);
-            self.mapping = Some(mapping);
-            self.view = view;
+            let info = InfoView::create(&self.names, None).expect("section");
+            info.publish(pid, hwnd);
+            self.info = Some(info);
         }
     }
 
     impl Drop for Fixture {
         fn drop(&mut self) {
-            unsafe {
-                if !self.view.is_null() {
-                    let _ = UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
-                        Value: self.view.cast::<core::ffi::c_void>(),
-                    });
-                }
-                if let Some(mapping) = self.mapping {
-                    let _ = CloseHandle(mapping);
-                }
-                let _ = ReleaseMutex(self.mutex);
-                let _ = CloseHandle(self.mutex);
-            }
+            let _ = ReleaseMutex(self.mutex.raw());
         }
     }
 
@@ -773,9 +662,7 @@ mod tests {
 
     #[test]
     fn objects_are_session_local_and_versioned() {
-        let names = names_for("");
-        let text = String::from_utf16_lossy(&names.mutex[..names.mutex.len() - 1]);
-        assert_eq!(text, r"Local\TaskMan.Instance.v2");
+        assert_eq!(names_for("").mutex, r"Local\TaskMan.Instance.v2");
     }
 
     /// A launch that finds nothing must start; it must never mistake an

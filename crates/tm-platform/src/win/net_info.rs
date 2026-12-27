@@ -30,6 +30,15 @@ use windows::Win32::Networking::WinSock::{
     AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6,
 };
 
+use super::win32::buffer::{AlignedBuf, pod};
+
+pod! {
+    IP_ADAPTER_ADDRESSES_LH,
+    IP_ADAPTER_UNICAST_ADDRESS_LH,
+    SOCKADDR_IN,
+    SOCKADDR_IN6,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct AdapterInfo {
     /// Hardware/model description, e.g. "Intel(R) Wi-Fi 6 AX201 160MHz".
@@ -80,13 +89,16 @@ pub struct AdapterTraffic {
 /// quarter of a sampling tick for something nobody read.
 pub fn traffic() -> Option<Vec<AdapterTraffic>> {
     let mut table: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
-    // SAFETY: on success `table` points to `NumEntries` rows until `FreeMibTable`.
+    // SAFETY: on success `table` points to `NumEntries` rows until
+    // `FreeMibTable`. The header declares an array of one row, so the pointer
+    // is formed without a reference: one through `[MIB_IF_ROW2; 1]` would be
+    // valid for that row only.
     unsafe {
         if GetIfTable2(&mut table) != ERROR_SUCCESS || table.is_null() {
             return None;
         }
-        let rows =
-            std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize);
+        let first = (&raw const (*table).Table).cast::<MIB_IF_ROW2>();
+        let rows = std::slice::from_raw_parts(first, (*table).NumEntries as usize);
         let out = hardware_traffic(rows);
         FreeMibTable(table.cast());
         Some(out)
@@ -139,14 +151,13 @@ pub fn adapters() -> HashMap<String, AdapterInfo> {
     };
 
     let mut out = HashMap::new();
-    let mut cursor = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
-    while !cursor.is_null() {
-        let adapter = unsafe { &*cursor };
-        cursor = adapter.Next;
-        let Ok(name) = (unsafe { adapter.FriendlyName.to_string() }) else {
+    let mut next = buf.record::<IP_ADAPTER_ADDRESSES_LH>(0);
+    while let Some(adapter) = next {
+        next = buf.follow(adapter.Next);
+        let Some(name) = buf.text(adapter.FriendlyName) else {
             continue;
         };
-        let desc = unsafe { adapter.Description.to_string() }.unwrap_or_default();
+        let desc = buf.text(adapter.Description).unwrap_or_default();
         let oper_up = adapter.OperStatus == IfOperStatusUp;
         let link_bps = link_speed_bps(adapter.TransmitLinkSpeed, adapter.ReceiveLinkSpeed);
         // `AdapterName` is the interface GUID ("{...}"), the identity WLAN
@@ -154,10 +165,11 @@ pub fn adapters() -> HashMap<String, AdapterInfo> {
         // (`NetworkGuid` names the connected network profile instead, so
         // joining on it never matched and the SSID and signal rows never
         // appeared.)
-        let interface_guid = unsafe { adapter.AdapterName.to_string() }
+        let interface_guid = buf
+            .ansi_text(adapter.AdapterName)
             .map(|guid| interface_guid_key(&guid))
             .unwrap_or_default();
-        let (ipv4, ipv6) = preferred_unicast_addresses(adapter.FirstUnicastAddress);
+        let (ipv4, ipv6) = preferred_unicast_addresses(&buf, adapter.FirstUnicastAddress);
         out.insert(
             name,
             AdapterInfo {
@@ -213,10 +225,15 @@ fn interface_guid_key(guid: &str) -> String {
 /// consent.
 pub fn wifi_details() -> WifiDetails {
     use windows::Win32::NetworkManagement::WiFi::{
-        WLAN_CONNECTION_ATTRIBUTES, WLAN_INTERFACE_INFO_LIST, WlanCloseHandle, WlanEnumInterfaces,
-        WlanFreeMemory, WlanOpenHandle, WlanQueryInterface, wlan_intf_opcode_current_connection,
+        WLAN_CONNECTION_ATTRIBUTES, WLAN_INTERFACE_INFO, WLAN_INTERFACE_INFO_LIST, WlanCloseHandle,
+        WlanEnumInterfaces, WlanFreeMemory, WlanOpenHandle, WlanQueryInterface,
+        wlan_intf_opcode_current_connection,
     };
 
+    // SAFETY: every call gets live outputs. `list` and `data` are used only
+    // after success, until each is freed once with `WlanFreeMemory`. The list
+    // header declares an array of one entry, so the pointer to the entries is
+    // formed without a reference to that array.
     unsafe {
         let mut handle = Default::default();
         let mut negotiated = 0u32;
@@ -226,9 +243,8 @@ pub fn wifi_details() -> WifiDetails {
         let mut out = WifiDetails::default();
         let mut list: *mut WLAN_INTERFACE_INFO_LIST = std::ptr::null_mut();
         if WlanEnumInterfaces(handle, None, &mut list) == 0 && !list.is_null() {
-            let l = &*list;
-            let items =
-                std::slice::from_raw_parts(l.InterfaceInfo.as_ptr(), l.dwNumberOfItems as usize);
+            let first = (&raw const (*list).InterfaceInfo).cast::<WLAN_INTERFACE_INFO>();
+            let items = std::slice::from_raw_parts(first, (*list).dwNumberOfItems as usize);
             for item in items {
                 let mut size = 0u32;
                 let mut data: *mut core::ffi::c_void = std::ptr::null_mut();
@@ -273,30 +289,30 @@ pub fn wifi_details() -> WifiDetails {
 }
 
 fn preferred_unicast_addresses(
-    mut cursor: *mut IP_ADAPTER_UNICAST_ADDRESS_LH,
+    buf: &AlignedBuf,
+    first: *const IP_ADAPTER_UNICAST_ADDRESS_LH,
 ) -> (Option<String>, Option<String>) {
     let mut ipv4 = None;
     let mut ipv4_fallback = None;
     let mut ipv6 = None;
     let mut ipv6_fallback = None;
 
-    while !cursor.is_null() {
-        // SAFETY: the linked list and pointed-to socket addresses remain owned
-        // by the `GetAdaptersAddresses` buffer for the duration of this walk.
-        let address = unsafe { &*cursor };
-        cursor = address.Next;
-        let socket = address.Address.lpSockaddr;
+    let mut next = buf.follow(first);
+    while let Some(address) = next {
+        next = buf.follow(address.Next.cast_const());
+        let socket = address.Address.lpSockaddr.cast_const();
         let socket_len = usize::try_from(address.Address.iSockaddrLength).unwrap_or(0);
-        if socket.is_null()
-            || socket_len
-                < std::mem::size_of::<windows::Win32::Networking::WinSock::ADDRESS_FAMILY>()
-        {
+        // Both families start with the family number, so the IPv4 form (the
+        // shorter one) can tell them apart.
+        let Some(v4) = buf
+            .follow(socket.cast::<SOCKADDR_IN>())
+            .filter(|_| socket_len >= size_of::<SOCKADDR_IN>())
+        else {
             continue;
-        }
-        let family = unsafe { (*socket).sa_family };
-        if family == AF_INET && socket_len >= std::mem::size_of::<SOCKADDR_IN>() {
-            let sockaddr = unsafe { &*socket.cast::<SOCKADDR_IN>() };
-            let octets = unsafe { sockaddr.sin_addr.S_un.S_un_b };
+        };
+        if v4.sin_family == AF_INET {
+            // SAFETY: every member of this union is four address bytes.
+            let octets = unsafe { v4.sin_addr.S_un.S_un_b };
             let candidate = Ipv4Addr::new(octets.s_b1, octets.s_b2, octets.s_b3, octets.s_b4);
             if !candidate.is_unspecified() && !candidate.is_loopback() {
                 if candidate.is_link_local() {
@@ -305,9 +321,12 @@ fn preferred_unicast_addresses(
                     ipv4.get_or_insert(candidate);
                 }
             }
-        } else if family == AF_INET6 && socket_len >= std::mem::size_of::<SOCKADDR_IN6>() {
-            let sockaddr = unsafe { &*socket.cast::<SOCKADDR_IN6>() };
-            let candidate = Ipv6Addr::from(unsafe { sockaddr.sin6_addr.u.Byte });
+        } else if v4.sin_family == AF_INET6
+            && socket_len >= size_of::<SOCKADDR_IN6>()
+            && let Some(v6) = buf.follow(socket.cast::<SOCKADDR_IN6>())
+        {
+            // SAFETY: every member of this union is sixteen address bytes.
+            let candidate = Ipv6Addr::from(unsafe { v6.sin6_addr.u.Byte });
             if !candidate.is_unspecified() && !candidate.is_loopback() {
                 if candidate.is_unicast_link_local() {
                     ipv6_fallback.get_or_insert(candidate);
@@ -325,14 +344,12 @@ fn preferred_unicast_addresses(
 }
 
 /// One `GetAdaptersAddresses` call including unicast-address metadata.
-fn adapter_addresses() -> Option<super::aligned::AlignedBuf> {
+fn adapter_addresses() -> Option<AlignedBuf> {
     let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
     let mut size: u32 = 15 * 1024;
     loop {
-        // The API writes pointer/u64-bearing C structs into this buffer, so
-        // the allocation must carry the structures' alignment (see
-        // `aligned`): a plain `Vec<u8>` cannot promise it.
-        let mut buf = super::aligned::AlignedBuf::zeroed(size as usize);
+        let mut buf = AlignedBuf::zeroed(size as usize);
+        // SAFETY: `size` is the length of the buffer behind the pointer.
         let ret = unsafe {
             GetAdaptersAddresses(
                 AF_UNSPEC.0 as u32,

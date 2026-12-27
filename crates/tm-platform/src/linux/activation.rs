@@ -20,7 +20,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::Shutdown;
-use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -30,6 +30,11 @@ use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use super::sys;
+use rustix::event::{EventfdFlags, PollFd, PollFlags, eventfd};
+use rustix::io::Errno;
+use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
 
 const LOCK_FILE_NAME: &str = "taskman-activation.lock";
 const SOCKET_FILE_NAME: &str = "taskman-activation.sock";
@@ -440,23 +445,11 @@ fn serve_activation(
         if stop.load(Ordering::Acquire) {
             break;
         }
-        let mut poll_fds = [
-            libc::pollfd {
-                fd: listener.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: wake.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            },
+        let mut polled = [
+            PollFd::new(&listener, PollFlags::IN),
+            PollFd::new(wake, PollFlags::IN),
         ];
-        // SAFETY: the poll-descriptor array is live for the duration of the
-        // call and describes two descriptors owned by this thread.
-        let result = unsafe { libc::poll(poll_fds.as_mut_ptr(), poll_fds.len() as _, -1) };
-        if result < 0 {
-            let error = io::Error::last_os_error();
+        if let Err(error) = sys::poll(&mut polled, None) {
             match poll_failure(&error) {
                 PollFailure::RetryImmediately => continue,
                 // A transient failure keeps the live endpoint: this process holds
@@ -486,14 +479,15 @@ fn serve_activation(
         if stop.load(Ordering::Acquire) {
             break;
         }
-        if poll_fds[1].revents != 0 {
+        let [listening, woken] = polled.map(|entry| entry.revents());
+        if !woken.is_empty() {
             break;
         }
-        if poll_fds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+        if listening.intersects(PollFlags::ERR | PollFlags::HUP | PollFlags::NVAL) {
             tracing::warn!("Linux activation listener reported a fatal poll event");
             break;
         }
-        if poll_fds[0].revents & libc::POLLIN != 0 {
+        if listening.contains(PollFlags::IN) {
             loop {
                 if stop.load(Ordering::Acquire) {
                     break;
@@ -642,186 +636,86 @@ fn activate_existing(
 }
 
 fn connect_unix(path: &Path, connect_timeout: Duration) -> io::Result<UnixStream> {
-    let bytes = path.as_os_str().as_bytes();
-    if bytes.is_empty() || bytes.contains(&0) {
+    if !socket_path_fits(path) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "invalid activation socket path",
         ));
     }
-    // SAFETY: `sockaddr_un` is a plain C structure; zero is its unused state.
-    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-    if bytes.len() >= address.sun_path.len() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "activation socket path is too long",
-        ));
-    }
-    address.sun_family = libc::AF_UNIX as libc::sa_family_t;
-    for (destination, source) in address.sun_path.iter_mut().zip(bytes) {
-        *destination = *source as libc::c_char;
-    }
-
-    // SAFETY: socket has no pointer arguments and returns an owned fd or -1.
-    let raw_fd = unsafe {
-        libc::socket(
-            libc::AF_UNIX,
-            libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
-            0,
-        )
-    };
-    if raw_fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: `raw_fd` is a fresh owned descriptor and is transferred exactly
-    // once into `fd`; all early returns below close it through `OwnedFd`.
-    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
-    // SAFETY: `fd` is live and `address` points to a fully initialized
-    // `sockaddr_un` for the duration of the call.
-    let connect_result = unsafe {
-        libc::connect(
-            fd.as_raw_fd(),
-            &address as *const libc::sockaddr_un as *const libc::sockaddr,
-            std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
-        )
-    };
-    if connect_result != 0 {
-        let error = io::Error::last_os_error();
-        match error.raw_os_error() {
-            Some(code) if code == libc::EINPROGRESS || code == libc::EAGAIN => {
-                wait_writable(fd.as_raw_fd(), connect_timeout)?;
-                socket_error(fd.as_raw_fd())?;
-            }
-            _ => return Err(error),
+    let socket = rustix::net::socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+        None,
+    )?;
+    match rustix::net::connect(&socket, &SocketAddrUnix::new(path)?) {
+        Ok(()) => {}
+        Err(Errno::INPROGRESS | Errno::AGAIN) => {
+            wait_writable(&socket, connect_timeout)?;
+            socket_error(&socket)?;
         }
+        Err(error) => return Err(error.into()),
     }
-
-    let raw_fd = fd.into_raw_fd();
-    // SAFETY: the descriptor was removed from `OwnedFd` immediately above and
-    // is now transferred exactly once into `UnixStream`.
-    let stream = unsafe { UnixStream::from_raw_fd(raw_fd) };
-    stream.set_nonblocking(true)?;
-    Ok(stream)
+    Ok(UnixStream::from(socket))
 }
 
-fn wait_writable(fd: libc::c_int, timeout: Duration) -> io::Result<()> {
+fn wait_writable(socket: &OwnedFd, timeout: Duration) -> io::Result<()> {
+    let timed_out = || {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            "Linux activation connect timed out",
+        )
+    };
     let deadline = Instant::now() + timeout;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "Linux activation connect timed out",
-            ));
+            return Err(timed_out());
         }
-        let millis = remaining.as_millis().min(i32::MAX as u128).max(1) as libc::c_int;
-        let mut poll_fd = libc::pollfd {
-            fd,
-            events: libc::POLLOUT,
-            revents: 0,
-        };
-        // SAFETY: `poll_fd` is a live initialized poll descriptor.
-        let result = unsafe { libc::poll(&mut poll_fd, 1, millis) };
-        if result > 0 {
-            return Ok(());
-        }
-        if result == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "Linux activation connect timed out",
-            ));
-        }
-        let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::Interrupted {
-            return Err(error);
+        match sys::wait(socket, PollFlags::OUT, remaining) {
+            Ok(ready) if ready.is_empty() => return Err(timed_out()),
+            Ok(_) => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
         }
     }
 }
 
-fn socket_error(fd: libc::c_int) -> io::Result<()> {
-    let mut error: libc::c_int = 0;
-    let mut length = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-    // SAFETY: the output pointer and length describe a live `c_int`.
-    let result = unsafe {
-        libc::getsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_ERROR,
-            &mut error as *mut libc::c_int as *mut libc::c_void,
-            &mut length,
-        )
-    };
-    if result != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if error == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::from_raw_os_error(error))
-    }
+fn socket_error(socket: impl AsFd) -> io::Result<()> {
+    Ok(rustix::net::sockopt::socket_error(socket)??)
 }
 
 fn peer_credentials(stream: &UnixStream) -> io::Result<PeerCredentials> {
-    // SAFETY: `ucred` is a plain C output structure; getsockopt initializes it.
-    let mut credentials: libc::ucred = unsafe { std::mem::zeroed() };
-    let mut length = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    // SAFETY: the output pointer and length describe a live `ucred`.
-    let result = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            &mut credentials as *mut libc::ucred as *mut libc::c_void,
-            &mut length,
-        )
-    };
-    if result != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if length as usize != std::mem::size_of::<libc::ucred>() || credentials.pid <= 0 {
-        return Err(io::Error::new(
+    let peer = sys::peer(stream)?;
+    match u32::try_from(peer.pid) {
+        Ok(pid) if pid > 0 => Ok(PeerCredentials { pid, uid: peer.uid }),
+        _ => Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "invalid Unix peer credentials",
-        ));
+        )),
     }
-    Ok(PeerCredentials {
-        pid: credentials.pid as u32,
-        uid: credentials.uid,
-    })
 }
 
-fn wait_fd(fd: libc::c_int, events: libc::c_short, deadline: Instant) -> io::Result<()> {
+fn wait_fd(stream: &UnixStream, events: PollFlags, deadline: Instant) -> io::Result<()> {
+    let expired = || {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            "Linux activation I/O deadline expired",
+        )
+    };
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "Linux activation I/O deadline expired",
-            ));
+            return Err(expired());
         }
-        let millis = remaining.as_millis().min(i32::MAX as u128).max(1) as libc::c_int;
-        let mut poll_fd = libc::pollfd {
-            fd,
-            events,
-            revents: 0,
-        };
-        // SAFETY: poll_fd is a live initialized descriptor entry.
-        let result = unsafe { libc::poll(&mut poll_fd, 1, millis) };
-        if result > 0 {
-            if poll_fd.revents & (libc::POLLERR | libc::POLLNVAL) != 0 {
-                return socket_error(fd);
+        match sys::wait(stream, events, remaining) {
+            Ok(ready) if ready.is_empty() => return Err(expired()),
+            Ok(ready) if ready.intersects(PollFlags::ERR | PollFlags::NVAL) => {
+                return socket_error(stream);
             }
-            return Ok(());
-        }
-        if result == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "Linux activation I/O deadline expired",
-            ));
-        }
-        let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::Interrupted {
-            return Err(error);
+            Ok(_) => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
         }
     }
 }
@@ -830,7 +724,7 @@ fn read_bounded_until(stream: &mut UnixStream, deadline: Instant) -> io::Result<
     let mut out = Vec::new();
     let mut buffer = [0u8; 64];
     loop {
-        wait_fd(stream.as_raw_fd(), libc::POLLIN | libc::POLLHUP, deadline)?;
+        wait_fd(stream, PollFlags::IN | PollFlags::HUP, deadline)?;
         match stream.read(&mut buffer) {
             Ok(0) => break,
             Ok(read) => {
@@ -852,7 +746,7 @@ fn read_bounded_until(stream: &mut UnixStream, deadline: Instant) -> io::Result<
 
 fn write_all_until(stream: &mut UnixStream, mut bytes: &[u8], deadline: Instant) -> io::Result<()> {
     while !bytes.is_empty() {
-        wait_fd(stream.as_raw_fd(), libc::POLLOUT, deadline)?;
+        wait_fd(stream, PollFlags::OUT, deadline)?;
         match stream.write(bytes) {
             Ok(0) => {
                 return Err(io::Error::new(
@@ -901,50 +795,19 @@ fn fresh_nonce() -> u64 {
 }
 
 fn create_wake_fd() -> io::Result<OwnedFd> {
-    // SAFETY: eventfd has no pointer arguments and returns an owned fd or -1.
-    let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: `fd` is a fresh eventfd descriptor and is transferred exactly
-    // once into `OwnedFd`.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    Ok(eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)?)
 }
 
 fn signal_wake(fd: &OwnedFd) {
-    let value = 1u64.to_ne_bytes();
-    loop {
-        // SAFETY: `value` is a live 8-byte buffer and `fd` is a valid eventfd.
-        let written = unsafe {
-            libc::write(
-                fd.as_raw_fd(),
-                value.as_ptr() as *const libc::c_void,
-                value.len(),
-            )
-        };
-        if written == value.len() as libc::ssize_t {
-            break;
-        }
-        let error = io::Error::last_os_error();
-        if written >= 0 || error.kind() != io::ErrorKind::Interrupted {
-            break;
-        }
-    }
+    // Full means that a wake-up is already pending.
+    let _ = rustix::io::retry_on_intr(|| rustix::io::write(fd, &1u64.to_ne_bytes()));
 }
 
 /// Wait out a retry backoff, ending early when the owner asks the listener to
 /// stop. The same eventfd that interrupts accept polling ends this wait, so a
 /// backoff can never delay GUI shutdown by more than one scheduler wake-up.
 fn wait_for_stop(wake: &OwnedFd, delay: Duration) {
-    let millis = delay.as_millis().min(i32::MAX as u128).max(1) as libc::c_int;
-    let mut poll_fd = libc::pollfd {
-        fd: wake.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    // SAFETY: `poll_fd` is a live initialized descriptor entry; the result only
-    // decides whether the wait ended early.
-    let _ = unsafe { libc::poll(&mut poll_fd, 1, millis) };
+    let _ = sys::wait(wake, PollFlags::IN, delay);
 }
 
 fn runtime_dir() -> io::Result<PathBuf> {
@@ -981,11 +844,11 @@ fn runtime_dir() -> io::Result<PathBuf> {
 }
 
 fn socket_path_fits(path: &Path) -> bool {
+    /// Room for a path in the kernel's `sockaddr_un`, terminator included.
+    const CAPACITY: usize =
+        size_of::<libc::sockaddr_un>() - std::mem::offset_of!(libc::sockaddr_un, sun_path);
     let bytes = path.as_os_str().as_bytes();
-    // SAFETY: `sockaddr_un` is a plain C structure for which all-zero is the
-    // documented unused state; only its fixed-size path capacity is read here.
-    let address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-    !bytes.is_empty() && !bytes.contains(&0) && bytes.len() < address.sun_path.len()
+    !bytes.is_empty() && !bytes.contains(&0) && bytes.len() < CAPACITY
 }
 
 fn ensure_fallback_dir(path: &Path, uid: u32) -> io::Result<()> {
@@ -1077,15 +940,10 @@ fn open_lock_file(path: &Path) -> io::Result<File> {
 }
 
 fn try_acquire_lock(file: &File) -> io::Result<bool> {
-    // SAFETY: `file` owns a live descriptor; flock does not retain pointers.
-    let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if result == 0 {
-        return Ok(true);
-    }
-    let error = io::Error::last_os_error();
-    match error.raw_os_error() {
-        Some(code) if code == libc::EWOULDBLOCK || code == libc::EAGAIN => Ok(false),
-        _ => Err(error),
+    match rustix::fs::flock(file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(true),
+        Err(Errno::WOULDBLOCK) => Ok(false),
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -1306,8 +1164,7 @@ fn read_private_file(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
 }
 
 fn effective_uid() -> u32 {
-    // SAFETY: geteuid has no pointer arguments and cannot fail.
-    unsafe { libc::geteuid() }
+    rustix::process::geteuid().as_raw()
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1623,27 +1480,14 @@ mod tests {
 
     /// Create a socket file whose socket refuses every connection.
     fn bind_without_listening(path: &Path) {
-        use std::os::unix::ffi::OsStrExt;
-        // SAFETY: plain socket creation; the descriptor is closed below.
-        let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
-        assert!(fd >= 0);
-        // SAFETY: zero is the unused state of `sockaddr_un`.
-        let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-        address.sun_family = libc::AF_UNIX as libc::sa_family_t;
-        for (slot, byte) in address.sun_path.iter_mut().zip(path.as_os_str().as_bytes()) {
-            *slot = *byte as libc::c_char;
-        }
-        // SAFETY: `address` is initialized and outlives the call.
-        let bound = unsafe {
-            libc::bind(
-                fd,
-                &address as *const libc::sockaddr_un as *const libc::sockaddr,
-                std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
-            )
-        };
-        assert_eq!(bound, 0, "{}", io::Error::last_os_error());
-        // SAFETY: `fd` is owned here and closed once.
-        unsafe { libc::close(fd) };
+        let socket = rustix::net::socket_with(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap();
+        rustix::net::bind(&socket, &SocketAddrUnix::new(path).unwrap()).unwrap();
     }
 
     #[test]

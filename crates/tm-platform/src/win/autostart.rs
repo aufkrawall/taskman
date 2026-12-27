@@ -4,12 +4,9 @@
 //! elevation and never creates a persistent high-privilege launch path.
 
 use tm_core::error::{Result, TmError};
-use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, HKEY_USERS, KEY_READ, KEY_SET_VALUE, KEY_WRITE,
-    REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW,
-    RegQueryValueExW, RegSetValueExW,
-};
-use windows::core::PCWSTR;
+use windows::Win32::System::Registry::KEY_SET_VALUE;
+
+use super::win32::registry::{self, CURRENT_USER, Key, Text, USERS};
 
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const VALUE_NAME: &str = "TaskMan";
@@ -30,65 +27,22 @@ pub fn set_enabled(enabled: bool, start_minimized: bool) -> Result<()> {
 
 fn set_enabled_for_exe(exe: &std::path::Path, enabled: bool, start_minimized: bool) -> Result<()> {
     let startup_command = enabled.then(|| command_for(exe, start_minimized));
-    let path = wstr(RUN_KEY);
-    let name = wstr(VALUE_NAME);
-    unsafe {
-        let mut key = Default::default();
-        let status = RegCreateKeyExW(
-            HKEY_CURRENT_USER,
-            PCWSTR::from_raw(path.as_ptr()),
-            None,
-            PCWSTR::null(),
-            REG_OPTION_NON_VOLATILE,
-            KEY_READ | KEY_WRITE,
-            None,
-            &mut key,
-            None,
-        );
-        if status.is_err() {
-            return Err(TmError::platform(
-                "RegCreateKeyExW(Run)",
-                format!("{status:?}"),
-            ));
-        }
-        let result = if enabled {
-            let value = wstr(startup_command.as_deref().unwrap_or_default());
-            let bytes = std::slice::from_raw_parts(value.as_ptr().cast::<u8>(), value.len() * 2);
-            let status = RegSetValueExW(
-                key,
-                PCWSTR::from_raw(name.as_ptr()),
-                None,
-                REG_SZ,
-                Some(bytes),
-            );
-            if status.is_err() {
-                Err(TmError::platform(
-                    "RegSetValueExW(Run)",
-                    format!("{status:?}"),
-                ))
-            } else {
-                Ok(())
-            }
-        } else {
-            let status = RegDeleteValueW(key, PCWSTR::from_raw(name.as_ptr()));
-            if status.is_err() && status.0 != 2 {
-                Err(TmError::platform(
-                    "RegDeleteValueW(Run)",
-                    format!("{status:?}"),
-                ))
-            } else {
-                Ok(())
-            }
-        };
-        let _ = RegCloseKey(key);
-        result
+    let key = CURRENT_USER
+        .create(RUN_KEY)
+        .map_err(|error| TmError::platform("RegCreateKeyExW(Run)", error.to_string()))?;
+    match startup_command {
+        Some(command) => key
+            .set_string(VALUE_NAME, command)
+            .map_err(|error| TmError::platform("RegSetValueExW(Run)", error.to_string())),
+        None => registry::remove_value(&key, VALUE_NAME)
+            .map_err(|error| TmError::platform("RegDeleteValueW(Run)", error.to_string())),
     }
 }
 
 /// Preserve an existing TaskMan autostart preference while moving its command
 /// from a portable/download path to the protected Program Files GUI.
 pub fn retarget_if_registered(exe: &std::path::Path) -> Result<()> {
-    let Some(existing) = read_string(HKEY_CURRENT_USER, RUN_KEY, VALUE_NAME)? else {
+    let Some(existing) = read_string(CURRENT_USER, RUN_KEY, VALUE_NAME)? else {
         return Ok(());
     };
     let current = std::env::current_exe()
@@ -116,7 +70,7 @@ pub fn remove_for_deleted_exe(sid: &str, exe: &std::path::Path) -> Result<usize>
         ),
     ] {
         removed += usize::from(delete_owned_value(
-            HKEY_USERS,
+            USERS,
             &format!(r"{sid}\{key}"),
             value,
             owned,
@@ -126,7 +80,7 @@ pub fn remove_for_deleted_exe(sid: &str, exe: &std::path::Path) -> Result<usize>
 }
 
 /// Delete the string value `name` if its content is one of `owned`.
-fn delete_owned_value(root: HKEY, key: &str, name: &str, owned: &[String]) -> Result<bool> {
+fn delete_owned_value(root: &Key, key: &str, name: &str, owned: &[String]) -> Result<bool> {
     // A value that cannot be read as a string was not written by TaskMan.
     let Ok(Some(existing)) = read_string(root, key, name) else {
         return Ok(false);
@@ -134,107 +88,23 @@ fn delete_owned_value(root: HKEY, key: &str, name: &str, owned: &[String]) -> Re
     if !owned.iter().any(|own| own.eq_ignore_ascii_case(&existing)) {
         return Ok(false);
     }
-    let (path, name) = (wstr(key), wstr(name));
-    let status = unsafe {
-        let mut key = Default::default();
-        let mut status = RegOpenKeyExW(
-            root,
-            PCWSTR::from_raw(path.as_ptr()),
-            None,
-            KEY_SET_VALUE,
-            &mut key,
-        );
-        if status.is_ok() {
-            status = RegDeleteValueW(key, PCWSTR::from_raw(name.as_ptr()));
-            let _ = RegCloseKey(key);
-        }
-        status
-    };
-    if status.is_err() {
-        return Err(TmError::platform(
-            "remove startup value",
-            format!("{status:?}"),
-        ));
-    }
+    root.options()
+        .access(KEY_SET_VALUE.0)
+        .open(key)
+        .and_then(|key| key.remove_value(name))
+        .map_err(|error| TmError::platform("remove startup value", error.to_string()))?;
     Ok(true)
 }
 
 /// The string value `name`, or `None` when it or its key does not exist.
-fn read_string(root: HKEY, key: &str, name: &str) -> Result<Option<String>> {
-    let path = wstr(key);
-    let name = wstr(name);
-    unsafe {
-        let mut key = Default::default();
-        let status = RegOpenKeyExW(
-            root,
-            PCWSTR::from_raw(path.as_ptr()),
-            None,
-            KEY_READ,
-            &mut key,
-        );
-        if status.0 == 2 {
-            return Ok(None);
-        }
-        if status.is_err() {
-            return Err(TmError::platform(
-                "RegOpenKeyExW(Run)",
-                format!("{status:?}"),
-            ));
-        }
-        let mut kind = REG_SZ;
-        let mut bytes = 0u32;
-        let first = RegQueryValueExW(
-            key,
-            PCWSTR::from_raw(name.as_ptr()),
-            None,
-            Some(&mut kind),
-            None,
-            Some(&mut bytes),
-        );
-        if first.0 == 2 {
-            let _ = RegCloseKey(key);
-            return Ok(None);
-        }
-        if first.is_err()
-            || kind != REG_SZ
-            || !(2..=64 * 1024).contains(&bytes)
-            || !bytes.is_multiple_of(2)
-        {
-            let _ = RegCloseKey(key);
-            return Err(TmError::platform(
-                "RegQueryValueExW(Run)",
-                "existing TRusty Task Man startup value is malformed",
-            ));
-        }
-        let mut data = vec![0u8; bytes as usize];
-        let read = RegQueryValueExW(
-            key,
-            PCWSTR::from_raw(name.as_ptr()),
-            None,
-            Some(&mut kind),
-            Some(data.as_mut_ptr()),
-            Some(&mut bytes),
-        );
-        let _ = RegCloseKey(key);
-        if read.is_err()
-            || kind != REG_SZ
-            || bytes < 2
-            || !bytes.is_multiple_of(2)
-            || bytes as usize > data.len()
-        {
-            return Err(TmError::platform(
-                "RegQueryValueExW(Run)",
-                "could not read the existing TRusty Task Man startup value",
-            ));
-        }
-        let units = data[..bytes as usize]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|pair| u16::from_le_bytes(*pair))
-            .take_while(|unit| *unit != 0)
-            .collect::<Vec<_>>();
-        Ok(Some(String::from_utf16_lossy(&units)))
+fn read_string(root: &Key, key: &str, name: &str) -> Result<Option<String>> {
+    match registry::text(root, key, name) {
+        Text::Absent => Ok(None),
+        Text::Text(text) => Ok(Some(text)),
+        Text::Unreadable => Err(TmError::platform(
+            "RegQueryValueExW(Run)",
+            "existing TRusty Task Man startup value is malformed or unreadable",
+        )),
     }
 }
 
@@ -263,10 +133,6 @@ fn registered_start_minimized(
     }
 }
 
-fn wstr(value: &str) -> Vec<u16> {
-    value.encode_utf16().chain([0]).collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -288,55 +154,28 @@ mod tests {
     /// must leave one that starts a portable copy alone.
     #[test]
     fn only_a_value_naming_the_deleted_program_is_removed() {
-        use windows::Win32::System::Registry::{REG_OPTION_VOLATILE, RegDeleteKeyW};
         let installed = std::path::Path::new(r"C:\Program Files\TaskMan\taskman.exe");
         let portable = std::path::Path::new(r"D:\Tools\taskman.exe");
         let owned = [command_for(installed, false), command_for(installed, true)];
         let key_path = format!(r"Software\TaskManTest-{}", std::process::id());
-        let path = wstr(&key_path);
-        let mut key = HKEY::default();
-        let created = unsafe {
-            RegCreateKeyExW(
-                HKEY_CURRENT_USER,
-                PCWSTR::from_raw(path.as_ptr()),
-                None,
-                PCWSTR::null(),
-                REG_OPTION_VOLATILE,
-                KEY_WRITE,
-                None,
-                &mut key,
-                None,
-            )
-        };
-        assert!(created.is_ok(), "{created:?}");
-        let set = |command: &str| {
-            let (name, value) = (wstr(VALUE_NAME), wstr(command));
-            let bytes = value
-                .iter()
-                .flat_map(|unit| unit.to_le_bytes())
-                .collect::<Vec<_>>();
-            unsafe {
-                RegSetValueExW(
-                    key,
-                    PCWSTR::from_raw(name.as_ptr()),
-                    None,
-                    REG_SZ,
-                    Some(&bytes),
-                )
-            }
-        };
-        let remove = || delete_owned_value(HKEY_CURRENT_USER, &key_path, VALUE_NAME, &owned);
-        let read = || read_string(HKEY_CURRENT_USER, &key_path, VALUE_NAME);
+        let key = CURRENT_USER
+            .options()
+            .write()
+            .create()
+            .volatile()
+            .open(&key_path)
+            .expect("test key");
+        let set = |command: &str| key.set_string(VALUE_NAME, command);
+        let remove = || delete_owned_value(CURRENT_USER, &key_path, VALUE_NAME, &owned);
+        let read = || read_string(CURRENT_USER, &key_path, VALUE_NAME);
 
         let missing = remove();
         let _ = set(&command_for(portable, true));
         let foreign = (remove(), read());
         let _ = set(&command_for(installed, true));
         let own = (remove(), read());
-        unsafe {
-            let _ = RegCloseKey(key);
-            let _ = RegDeleteKeyW(HKEY_CURRENT_USER, PCWSTR::from_raw(path.as_ptr()));
-        }
+        drop(key);
+        let _ = CURRENT_USER.remove_tree(&key_path);
         assert!(!missing.unwrap());
         assert!(!foreign.0.unwrap());
         assert_eq!(foreign.1.unwrap(), Some(command_for(portable, true)));

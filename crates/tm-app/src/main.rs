@@ -1780,51 +1780,6 @@ fn poll_show_event_fallback(ctx: &eframe::egui::Context) {
     ctx.request_repaint_after(std::time::Duration::from_millis(250));
 }
 
-/// Make Win32 popup menus (the notification-area menu is one) follow a
-/// light or dark theme.
-///
-/// There is no supported API for this. Windows themes menus from a
-/// PROCESS-wide preference that Explorer sets through two undocumented
-/// uxtheme exports available by ordinal only: 135 `SetPreferredAppMode` and
-/// 136 `FlushMenuThemes`. muda's `MenuTheme` is no substitute — it documents
-/// itself as affecting the menu BAR of a window, not popup or context menus.
-///
-/// Everything here fails soft: a missing export or an older Windows simply
-/// leaves the menu in its default (light) colors.
-#[cfg(target_os = "windows")]
-fn set_popup_menu_theme(dark: bool) {
-    use windows::Win32::Foundation::{FARPROC, HMODULE};
-    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-    use windows::core::{PCSTR, w};
-
-    /// `PreferredAppMode`: 0 Default, 1 AllowDark, 2 ForceDark, 3 ForceLight.
-    /// Force rather than allow, because the app's own theme setting may
-    /// deliberately disagree with the system one.
-    const FORCE_DARK: i32 = 2;
-    const FORCE_LIGHT: i32 = 3;
-
-    static UXTHEME: std::sync::OnceLock<Option<(usize, usize)>> = std::sync::OnceLock::new();
-    let exports = *UXTHEME.get_or_init(|| unsafe {
-        let module: HMODULE = LoadLibraryW(w!("uxtheme.dll")).ok()?;
-        // Ordinals, not names: these two are exported without names.
-        let by_ordinal = |ordinal: u16| -> FARPROC {
-            GetProcAddress(module, PCSTR(ordinal as usize as *const u8))
-        };
-        let set_mode = by_ordinal(135)? as usize;
-        let flush = by_ordinal(136)? as usize;
-        Some((set_mode, flush))
-    });
-    let Some((set_mode, flush)) = exports else {
-        return;
-    };
-    unsafe {
-        let set_preferred_app_mode: extern "system" fn(i32) -> i32 = std::mem::transmute(set_mode);
-        let flush_menu_themes: extern "system" fn() = std::mem::transmute(flush);
-        set_preferred_app_mode(if dark { FORCE_DARK } else { FORCE_LIGHT });
-        flush_menu_themes();
-    }
-}
-
 /// Handle of the dedicated tray thread; 0 until that thread has created the
 /// icon window — which is also what gives the thread its message queue.
 #[cfg(target_os = "windows")]
@@ -1864,13 +1819,10 @@ const TRAY_FAILED: u8 = 2;
 /// one other job (delivering tray clicks) belongs to the open menu anyway.
 #[cfg(target_os = "windows")]
 fn show_native_tray_menu() {
-    use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
-    use windows::Win32::UI::WindowsAndMessaging::{
-        CreatePopupMenu, DestroyMenu, GetCursorPos, InsertMenuW, MF_BYPOSITION, MF_STRING,
-        PostMessageW, SetForegroundWindow, SetMenuDefaultItem, TPM_BOTTOMALIGN, TPM_RETURNCMD,
-        TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_NULL,
-    };
-    use windows::core::PCWSTR;
+    use tm_platform::win::win32::api::{GetCursorPos, SetForegroundWindow};
+    use tm_platform::win::win32::window::{PopupMenu, post};
+    use windows::Win32::Foundation::{HWND, POINT};
+    use windows::Win32::UI::WindowsAndMessaging::{TPM_BOTTOMALIGN, WM_NULL};
 
     // The handler that calls this fires from the icon's own window
     // procedure, so the icon window exists and lives on this thread —
@@ -1881,57 +1833,30 @@ fn show_native_tray_menu() {
     }
     let hwnd = HWND(tray_raw as *mut _);
 
-    let Ok(hmenu) = (unsafe { CreatePopupMenu() }) else {
+    let Ok(menu) = PopupMenu::new() else {
         return;
     };
+    menu.add(1, tm_core::i18n::tr(tm_core::i18n::K::TrayOpen));
+    menu.add(2, tm_core::i18n::tr(tm_core::i18n::K::TrayExit));
+    menu.set_default(1);
 
-    let open_text = tm_core::i18n::tr(tm_core::i18n::K::TrayOpen);
-    let exit_text = tm_core::i18n::tr(tm_core::i18n::K::TrayExit);
-    let wide_open: Vec<u16> = open_text.encode_utf16().chain([0]).collect();
-    let wide_exit: Vec<u16> = exit_text.encode_utf16().chain([0]).collect();
+    // Explorer grants the foreground right for a tray click to the
+    // window registered with the icon; without this the menu would not
+    // dismiss on outside clicks.
+    let _ = SetForegroundWindow(hwnd);
+    let mut pt = POINT::default();
+    let _ = GetCursorPos(&mut pt);
+    // Bottom-aligned: the cursor sits inside the taskbar, so the menu is
+    // anchored with its bottom edge there and grows UPWARD, over the
+    // taskbar instead of overlapping (and fighting with) it.
+    let choice = menu.choose(hwnd, TPM_BOTTOMALIGN.0, pt);
+    let _ = post(hwnd, WM_NULL);
+    drop(menu);
 
-    unsafe {
-        let _ = InsertMenuW(
-            hmenu,
-            0,
-            MF_BYPOSITION | MF_STRING,
-            1,
-            PCWSTR(wide_open.as_ptr()),
-        );
-        let _ = InsertMenuW(
-            hmenu,
-            1,
-            MF_BYPOSITION | MF_STRING,
-            2,
-            PCWSTR(wide_exit.as_ptr()),
-        );
-        let _ = SetMenuDefaultItem(hmenu, 1, 0);
-
-        // Explorer grants the foreground right for a tray click to the
-        // window registered with the icon; without this the menu would not
-        // dismiss on outside clicks.
-        let _ = SetForegroundWindow(hwnd);
-        let mut pt = POINT::default();
-        let _ = GetCursorPos(&mut pt);
-        // Bottom-aligned: the cursor sits inside the taskbar, so the menu is
-        // anchored with its bottom edge there and grows UPWARD, over the
-        // taskbar instead of overlapping (and fighting with) it.
-        let cmd = TrackPopupMenuEx(
-            hmenu,
-            (TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN).0,
-            pt.x,
-            pt.y,
-            hwnd,
-            None,
-        );
-        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
-        let _ = DestroyMenu(hmenu);
-
-        match cmd.0 {
-            1 => signal_tray(TRAY_ACTION_OPEN),
-            2 => signal_tray(TRAY_ACTION_EXIT),
-            _ => {}
-        }
+    match choice {
+        1 => signal_tray(TRAY_ACTION_OPEN),
+        2 => signal_tray(TRAY_ACTION_EXIT),
+        _ => {}
     }
 }
 
@@ -1945,10 +1870,8 @@ fn show_native_tray_menu() {
 /// the UI thread's event dispatch.
 #[cfg(target_os = "windows")]
 fn tray_thread_main() {
-    use windows::Win32::System::Threading::GetCurrentThreadId;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, GetMessageW, MSG, TranslateMessage,
-    };
+    use tm_platform::win::win32::api::GetCurrentThreadId;
+    use tm_platform::win::win32::window::Message;
 
     TRAY_HANDLERS.call_once(|| {
         tray_icon::TrayIconEvent::set_event_handler(Some(|event: tray_icon::TrayIconEvent| {
@@ -2010,30 +1933,21 @@ fn tray_thread_main() {
     // creation is what gives this thread a message queue, and a post to a
     // queue-less thread is lost. `TrayShell::set_visible` documents why the
     // visibility handoff stays race-free around this publish.
-    TRAY_THREAD_ID.store(
-        unsafe { GetCurrentThreadId() },
-        std::sync::atomic::Ordering::SeqCst,
-    );
+    TRAY_THREAD_ID.store(GetCurrentThreadId(), std::sync::atomic::Ordering::SeqCst);
     let _ = icon.set_visible(TRAY_DESIRED_VISIBLE.load(std::sync::atomic::Ordering::SeqCst));
     // Only now is there an icon the user can click. The UI must not hide the
     // window into the tray before this: a window hidden behind a tray icon
     // that never appeared cannot be brought back.
     TRAY_STATE.store(TRAY_READY, std::sync::atomic::Ordering::Release);
 
-    let mut msg = MSG::default();
-    loop {
-        let result = unsafe { GetMessageW(&mut msg, None, 0, 0) };
-        // 0 = WM_QUIT (posted by `TrayShell::shutdown`), -1 = error.
-        if result.0 <= 0 {
-            break;
-        }
+    // Ends with WM_QUIT (posted by `TrayShell::shutdown`) or an error.
+    while let Some(msg) = Message::wait() {
         if msg.hwnd.0.is_null() && msg.message == TRAY_MSG_APPLY_VISIBLE {
             let _ =
                 icon.set_visible(TRAY_DESIRED_VISIBLE.load(std::sync::atomic::Ordering::SeqCst));
             continue;
         }
-        let _ = unsafe { TranslateMessage(&msg) };
-        unsafe { DispatchMessageW(&msg) };
+        msg.dispatch();
     }
 
     // Dropping the icon on its own thread removes the notification-area
@@ -2102,11 +2016,7 @@ impl TrayShell {
         TRAY_DESIRED_VISIBLE.store(visible, std::sync::atomic::Ordering::SeqCst);
         let tid = TRAY_THREAD_ID.load(std::sync::atomic::Ordering::SeqCst);
         if tid != 0 {
-            unsafe {
-                use windows::Win32::Foundation::{LPARAM, WPARAM};
-                use windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW;
-                let _ = PostThreadMessageW(tid, TRAY_MSG_APPLY_VISIBLE, WPARAM(0), LPARAM(0));
-            }
+            let _ = tm_platform::win::win32::window::post_to_thread(tid, TRAY_MSG_APPLY_VISIBLE, 0);
         }
     }
 
@@ -2117,7 +2027,7 @@ impl TrayShell {
         if self.menu_dark == Some(dark) {
             return;
         }
-        set_popup_menu_theme(dark);
+        tm_platform::win::win32::window::set_popup_menu_theme(dark);
         self.menu_dark = Some(dark);
     }
 
@@ -2137,11 +2047,11 @@ impl TrayShell {
         // ask the thread to quit; it still finishes any open menu first.
         let tid = TRAY_THREAD_ID.swap(0, std::sync::atomic::Ordering::SeqCst);
         if tid != 0 {
-            unsafe {
-                use windows::Win32::Foundation::{LPARAM, WPARAM};
-                use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
-                let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
-            }
+            let _ = tm_platform::win::win32::window::post_to_thread(
+                tid,
+                windows::Win32::UI::WindowsAndMessaging::WM_QUIT,
+                0,
+            );
         }
     }
 }
@@ -2576,10 +2486,9 @@ fn icon_data() -> eframe::egui::IconData {
 
 #[cfg(all(target_os = "windows", not(debug_assertions)))]
 fn attach_parent_console() {
-    use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
-    unsafe {
-        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
-    }
+    let _ = tm_platform::win::win32::api::AttachConsole(
+        windows::Win32::System::Console::ATTACH_PARENT_PROCESS,
+    );
 }
 
 #[cfg(any(not(target_os = "windows"), debug_assertions))]

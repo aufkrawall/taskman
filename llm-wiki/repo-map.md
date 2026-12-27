@@ -65,7 +65,12 @@ platform boundary (`tm-core` ← `tm-platform` ← `tm-app` / `tm-service`), and
 - `crates/tm-platform`
   - OS collectors/actions behind traits (`actions.rs`, including explicit
     native-shell, elevation, login-start, and process-tree capabilities;
-    `command_line.rs` provides shell-free argv parsing for Linux Run). Windows
+    `command_line.rs` provides shell-free argv parsing for Linux Run). All
+    plain Win32 calls go through `win/win32/` (`api` for functions that are
+    safe as they are, plus `handle`, `security`, `file`, `info`, `registry`,
+    `scm`, `module`, `window`, `gdi`, `com` and the checked `buffer`), which the
+    installer and the app use too; the Linux counterpart is `linux/sys.rs` on
+    top of `rustix`. Rules in `codestyle.md`. Windows
     stack under `win/`: `sampler.rs` (handle-free NtQuerySystemInformation
     process enumeration and CPU accountant via `cpu_load.rs` — never calls
     `sysinfo::System::refresh_processes_specifics` on Windows so zero

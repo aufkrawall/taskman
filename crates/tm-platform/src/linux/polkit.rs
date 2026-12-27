@@ -36,7 +36,7 @@ const MAX_PKEXEC_DIAGNOSTIC_CHARS: usize = 4 * 1024;
 const PKEXEC_DEADLINE: Duration = Duration::from_secs(120);
 
 pub fn is_elevated() -> bool {
-    unsafe { libc::geteuid() == 0 }
+    rustix::process::geteuid().is_root()
 }
 
 /// Handle the hidden helper mode before logging, locale, settings, or any GUI
@@ -316,11 +316,11 @@ fn execute_privileged_action(action: PrivilegedAction) -> Result<()> {
         }
         PrivilegedAction::Suspend { pid, start_ticks } => {
             validate_privileged_target(pid)?;
-            super::send_signal_checked(pid, Some(start_ticks), libc::SIGSTOP)
+            super::send_signal_checked(pid, Some(start_ticks), rustix::process::Signal::STOP)
         }
         PrivilegedAction::Resume { pid, start_ticks } => {
             validate_privileged_target(pid)?;
-            super::send_signal_checked(pid, Some(start_ticks), libc::SIGCONT)
+            super::send_signal_checked(pid, Some(start_ticks), rustix::process::Signal::CONT)
         }
         PrivilegedAction::SetPriority {
             pid,

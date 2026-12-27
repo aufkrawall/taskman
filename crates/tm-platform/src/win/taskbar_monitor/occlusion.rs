@@ -10,14 +10,17 @@ use super::identity::{
     is_transparent_overlay, is_window_cloaked, visible_frame_rect,
 };
 use super::zorder::window_band;
-use std::sync::Arc;
-use windows::Win32::Foundation::{HWND, LPARAM, RECT};
-use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GWL_EXSTYLE, GWL_STYLE, GetDesktopWindow, GetShellWindow, GetWindowLongPtrW,
-    GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, OBJID_WINDOW, WS_CHILD,
-    WS_EX_TOPMOST,
+use crate::win::win32::api::{
+    GetDesktopWindow, GetShellWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
+    IsIconic, IsWindowVisible,
 };
-use windows::core::BOOL;
+use crate::win::win32::window::enum_windows;
+use std::ops::ControlFlow;
+use std::sync::Arc;
+use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GWL_EXSTYLE, GWL_STYLE, OBJID_WINDOW, WS_CHILD, WS_EX_TOPMOST,
+};
 
 /// How a partially occluded widget should react to a set of occluder rects.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -190,7 +193,7 @@ pub(super) fn is_potential_occluder_window(
     if hwnd == own_hwnd || hwnd == desktop_hwnd || hwnd == shell_hwnd {
         return false;
     }
-    if unsafe { !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() } {
+    if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
         return false;
     }
     if is_window_cloaked(hwnd) {
@@ -206,7 +209,7 @@ pub(super) fn is_potential_occluder_window(
 }
 
 pub(super) fn is_topmost_or_elevated_window(hwnd: HWND) -> bool {
-    let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+    let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
     (ex_style & WS_EX_TOPMOST.0) != 0 || window_band(hwnd).is_some_and(|band| band > 1)
 }
 
@@ -220,16 +223,11 @@ pub(super) fn is_topmost_location_candidate(hwnd: HWND, id_object: i32, id_child
     {
         return false;
     }
-    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
+    let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
     if (style & WS_CHILD.0) != 0 {
         return false;
     }
-    if !is_potential_occluder_window(
-        hwnd,
-        HWND::default(),
-        unsafe { GetDesktopWindow() },
-        unsafe { GetShellWindow() },
-    ) {
+    if !is_potential_occluder_window(hwnd, HWND::default(), GetDesktopWindow(), GetShellWindow()) {
         return false;
     }
     is_topmost_or_elevated_window(hwnd)
@@ -300,26 +298,25 @@ pub(super) struct AboveTrayScan<'a> {
     pub(super) saw_tray: bool,
 }
 
-pub(super) unsafe extern "system" fn above_tray_enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    let scan = unsafe { &mut *(lparam.0 as *mut AboveTrayScan<'_>) };
+fn visit_above_tray(scan: &mut AboveTrayScan<'_>, hwnd: HWND) -> ControlFlow<()> {
     if hwnd == scan.tray_hwnd {
         scan.saw_tray = true;
-        return BOOL(0);
+        return ControlFlow::Break(());
     }
     if hwnd == scan.own_hwnd || hwnd == scan.desktop_hwnd || hwnd == scan.shell_hwnd {
-        return BOOL(1);
+        return ControlFlow::Continue(());
     }
-    if unsafe { !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() } {
-        return BOOL(1);
+    if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+        return ControlFlow::Continue(());
     }
     if is_below_band(hwnd, scan.tray_band) || is_window_cloaked(hwnd) {
-        return BOOL(1);
+        return ControlFlow::Continue(());
     }
     let cls = ClassNameBuf::read(hwnd);
     if let Some(ref c) = cls
         && (is_desktop_shell_class_buf(c) || is_non_occluding_shell_host_with_class(hwnd, c))
     {
-        return BOOL(1);
+        return ControlFlow::Continue(());
     }
     let is_tooltip = cls.as_ref().is_some_and(is_tooltip_class_buf);
     let transparent = is_transparent_overlay(hwnd);
@@ -329,9 +326,7 @@ pub(super) unsafe extern "system" fn above_tray_enum_cb(hwnd: HWND, lparam: LPAR
         && !transparent
     {
         let mut r = RECT::default();
-        if unsafe { GetWindowRect(hwnd, &mut r) }.is_ok()
-            && PixelRect::from_win32(r).covers(mon_rect)
-        {
+        if GetWindowRect(hwnd, &mut r).is_ok() && PixelRect::from_win32(r).covers(mon_rect) {
             scan.fullscreen_coverer = Some(hwnd);
         }
     }
@@ -340,7 +335,7 @@ pub(super) unsafe extern "system" fn above_tray_enum_cb(hwnd: HWND, lparam: LPAR
         if let Some(excluded) = scan.excluded_tids
             && is_topmost_or_elevated_window(hwnd)
         {
-            let tid = unsafe { GetWindowThreadProcessId(hwnd, None) };
+            let tid = GetWindowThreadProcessId(hwnd, None);
             if tid != 0 && !excluded.contains(&tid) && !scan.topmost_tids.contains(&tid) {
                 scan.topmost_tids.push(tid);
             }
@@ -365,7 +360,7 @@ pub(super) unsafe extern "system" fn above_tray_enum_cb(hwnd: HWND, lparam: LPAR
             }
         }
     }
-    BOOL(1)
+    ControlFlow::Continue(())
 }
 
 pub(super) fn scan_above_tray_in_band(
@@ -377,7 +372,7 @@ pub(super) fn scan_above_tray_in_band(
     excluded_tids: Option<&[u32]>,
     collect_rects: bool,
 ) -> (AboveTraySummary, bool) {
-    if !unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(tray_hwnd)).as_bool() } {
+    if !crate::win::win32::api::IsWindow(Some(tray_hwnd)).as_bool() {
         return (
             AboveTraySummary {
                 topmost_tids: Vec::new(),
@@ -390,7 +385,7 @@ pub(super) fn scan_above_tray_in_band(
     }
     let taskbar_rect = {
         let mut r = RECT::default();
-        unsafe { GetWindowRect(tray_hwnd, &mut r) }
+        GetWindowRect(tray_hwnd, &mut r)
             .ok()
             .map(|_| PixelRect::from_win32(r))
             .filter(|rect| !rect.is_empty())
@@ -398,8 +393,8 @@ pub(super) fn scan_above_tray_in_band(
     let mut scan = AboveTrayScan {
         tray_hwnd,
         own_hwnd,
-        desktop_hwnd: unsafe { GetDesktopWindow() },
-        shell_hwnd: unsafe { GetShellWindow() },
+        desktop_hwnd: GetDesktopWindow(),
+        shell_hwnd: GetShellWindow(),
         tray_band,
         monitor_rect,
         taskbar_rect,
@@ -412,12 +407,7 @@ pub(super) fn scan_above_tray_in_band(
         occluder_rects: Vec::new(),
         saw_tray: false,
     };
-    unsafe {
-        let _ = EnumWindows(
-            Some(above_tray_enum_cb),
-            LPARAM(&mut scan as *mut AboveTrayScan<'_> as isize),
-        );
-    }
+    enum_windows(|hwnd| visit_above_tray(&mut scan, hwnd));
     let fullscreen_coverer = fullscreen_above_result(
         scan.saw_tray,
         scan.tray_band,
@@ -558,15 +548,15 @@ pub(super) fn collect_topmost_occluder_tids(
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use crate::win::taskbar_monitor::fullscreen::is_fullscreen_window_above_taskbar_in_band;
     use crate::win::taskbar_monitor::test_support::{
         DpiContextGuard, TestWindows, create_topmost_test_window, rect, z_order_test_lock,
     };
-    use crate::win::taskbar_monitor::thread::register_window_class;
-    use windows::Win32::Foundation::HINSTANCE;
-    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use crate::win::win32::api::{SetWindowPos, ShowWindow};
+
     use windows::Win32::UI::WindowsAndMessaging::{
-        HWND_TOPMOST, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetWindowPos, ShowWindow,
+        HWND_TOPMOST, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
     };
 
     #[test]
@@ -588,38 +578,34 @@ mod tests {
 
         let _zorder = z_order_test_lock();
         let _dpi = DpiContextGuard::per_monitor_v2();
-        let hinstance = HINSTANCE(unsafe { GetModuleHandleW(None).unwrap() }.0);
-        let class_name = register_window_class(hinstance).unwrap();
-        let tray = create_topmost_test_window(hinstance, class_name);
-        let lower_band_popup = create_topmost_test_window(hinstance, class_name);
+        let tray = create_topmost_test_window();
+        let lower_band_popup = create_topmost_test_window();
         let _windows = TestWindows(vec![tray, lower_band_popup]);
 
         let mon = rect(-25_000, -25_000, -23_080, -23_920);
         let widget_rect = rect(-23_500, -23_968, -23_300, -23_920);
-        unsafe {
-            let _ = ShowWindow(tray, SW_SHOWNOACTIVATE);
-            SetWindowPos(
-                tray,
-                Some(HWND_TOPMOST),
-                -25_000,
-                -23_968,
-                1920,
-                48,
-                SWP_NOACTIVATE,
-            )
-            .unwrap();
-            let _ = ShowWindow(lower_band_popup, SW_SHOWNOACTIVATE);
-            SetWindowPos(
-                lower_band_popup,
-                Some(HWND_TOPMOST),
-                mon.left,
-                mon.top,
-                mon.width(),
-                mon.height(),
-                SWP_NOACTIVATE,
-            )
-            .unwrap();
-        }
+        let _ = ShowWindow(tray, SW_SHOWNOACTIVATE);
+        SetWindowPos(
+            tray,
+            Some(HWND_TOPMOST),
+            -25_000,
+            -23_968,
+            1920,
+            48,
+            SWP_NOACTIVATE,
+        )
+        .unwrap();
+        let _ = ShowWindow(lower_band_popup, SW_SHOWNOACTIVATE);
+        SetWindowPos(
+            lower_band_popup,
+            Some(HWND_TOPMOST),
+            mon.left,
+            mon.top,
+            mon.width(),
+            mon.height(),
+            SWP_NOACTIVATE,
+        )
+        .unwrap();
 
         // With a Band-1 tray beneath it, the Band-1 fullscreen/overlapping window
         // acts as an occluder and a fullscreen coverer.

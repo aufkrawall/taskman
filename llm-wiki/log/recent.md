@@ -1,3 +1,27 @@
+## 2026-12-27 - `unsafe` audit and reduction, `egui-clearcpu` `0.38.1-clearcpu.9`
+
+- Production `unsafe` blocks went from 993 to 374, all with a `SAFETY:` comment (before: about
+  160). Windows 767 -> 292, Linux 165 -> 66, installer 38 -> 4, app 13 -> 2, macOS 10. About half of
+  the Windows ones are in the `win32` layer. The rules are in `codestyle.md`.
+- New layers: `win/win32/` (safe Win32, shared with installer and app) and `linux/sys.rs` (what
+  `rustix` lacks). The registry goes through `windows-registry`.
+- The fork's one gap was a missing `GdiFlush` before the CPU painter touches the DIB again; `.9` adds it.
+- What stays unsafe: ETW, PDH, UI Automation and window procedures, `CreateRemoteThread` (module
+  unload), GDI presentation, NVML, `bpf`/`perf_event_open`, `ptrace`.
+- Defects found on the way: the installer and the CPU topology read OS buffers as structures they
+  were not aligned or long enough for; perf and BPF rings were read through references into
+  memory the kernel writes; `readdir` entries were taken as whole structures; an activation view
+  could be read while its handle was closed; an ETW context was freed by hand; the version reader
+  trusted lengths from the file; an icon bitmap was read while selected into a DC.
+- `rustix`'s `SO_PEERCRED` is not usable: it stores the pid as a non-zero type, and the kernel reports
+  0 for a peer in a PID namespace it cannot see. `sys::peer` keeps libc for that.
+- RUSTSEC-2026-0724 is fixed for the direct `zbus` 6 dependency (6.9.0). The `zbus` 5.19.0 that
+  AccessKit brings in for Linux has no fixed 5.x release.
+- `a_live_trace_counts_and_names_every_closed_file` (ignored, needs root) runs the real eBPF tracer.
+  It works in WSL, where process snapshots do not: the kernel counts under PIDs of the outer
+  namespace. As root, `elevated_run_is_rejected...` and `failed_first_write_does_not...` fail; both
+  assume an ordinary user.
+
 ## 2026-12-25 - Bumped `egui-clearcpu` to `0.38.1-clearcpu.8`
 
 - Bumped all egui fork patches and `egui_software` to `0.38.1-clearcpu.8` (`8bb2f4e5f`), picking up

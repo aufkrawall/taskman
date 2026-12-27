@@ -16,30 +16,34 @@ use super::{
     TOOLTIP_TIMER_ID, TOPMOST_RECHECK_TIMER_ID, UIA_SETTLE_TIMER_ID, WM_APP_REFRESH,
 };
 use crate::taskbar_monitor::Action;
+use crate::win::win32::api::{
+    ChangeWindowMessageFilterEx, DeregisterShellHookWindow, GetCursorPos, GetWindowLongPtrW,
+    GetWindowRect, KillTimer, MonitorFromWindow, PostQuitMessage, RegisterShellHookWindow,
+    SetForegroundWindow, SetThreadDpiAwarenessContext, SetTimer, UnhookWinEvent,
+};
+use crate::win::win32::com::Apartment;
+use crate::win::win32::info::set_window_attribute;
+use crate::win::win32::module::own_instance;
+use crate::win::win32::wide;
+use crate::win::win32::window::{
+    Message, PopupMenu, on_win_event, post, register_message, set_popup_menu_theme, taskbar,
+    track_mouse_leave,
+};
 use std::cell::{Cell, RefCell};
 use std::sync::{Arc, Mutex, OnceLock};
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute};
-use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromWindow};
-use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
-use windows::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
-};
-use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::DWMWA_TRANSITIONS_FORCEDISABLED;
+use windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTOPRIMARY;
+use windows::Win32::System::Com::COINIT_APARTMENTTHREADED;
+use windows::Win32::UI::Accessibility::HWINEVENTHOOK;
+use windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_DBLCLKS, ChangeWindowMessageFilterEx, CreatePopupMenu, CreateWindowExW,
-    DeregisterShellHookWindow, DestroyMenu, DestroyWindow, DispatchMessageW, EVENT_OBJECT_CLOAKED,
+    CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, EVENT_OBJECT_CLOAKED,
     EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND,
     EVENT_SYSTEM_MENUPOPUPEND, EVENT_SYSTEM_MENUPOPUPSTART, EVENT_SYSTEM_MINIMIZEEND,
-    EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, FindWindowW, GWLP_USERDATA, GetCursorPos,
-    GetMessageW, GetWindowLongPtrW, GetWindowRect, HMENU, HSHELL_WINDOWACTIVATED,
-    HSHELL_WINDOWCREATED, HSHELL_WINDOWDESTROYED, HSHELL_WINDOWREPLACED, IDC_ARROW, InsertMenuW,
-    KillTimer, LoadCursorW, MA_NOACTIVATE, MF_BYPOSITION, MF_SEPARATOR, MF_STRING, MSG,
-    MSGFLT_ALLOW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterShellHookWindow,
-    RegisterWindowMessageW, SetForegroundWindow, SetMenuDefaultItem, SetTimer, SetWindowLongPtrW,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateMessage, WINEVENT_OUTOFCONTEXT,
+    EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, GWLP_USERDATA, HMENU,
+    HSHELL_WINDOWACTIVATED, HSHELL_WINDOWCREATED, HSHELL_WINDOWDESTROYED, HSHELL_WINDOWREPLACED,
+    IDC_ARROW, LoadCursorW, MA_NOACTIVATE, MSGFLT_ALLOW, RegisterClassExW, SetWindowLongPtrW,
     WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
     WM_DWMCOLORIZATIONCOLORCHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
     WM_NULL, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
@@ -53,63 +57,47 @@ pub(super) const WM_MOUSELEAVE: u32 = 0x02A3;
 // when a fullscreen / "rude" app enters or leaves fullscreen focus.
 pub(super) const HSHELL_RUDEAPPACTIVATED_MSG: u32 = 0x8004;
 
-pub(super) fn set_popup_menu_theme(dark: bool) {
-    use windows::Win32::Foundation::{FARPROC, HMODULE};
-    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-    use windows::core::PCSTR;
+pub(super) const CLASS_NAME: &str = "TaskManTaskbarMonitorClass";
+const WINDOW_TITLE: PCWSTR = w!("TaskMan Taskbar Monitor");
 
-    const FORCE_DARK: i32 = 2;
-    const FORCE_LIGHT: i32 = 3;
-
-    static UXTHEME: OnceLock<Option<(usize, usize)>> = OnceLock::new();
-    let exports = *UXTHEME.get_or_init(|| unsafe {
-        let module: HMODULE = LoadLibraryW(w!("uxtheme.dll")).ok()?;
-        let by_ordinal = |ordinal: u16| -> FARPROC {
-            GetProcAddress(module, PCSTR(ordinal as usize as *const u8))
-        };
-        Some((by_ordinal(135)? as usize, by_ordinal(136)? as usize))
-    });
-    let Some((set_mode, flush)) = exports else {
-        return;
-    };
-    unsafe {
-        let set_preferred_app_mode: extern "system" fn(i32) -> i32 = std::mem::transmute(set_mode);
-        let flush_menu_themes: extern "system" fn() = std::mem::transmute(flush);
-        set_preferred_app_mode(if dark { FORCE_DARK } else { FORCE_LIGHT });
-        flush_menu_themes();
-    }
-}
-
-pub(super) fn register_window_class(hinstance: HINSTANCE) -> Option<PCWSTR> {
+/// Register [`CLASS_NAME`] once per process. Whether it is available.
+pub(super) fn register_window_class() -> bool {
     static REGISTERED: OnceLock<bool> = OnceLock::new();
-    let class_name = w!("TaskManTaskbarMonitorClass");
-    let ok = *REGISTERED.get_or_init(|| unsafe {
-        let wc = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            style: CS_DBLCLKS,
-            lpfnWndProc: Some(wnd_proc),
-            hInstance: hinstance,
-            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            lpszClassName: class_name,
-            ..Default::default()
-        };
-        RegisterClassExW(&wc) != 0
-    });
-    ok.then_some(class_name)
+    *REGISTERED.get_or_init(|| {
+        let name = wide(CLASS_NAME);
+        // SAFETY: the structure carries its size, `name` outlives the call that
+        // copies it, and `wnd_proc` lives as long as the process.
+        unsafe {
+            let class = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                style: CS_DBLCLKS,
+                lpfnWndProc: Some(wnd_proc),
+                hInstance: own_instance(),
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                lpszClassName: PCWSTR(name.as_ptr()),
+                ..Default::default()
+            };
+            RegisterClassExW(&class) != 0
+        }
+    })
 }
 
-pub(super) fn create_monitor_window(
-    hinstance: HINSTANCE,
-    class_name: PCWSTR,
+/// # Safety
+/// `state` is null, or stays valid until the window is destroyed or its
+/// `GWLP_USERDATA` is cleared.
+pub(super) unsafe fn create_monitor_window(
     state: *const WndProcState,
 ) -> windows::core::Result<HWND> {
+    let class = wide(CLASS_NAME);
     // Cross-thread ownership attaches input queues just like SetParent does.
     // Explorer must never be our owner, including while rebinding after restart.
+    // SAFETY: the strings outlive the call, and `wnd_proc` expects a pointer to
+    // a `WndProcState`, whose lifetime the caller vouches for.
     unsafe {
         CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-            class_name,
-            w!("TaskMan Taskbar Monitor"),
+            PCWSTR(class.as_ptr()),
+            WINDOW_TITLE,
             WS_POPUP,
             0,
             0,
@@ -117,15 +105,15 @@ pub(super) fn create_monitor_window(
             1,
             None,
             None,
-            Some(hinstance),
+            Some(own_instance()),
             Some(state.cast()),
         )
     }
 }
 
-pub(super) fn create_elevated_monitor_window(
-    hinstance: HINSTANCE,
-    class_name: PCWSTR,
+/// # Safety
+/// As for [`create_monitor_window`].
+pub(super) unsafe fn create_elevated_monitor_window(
     state: *const WndProcState,
 ) -> windows::core::Result<(HWND, bool)> {
     // Place the widget in `ZBID_SYSTEM_TOOLS` (band 16) so band-1 taskbar
@@ -133,11 +121,14 @@ pub(super) fn create_elevated_monitor_window(
     // without touching Explorer ownership or input queues. Fall back cleanly
     // to standard band 1 when `CreateWindowInBand` is unavailable or denied.
     if let Some(create_in_band) = band_exports().create_in_band {
+        let class = wide(CLASS_NAME);
+        // SAFETY: as in `create_monitor_window`; the signature is the one of
+        // `BandExports`.
         let hwnd = unsafe {
             create_in_band(
                 (WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE).0,
-                class_name,
-                w!("TaskMan Taskbar Monitor"),
+                PCWSTR(class.as_ptr()),
+                WINDOW_TITLE,
                 WS_POPUP.0,
                 0,
                 0,
@@ -145,7 +136,7 @@ pub(super) fn create_elevated_monitor_window(
                 1,
                 HWND::default(),
                 HMENU::default(),
-                hinstance,
+                own_instance(),
                 state.cast(),
                 TASKBAR_MONITOR_BAND,
             )
@@ -157,7 +148,8 @@ pub(super) fn create_elevated_monitor_window(
         let error = windows::core::Error::from_thread();
         tracing::warn!(%error, "CreateWindowInBand failed; falling back to band 1");
     }
-    create_monitor_window(hinstance, class_name, state).map(|hwnd| (hwnd, false))
+    // SAFETY: passed on to the caller.
+    unsafe { create_monitor_window(state) }.map(|hwnd| (hwnd, false))
 }
 
 pub(super) struct WndProcState {
@@ -229,9 +221,7 @@ impl WndProcState {
 
         if need_close {
             if !hwnd.0.is_null() {
-                unsafe {
-                    let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
-                }
+                let _ = post(hwnd, WM_CLOSE);
             }
         } else if need_refresh {
             post_refresh();
@@ -272,86 +262,45 @@ pub(super) fn show_context_menu(state: &WndProcState, hwnd: HWND) {
         guard.config.clone()
     };
     set_popup_menu_theme(config.menu_dark);
-    let Ok(hmenu): Result<HMENU, _> = (unsafe { CreatePopupMenu() }) else {
+    let Ok(menu) = PopupMenu::new() else {
         return;
     };
-    let open_w: Vec<u16> = config.menu_open_label.encode_utf16().chain([0]).collect();
-    let settings_w: Vec<u16> = config
-        .menu_settings_label
-        .encode_utf16()
-        .chain([0])
-        .collect();
-    let exit_w: Vec<u16> = config.menu_exit_label.encode_utf16().chain([0]).collect();
+    menu.add(1, &config.menu_open_label);
+    menu.add(2, &config.menu_settings_label);
+    menu.add_separator();
+    menu.add(3, &config.menu_exit_label);
+    menu.set_default(1);
 
-    let cmd = unsafe {
-        let _ = InsertMenuW(
-            hmenu,
-            0,
-            MF_BYPOSITION | MF_STRING,
-            1,
-            PCWSTR(open_w.as_ptr()),
-        );
-        let _ = InsertMenuW(
-            hmenu,
-            1,
-            MF_BYPOSITION | MF_STRING,
-            2,
-            PCWSTR(settings_w.as_ptr()),
-        );
-        let _ = InsertMenuW(hmenu, 2, MF_BYPOSITION | MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = InsertMenuW(
-            hmenu,
-            3,
-            MF_BYPOSITION | MF_STRING,
-            3,
-            PCWSTR(exit_w.as_ptr()),
-        );
-        let _ = SetMenuDefaultItem(hmenu, 1, 0);
-
-        let _ = SetForegroundWindow(hwnd);
-        let mut pt = POINT::default();
-        let _ = GetCursorPos(&mut pt);
-        let tray_hwnd = FindWindowW(w!("Shell_TrayWnd"), None).unwrap_or_default();
-        let tray_rect = (!tray_hwnd.0.is_null())
-            .then(|| {
-                let mut r = RECT::default();
-                GetWindowRect(tray_hwnd, &mut r)
-                    .ok()
-                    .map(|()| PixelRect::from_win32(r))
-            })
-            .flatten()
-            .or_else(|| last_env_geom.map(|(_, bar, _, _)| bar));
-        let mon_rect = tray_rect.and_then(|_| {
-            let target = if !tray_hwnd.0.is_null() {
-                tray_hwnd
-            } else {
-                hwnd
-            };
-            let mon = MonitorFromWindow(target, MONITOR_DEFAULTTOPRIMARY);
-            let mut mi = MONITORINFO {
-                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            windows::Win32::Graphics::Gdi::GetMonitorInfoW(mon, &mut mi)
-                .as_bool()
-                .then(|| PixelRect::from_win32(mi.rcMonitor))
-        });
-        let (menu_pt, align_flags) = context_menu_anchor(pt, tray_rect, mon_rect);
-        let cmd = TrackPopupMenuEx(
-            hmenu,
-            (TPM_RETURNCMD | TPM_RIGHTBUTTON).0 | align_flags,
-            menu_pt.x,
-            menu_pt.y,
-            hwnd,
-            None,
-        );
-        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
-        let _ = DestroyMenu(hmenu);
-        cmd
-    };
+    let _ = SetForegroundWindow(hwnd);
+    let mut pt = POINT::default();
+    let _ = GetCursorPos(&mut pt);
+    let tray_hwnd = taskbar();
+    let tray_rect = (!tray_hwnd.0.is_null())
+        .then(|| {
+            let mut r = RECT::default();
+            GetWindowRect(tray_hwnd, &mut r)
+                .ok()
+                .map(|()| PixelRect::from_win32(r))
+        })
+        .flatten()
+        .or_else(|| last_env_geom.map(|(_, bar, _, _)| bar));
+    let mon_rect = tray_rect.and_then(|_| {
+        let target = if !tray_hwnd.0.is_null() {
+            tray_hwnd
+        } else {
+            hwnd
+        };
+        let mon = MonitorFromWindow(target, MONITOR_DEFAULTTOPRIMARY);
+        crate::win::win32::api::GetMonitorInfoW(mon)
+            .map(|info| PixelRect::from_win32(info.rcMonitor))
+    });
+    let (menu_pt, align_flags) = context_menu_anchor(pt, tray_rect, mon_rect);
+    let cmd = menu.choose(hwnd, align_flags, menu_pt);
+    let _ = post(hwnd, WM_NULL);
+    drop(menu);
 
     let mut should_dispatch_action = false;
-    if unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd)).as_bool() } {
+    if crate::win::win32::api::IsWindow(Some(hwnd)).as_bool() {
         state.with_ctx_mut(hwnd, |ctx| {
             if ctx.user_closing {
                 return;
@@ -365,7 +314,7 @@ pub(super) fn show_context_menu(state: &WndProcState, hwnd: HWND) {
         });
     }
     if should_dispatch_action {
-        match cmd.0 {
+        match cmd {
             1 => callback(Action::OpenMain),
             2 => callback(Action::OpenSettings),
             3 => callback(Action::Exit),
@@ -381,20 +330,24 @@ pub(super) unsafe extern "system" fn wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     if msg == WM_CREATE {
-        let cs = unsafe {
-            &*(lparam.0 as *const windows::Win32::UI::WindowsAndMessaging::CREATESTRUCTW)
-        };
+        let create = lparam.0 as *const windows::Win32::UI::WindowsAndMessaging::CREATESTRUCTW;
+        // SAFETY: Windows passes a live `CREATESTRUCTW` while it creates the
+        // window. Its parameter is the state that `create_monitor_window` was
+        // given. Another program can post this message too, but only with
+        // numbers: Windows refuses to post it with a pointer, and null is
+        // checked.
         unsafe {
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+            if let Some(create) = create.as_ref() {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
+            }
         }
         return LRESULT(0);
     }
 
     if msg == WM_DESTROY {
-        unsafe {
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            PostQuitMessage(0);
-        }
+        // SAFETY: null is what `wnd_proc` takes for "no state".
+        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
+        PostQuitMessage(0);
         return LRESULT(0);
     }
 
@@ -402,12 +355,14 @@ pub(super) unsafe extern "system" fn wnd_proc(
         return LRESULT(MA_NOACTIVATE as isize);
     }
 
-    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const WndProcState;
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WndProcState;
     if ptr.is_null() {
-        return unsafe {
-            windows::Win32::UI::WindowsAndMessaging::DefWindowProcW(hwnd, msg, wparam, lparam)
-        };
+        // SAFETY: the message goes on exactly as Windows delivered it.
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
+    // SAFETY: only `WM_CREATE` stores the pointer, and whoever created the
+    // window keeps the state alive until the pointer is cleared again. All its
+    // fields are cells, so nested messages may share the reference.
     let state = unsafe { &*ptr };
 
     if state.msg_taskbar_created != 0 && msg == state.msg_taskbar_created {
@@ -491,9 +446,7 @@ pub(super) unsafe extern "system" fn wnd_proc(
         }
         WM_TIMER => {
             if wparam.0 == UIA_SETTLE_TIMER_ID {
-                unsafe {
-                    let _ = KillTimer(Some(hwnd), UIA_SETTLE_TIMER_ID);
-                }
+                let _ = KillTimer(Some(hwnd), UIA_SETTLE_TIMER_ID);
                 state.with_ctx_mut_or(
                     hwnd,
                     || {
@@ -506,9 +459,7 @@ pub(super) unsafe extern "system" fn wnd_proc(
                     },
                 );
             } else if wparam.0 == FULLSCREEN_EXIT_TIMER_ID {
-                unsafe {
-                    let _ = KillTimer(Some(hwnd), FULLSCREEN_EXIT_TIMER_ID);
-                }
+                let _ = KillTimer(Some(hwnd), FULLSCREEN_EXIT_TIMER_ID);
                 state.with_ctx_mut_or(
                     hwnd,
                     || {
@@ -532,13 +483,11 @@ pub(super) unsafe extern "system" fn wnd_proc(
                     },
                 );
             } else if wparam.0 == TOOLTIP_TIMER_ID {
-                unsafe {
-                    let _ = KillTimer(Some(hwnd), TOOLTIP_TIMER_ID);
-                }
+                let _ = KillTimer(Some(hwnd), TOOLTIP_TIMER_ID);
                 state.with_ctx_mut_or(
                     hwnd,
-                    || unsafe {
-                        let _ = SetTimer(Some(hwnd), TOOLTIP_TIMER_ID, TOOLTIP_DELAY_MS, None);
+                    || {
+                        let _ = SetTimer(Some(hwnd), TOOLTIP_TIMER_ID, TOOLTIP_DELAY_MS);
                     },
                     |ctx| {
                         ctx.show_tooltip();
@@ -611,15 +560,7 @@ pub(super) unsafe extern "system" fn wnd_proc(
                 },
                 |ctx| {
                     if !ctx.tracking_mouse {
-                        let mut tme = TRACKMOUSEEVENT {
-                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                            dwFlags: TME_LEAVE,
-                            hwndTrack: hwnd,
-                            dwHoverTime: 0,
-                        };
-                        if unsafe { TrackMouseEvent(&mut tme) }.is_ok() {
-                            ctx.tracking_mouse = true;
-                        }
+                        ctx.tracking_mouse = track_mouse_leave(hwnd, false).is_ok();
                     }
                     if !ctx.hovered {
                         ctx.hovered = true;
@@ -687,17 +628,16 @@ pub(super) unsafe extern "system" fn wnd_proc(
             ctx.hide_tooltip();
             drop(ctx.tooltip.take());
             drop(ctx);
-            unsafe {
-                let _ = KillTimer(Some(hwnd), UIA_SETTLE_TIMER_ID);
-                let _ = KillTimer(Some(hwnd), FULLSCREEN_EXIT_TIMER_ID);
-                let _ = KillTimer(Some(hwnd), TOPMOST_RECHECK_TIMER_ID);
-                let _ = DestroyWindow(hwnd);
-            }
+            let _ = KillTimer(Some(hwnd), UIA_SETTLE_TIMER_ID);
+            let _ = KillTimer(Some(hwnd), FULLSCREEN_EXIT_TIMER_ID);
+            let _ = KillTimer(Some(hwnd), TOPMOST_RECHECK_TIMER_ID);
+            // SAFETY: this thread owns the window. `WM_DESTROY` clears the state
+            // pointer, and the state itself outlives this call.
+            let _ = unsafe { DestroyWindow(hwnd) };
             LRESULT(0)
         }
-        _ => unsafe {
-            windows::Win32::UI::WindowsAndMessaging::DefWindowProcW(hwnd, msg, wparam, lparam)
-        },
+        // SAFETY: the message goes on exactly as Windows delivered it.
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
 }
 
@@ -707,25 +647,16 @@ pub(super) fn taskbar_thread_main(
     callback: Arc<dyn Fn(Action) + Send + Sync>,
 ) {
     crate::win::prioritize_current_thread();
-    unsafe {
-        let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    // SAFETY: the interfaces of this thread belong to the renderer inside
+    // `state_raw`, which every way out of the loop below frees.
+    let _com = unsafe { Apartment::enter(COINIT_APARTMENTTHREADED) };
+    if !register_window_class() {
+        return;
     }
 
-    let hmodule = match unsafe { GetModuleHandleW(None) } {
-        Ok(m) => HINSTANCE(m.0),
-        Err(_) => {
-            unsafe { CoUninitialize() };
-            return;
-        }
-    };
-    let Some(class_name) = register_window_class(hmodule) else {
-        unsafe { CoUninitialize() };
-        return;
-    };
-
-    let msg_taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
-    let msg_shell_hook = unsafe { RegisterWindowMessageW(w!("SHELLHOOK")) };
+    let msg_taskbar_created = register_message("TaskbarCreated");
+    let msg_shell_hook = register_message("SHELLHOOK");
     LAYOUT_RECHECK_PENDING.store(false, std::sync::atomic::Ordering::Release);
     FULLSCREEN_WAKE_PENDING.store(false, std::sync::atomic::Ordering::Release);
     let uia_scanner = Arc::new(UiaScanner::start());
@@ -777,28 +708,28 @@ pub(super) fn taskbar_thread_main(
                 topmost_recheck_armed: false,
             },
         )));
+        // SAFETY: just allocated, and freed only below, after the window has let
+        // go of it.
         let state = unsafe { &*state_raw };
 
-        let (hwnd, in_elevated_band) =
-            match create_elevated_monitor_window(hmodule, class_name, state_raw) {
-                Ok((h, band)) if !h.0.is_null() => (h, band),
-                _ => {
-                    unsafe { drop(Box::from_raw(state_raw)) };
-                    break;
-                }
-            };
+        // SAFETY: the state is freed only after the window is gone or its
+        // pointer is cleared.
+        let (hwnd, in_elevated_band) = match unsafe { create_elevated_monitor_window(state_raw) } {
+            Ok((h, band)) if !h.0.is_null() => (h, band),
+            _ => {
+                // SAFETY: from `Box::into_raw`, and no window refers to it.
+                unsafe { drop(Box::from_raw(state_raw)) };
+                break;
+            }
+        };
 
         // Disable DWM show/hide transition animations so entering or exiting
         // fullscreen applies on the very next compositor vblank without fade lag.
-        let disable_transitions = windows::core::BOOL::from(true);
-        unsafe {
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_TRANSITIONS_FORCEDISABLED,
-                (&disable_transitions as *const windows::core::BOOL).cast(),
-                std::mem::size_of::<windows::core::BOOL>() as u32,
-            );
-        }
+        let _ = set_window_attribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            &windows::core::BOOL::from(true),
+        );
 
         {
             let mut ctx = state.ctx.borrow_mut();
@@ -823,6 +754,7 @@ pub(super) fn taskbar_thread_main(
             // window was created on this thread and has dispatched no message,
             // so the clear still writes to the window it belongs to. The state
             // must be unreachable from the window before it can be freed.
+            // SAFETY: this thread owns the window and the state, in that order.
             unsafe {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 if let Err(error) = DestroyWindow(hwnd) {
@@ -837,7 +769,7 @@ pub(super) fn taskbar_thread_main(
             break;
         }
 
-        let shell_hook_registered = unsafe { RegisterShellHookWindow(hwnd).as_bool() };
+        let shell_hook_registered = RegisterShellHookWindow(hwnd).as_bool();
         for allowed_msg in [
             msg_taskbar_created,
             msg_shell_hook,
@@ -845,21 +777,11 @@ pub(super) fn taskbar_thread_main(
             WM_DWMCOLORIZATIONCOLORCHANGED,
         ] {
             if allowed_msg != 0 {
-                unsafe {
-                    let _ = ChangeWindowMessageFilterEx(hwnd, allowed_msg, MSGFLT_ALLOW, None);
-                }
+                let _ = ChangeWindowMessageFilterEx(hwnd, allowed_msg, MSGFLT_ALLOW);
             }
         }
-        let install_sys_hook = |min_ev: u32, max_ev: u32| unsafe {
-            SetWinEventHook(
-                min_ev,
-                max_ev,
-                None,
-                Some(fg_event_proc),
-                0,
-                0,
-                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-            )
+        let install_sys_hook = |min_ev: u32, max_ev: u32| {
+            on_win_event(min_ev..=max_ev, fg_event_proc, 0, WINEVENT_SKIPOWNPROCESS)
         };
         let fg_hook = install_sys_hook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND);
         let movesize_hook = install_sys_hook(EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND);
@@ -871,14 +793,8 @@ pub(super) fn taskbar_thread_main(
 
         state.with_ctx_mut(hwnd, |ctx| ctx.refresh(true));
 
-        let mut msg = MSG::default();
-        loop {
-            let res = unsafe { GetMessageW(&mut msg, None, 0, 0) };
-            if res.0 <= 0 {
-                break;
-            }
-            let _ = unsafe { TranslateMessage(&msg) };
-            unsafe { DispatchMessageW(&msg) };
+        while let Some(msg) = Message::wait() {
+            msg.dispatch();
         }
 
         LIVE_HWND.store(0, std::sync::atomic::Ordering::Release);
@@ -894,15 +810,11 @@ pub(super) fn taskbar_thread_main(
             own_cloak_hook,
         ] {
             if !hook.is_invalid() {
-                unsafe {
-                    let _ = UnhookWinEvent(hook);
-                }
+                let _ = UnhookWinEvent(hook);
             }
         }
         if shell_hook_registered {
-            unsafe {
-                let _ = DeregisterShellHookWindow(hwnd);
-            }
+            let _ = DeregisterShellHookWindow(hwnd);
         }
         let user_closing = {
             let mut ctx = state.ctx.borrow_mut();
@@ -924,7 +836,8 @@ pub(super) fn taskbar_thread_main(
         // to an unrelated window; HWNDs are per-process, so that needs this
         // process to create a window in the microsecond gap between the check
         // and the write.
-        if unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd)).as_bool() } {
+        if crate::win::win32::api::IsWindow(Some(hwnd)).as_bool() {
+            // SAFETY: the window of this thread, see above.
             unsafe {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 if let Err(error) = DestroyWindow(hwnd) {
@@ -936,9 +849,9 @@ pub(super) fn taskbar_thread_main(
                 }
             }
         }
-        unsafe {
-            drop(Box::from_raw(state_raw));
-        }
+        // SAFETY: from `Box::into_raw`. The window no longer refers to it, and
+        // `state` is not used again.
+        unsafe { drop(Box::from_raw(state_raw)) };
 
         let still_enabled = {
             let guard = shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -950,7 +863,6 @@ pub(super) fn taskbar_thread_main(
     }
 
     uia_scanner.shutdown();
-    unsafe { CoUninitialize() };
 }
 
 #[cfg(test)]
@@ -959,44 +871,39 @@ mod tests {
     use crate::win::taskbar_monitor::test_support::{
         TestWindows, test_window_ctx, z_order_test_lock,
     };
+    use crate::win::taskbar_monitor::test_support::{destroy_test_window, monitor_window};
     use crate::win::taskbar_monitor::zorder::ensure_just_above_taskbar;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GetWindow, IsWindowVisible, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
-    };
+    use crate::win::win32::api::{GetWindow, IsWindowVisible, SetWindowPos};
+    use windows::Win32::UI::WindowsAndMessaging::{SWP_NOACTIVATE, SWP_NOZORDER};
 
     #[test]
     fn monitor_window_is_unowned_and_survives_tray_destruction() {
         let _zorder = z_order_test_lock();
-        use windows::Win32::UI::WindowsAndMessaging::{GW_OWNER, IsWindow};
-        let hinstance = HINSTANCE(unsafe { GetModuleHandleW(None).unwrap() }.0);
-        let class_name = register_window_class(hinstance).unwrap();
-        let tray = create_monitor_window(hinstance, class_name, std::ptr::null_mut()).unwrap();
-        let widget = create_monitor_window(hinstance, class_name, std::ptr::null_mut()).unwrap();
+        use crate::win::win32::api::IsWindow;
+        use windows::Win32::UI::WindowsAndMessaging::GW_OWNER;
+        let tray = monitor_window();
+        let widget = monitor_window();
         let mut windows = TestWindows(vec![tray, widget]);
         assert!(ensure_just_above_taskbar(widget, tray));
         assert!(
-            unsafe { GetWindow(widget, GW_OWNER) }
-                .unwrap_or_default()
-                .0
-                .is_null(),
+            GetWindow(widget, GW_OWNER).unwrap_or_default().0.is_null(),
             "the taskbar must never own our window or attach its input queue"
         );
-        unsafe {
-            DestroyWindow(tray).unwrap();
-        }
+        destroy_test_window(tray);
         windows.0.remove(0);
         assert!(
-            unsafe { IsWindow(Some(widget)).as_bool() },
+            IsWindow(Some(widget)).as_bool(),
             "an Explorer restart must not destroy the independent widget"
         );
         assert!(!ensure_just_above_taskbar(widget, tray));
-        assert!(!unsafe { IsWindowVisible(widget).as_bool() });
+        assert!(!IsWindowVisible(widget).as_bool());
     }
 
     #[test]
     fn wnd_proc_handles_reentrant_show_and_messages_without_aliasing_or_panic() {
+        use crate::win::win32::window::send;
         use std::sync::atomic::{AtomicBool, Ordering};
-        use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
+        use windows::Win32::UI::WindowsAndMessaging::MSG;
 
         struct LiveGuard(isize, bool);
         impl Drop for LiveGuard {
@@ -1011,8 +918,6 @@ mod tests {
             LIVE_HWND.load(Ordering::Acquire),
             REFRESH_PENDING.load(Ordering::Acquire),
         );
-        let hinstance = HINSTANCE(unsafe { GetModuleHandleW(None).unwrap() }.0);
-        let class_name = register_window_class(hinstance).unwrap();
 
         let callback_saw_unlocked_ctx = Arc::new(AtomicBool::new(false));
         let callback_flag = callback_saw_unlocked_ctx.clone();
@@ -1031,6 +936,8 @@ mod tests {
                 tm_core::sync::lock(&callback_actions).push(action);
                 let raw = state_slot_cb.load(Ordering::Acquire) as *const WndProcState;
                 if !raw.is_null() {
+                    // SAFETY: the test frees the state at its end, after the last
+                    // action.
                     let st = unsafe { &*raw };
                     callback_flag.store(st.ctx.try_borrow_mut().is_ok(), Ordering::Release);
                 }
@@ -1038,8 +945,11 @@ mod tests {
             ctx
         })));
         state_slot.store(state_raw as usize, Ordering::Release);
+        assert!(register_window_class());
+        // SAFETY: the state is freed at the end of the test, after the window.
         let state = unsafe { &*state_raw };
-        let hwnd = create_monitor_window(hinstance, class_name, state_raw).unwrap();
+        // SAFETY: as above.
+        let hwnd = unsafe { create_monitor_window(state_raw) }.unwrap();
         LIVE_HWND.store(hwnd.0 as isize, Ordering::Release);
         REFRESH_PENDING.store(false, Ordering::Release);
 
@@ -1048,23 +958,19 @@ mod tests {
         // borrowed must not create aliasing `&mut` or panic `RefCell`.
         state.with_ctx_mut(hwnd, |ctx| {
             ctx.hwnd = hwnd;
-            unsafe {
-                let _ = SetWindowPos(
-                    hwnd,
-                    None,
-                    -27_000,
-                    -27_000,
-                    20,
-                    20,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                );
-            }
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                -27_000,
+                -27_000,
+                20,
+                20,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
             assert!(ctx.show());
             assert!(ctx.set_interactive(true));
-            unsafe {
-                let _ = SendMessageW(hwnd, WM_SETTINGCHANGE, Some(WPARAM(0)), Some(LPARAM(0)));
-                let _ = SendMessageW(hwnd, WM_APP_REFRESH, Some(WPARAM(0)), Some(LPARAM(0)));
-            }
+            send(hwnd, WM_SETTINGCHANGE);
+            send(hwnd, WM_APP_REFRESH);
         });
 
         assert!(
@@ -1076,10 +982,8 @@ mod tests {
             "reentrant WM_APP_REFRESH must re-queue refresh after outer borrow ends"
         );
 
-        unsafe {
-            let _ = SendMessageW(hwnd, WM_LBUTTONDOWN, Some(WPARAM(0)), Some(LPARAM(0)));
-            let _ = SendMessageW(hwnd, WM_LBUTTONUP, Some(WPARAM(0)), Some(LPARAM(0)));
-        }
+        send(hwnd, WM_LBUTTONDOWN);
+        send(hwnd, WM_LBUTTONUP);
         assert_eq!(
             *tm_core::sync::lock(&actions),
             [Action::PrepareMain, Action::OpenMain],
@@ -1091,20 +995,19 @@ mod tests {
         );
 
         // Drain WM_QUIT posted by WM_CLOSE -> WM_DESTROY so the test thread's queue stays clean.
-        unsafe {
-            let _ = SendMessageW(hwnd, WM_CLOSE, Some(WPARAM(0)), Some(LPARAM(0)));
-            assert_eq!(GetWindowLongPtrW(hwnd, GWLP_USERDATA), 0);
-            let mut msg = MSG::default();
-            while windows::Win32::UI::WindowsAndMessaging::PeekMessageW(
-                &mut msg,
-                None,
-                windows::Win32::UI::WindowsAndMessaging::WM_QUIT,
-                windows::Win32::UI::WindowsAndMessaging::WM_QUIT,
-                windows::Win32::UI::WindowsAndMessaging::PM_REMOVE,
-            )
-            .as_bool()
-            {}
-            drop(Box::from_raw(state_raw));
-        }
+        send(hwnd, WM_CLOSE);
+        assert_eq!(GetWindowLongPtrW(hwnd, GWLP_USERDATA), 0);
+        let mut msg = MSG::default();
+        while crate::win::win32::api::PeekMessageW(
+            &mut msg,
+            None,
+            windows::Win32::UI::WindowsAndMessaging::WM_QUIT,
+            windows::Win32::UI::WindowsAndMessaging::WM_QUIT,
+            windows::Win32::UI::WindowsAndMessaging::PM_REMOVE,
+        )
+        .as_bool()
+        {}
+        // SAFETY: from `Box::into_raw`; the window is destroyed.
+        unsafe { drop(Box::from_raw(state_raw)) };
     }
 }

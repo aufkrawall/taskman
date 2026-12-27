@@ -114,29 +114,22 @@ fn grayscale_only(hwnd: Option<isize>) -> TextRenderingParams {
 
 /// Cheap identity of the window's current monitor placement.
 pub fn window_placement_key(hwnd: isize) -> Option<crate::text_rendering::WindowPlacementKey> {
-    use windows::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
-    };
-    use windows::Win32::UI::HiDpi::GetDpiForWindow;
-    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+    use crate::win::win32::api::GetDpiForWindow;
+    use crate::win::win32::api::GetWindowRect;
+    use crate::win::win32::api::{GetMonitorInfoW, MonitorFromWindow};
+    use windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST;
 
     let window = HWND(hwnd as *mut std::ffi::c_void);
     if window.0.is_null() {
         return None;
     }
     let mut window_rect = RECT::default();
-    unsafe { GetWindowRect(window, &mut window_rect) }.ok()?;
-    let monitor = unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) };
+    GetWindowRect(window, &mut window_rect).ok()?;
+    let monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
     if monitor.is_invalid() {
         return None;
     }
-    let mut info = MONITORINFO {
-        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
-        return None;
-    }
+    let info = GetMonitorInfoW(monitor)?;
     Some(crate::text_rendering::WindowPlacementKey {
         window_rect: [
             window_rect.left,
@@ -151,36 +144,20 @@ pub fn window_placement_key(hwnd: isize) -> Option<crate::text_rendering::Window
             info.rcMonitor.right,
             info.rcMonitor.bottom,
         ],
-        effective_dpi: unsafe { GetDpiForWindow(window) },
+        effective_dpi: GetDpiForWindow(window),
     })
 }
 
 /// Query every monitor intersecting the window. Any inability to enumerate or read one
 /// intersecting monitor returns `None`; the caller must then keep LCD disabled.
 fn query_window_monitors(hwnd: isize) -> Option<TextRenderingParams> {
-    use windows::Win32::Foundation::LPARAM;
-    use windows::Win32::Graphics::Gdi::{
-        EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
-    };
-    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
-    use windows::core::BOOL;
-
-    unsafe extern "system" fn collect(
-        monitor: HMONITOR,
-        _dc: HDC,
-        _clip: *mut RECT,
-        data: LPARAM,
-    ) -> BOOL {
-        // SAFETY: `query_window_monitors` passes a pointer to a live Vec that outlives
-        // this synchronous callback.
-        let monitors = unsafe { &mut *(data.0 as *mut Vec<HMONITOR>) };
-        monitors.push(monitor);
-        BOOL(1)
-    }
+    use crate::win::win32::api::GetMonitorInfoW;
+    use crate::win::win32::api::GetWindowRect;
+    use crate::win::win32::window::monitors;
 
     let window = HWND(hwnd as *mut std::ffi::c_void);
     let mut window_rect = RECT::default();
-    if window.0.is_null() || unsafe { GetWindowRect(window, &mut window_rect) }.is_err() {
+    if window.0.is_null() || GetWindowRect(window, &mut window_rect).is_err() {
         return None;
     }
     let window_rect = [
@@ -190,27 +167,9 @@ fn query_window_monitors(hwnd: isize) -> Option<TextRenderingParams> {
         window_rect.bottom,
     ];
 
-    let mut monitors = Vec::new();
-    let enumerated = unsafe {
-        EnumDisplayMonitors(
-            None,
-            None,
-            Some(collect),
-            LPARAM((&raw mut monitors) as isize),
-        )
-    };
-    if !enumerated.as_bool() {
-        return None;
-    }
     let mut intersecting = Vec::new();
-    for monitor in monitors {
-        let mut info = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
-            return None;
-        }
+    for monitor in monitors()? {
+        let info = GetMonitorInfoW(monitor)?;
         if rects_intersect(
             window_rect,
             [
@@ -311,36 +270,30 @@ fn system_wants_cleartype() -> bool {
 
     const FE_FONTSMOOTHINGCLEARTYPE: u32 = 0x0002;
 
-    let mut smoothing = windows::core::BOOL(0);
-    let ok = unsafe {
-        SystemParametersInfoW(
-            SPI_GETFONTSMOOTHING,
-            0,
-            Some(std::ptr::from_mut(&mut smoothing).cast()),
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-        )
+    let parameter = |action| {
+        let mut value = 0u32;
+        // SAFETY: both actions used below write one 32-bit number.
+        unsafe {
+            SystemParametersInfoW(
+                action,
+                0,
+                Some((&raw mut value).cast()),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            )
+        }
+        .ok()
+        .map(|()| value)
     };
-    if ok.is_err() || !smoothing.as_bool() {
-        return false;
-    }
-
-    let mut kind: u32 = 0;
-    let ok = unsafe {
-        SystemParametersInfoW(
-            SPI_GETFONTSMOOTHINGTYPE,
-            0,
-            Some(std::ptr::from_mut(&mut kind).cast()),
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-        )
-    };
-    ok.is_ok() && kind == FE_FONTSMOOTHINGCLEARTYPE
+    parameter(SPI_GETFONTSMOOTHING).is_some_and(|enabled| enabled != 0)
+        && parameter(SPI_GETFONTSMOOTHINGTYPE) == Some(FE_FONTSMOOTHINGCLEARTYPE)
 }
 
 /// Is this session being remoted over RDP?
 fn is_remote_session() -> bool {
-    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_REMOTESESSION};
+    use crate::win::win32::api::GetSystemMetrics;
+    use windows::Win32::UI::WindowsAndMessaging::SM_REMOTESESSION;
 
-    unsafe { GetSystemMetrics(SM_REMOTESESSION) != 0 }
+    GetSystemMetrics(SM_REMOTESESSION) != 0
 }
 
 /// Is this process per-monitor DPI aware?
@@ -349,13 +302,13 @@ fn is_remote_session() -> bool {
 /// "normally" is not "always" (an embedded host, a future manifest, a compatibility
 /// shim), and the failure mode is ugly rather than obvious, so it is checked.
 fn is_per_monitor_dpi_aware() -> bool {
-    use windows::Win32::UI::HiDpi::{
-        DPI_AWARENESS_CONTEXT, DPI_AWARENESS_PER_MONITOR_AWARE,
+    use crate::win::win32::api::{
         GetAwarenessFromDpiAwarenessContext, GetThreadDpiAwarenessContext,
     };
+    use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT, DPI_AWARENESS_PER_MONITOR_AWARE};
 
-    let ctx: DPI_AWARENESS_CONTEXT = unsafe { GetThreadDpiAwarenessContext() };
-    let awareness = unsafe { GetAwarenessFromDpiAwarenessContext(ctx) };
+    let ctx: DPI_AWARENESS_CONTEXT = GetThreadDpiAwarenessContext();
+    let awareness = GetAwarenessFromDpiAwarenessContext(ctx);
     awareness == DPI_AWARENESS_PER_MONITOR_AWARE
 }
 
@@ -365,22 +318,22 @@ fn is_per_monitor_dpi_aware() -> bool {
 /// and the user's per-monitor `cttune.exe` calibration. Reading the registry by hand would
 /// reproduce a subset of that, badly.
 fn dwrite_params(hwnd: Option<isize>) -> Option<TextRenderingParams> {
-    use windows::Win32::Graphics::Gdi::{HMONITOR, MONITOR_DEFAULTTOPRIMARY, MonitorFromWindow};
+    use crate::win::win32::api::MonitorFromWindow;
+    use windows::Win32::Graphics::Gdi::{HMONITOR, MONITOR_DEFAULTTOPRIMARY};
 
     let factory = dwrite_factory()?;
 
-    let monitor: HMONITOR = unsafe {
-        MonitorFromWindow(
-            HWND(hwnd.unwrap_or(0) as *mut std::ffi::c_void),
-            MONITOR_DEFAULTTOPRIMARY,
-        )
-    };
+    let monitor: HMONITOR = MonitorFromWindow(
+        HWND(hwnd.unwrap_or(0) as *mut std::ffi::c_void),
+        MONITOR_DEFAULTTOPRIMARY,
+    );
     dwrite_params_for_monitor(&factory, monitor)
 }
 
 fn dwrite_factory() -> Option<windows::Win32::Graphics::DirectWrite::IDWriteFactory> {
     use windows::Win32::Graphics::DirectWrite::{DWRITE_FACTORY_TYPE_SHARED, DWriteCreateFactory};
 
+    // SAFETY: the type of the factory follows from the return type.
     unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }.ok()
 }
 
@@ -393,40 +346,19 @@ fn orientation_supports_horizontal_lcd(
 }
 
 fn monitor_supports_horizontal_lcd(monitor: windows::Win32::Graphics::Gdi::HMONITOR) -> bool {
-    use windows::Win32::Graphics::Gdi::{
-        DEVMODEW, DM_DISPLAYORIENTATION, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW,
-        GetMonitorInfoW, MONITORINFO, MONITORINFOEXW,
-    };
-    use windows::core::PCWSTR;
+    use crate::win::win32::api::{GetMonitorInfoExW, current_display_settings};
+    use windows::Win32::Graphics::Gdi::DM_DISPLAYORIENTATION;
 
-    let mut info = MONITORINFOEXW {
-        monitorInfo: MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFOEXW>() as u32,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    if !unsafe { GetMonitorInfoW(monitor, (&raw mut info).cast::<MONITORINFO>()) }.as_bool() {
+    let Some(info) = GetMonitorInfoExW(monitor) else {
         return true;
-    }
-
-    let mut dm = DEVMODEW {
-        dmSize: std::mem::size_of::<DEVMODEW>() as u16,
-        ..Default::default()
     };
-    if !unsafe {
-        EnumDisplaySettingsW(
-            PCWSTR(info.szDevice.as_ptr()),
-            ENUM_CURRENT_SETTINGS,
-            &mut dm,
-        )
-    }
-    .as_bool()
-    {
+    let Some(dm) = current_display_settings(Some(&info.szDevice)) else {
         return true;
-    }
+    };
 
     if dm.dmFields.contains(DM_DISPLAYORIENTATION) {
+        // SAFETY: `dmFields` says that this part of the union is in use, and
+        // every bit pattern is valid for it.
         let orientation = unsafe { dm.Anonymous1.Anonymous2.dmDisplayOrientation };
         return orientation_supports_horizontal_lcd(orientation);
     }
@@ -443,18 +375,25 @@ fn dwrite_params_for_monitor(
     };
     use windows::core::Interface as _;
 
+    // SAFETY: `factory` is a live interface, and the monitor only a number to it.
     let params: IDWriteRenderingParams =
         unsafe { factory.CreateMonitorRenderingParams(monitor) }.ok()?;
 
-    let gamma = unsafe { params.GetGamma() };
-    let contrast = unsafe { params.GetEnhancedContrast() };
+    // SAFETY: getters of a live interface.
+    let (gamma, contrast, level, geometry) = unsafe {
+        (
+            params.GetGamma(),
+            params.GetEnhancedContrast(),
+            params.GetClearTypeLevel(),
+            params.GetPixelGeometry(),
+        )
+    };
     // Part of DirectWrite since Windows 8.
     let grayscale_contrast = params.cast::<IDWriteRenderingParams1>().map_or(
         TextRenderingParams::default().grayscale_contrast,
+        // SAFETY: as above.
         |params| unsafe { params.GetGrayscaleEnhancedContrast() },
     );
-    let level = unsafe { params.GetClearTypeLevel() };
-    let geometry = unsafe { params.GetPixelGeometry() };
     let horizontal_panel = monitor_supports_horizontal_lcd(monitor);
 
     Some(TextRenderingParams {

@@ -257,11 +257,10 @@ where
     }
 }
 
-use windows::Win32::Storage::FileSystem::QueryDosDeviceW;
-use windows::Win32::System::Diagnostics::Etw::{EVENT_RECORD, FileIoGuid, ProcessGuid};
-use windows::core::PCWSTR;
+use super::win32::file::dos_devices;
+use windows::Win32::System::Diagnostics::Etw::{FileIoGuid, ProcessGuid};
 
-use super::etw::{self, KERNEL_LOGGER, LoggerKind, Session, StartError, TraceContext, TraceRole};
+use super::etw::{Event, KERNEL_LOGGER, LoggerKind, Session, StartError, TraceContext, TraceRole};
 use crate::actions::FileIoAccountingState;
 
 /// Why no per-file session could be started.
@@ -1680,6 +1679,63 @@ struct Shared {
 }
 
 impl TraceContext for Shared {
+    fn on_event(&self, event: Event<'_>) {
+        let header = event.header;
+        if header.ProviderId == ProcessGuid {
+            // A start names the pid's `UniqueProcessKey` and is where a proven reuse
+            // drops the predecessor's accounting; the rundown only seeds a key; an
+            // exit ends the accounting of the process that holds the pid, which the
+            // key is what decides (see [`State::process_started`] and
+            // [`State::process_ended`]). None of them says anything about file I/O,
+            // so a bucket is still created by that process's first transfer, and
+            // coverage comes from its creation time.
+            let opcode = header.EventDescriptor.Opcode;
+            if !matches!(opcode, PROCESS_START | PROCESS_END | PROCESS_DC_START) {
+                return;
+            }
+            let Some(payload) = event.payload else {
+                return;
+            };
+            // `UniqueProcessKey` at 0, the pid at `P`. A payload too short for
+            // either is no identity evidence, and both cases keep the old
+            // behaviour: an exit with no readable key drops the bucket.
+            let Some(pid) = read_u32(payload, KERNEL_FILE_POINTER_BYTES) else {
+                return;
+            };
+            let key = read_pointer(payload, 0, KERNEL_FILE_POINTER_BYTES);
+            match opcode {
+                PROCESS_END => self.process_ended(pid, key),
+                // A start is the reuse point: a key that differs from the pid's
+                // recorded one proves the pid changed owner; see
+                // [`State::process_started`].
+                PROCESS_START => {
+                    if let Some(key) = key {
+                        self.process_started(pid, key);
+                    }
+                }
+                // Only the rundown is left after the filter above, and it may never
+                // act as a reuse point; see [`State::process_seeded`].
+                _ => {
+                    if let Some(key) = key {
+                        self.process_seeded(pid, key);
+                    }
+                }
+            }
+            return;
+        }
+        // Classic (MOF) identity: the class GUID in `ProviderId`, the operation in
+        // the opcode. No manifest event id is filled in for these records.
+        if header.ProviderId != FileIoGuid {
+            return;
+        }
+        let opcode = header.EventDescriptor.Opcode;
+        let version = header.EventDescriptor.Version;
+        // A file event without a payload is exactly as undecodable as a short one,
+        // so it is counted rather than dropped.
+        let payload = event.payload.unwrap_or_default();
+        handle_payload(self, header.ProcessId, opcode, version, payload);
+    }
+
     fn stop(&self) {
         self.live.store(false, Ordering::Relaxed);
     }
@@ -1938,7 +1994,7 @@ impl Shared {
         {
             return None;
         }
-        let devices = volume_devices();
+        let devices = dos_devices();
         let resolved = dos_path_from_devices_into(scratch_in, &devices, scratch_out)
             .then(|| Arc::from(scratch_out.as_str()));
         *loaded = Some((Instant::now(), devices));
@@ -2011,44 +2067,6 @@ fn dos_path(name: &str, devices: &[(String, String)]) -> Option<String> {
     let mut out = String::new();
     (dos_path_direct_into(name, &mut out) || dos_path_from_devices_into(name, devices, &mut out))
         .then_some(out)
-}
-
-/// `\Device\HarddiskVolume3 -> C:` for every drive that currently has a device
-/// path, longest device name first.
-fn volume_devices() -> Vec<(String, String)> {
-    let mut devices = Vec::new();
-    let mut buffer = [0u16; 512];
-    for letter in b'A'..=b'Z' {
-        let wide = [u16::from(letter), u16::from(b':'), 0];
-        let len = unsafe { QueryDosDeviceW(PCWSTR(wide.as_ptr()), Some(&mut buffer)) };
-        if len == 0 {
-            continue;
-        }
-        // The API returns the length it wrote, which a hostile or changed
-        // answer could report past the buffer; slicing would then panic.
-        let Some(units) = buffer.get(..len as usize) else {
-            continue;
-        };
-        let end = units
-            .iter()
-            .position(|&unit| unit == 0)
-            .unwrap_or(units.len());
-        if end == 0 {
-            continue;
-        }
-        let target = String::from_utf16_lossy(&units[..end]);
-        if target.is_empty() {
-            continue;
-        }
-        let mut drive = String::with_capacity(2);
-        drive.push(char::from(letter));
-        drive.push(':');
-        devices.push((target, drive));
-    }
-    // Longest first: `\Device\HarddiskVirtualDisk1` must not be matched by a
-    // shorter prefix that happens to share its first characters.
-    devices.sort_by_key(|(device, _)| std::cmp::Reverse(device.len()));
-    devices
 }
 
 /// How a sample names file objects the trace has no Create for; see
@@ -2141,7 +2159,6 @@ impl FileEtw {
                 source.kind,
                 &[],
                 Arc::clone(&shared),
-                on_event,
                 "tm-file-etw",
             ) {
                 Ok(session) => {
@@ -2475,76 +2492,6 @@ fn naming_request(
     *last = Some(now);
     Some(Some(wanted))
 }
-
-/// ETW record callback. Kept minimal; only a Create allocates.
-unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
-    let Some(record) = (unsafe { record.as_ref() }) else {
-        return;
-    };
-    let Some(shared) = (unsafe { etw::context_of::<Shared>(record) }) else {
-        return;
-    };
-    if record.EventHeader.ProviderId == ProcessGuid {
-        // A start names the pid's `UniqueProcessKey` and is where a proven reuse
-        // drops the predecessor's accounting; the rundown only seeds a key; an
-        // exit ends the accounting of the process that holds the pid, which the
-        // key is what decides (see [`State::process_started`] and
-        // [`State::process_ended`]). None of them says anything about file I/O,
-        // so a bucket is still created by that process's first transfer, and
-        // coverage comes from its creation time.
-        let opcode = record.EventHeader.EventDescriptor.Opcode;
-        if !matches!(opcode, PROCESS_START | PROCESS_END | PROCESS_DC_START) {
-            return;
-        }
-        let Some(payload) = (unsafe { etw::payload_of(record) }) else {
-            return;
-        };
-        // `UniqueProcessKey` at 0, the pid at `P`. A payload too short for
-        // either is no identity evidence, and both cases keep the old
-        // behaviour: an exit with no readable key drops the bucket.
-        let Some(pid) = read_u32(payload, KERNEL_FILE_POINTER_BYTES) else {
-            return;
-        };
-        let key = read_pointer(payload, 0, KERNEL_FILE_POINTER_BYTES);
-        match opcode {
-            PROCESS_END => shared.process_ended(pid, key),
-            // A start is the reuse point: a key that differs from the pid's
-            // recorded one proves the pid changed owner; see
-            // [`State::process_started`].
-            PROCESS_START => {
-                if let Some(key) = key {
-                    shared.process_started(pid, key);
-                }
-            }
-            // Only the rundown is left after the filter above, and it may never
-            // act as a reuse point; see [`State::process_seeded`].
-            _ => {
-                if let Some(key) = key {
-                    shared.process_seeded(pid, key);
-                }
-            }
-        }
-        return;
-    }
-    // Classic (MOF) identity: the class GUID in `ProviderId`, the operation in
-    // the opcode. No manifest event id is filled in for these records.
-    if record.EventHeader.ProviderId != FileIoGuid {
-        return;
-    }
-    let opcode = record.EventHeader.EventDescriptor.Opcode;
-    let version = record.EventHeader.EventDescriptor.Version;
-    // A file event without a payload is exactly as undecodable as a short one,
-    // so it is counted rather than dropped.
-    let payload = unsafe { etw::payload_of(record) }.unwrap_or_default();
-    handle_payload(
-        shared,
-        record.EventHeader.ProcessId,
-        opcode,
-        version,
-        payload,
-    );
-}
-
 /// Decode one record's payload and account it.
 ///
 /// Split from the callback so a test can drive the decode and the accounting
@@ -2580,6 +2527,8 @@ pub(super) fn session_name(role: TraceRole) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::win::etw;
+    use windows::Win32::System::Diagnostics::Etw::EVENT_HEADER;
 
     const P: usize = KERNEL_FILE_POINTER_BYTES;
     /// The `Irp` every synthetic request in these tests is issued on, unless a
@@ -2712,22 +2661,18 @@ mod tests {
         pid: u32,
         payload: &[u8],
     ) {
-        // SAFETY: `EVENT_RECORD` is plain data, and a zeroed one is a record
-        // with no payload, no context and an all-zero descriptor — every field
-        // this test cares about is set below.
-        let mut record: EVENT_RECORD = unsafe { std::mem::zeroed() };
-        record.EventHeader.ProviderId = provider;
-        record.EventHeader.EventDescriptor.Opcode = opcode;
-        record.EventHeader.EventDescriptor.Version = version;
-        // Deliberately zero: the classic identity carries no event id.
-        record.EventHeader.EventDescriptor.Id = 0;
-        record.EventHeader.ProcessId = pid;
-        record.UserData = payload.as_ptr() as *mut core::ffi::c_void;
-        record.UserDataLength = payload.len() as u16;
-        record.UserContext = shared as *const Shared as *mut core::ffi::c_void;
-        // SAFETY: both pointers stay alive across the call and the callback
-        // copies nothing out of them.
-        unsafe { on_event(&mut record) };
+        let mut header = EVENT_HEADER {
+            ProviderId: provider,
+            ProcessId: pid,
+            ..Default::default()
+        };
+        // The event id stays zero: the classic identity carries none.
+        header.EventDescriptor.Opcode = opcode;
+        header.EventDescriptor.Version = version;
+        shared.on_event(Event {
+            header: &header,
+            payload: Some(payload),
+        });
     }
 
     fn deliver_record(shared: &Shared, opcode: u8, pid: u32, payload: &[u8]) {
@@ -3460,16 +3405,13 @@ mod tests {
     /// even when the record is flagged as coming from a 32-bit caller.
     #[test]
     fn a_32_bit_header_flag_does_not_narrow_a_kernel_payload() {
-        let record = EVENT_RECORD {
-            EventHeader: windows::Win32::System::Diagnostics::Etw::EVENT_HEADER {
-                // EVENT_HEADER_FLAG_32_BIT_HEADER, as a WOW64 caller's record
-                // carries it.
-                Flags: 0x0020,
-                ..Default::default()
-            },
+        let header = EVENT_HEADER {
+            // EVENT_HEADER_FLAG_32_BIT_HEADER, as a WOW64 caller's record
+            // carries it.
+            Flags: 0x0020,
             ..Default::default()
         };
-        assert_eq!(etw::pointer_bytes(&record), 4);
+        assert_eq!(etw::pointer_bytes(&header), 4);
         assert_eq!(KERNEL_FILE_POINTER_BYTES, std::mem::size_of::<usize>());
         let payload = request_payload(0x8000, 4_096);
         // Four-byte pointers would read a different object out of the record.

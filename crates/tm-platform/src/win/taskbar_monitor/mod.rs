@@ -50,9 +50,10 @@ mod zorder;
 use self::hooks::{LIVE_HWND, post_refresh};
 use self::thread::taskbar_thread_main;
 use crate::taskbar_monitor::{Action, Config, Metrics};
+use crate::win::win32::window::post;
 use std::sync::{Arc, Mutex};
-use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP, WM_CLOSE};
+use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::UI::WindowsAndMessaging::{WM_APP, WM_CLOSE};
 
 /// Query `GetWindowBand` for `hwnd` when exported by `user32.dll`.
 pub(crate) fn window_band(hwnd: HWND) -> Option<u32> {
@@ -263,9 +264,7 @@ impl TaskbarMonitorHandle {
         let raw = LIVE_HWND.load(std::sync::atomic::Ordering::Acquire);
         if raw != 0 {
             let hwnd = HWND(raw as *mut std::ffi::c_void);
-            unsafe {
-                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
-            }
+            let _ = post(hwnd, WM_CLOSE);
         }
         if let Some(handle) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = handle.join();
@@ -294,6 +293,15 @@ impl PixelRect {
             top: r.top,
             right: r.right,
             bottom: r.bottom,
+        }
+    }
+
+    fn to_win32(self) -> RECT {
+        RECT {
+            left: self.left,
+            top: self.top,
+            right: self.right,
+            bottom: self.bottom,
         }
     }
 

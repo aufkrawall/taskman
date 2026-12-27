@@ -65,12 +65,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use windows::Win32::System::Diagnostics::Etw::{
-    DiskIoGuid, EVENT_RECORD, SYSTEM_IO_KW_DISK, SYSTEM_PROCESS_KW_THREAD, SystemIoProviderGuid,
+    DiskIoGuid, SYSTEM_IO_KW_DISK, SYSTEM_PROCESS_KW_THREAD, SystemIoProviderGuid,
     SystemProcessProviderGuid, ThreadGuid,
 };
 
 use super::etw::{
-    self, LoggerKind, Provider, Session, TraceContext, TraceRole, plausible_client_id,
+    self, Event, LoggerKind, Provider, Session, TraceContext, TraceRole, plausible_client_id,
 };
 
 /// Classic `DiskIo` opcodes (`DiskIo_TypeGroup1`).
@@ -293,6 +293,43 @@ struct Shared {
 }
 
 impl TraceContext for Shared {
+    fn on_event(&self, event: Event<'_>) {
+        let header = event.header;
+        let Some(payload) = event.payload else {
+            return;
+        };
+        // Classic (MOF) records carry the event class in `ProviderId` and the
+        // event kind in the opcode; there is no event id to match on.
+        let provider = header.ProviderId;
+        let opcode = header.EventDescriptor.Opcode;
+        if provider == DiskIoGuid {
+            let write = match opcode {
+                OPCODE_DISK_READ => false,
+                OPCODE_DISK_WRITE => true,
+                // Flush and the *Init variants carry no completed transfer.
+                _ => return,
+            };
+            match parse_disk_event(payload, etw::pointer_bytes(header)) {
+                Some(request) => self.record_request(request, write),
+                None => self.record_undecodable(event.payload_len().into()),
+            }
+        } else if provider == ThreadGuid {
+            match opcode {
+                OPCODE_THREAD_START | OPCODE_THREAD_DC_START => {
+                    if let Some((pid, tid)) = parse_thread_event(payload) {
+                        self.track_thread(pid, tid);
+                    }
+                }
+                OPCODE_THREAD_STOP | OPCODE_THREAD_DC_STOP => {
+                    if let Some((_, tid)) = parse_thread_event(payload) {
+                        self.forget_thread(tid);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn stop(&self) {
         self.live.store(false, Ordering::Relaxed);
     }
@@ -403,7 +440,6 @@ impl DiskUsage {
                 },
             ],
             shared,
-            on_event,
             "tm-disk-etw",
         )?;
         tracing::info!("per-process disk trace started");
@@ -508,50 +544,6 @@ impl DiskUsage {
         }
     }
 }
-
-/// ETW record callback. Kept minimal and allocation-free on the hot path.
-unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
-    let Some(record) = (unsafe { record.as_ref() }) else {
-        return;
-    };
-    let Some(shared) = (unsafe { etw::context_of::<Shared>(record) }) else {
-        return;
-    };
-    let Some(payload) = (unsafe { etw::payload_of(record) }) else {
-        return;
-    };
-    // Classic (MOF) records carry the event class in `ProviderId` and the
-    // event kind in the opcode; there is no event id to match on.
-    let provider = record.EventHeader.ProviderId;
-    let opcode = record.EventHeader.EventDescriptor.Opcode;
-    if provider == DiskIoGuid {
-        let write = match opcode {
-            OPCODE_DISK_READ => false,
-            OPCODE_DISK_WRITE => true,
-            // Flush and the *Init variants carry no completed transfer.
-            _ => return,
-        };
-        match parse_disk_event(payload, etw::pointer_bytes(record)) {
-            Some(request) => shared.record_request(request, write),
-            None => shared.record_undecodable(record.UserDataLength.into()),
-        }
-    } else if provider == ThreadGuid {
-        match opcode {
-            OPCODE_THREAD_START | OPCODE_THREAD_DC_START => {
-                if let Some((pid, tid)) = parse_thread_event(payload) {
-                    shared.track_thread(pid, tid);
-                }
-            }
-            OPCODE_THREAD_STOP | OPCODE_THREAD_DC_STOP => {
-                if let Some((_, tid)) = parse_thread_event(payload) {
-                    shared.forget_thread(tid);
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
 /// Fixed session name per role. See [`super::etw`]: this MUST NOT include the
 /// pid, or an orphaned session can never be reclaimed.
 fn session_name(role: TraceRole) -> &'static str {

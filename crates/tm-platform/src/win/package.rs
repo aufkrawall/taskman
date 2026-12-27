@@ -19,15 +19,15 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use windows::Win32::Foundation::{
-    CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, WIN32_ERROR,
-};
+use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, WIN32_ERROR};
 use windows::Win32::Storage::Packaging::Appx::{
     GetApplicationUserModelId, GetPackageFullName, GetPackagePathByFullName,
 };
-use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+use windows::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION;
 use windows::Win32::UI::Shell::SHLoadIndirectString;
 use windows::core::{HSTRING, PWSTR};
+
+use super::win32::{RawWin32, handle::open_process};
 
 /// Package full names and application ids are short; anything longer than this
 /// is not one, and is reported as unknown rather than queried again.
@@ -48,24 +48,19 @@ pub struct ProcessPackage {
 /// The package identity of `pid`, or `None` for an unpackaged process and for
 /// one this token cannot open.
 pub fn process_package(pid: u32) -> Option<ProcessPackage> {
-    // SAFETY: the handle is checked, used only for the two queries below and
-    // closed on every path.
-    unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let full_name = query_wide(|len, buf| GetPackageFullName(handle, len, buf));
-        let app_id = full_name
-            .as_ref()
-            .and_then(|_| query_wide(|len, buf| GetApplicationUserModelId(handle, len, buf)));
-        let _ = CloseHandle(handle);
-        Some(ProcessPackage {
-            full_name: full_name?,
-            app_id,
-        })
-    }
+    let process = open_process(PROCESS_QUERY_LIMITED_INFORMATION, pid).ok()?;
+    // SAFETY: `query_wide` passes a buffer of the length it announces.
+    let full_name = query_wide(|len, buf| unsafe { GetPackageFullName(process.raw(), len, buf) })?;
+    // SAFETY: as above.
+    let app_id =
+        query_wide(|len, buf| unsafe { GetApplicationUserModelId(process.raw(), len, buf) });
+    Some(ProcessPackage { full_name, app_id })
 }
 
 /// Run a "length in, length out" string query: a size probe, then the exact
 /// buffer. `None` for every failure, including "this process has no package".
+///
+/// The buffer passed to `query` always has the length passed with it.
 fn query_wide(mut query: impl FnMut(*mut u32, Option<PWSTR>) -> WIN32_ERROR) -> Option<String> {
     let mut len = 0u32;
     let status = query(&mut len, None);
@@ -76,8 +71,7 @@ fn query_wide(mut query: impl FnMut(*mut u32, Option<PWSTR>) -> WIN32_ERROR) -> 
     if query(&mut len, Some(PWSTR(buffer.as_mut_ptr()))) != ERROR_SUCCESS {
         return None;
     }
-    // `len` counts the terminating NUL.
-    let text = String::from_utf16_lossy(&buffer[..(len as usize).saturating_sub(1)]);
+    let text = super::win32::from_wide(&buffer);
     (!text.is_empty()).then_some(text)
 }
 
@@ -146,6 +140,7 @@ fn read_manifest(path: &std::path::Path) -> Option<String> {
 
 fn package_path(full_name: &str) -> Option<PathBuf> {
     let name = HSTRING::from(full_name);
+    // SAFETY: `query_wide` passes a buffer of the length it announces.
     let path = query_wide(|len, buf| unsafe { GetPackagePathByFullName(&name, len, buf) })?;
     Some(PathBuf::from(path))
 }

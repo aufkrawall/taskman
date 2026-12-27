@@ -18,6 +18,9 @@ software = ["eframe/software"]
 wgpu = ["eframe/wgpu_no_default_features", "dep:wgpu"]
 glow = ["eframe/glow"]
 
+[lints]
+workspace = true
+
 [dependencies]
 tm-core = { workspace = true }
 tm-platform = { workspace = true, features = ["dbus"] }
@@ -86,7 +89,7 @@ wgpu = { version = "31", default-features = false, features = ["metal"], optiona
 # Headless CPU rendering of the real widgets (src/render_snapshot.rs). `egui_software`
 # is our CPU painter in the egui fork; it is not on crates.io, so it is named directly
 # rather than through [patch.crates-io]. Keep the tag equal to the one there.
-egui_software = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.38.1-clearcpu.8" }
+egui_software = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.38.1-clearcpu.9" }
 png = "0.18"
 
 [target.'cfg(windows)'.dev-dependencies]
@@ -100,10 +103,3 @@ windows = { workspace = true, features = [
   "Win32_Graphics_Dxgi_Common",
   "Win32_Graphics_Gdi",
 ] }
-
-[lints.rust]
-# Rust 1.97 promotes otherwise harmless Zig/lld stderr (notably the deprecated
-# `-O1` optimization spelling) to a compiler warning during Linux zigbuilds.
-# `unknown_lints` keeps this compatible with the workspace's older MSRV.
-unknown_lints = "allow"
-linker_messages = "allow"

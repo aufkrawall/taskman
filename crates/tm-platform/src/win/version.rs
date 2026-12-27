@@ -11,13 +11,15 @@
 //! system-role fallbacks, so the missing CompanyName left the User name and
 //! Elevated columns of every protected process blank.
 
+use crate::win::win32::api::GetUserDefaultUILanguage;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, RwLock};
-use windows::Win32::Globalization::GetUserDefaultUILanguage;
 use windows::Win32::Storage::FileSystem::{
     GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
 };
 use windows::core::PCWSTR;
+
+use super::win32::{AlignedBuf, wide};
 
 static CACHE: OnceLock<RwLock<HashMap<String, Arc<[String; 2]>>>> = OnceLock::new();
 
@@ -76,31 +78,54 @@ fn candidate_codepages(translations: &[(u16, u16)], ui_language: u16) -> Vec<Str
 }
 
 fn query_uncached(path: &str) -> [String; 2] {
-    let mut out = [String::new(), String::new()];
-    let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
-    unsafe {
-        let mut handle = 0u32;
-        let size = GetFileVersionInfoSizeW(PCWSTR(wide.as_ptr()), Some(&mut handle));
-        if size == 0 {
-            return out;
-        }
-        let mut data = vec![0u8; size as usize];
-        if GetFileVersionInfoW(
-            PCWSTR(wide.as_ptr()),
-            Some(0),
-            size,
-            data.as_mut_ptr().cast(),
-        )
-        .is_err()
-        {
-            return out;
-        }
-        let codepages = candidate_codepages(&translation_table(&data), GetUserDefaultUILanguage());
-        for (idx, key) in ["FileDescription", "CompanyName"].iter().enumerate() {
-            out[idx] = query_string(&data, key, &codepages).unwrap_or_default();
-        }
+    let Some(resource) = version_resource(path) else {
+        return Default::default();
+    };
+    let codepages = candidate_codepages(&translation_table(&resource), GetUserDefaultUILanguage());
+    ["FileDescription", "CompanyName"]
+        .map(|key| query_string(&resource, key, &codepages).unwrap_or_default())
+}
+
+/// The version resource of a file.
+fn version_resource(path: &str) -> Option<AlignedBuf> {
+    let path = wide(path);
+    let path = PCWSTR(path.as_ptr());
+    // SAFETY: the path is NUL-terminated.
+    let size = unsafe { GetFileVersionInfoSizeW(path, None) };
+    if size == 0 {
+        return None;
     }
-    out
+    let mut data = AlignedBuf::zeroed(size as usize);
+    // SAFETY: the path is NUL-terminated and `size` is the buffer's length.
+    unsafe { GetFileVersionInfoW(path, Some(0), size, data.as_mut_ptr().cast()) }.ok()?;
+    Some(data)
+}
+
+/// A value inside a version resource: everything from its start to the end of
+/// the resource, and the length Windows reports for it, in the value's own
+/// unit.
+///
+/// The length comes from the file, so callers have to check it against the
+/// bytes that are really there.
+fn query_value<'a>(resource: &'a AlignedBuf, query: &str) -> Option<(&'a [u8], usize)> {
+    let query = wide(query);
+    let mut value = std::ptr::null_mut();
+    let mut length = 0u32;
+    // SAFETY: the resource is complete, the query is NUL-terminated, and both
+    // outputs are live.
+    let found = unsafe {
+        VerQueryValueW(
+            resource.as_slice().as_ptr().cast(),
+            PCWSTR(query.as_ptr()),
+            &mut value,
+            &mut length,
+        )
+    };
+    found
+        .as_bool()
+        .then(|| resource.tail(value.cast_const().cast()))
+        .flatten()
+        .map(|bytes| (bytes, length as usize))
 }
 
 /// `\VarFileInfo\Translation`: the (language id, codepage) pairs this file's
@@ -108,67 +133,27 @@ fn query_uncached(path: &str) -> [String; 2] {
 ///
 /// The value is an array of 32-bit pairs and `VerQueryValueW` reports its
 /// length in BYTES (unlike string queries, which count characters).
-unsafe fn translation_table(data: &[u8]) -> Vec<(u16, u16)> {
-    let query: Vec<u16> = "\\VarFileInfo\\Translation"
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    unsafe {
-        let mut ptr = std::ptr::null_mut();
-        let mut len = 0u32;
-        if !VerQueryValueW(
-            data.as_ptr().cast(),
-            PCWSTR(query.as_ptr()),
-            &mut ptr,
-            &mut len,
-        )
-        .as_bool()
-            || ptr.is_null()
-        {
-            return Vec::new();
-        }
-        let words = std::slice::from_raw_parts(ptr.cast::<u16>(), len as usize / 2);
-        words
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|pair| (pair[0], pair[1]))
-            .collect()
-    }
+fn translation_table(resource: &AlignedBuf) -> Vec<(u16, u16)> {
+    let Some((bytes, length)) = query_value(resource, "\\VarFileInfo\\Translation") else {
+        return Vec::new();
+    };
+    bytes[..length.min(bytes.len())]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|[a, b, c, d]| (u16::from_le_bytes([*a, *b]), u16::from_le_bytes([*c, *d])))
+        .collect()
 }
 
 /// First block in `codepages` that carries `key`, or `None`.
-unsafe fn query_string(data: &[u8], key: &str, codepages: &[String]) -> Option<String> {
-    for codepage in codepages {
-        let query: Vec<u16> = format!("\\StringFileInfo\\{codepage}\\{key}")
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        unsafe {
-            let mut ptr = std::ptr::null_mut();
-            let mut len = 0u32;
-            if !VerQueryValueW(
-                data.as_ptr().cast(),
-                PCWSTR(query.as_ptr()),
-                &mut ptr,
-                &mut len,
-            )
-            .as_bool()
-                || ptr.is_null()
-                || len == 0
-            {
-                continue;
-            }
-            let words = std::slice::from_raw_parts(ptr.cast::<u16>(), len as usize);
-            let end = words.iter().position(|&w| w == 0).unwrap_or(words.len());
-            let text = String::from_utf16_lossy(&words[..end]);
-            let cleaned = clean_version_string(text);
-            if !cleaned.is_empty() {
-                return Some(cleaned);
-            }
-        }
-    }
-    None
+fn query_string(resource: &AlignedBuf, key: &str, codepages: &[String]) -> Option<String> {
+    codepages.iter().find_map(|codepage| {
+        let query = format!("\\StringFileInfo\\{codepage}\\{key}");
+        let (bytes, characters) = query_value(resource, &query)?;
+        let bytes = &bytes[..characters.saturating_mul(2).min(bytes.len())];
+        let text = clean_version_string(super::win32::registry::decode(bytes));
+        (!text.is_empty()).then_some(text)
+    })
 }
 
 fn clean_version_string(s: String) -> String {

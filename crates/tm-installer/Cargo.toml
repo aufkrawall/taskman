@@ -22,6 +22,9 @@ bench = false
 name = "taskman-payload"
 path = "src/bin/taskman-payload.rs"
 
+[lints]
+workspace = true
+
 [dependencies]
 tm-core = { workspace = true }
 serde = { workspace = true }
@@ -67,9 +70,3 @@ windows-service = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3"
-
-[lints.rust]
-# Same as tm-app: harmless Zig/lld stderr becomes a warning under newer rustc
-# during Linux cross builds of this workspace member.
-unknown_lints = "allow"
-linker_messages = "allow"

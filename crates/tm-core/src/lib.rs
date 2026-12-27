@@ -6,7 +6,7 @@
 
 // The platform-agnostic core must stay free of `unsafe`; OS interaction is
 // tm-platform's job. This is an invariant, not a style preference.
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 
 /// The program's name. Files, folders, services and registry keys keep the
 /// short `taskman`/`TaskMan`, because installed copies are found by it.

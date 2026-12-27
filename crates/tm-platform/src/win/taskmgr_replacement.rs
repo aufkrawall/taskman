@@ -4,12 +4,11 @@
 use std::path::{Path, PathBuf};
 use tm_core::error::{Result, TmError};
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_LOCAL_MACHINE, KEY_NOTIFY, KEY_READ, KEY_WRITE, REG_NOTIFY_CHANGE_LAST_SET,
-    REG_NOTIFY_CHANGE_NAME, REG_NOTIFY_THREAD_AGNOSTIC, REG_OPTION_NON_VOLATILE, REG_SZ,
-    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegNotifyChangeKeyValue, RegOpenKeyExW,
-    RegQueryValueExW, RegSetValueExW,
+    HKEY, KEY_NOTIFY, REG_NOTIFY_CHANGE_LAST_SET, REG_NOTIFY_CHANGE_NAME,
+    REG_NOTIFY_THREAD_AGNOSTIC, RegNotifyChangeKeyValue,
 };
-use windows::core::PCWSTR;
+
+use super::win32::registry::{self, Key, LOCAL_MACHINE, Text};
 
 const IFEO_TASKMGR: &str =
     r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\taskmgr.exe";
@@ -34,17 +33,11 @@ pub enum State {
     Conflict(String),
 }
 
-enum DebuggerValue {
-    Absent,
-    Text(String),
-    Invalid,
-}
-
 pub fn state_for_exe(exe: &Path) -> State {
     let value = match read_debugger() {
-        DebuggerValue::Absent => return State::Disabled,
-        DebuggerValue::Text(value) => value,
-        DebuggerValue::Invalid => {
+        Text::Absent => return State::Disabled,
+        Text::Text(value) => value,
+        Text::Unreadable => {
             return State::Conflict(
                 "the existing debugger registration is unreadable or malformed".into(),
             );
@@ -87,7 +80,7 @@ pub fn is_replacement_enabled() -> bool {
 /// for it: an owner waits on the event this arms and re-reads the state when
 /// it fires. Not `Send`; create and use it on one thread.
 pub(crate) struct ReplacementWatch {
-    key: HKEY,
+    key: Key,
 }
 
 impl ReplacementWatch {
@@ -95,22 +88,13 @@ impl ReplacementWatch {
     /// may not read it. A caller that gets `None` falls back to asking
     /// periodically; nothing here is load-bearing for correctness.
     pub(crate) fn open() -> Option<Self> {
-        let path = wstr(IFEO_ROOT);
-        let mut key = HKEY::default();
-        let opened = unsafe {
-            RegOpenKeyExW(
-                HKEY_LOCAL_MACHINE,
-                PCWSTR::from_raw(path.as_ptr()),
-                None,
-                KEY_NOTIFY,
-                &mut key,
-            )
-        };
-        if opened.is_err() {
-            tracing::debug!(error = opened.0, "cannot watch the IFEO key for changes");
-            return None;
+        match LOCAL_MACHINE.options().access(KEY_NOTIFY.0).open(IFEO_ROOT) {
+            Ok(key) => Some(Self { key }),
+            Err(error) => {
+                tracing::debug!(%error, "cannot watch the IFEO key for changes");
+                None
+            }
         }
-        Some(Self { key })
     }
 
     /// Arm a one-shot notification that signals `event` on the next change
@@ -121,9 +105,11 @@ impl ReplacementWatch {
     /// down when that thread exits, which turns a later re-arm into a wait
     /// that never completes.
     pub(crate) fn arm(&self, event: windows::Win32::Foundation::HANDLE) -> bool {
+        // SAFETY: the key is open and there are no pointers. The kernel keeps
+        // its own reference to the event.
         let status = unsafe {
             RegNotifyChangeKeyValue(
-                self.key,
+                HKEY(self.key.as_raw()),
                 true,
                 REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET | REG_NOTIFY_THREAD_AGNOSTIC,
                 Some(event),
@@ -134,14 +120,6 @@ impl ReplacementWatch {
             tracing::debug!(error = status.0, "cannot arm the IFEO change notification");
         }
         status.is_ok()
-    }
-}
-
-impl Drop for ReplacementWatch {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = RegCloseKey(self.key);
-        }
     }
 }
 
@@ -172,11 +150,11 @@ pub fn set_direct_for_exe(enabled: bool, exe: &Path) -> Result<()> {
 /// registered image is deleted. Other products and portable copies survive.
 pub fn remove_for_deleted_exe(exe: &Path) -> Result<bool> {
     match read_debugger() {
-        DebuggerValue::Text(value) if names_deleted_exe(&value, exe) => {
+        Text::Text(value) if names_deleted_exe(&value, exe) => {
             delete_debugger()?;
             Ok(true)
         }
-        DebuggerValue::Invalid => Err(TmError::platform(
+        Text::Unreadable => Err(TmError::platform(
             "Task Manager replacement cleanup",
             "cannot verify the IFEO registration; program files were not removed",
         )),
@@ -258,11 +236,11 @@ fn normalize_command(s: &str) -> String {
 }
 
 fn system_task_manager_path() -> Result<PathBuf> {
+    use crate::win::win32::api::GetSystemDirectoryW;
     use std::os::windows::ffi::OsStringExt;
-    use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 
     let mut buffer = vec![0u16; 260];
-    let mut len = unsafe { GetSystemDirectoryW(Some(&mut buffer)) } as usize;
+    let mut len = GetSystemDirectoryW(Some(&mut buffer)) as usize;
     if len == 0 {
         return Err(TmError::platform(
             "GetSystemDirectoryW",
@@ -271,7 +249,7 @@ fn system_task_manager_path() -> Result<PathBuf> {
     }
     if len >= buffer.len() {
         buffer.resize(len + 1, 0);
-        len = unsafe { GetSystemDirectoryW(Some(&mut buffer)) } as usize;
+        len = GetSystemDirectoryW(Some(&mut buffer)) as usize;
         if len == 0 || len >= buffer.len() {
             return Err(TmError::platform(
                 "GetSystemDirectoryW",
@@ -321,16 +299,16 @@ fn launch_then_restore(original: &str) -> Result<()> {
 /// debug-created Taskmgr process as an IFEO bypass.
 pub fn launch_native_task_manager_direct() -> Result<()> {
     match read_debugger() {
-        DebuggerValue::Absent => launch_native_task_manager_plain(),
-        DebuggerValue::Text(original) if is_owned_command(&original) => {
+        Text::Absent => launch_native_task_manager_plain(),
+        Text::Text(original) if is_owned_command(&original) => {
             delete_debugger()?;
             launch_then_restore(&original)
         }
-        DebuggerValue::Text(value) => Err(TmError::platform(
+        Text::Text(value) => Err(TmError::platform(
             "Windows Task Manager",
             format!("another IFEO debugger is registered for Taskmgr.exe: {value}"),
         )),
-        DebuggerValue::Invalid => Err(TmError::platform(
+        Text::Unreadable => Err(TmError::platform(
             "Windows Task Manager",
             "the Taskmgr.exe IFEO debugger registration is unreadable or malformed",
         )),
@@ -345,8 +323,8 @@ pub fn launch_native_task_manager_direct() -> Result<()> {
 /// spawned.
 pub fn launch_native_task_manager() -> Result<()> {
     match read_debugger() {
-        DebuggerValue::Absent => launch_native_task_manager_plain(),
-        DebuggerValue::Text(value) if is_owned_command(&value) => {
+        Text::Absent => launch_native_task_manager_plain(),
+        Text::Text(value) if is_owned_command(&value) => {
             if super::process_ops::is_elevated() {
                 return launch_native_task_manager_direct();
             }
@@ -359,162 +337,36 @@ pub fn launch_native_task_manager() -> Result<()> {
                 std::time::Duration::from_secs(30),
             )
         }
-        DebuggerValue::Text(value) => Err(TmError::platform(
+        Text::Text(value) => Err(TmError::platform(
             "Windows Task Manager",
             format!("another IFEO debugger is registered for Taskmgr.exe: {value}"),
         )),
-        DebuggerValue::Invalid => Err(TmError::platform(
+        Text::Unreadable => Err(TmError::platform(
             "Windows Task Manager",
             "the Taskmgr.exe IFEO debugger registration is unreadable or malformed",
         )),
     }
 }
 
-fn read_debugger() -> DebuggerValue {
-    unsafe {
-        let mut key = Default::default();
-        let path = wstr(IFEO_TASKMGR);
-        let opened = RegOpenKeyExW(
-            HKEY_LOCAL_MACHINE,
-            PCWSTR::from_raw(path.as_ptr()),
-            None,
-            KEY_READ,
-            &mut key,
-        );
-        if opened.0 == 2 {
-            return DebuggerValue::Absent;
-        }
-        if opened.is_err() {
-            return DebuggerValue::Invalid;
-        }
-        let name = wstr(VALUE_DEBUGGER);
-        let mut kind = REG_SZ;
-        let mut bytes = 0u32;
-        let first = RegQueryValueExW(
-            key,
-            PCWSTR::from_raw(name.as_ptr()),
-            None,
-            Some(&mut kind),
-            None,
-            Some(&mut bytes),
-        );
-        if first.0 == 2 {
-            let _ = RegCloseKey(key);
-            return DebuggerValue::Absent;
-        }
-        if first.is_err()
-            || kind != REG_SZ
-            || !(2..=64 * 1024).contains(&bytes)
-            || !bytes.is_multiple_of(2)
-        {
-            let _ = RegCloseKey(key);
-            return DebuggerValue::Invalid;
-        }
-        let mut data = vec![0u8; bytes as usize];
-        let ok = RegQueryValueExW(
-            key,
-            PCWSTR::from_raw(name.as_ptr()),
-            None,
-            Some(&mut kind),
-            Some(data.as_mut_ptr()),
-            Some(&mut bytes),
-        )
-        .is_ok();
-        let _ = RegCloseKey(key);
-        if !ok
-            || kind != REG_SZ
-            || bytes < 2
-            || !bytes.is_multiple_of(2)
-            || bytes as usize > data.len()
-        {
-            return DebuggerValue::Invalid;
-        }
-        let wide: Vec<u16> = data[..bytes as usize]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|b| u16::from_le_bytes(*b))
-            .take_while(|&c| c != 0)
-            .collect();
-        DebuggerValue::Text(String::from_utf16_lossy(&wide))
-    }
+fn read_debugger() -> Text {
+    registry::text(LOCAL_MACHINE, IFEO_TASKMGR, VALUE_DEBUGGER)
 }
 
 fn write_debugger(value: &str) -> Result<()> {
-    unsafe {
-        let path = wstr(IFEO_TASKMGR);
-        let mut key = Default::default();
-        let status = RegCreateKeyExW(
-            HKEY_LOCAL_MACHINE,
-            PCWSTR::from_raw(path.as_ptr()),
-            None,
-            PCWSTR::null(),
-            REG_OPTION_NON_VOLATILE,
-            KEY_READ | KEY_WRITE,
-            None,
-            &mut key,
-            None,
-        );
-        if status.is_err() {
-            return Err(TmError::platform(
-                "RegCreateKeyExW(IFEO)",
-                format!("{status:?}"),
-            ));
-        }
-        let name = wstr(VALUE_DEBUGGER);
-        let wide = wstr(value);
-        let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
-        let status = RegSetValueExW(
-            key,
-            PCWSTR::from_raw(name.as_ptr()),
-            None,
-            REG_SZ,
-            Some(bytes),
-        );
-        let _ = RegCloseKey(key);
-        if status.is_err() {
-            Err(TmError::platform(
-                "RegSetValueExW(IFEO)",
-                format!("{status:?}"),
-            ))
-        } else {
-            Ok(())
-        }
-    }
+    LOCAL_MACHINE
+        .create(IFEO_TASKMGR)
+        .map_err(|error| TmError::platform("RegCreateKeyExW(IFEO)", error.to_string()))?
+        .set_string(VALUE_DEBUGGER, value)
+        .map_err(|error| TmError::platform("RegSetValueExW(IFEO)", error.to_string()))
 }
 
 fn delete_debugger() -> Result<()> {
-    unsafe {
-        let path = wstr(IFEO_TASKMGR);
-        let mut key = Default::default();
-        if RegOpenKeyExW(
-            HKEY_LOCAL_MACHINE,
-            PCWSTR::from_raw(path.as_ptr()),
-            None,
-            KEY_READ | KEY_WRITE,
-            &mut key,
-        )
-        .is_err()
-        {
-            return Ok(());
-        }
-        let name = wstr(VALUE_DEBUGGER);
-        let status = RegDeleteValueW(key, PCWSTR::from_raw(name.as_ptr()));
-        let _ = RegCloseKey(key);
-        // ERROR_FILE_NOT_FOUND: already disabled.
-        if status.is_err() && status.0 != 2 {
-            Err(TmError::platform(
-                "RegDeleteValueW(IFEO)",
-                format!("{status:?}"),
-            ))
-        } else {
-            Ok(())
-        }
-    }
-}
-
-fn wstr(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain([0]).collect()
+    let key = LOCAL_MACHINE.options().read().write().open(IFEO_TASKMGR);
+    let Ok(key) = key else {
+        return Ok(());
+    };
+    registry::remove_value(&key, VALUE_DEBUGGER)
+        .map_err(|error| TmError::platform("RegDeleteValueW(IFEO)", error.to_string()))
 }
 
 #[cfg(test)]

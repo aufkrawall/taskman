@@ -16,19 +16,18 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::mem::size_of;
+use std::fs::File;
+use std::os::windows::fs::OpenOptionsExt;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tm_core::model::DiskSmartInfo;
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, GENERIC_READ,
-    HANDLE,
+    ERROR_ACCESS_DENIED, ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, GENERIC_READ, HANDLE,
 };
-use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
-};
+use windows::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
 use windows::Win32::System::IO::DeviceIoControl;
-use windows::core::PCWSTR;
+
+use super::win32::RawWin32;
 
 const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D_1400;
 const STORAGE_DEVICE_PROPERTY: u32 = 0;
@@ -47,13 +46,6 @@ const REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 /// or unsupported drives incur minimal overhead, while still expiring so a
 /// newly swapped drive on the same disk number is picked up automatically.
 const RETRY_BACKOFF: Duration = Duration::from_secs(60);
-
-#[repr(C)]
-struct StoragePropertyQuery {
-    property_id: u32,
-    query_type: u32,
-    additional_parameters: [u8; 1],
-}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -171,19 +163,51 @@ pub fn read_disk_smart(disk_number: u32) -> DiskProbeResult {
     result
 }
 
-fn open_drive(path_ptr: *const u16, desired_access: u32) -> Result<HANDLE, u32> {
+fn open_drive(path: &str, desired_access: u32) -> Result<File, u32> {
+    std::fs::OpenOptions::new()
+        .access_mode(desired_access)
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
+        .open(path)
+        .map_err(|error| error.raw_os_error().unwrap_or_default() as u32)
+}
+
+/// Ask a drive for one storage property. The query is the first `query_len`
+/// bytes of `buf`, and the answer replaces it; the result is the answer's
+/// length.
+///
+/// The driver reads and writes the same memory, so both pointers come from one
+/// mutable borrow: a pointer taken from a shared borrow would be invalid as
+/// soon as the buffer is borrowed mutably for the output.
+fn query_storage_property(drive: HANDLE, buf: &mut [u8], query_len: usize) -> Result<usize, u32> {
+    let mut returned = 0u32;
+    let length = buf.len() as u32;
+    let query_len = query_len.min(buf.len()) as u32;
+    let pointer = buf.as_mut_ptr().cast::<c_void>();
+    // SAFETY: `pointer` is valid for reads and writes of `length` bytes, of
+    // which `query_len` is at most all, and the request is synchronous.
     unsafe {
-        CreateFileW(
-            PCWSTR::from_raw(path_ptr),
-            desired_access,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            None,
-            OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL,
+        DeviceIoControl(
+            drive,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            Some(pointer.cast_const()),
+            query_len,
+            Some(pointer),
+            length,
+            Some(&mut returned),
             None,
         )
     }
-    .map_err(|err| err.code().0 as u32 & 0xFFFF)
+    .map(|()| (returned as usize).min(buf.len()))
+    .map_err(|error| error.code().0 as u32 & 0xFFFF)
+}
+
+/// Length of a `STORAGE_PROPERTY_QUERY` without additional parameters.
+const STANDARD_QUERY_LEN: usize = 12;
+
+/// Write a standard query for `property` to the start of `buf`.
+fn standard_query(buf: &mut [u8], property: u32) {
+    buf[0..4].copy_from_slice(&property.to_ne_bytes());
+    buf[4..8].copy_from_slice(&PROPERTY_STANDARD_QUERY.to_ne_bytes());
 }
 
 fn probe_disk_smart(
@@ -192,30 +216,25 @@ fn probe_disk_smart(
     cached_identity: Option<DriveIdentity>,
     cached_fp: Option<DriveFingerprint>,
 ) -> CacheEntry {
-    let path: Vec<u16> = format!(r"\\.\PhysicalDrive{disk_number}")
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
+    let path = format!(r"\\.\PhysicalDrive{disk_number}");
 
-    let handle = match open_drive(path.as_ptr(), 0) {
+    let drive = match open_drive(&path, 0) {
         Ok(h) => h,
-        Err(code) if code == ERROR_ACCESS_DENIED.0 => {
-            match open_drive(path.as_ptr(), GENERIC_READ.0) {
-                Ok(h) => h,
-                Err(code2) => {
-                    let backoff = if code2 == ERROR_ACCESS_DENIED.0 {
-                        RETRY_BACKOFF
-                    } else {
-                        REFRESH_INTERVAL
-                    };
-                    return CacheEntry::Info {
-                        identity: cached_identity,
-                        value: DiskProbeResult::default(),
-                        next_probe: now + backoff,
-                    };
-                }
+        Err(code) if code == ERROR_ACCESS_DENIED.0 => match open_drive(&path, GENERIC_READ.0) {
+            Ok(h) => h,
+            Err(code2) => {
+                let backoff = if code2 == ERROR_ACCESS_DENIED.0 {
+                    RETRY_BACKOFF
+                } else {
+                    REFRESH_INTERVAL
+                };
+                return CacheEntry::Info {
+                    identity: cached_identity,
+                    value: DiskProbeResult::default(),
+                    next_probe: now + backoff,
+                };
             }
-        }
+        },
         Err(_) => {
             return CacheEntry::Info {
                 identity: cached_identity,
@@ -224,6 +243,8 @@ fn probe_disk_smart(
             };
         }
     };
+
+    let handle = drive.raw();
 
     // Always check the cheap StorageDeviceProperty fingerprint so swapping a
     // USB/external drive on the same disk number invalidates stale cached
@@ -239,7 +260,6 @@ fn probe_disk_smart(
 
     // Prefer the full NVMe SMART/Health Information log (0x02).
     if let Ok(Some(mut smart)) = query_nvme_health_smart(handle) {
-        let _ = unsafe { CloseHandle(handle) };
         apply_identity(&mut smart, &identity);
         return CacheEntry::Info {
             value: DiskProbeResult {
@@ -253,7 +273,6 @@ fn probe_disk_smart(
 
     // Fallback for SATA/AHCI/SCSI drives: temperature + identity only.
     let std_res = query_standard_temperature(handle);
-    let _ = unsafe { CloseHandle(handle) };
     match std_res {
         Ok(Some(t)) => {
             let mut smart = DiskSmartInfo {
@@ -323,29 +342,13 @@ fn c_string_at(buf: &[u8], offset: u32) -> String {
 }
 
 fn query_device_fingerprint(handle: HANDLE) -> Option<DriveFingerprint> {
-    let query = StoragePropertyQuery {
-        property_id: STORAGE_DEVICE_PROPERTY,
-        query_type: PROPERTY_STANDARD_QUERY,
-        additional_parameters: [0],
-    };
     let mut dev_buf = [0u8; 1024];
-    let mut bytes_returned: u32 = 0;
-    let ok = unsafe {
-        DeviceIoControl(
-            handle,
-            IOCTL_STORAGE_QUERY_PROPERTY,
-            Some((&raw const query).cast::<c_void>()),
-            size_of::<StoragePropertyQuery>() as u32,
-            Some(dev_buf.as_mut_ptr().cast::<c_void>()),
-            dev_buf.len() as u32,
-            Some(&mut bytes_returned),
-            None,
-        )
-    };
-    if ok.is_err() || (bytes_returned as usize) < 32 {
+    standard_query(&mut dev_buf, STORAGE_DEVICE_PROPERTY);
+    let length = query_storage_property(handle, &mut dev_buf, STANDARD_QUERY_LEN).ok()?;
+    if length < 32 {
         return None;
     }
-    let desc = &dev_buf[..bytes_returned as usize];
+    let desc = &dev_buf[..length];
     let vendor = c_string_at(
         desc,
         u32::from_ne_bytes([desc[12], desc[13], desc[14], desc[15]]),
@@ -393,8 +396,7 @@ fn query_drive_identity(handle: HANDLE, fingerprint: Option<DriveFingerprint>) -
     const PROTO_DATA_LEN: usize = 40;
     const IDENTIFY_LEN: usize = 4096;
     let mut id_buf = vec![0u8; QUERY_HEADER_LEN + PROTO_DATA_LEN + IDENTIFY_LEN];
-    id_buf[0..4].copy_from_slice(&STORAGE_ADAPTER_PROTOCOL_SPECIFIC_PROPERTY.to_ne_bytes());
-    id_buf[4..8].copy_from_slice(&PROPERTY_STANDARD_QUERY.to_ne_bytes());
+    standard_query(&mut id_buf, STORAGE_ADAPTER_PROTOCOL_SPECIFIC_PROPERTY);
     id_buf[8..12].copy_from_slice(&PROTOCOL_TYPE_NVME.to_ne_bytes());
     id_buf[12..16].copy_from_slice(&NVME_DATA_TYPE_IDENTIFY.to_ne_bytes());
     id_buf[16..20].copy_from_slice(&NVME_IDENTIFY_CONTROLLER_CNS.to_ne_bytes());
@@ -402,22 +404,12 @@ fn query_drive_identity(handle: HANDLE, fingerprint: Option<DriveFingerprint>) -
     id_buf[24..28].copy_from_slice(&(PROTO_DATA_LEN as u32).to_ne_bytes());
     id_buf[28..32].copy_from_slice(&(IDENTIFY_LEN as u32).to_ne_bytes());
 
-    let mut id_ret: u32 = 0;
-    let id_ok = unsafe {
-        DeviceIoControl(
-            handle,
-            IOCTL_STORAGE_QUERY_PROPERTY,
-            Some(id_buf.as_ptr().cast::<c_void>()),
-            id_buf.len() as u32,
-            Some(id_buf.as_mut_ptr().cast::<c_void>()),
-            id_buf.len() as u32,
-            Some(&mut id_ret),
-            None,
-        )
-    };
+    let id_len = query_storage_property(handle, &mut id_buf, usize::MAX);
     let offset = QUERY_HEADER_LEN + PROTO_DATA_LEN;
-    if id_ok.is_ok() && (id_ret as usize) >= offset + 84 {
-        let data = &id_buf[offset..id_ret as usize];
+    if let Ok(id_len) = id_len
+        && id_len >= offset + 84
+    {
+        let data = &id_buf[offset..id_len];
         let sn = String::from_utf8_lossy(&data[4..24]).trim().to_string();
         let mn = String::from_utf8_lossy(&data[24..64]).trim().to_string();
         let fr = String::from_utf8_lossy(&data[64..72]).trim().to_string();
@@ -445,28 +437,10 @@ fn query_drive_identity(handle: HANDLE, fingerprint: Option<DriveFingerprint>) -
 }
 
 fn query_standard_temperature(handle: HANDLE) -> Result<Option<f32>, u32> {
-    let query = StoragePropertyQuery {
-        property_id: STORAGE_DEVICE_TEMPERATURE_PROPERTY,
-        query_type: PROPERTY_STANDARD_QUERY,
-        additional_parameters: [0],
-    };
     let mut buffer = [0u8; 512];
-    let mut bytes_returned: u32 = 0;
-
-    unsafe {
-        DeviceIoControl(
-            handle,
-            IOCTL_STORAGE_QUERY_PROPERTY,
-            Some((&raw const query).cast::<c_void>()),
-            size_of::<StoragePropertyQuery>() as u32,
-            Some(buffer.as_mut_ptr().cast::<c_void>()),
-            buffer.len() as u32,
-            Some(&mut bytes_returned),
-            None,
-        )
-    }
-    .map(|()| parse_temperature_descriptor(&buffer[..bytes_returned as usize]))
-    .map_err(|err| err.code().0 as u32 & 0xFFFF)
+    standard_query(&mut buffer, STORAGE_DEVICE_TEMPERATURE_PROPERTY);
+    let length = query_storage_property(handle, &mut buffer, STANDARD_QUERY_LEN)?;
+    Ok(parse_temperature_descriptor(&buffer[..length]))
 }
 
 fn query_nvme_health_smart(handle: HANDLE) -> Result<Option<DiskSmartInfo>, u32> {
@@ -475,8 +449,7 @@ fn query_nvme_health_smart(handle: HANDLE) -> Result<Option<DiskSmartInfo>, u32>
     const LOG_LEN: usize = 512;
     let mut buf = [0u8; QUERY_HEADER_LEN + PROTO_DATA_LEN + LOG_LEN];
 
-    buf[0..4].copy_from_slice(&STORAGE_ADAPTER_PROTOCOL_SPECIFIC_PROPERTY.to_ne_bytes());
-    buf[4..8].copy_from_slice(&PROPERTY_STANDARD_QUERY.to_ne_bytes());
+    standard_query(&mut buf, STORAGE_ADAPTER_PROTOCOL_SPECIFIC_PROPERTY);
     buf[8..12].copy_from_slice(&PROTOCOL_TYPE_NVME.to_ne_bytes());
     buf[12..16].copy_from_slice(&NVME_DATA_TYPE_LOG_PAGE.to_ne_bytes());
     buf[16..20].copy_from_slice(&NVME_LOG_PAGE_HEALTH_INFO.to_ne_bytes());
@@ -484,29 +457,11 @@ fn query_nvme_health_smart(handle: HANDLE) -> Result<Option<DiskSmartInfo>, u32>
     buf[24..28].copy_from_slice(&(PROTO_DATA_LEN as u32).to_ne_bytes());
     buf[28..32].copy_from_slice(&(LOG_LEN as u32).to_ne_bytes());
 
-    let mut bytes_returned: u32 = 0;
-    unsafe {
-        DeviceIoControl(
-            handle,
-            IOCTL_STORAGE_QUERY_PROPERTY,
-            Some(buf.as_ptr().cast::<c_void>()),
-            buf.len() as u32,
-            Some(buf.as_mut_ptr().cast::<c_void>()),
-            buf.len() as u32,
-            Some(&mut bytes_returned),
-            None,
-        )
-    }
-    .map(|()| {
-        let len = bytes_returned as usize;
-        let offset = QUERY_HEADER_LEN + PROTO_DATA_LEN;
-        if len >= offset + 192 {
-            parse_nvme_health_log(&buf[offset..len])
-        } else {
-            None
-        }
-    })
-    .map_err(|err| err.code().0 as u32 & 0xFFFF)
+    let length = query_storage_property(handle, &mut buf, usize::MAX)?;
+    let offset = QUERY_HEADER_LEN + PROTO_DATA_LEN;
+    Ok((length >= offset + 192)
+        .then(|| parse_nvme_health_log(&buf[offset..length]))
+        .flatten())
 }
 
 /// Read the lower 64 bits of a 128-bit little-endian NVMe health counter.

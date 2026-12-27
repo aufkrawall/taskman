@@ -20,17 +20,19 @@ use windows::Wdk::Storage::FileSystem::{
     FILE_POSITION_INFORMATION, FilePositionInformation, NtQueryInformationFile,
 };
 use windows::Wdk::System::SystemInformation::SystemProcessInformation;
-use windows::Wdk::System::Threading::{NtQueryInformationProcess, PROCESSINFOCLASS};
-use windows::Win32::Foundation::{CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
+use windows::Wdk::System::Threading::PROCESSINFOCLASS;
+use windows::Win32::Foundation::{DUPLICATE_SAME_ACCESS, HANDLE};
 use windows::Win32::Storage::FileSystem::{
     FILE_NAME_NORMALIZED, FILE_STANDARD_INFO, FILE_TYPE_DISK, FileStandardInfo,
-    GETFINALPATHNAMEBYHANDLE_FLAGS, GetFileInformationByHandleEx, GetFileType,
-    GetFinalPathNameByHandleW, VOLUME_NAME_DOS,
+    GETFINALPATHNAMEBYHANDLE_FLAGS, VOLUME_NAME_DOS,
 };
 use windows::Win32::System::IO::IO_STATUS_BLOCK;
 use windows::Win32::System::Threading as th;
 use windows::Win32::System::WindowsProgramming::PUBLIC_OBJECT_BASIC_INFORMATION;
 
+use super::win32::api::{GetFileType, GetProcessId, GetProcessIoCounters};
+use super::win32::buffer::{pod, read_unaligned};
+use super::win32::{AlignedBuf, OwnedHandle, RawWin32, file, handle, info};
 use crate::actions::{
     FileIoAccounting, FileIoAccountingState, ProcessFileIo, ProcessFileIoSnapshot,
 };
@@ -47,6 +49,7 @@ const GENERIC_WRITE: u32 = 0x4000_0000;
 const OBJ_KERNEL_HANDLE: u32 = 0x0000_0200;
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct ProcessHandleSnapshotInformation {
     number_of_handles: usize,
     reserved: usize,
@@ -209,11 +212,7 @@ fn query_process_io_fallback(
         )
     {
         let mut io_counters = th::IO_COUNTERS::default();
-        let ok = unsafe { th::GetProcessIoCounters(h, &mut io_counters) }.is_ok();
-        unsafe {
-            let _ = CloseHandle(h);
-        }
-        if ok {
+        if GetProcessIoCounters(h.raw(), &mut io_counters).is_ok() {
             return Ok((
                 Some(io_counters.ReadTransferCount),
                 Some(io_counters.WriteTransferCount),
@@ -248,8 +247,7 @@ pub fn list_process_file_io(
         match open_result {
             Ok(h_process) => {
                 let mut io_counters = th::IO_COUNTERS::default();
-                let has_counters =
-                    unsafe { th::GetProcessIoCounters(h_process, &mut io_counters) }.is_ok();
+                let has_counters = GetProcessIoCounters(h_process.raw(), &mut io_counters).is_ok();
                 let (cr, cw) = if has_counters {
                     (
                         Some(io_counters.ReadTransferCount),
@@ -258,11 +256,7 @@ pub fn list_process_file_io(
                 } else {
                     (None, None)
                 };
-                let result = enumerate_process_files(h_process);
-                unsafe {
-                    let _ = CloseHandle(h_process);
-                }
-                let result = result?;
+                let result = enumerate_process_files(h_process.raw())?;
                 (result.files, cr, cw, result.complete)
             }
             Err(error) => {
@@ -307,26 +301,18 @@ struct FileEnumeration {
 }
 
 fn enumerate_process_files(h_process: HANDLE) -> Result<FileEnumeration> {
-    let mut buf = vec![0u8; 64 * 1024];
+    let mut buf = AlignedBuf::zeroed(64 * 1024);
     loop {
-        let mut written: u32 = 0;
-        let status = unsafe {
-            NtQueryInformationProcess(
-                h_process,
-                PROCESS_HANDLE_INFORMATION,
-                buf.as_mut_ptr().cast(),
-                buf.len() as u32,
-                &mut written,
-            )
-        };
+        let (status, written) =
+            info::nt_process_bytes(h_process, PROCESS_HANDLE_INFORMATION, &mut buf);
         if status.0 == 0 {
-            buf.truncate(written as usize);
+            buf.resize(written.min(buf.len()));
             break;
         }
         // STATUS_INFO_LENGTH_MISMATCH (0xC0000004) or STATUS_BUFFER_OVERFLOW (0x80000005)
         if status.0 == 0xC000_0004u32 as i32 || status.0 == 0x8000_0005u32 as i32 {
-            let next_size = if written > buf.len() as u32 {
-                written as usize + 16384
+            let next_size = if written > buf.len() {
+                written + 16384
             } else {
                 buf.len() * 2
             };
@@ -336,7 +322,7 @@ fn enumerate_process_files(h_process: HANDLE) -> Result<FileEnumeration> {
                     "handle table exceeds budget",
                 ));
             }
-            buf.resize(next_size, 0);
+            buf.resize(next_size);
         } else {
             return Err(TmError::platform(
                 "NtQueryInformationProcess(ProcessHandleInformation)",
@@ -346,37 +332,21 @@ fn enumerate_process_files(h_process: HANDLE) -> Result<FileEnumeration> {
     }
 
     let header_size = std::mem::size_of::<ProcessHandleSnapshotInformation>();
-    let entry_size = std::mem::size_of::<ProcessHandleTableEntryInfo>();
-    if buf.len() < header_size {
+    let Some(header) = buf.record::<ProcessHandleSnapshotInformation>(0) else {
         return Ok(FileEnumeration {
             files: Vec::new(),
             complete: false,
         });
-    }
-
-    // The snapshot arrives in a byte buffer, so its records are only
-    // byte-aligned: they are read out unaligned instead of by reference, which
-    // would require an alignment `Vec<u8>` does not guarantee.
-    let header = unsafe {
-        buf.as_ptr()
-            .cast::<ProcessHandleSnapshotInformation>()
-            .read_unaligned()
     };
-    let max_entries = (buf.len() - header_size) / entry_size;
-    let count = header.number_of_handles.min(max_entries);
+    let count = header
+        .number_of_handles
+        .min(buf.capacity_for::<ProcessHandleTableEntryInfo>(header_size));
+    let entries: &[ProcessHandleTableEntryInfo] =
+        buf.records(header_size, count).unwrap_or_default();
 
-    let entries_ptr = unsafe {
-        buf.as_ptr()
-            .add(header_size)
-            .cast::<ProcessHandleTableEntryInfo>()
-    };
-    let current_proc = unsafe { th::GetCurrentProcess() };
     // `inspect_handle` may only ask `GetFileType` about the handle when the
     // table being walked is this process's own; see `may_probe_local_handle_table`.
-    let probe_locally =
-        may_probe_local_handle_table(unsafe { th::GetProcessId(h_process) }, unsafe {
-            th::GetCurrentProcessId()
-        });
+    let probe_locally = may_probe_local_handle_table(GetProcessId(h_process), std::process::id());
 
     let mut map: HashMap<String, ProcessFileIo> = HashMap::new();
     let mut path_buf = vec![0u16; 1024];
@@ -389,28 +359,22 @@ fn enumerate_process_files(h_process: HANDLE) -> Result<FileEnumeration> {
     let complete = count == header.number_of_handles;
     let mut unreadable = 0usize;
 
-    for i in 0..count {
-        let entry = unsafe { entries_ptr.add(i).read_unaligned() };
+    for entry in entries {
         if entry.handle_value == 0 || entry.handle_attributes & OBJ_KERNEL_HANDLE != 0 {
             continue;
         }
-        let facts = match inspect_handle(
-            h_process,
-            current_proc,
-            entry.handle_value,
-            probe_locally,
-            &mut path_buf,
-        ) {
-            Ok(Some(facts)) => facts,
-            Ok(None) => continue,
-            Err(()) => {
-                // A handle this process will not let us duplicate is normal: it
-                // is not a file we can report, and it is not a gap in the
-                // enumeration either.
-                unreadable += 1;
-                continue;
-            }
-        };
+        let facts =
+            match inspect_handle(h_process, entry.handle_value, probe_locally, &mut path_buf) {
+                Ok(Some(facts)) => facts,
+                Ok(None) => continue,
+                Err(()) => {
+                    // A handle this process will not let us duplicate is normal: it
+                    // is not a file we can report, and it is not a gap in the
+                    // enumeration either.
+                    unreadable += 1;
+                    continue;
+                }
+            };
         if !facts.complete {
             // The file was identified; only some of its details could not be
             // read, and those fields are already `None`.
@@ -509,7 +473,6 @@ fn may_probe_local_handle_table(enumerated_pid: u32, self_pid: u32) -> bool {
 /// pre-copy type probe that is only valid for this process's own handles.
 fn inspect_handle(
     h_process: HANDLE,
-    current_proc: HANDLE,
     handle_value: usize,
     probe_locally: bool,
     path_buf: &mut [u16],
@@ -519,29 +482,11 @@ fn inspect_handle(
     // non-duplicable special handle must not turn a complete file walk into an
     // incomplete one, so skip what is already known not to be a disk file.
     // Only this process's table can answer that (see the doc above).
-    if probe_locally && unsafe { GetFileType(source) } != FILE_TYPE_DISK {
+    if probe_locally && GetFileType(source) != FILE_TYPE_DISK {
         return Ok(None);
     }
-    let mut dup = HANDLE::default();
-    let ok = unsafe {
-        DuplicateHandle(
-            h_process,
-            source,
-            current_proc,
-            &mut dup,
-            0,
-            false,
-            DUPLICATE_SAME_ACCESS,
-        )
-    };
-    if ok.is_err() || dup.is_invalid() {
-        return Err(());
-    }
-    let facts = inspect_duplicated_handle(dup, path_buf);
-    unsafe {
-        let _ = CloseHandle(dup);
-    }
-    facts
+    let dup = handle::duplicate_here(h_process, source, 0, DUPLICATE_SAME_ACCESS).map_err(drop)?;
+    inspect_duplicated_handle(dup.raw(), path_buf)
 }
 
 fn inspect_duplicated_handle(
@@ -549,31 +494,18 @@ fn inspect_duplicated_handle(
     path_buf: &mut [u16],
 ) -> HandleInspection<Option<HandleFacts>> {
     // Only disk files; strictly avoid named pipes, sockets, or devices that could hang.
-    if unsafe { GetFileType(dup) } != FILE_TYPE_DISK {
+    if GetFileType(dup) != FILE_TYPE_DISK {
         return Ok(None);
     }
 
     let path_flags = GETFINALPATHNAMEBYHANDLE_FLAGS(FILE_NAME_NORMALIZED.0 | VOLUME_NAME_DOS.0);
-    let len = unsafe { GetFinalPathNameByHandleW(dup, path_buf, path_flags) } as usize;
-    if len == 0 || len >= path_buf.len() {
-        return Err(());
-    }
-    let path = strip_verbatim(&String::from_utf16_lossy(&path_buf[..len]));
+    let path = strip_verbatim(&file::final_path(dup, path_flags, path_buf).ok_or(())?);
 
-    let mut std_info = FILE_STANDARD_INFO::default();
-    let std_ok = unsafe {
-        GetFileInformationByHandleEx(
-            dup,
-            FileStandardInfo,
-            (&raw mut std_info).cast(),
-            std::mem::size_of::<FILE_STANDARD_INFO>() as u32,
-        )
-    }
-    .is_ok();
-    if std_ok && std_info.Directory != 0 {
+    let std_info: Option<FILE_STANDARD_INFO> = info::file_information(dup, FileStandardInfo).ok();
+    if std_info.is_some_and(|info| info.Directory != 0) {
         return Ok(None);
     }
-    let file_size = std_ok.then(|| std_info.EndOfFile.max(0) as u64);
+    let file_size = std_info.map(|info| info.EndOfFile.max(0) as u64);
     let offset = query_file_position(dup);
     let granted_access = query_granted_access(dup);
 
@@ -582,7 +514,7 @@ fn inspect_duplicated_handle(
         offset,
         file_size,
         granted_access,
-        complete: std_ok && offset.is_some() && granted_access.is_some(),
+        complete: std_info.is_some() && offset.is_some() && granted_access.is_some(),
     }))
 }
 
@@ -593,6 +525,9 @@ fn inspect_duplicated_handle(
 fn query_file_position(handle: HANDLE) -> Option<u64> {
     let mut iosb = IO_STATUS_BLOCK::default();
     let mut info = FILE_POSITION_INFORMATION::default();
+    // SAFETY: the pointer and the size describe `info`, and `iosb` is a live
+    // output. The query completes before it returns: file objects opened for
+    // asynchronous access report their position without any I/O.
     let status = unsafe {
         NtQueryInformationFile(
             handle,
@@ -609,6 +544,7 @@ fn query_file_position(handle: HANDLE) -> Option<u64> {
 /// `DUPLICATE_SAME_ACCESS` carries exactly the source handle's access.
 fn query_granted_access(handle: HANDLE) -> Option<u32> {
     let mut info = PUBLIC_OBJECT_BASIC_INFORMATION::default();
+    // SAFETY: the pointer and the size describe `info`.
     let status = unsafe {
         NtQueryObject(
             Some(handle),
@@ -630,6 +566,7 @@ const SYSTEM_EXTENDED_HANDLE_INFORMATION:
 
 /// Header of a `SystemExtendedHandleInformation` answer.
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct SystemHandleInformationEx {
     number_of_handles: usize,
     reserved: usize,
@@ -647,6 +584,13 @@ struct SystemHandleTableEntryInfoEx {
     object_type_index: u16,
     handle_attributes: u32,
     reserved: u32,
+}
+
+pod! {
+    ProcessHandleSnapshotInformation,
+    ProcessHandleTableEntryInfo,
+    SystemHandleInformationEx,
+    SystemHandleTableEntryInfoEx,
 }
 
 /// One handle of the system handle table: who holds it, its value, its type
@@ -678,36 +622,21 @@ fn system_handle_objects() -> Option<Vec<HandleObject>> {
 fn parse_handle_objects(buf: &[u8]) -> Option<Vec<HandleObject>> {
     let header_size = std::mem::size_of::<SystemHandleInformationEx>();
     let entry_size = std::mem::size_of::<SystemHandleTableEntryInfoEx>();
-    if buf.len() < header_size {
-        return None;
-    }
-    // SAFETY: bounds checked above; the read is unaligned because a byte
-    // buffer guarantees no alignment.
-    let header = unsafe {
-        buf.as_ptr()
-            .cast::<SystemHandleInformationEx>()
-            .read_unaligned()
-    };
-    let count = header
-        .number_of_handles
-        .min((buf.len() - header_size) / entry_size);
-    let mut handles = Vec::with_capacity(count);
-    for index in 0..count {
-        // SAFETY: `count` was clamped to the entries the buffer holds.
-        let entry = unsafe {
-            buf.as_ptr()
-                .add(header_size + index * entry_size)
-                .cast::<SystemHandleTableEntryInfoEx>()
-                .read_unaligned()
-        };
-        handles.push(HandleObject {
-            pid: entry.unique_process_id,
-            handle_value: entry.handle_value,
-            object_type_index: entry.object_type_index,
-            object: entry.object as u64,
-        });
-    }
-    Some(handles)
+    // Read out unaligned: the answer is in a byte buffer.
+    let header: SystemHandleInformationEx = read_unaligned(buf)?;
+    Some(
+        buf[header_size..]
+            .chunks_exact(entry_size)
+            .take(header.number_of_handles)
+            .filter_map(read_unaligned::<SystemHandleTableEntryInfoEx>)
+            .map(|entry| HandleObject {
+                pid: entry.unique_process_id,
+                handle_value: entry.handle_value,
+                object_type_index: entry.object_type_index,
+                object: entry.object as u64,
+            })
+            .collect(),
+    )
 }
 
 /// Name the open FILE objects of `pid` by their kernel address.
@@ -789,10 +718,9 @@ pub(super) fn name_file_objects(
     ) else {
         return Vec::new();
     };
-    let current_proc = unsafe { th::GetCurrentProcess() };
     let mut path_buf = vec![0u16; 1024];
     // (object the target's handle named, our duplicate, its path)
-    let mut named: Vec<(u64, HANDLE, String)> = Vec::new();
+    let mut named: Vec<(u64, OwnedHandle, String)> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for candidate in candidates {
         if !seen.insert(candidate.object) {
@@ -800,31 +728,15 @@ pub(super) fn name_file_objects(
             continue;
         }
         let source = HANDLE(candidate.handle_value as *mut core::ffi::c_void);
-        let mut dup = HANDLE::default();
-        let ok = unsafe {
-            DuplicateHandle(
-                h_process,
-                source,
-                current_proc,
-                &mut dup,
-                0,
-                false,
-                DUPLICATE_SAME_ACCESS,
-            )
-        };
-        if ok.is_err() || dup.is_invalid() {
+        let Ok(dup) = handle::duplicate_here(h_process.raw(), source, 0, DUPLICATE_SAME_ACCESS)
+        else {
             continue;
-        }
-        match inspect_duplicated_handle(dup, &mut path_buf) {
-            Ok(Some(facts)) => named.push((candidate.object, dup, facts.path)),
-            _ => unsafe {
-                let _ = CloseHandle(dup);
-            },
+        };
+        if let Ok(Some(facts)) = inspect_duplicated_handle(dup.raw(), &mut path_buf) {
+            named.push((candidate.object, dup, facts.path));
         }
     }
-    unsafe {
-        let _ = CloseHandle(h_process);
-    }
+    drop(h_process);
     // The verification read: our duplicates must refer to the objects the
     // target's handles named when the table was first read.
     let verified: std::collections::HashMap<usize, u64> = system_handle_objects()
@@ -836,13 +748,10 @@ pub(super) fn name_file_objects(
     let mut answer = Vec::with_capacity(named.len());
     let mut stale = 0usize;
     for (object, dup, path) in named {
-        if verified.get(&(dup.0 as usize)) == Some(&object) {
+        if verified.get(&(dup.raw().0 as usize)) == Some(&object) {
             answer.push((object, path));
         } else {
             stale += 1;
-        }
-        unsafe {
-            let _ = CloseHandle(dup);
         }
     }
     if stale > 0 {
@@ -1001,17 +910,11 @@ mod tests {
 
         // The access must be the handle's own (write-only here), not whatever
         // a possibly stale snapshot entry recorded for the same handle value.
-        let current = unsafe { th::GetCurrentProcess() };
+        let current = super::super::win32::api::GetCurrentProcess();
         let mut path_buf = vec![0u16; 1024];
-        let facts = inspect_handle(
-            current,
-            current,
-            file.as_raw_handle() as usize,
-            true,
-            &mut path_buf,
-        )
-        .expect("open disk file inspection")
-        .expect("open disk file must be inspectable");
+        let facts = inspect_handle(current, file.as_raw_handle() as usize, true, &mut path_buf)
+            .expect("open disk file inspection")
+            .expect("open disk file must be inspectable");
         assert!(facts.path.ends_with(&test_name));
         assert_eq!(access_flags(facts.granted_access), (false, true));
         assert_eq!(facts.offset, Some(300));
@@ -1019,15 +922,9 @@ mod tests {
 
         // Reading the position is a query: the target's position is untouched.
         file.write_all(&[9u8; 10]).unwrap();
-        let facts = inspect_handle(
-            current,
-            current,
-            file.as_raw_handle() as usize,
-            true,
-            &mut path_buf,
-        )
-        .expect("open disk file inspection")
-        .expect("open disk file must be inspectable");
+        let facts = inspect_handle(current, file.as_raw_handle() as usize, true, &mut path_buf)
+            .expect("open disk file inspection")
+            .expect("open disk file must be inspectable");
         assert_eq!(facts.offset, Some(310));
 
         drop(file);

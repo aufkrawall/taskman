@@ -7,13 +7,11 @@ pub struct Staging(PathBuf);
 
 impl Staging {
     pub fn create() -> Result<Self> {
-        use windows::Win32::System::Com::CoCreateGuid;
-
         let parent = crate::win::install_dir()?
             .parent()
             .ok_or_else(|| TmError::platform("staging identity", "install dir has no parent"))?
             .to_path_buf();
-        let guid = unsafe { CoCreateGuid() }
+        let guid = tm_platform::win::win32::api::CoCreateGuid()
             .map_err(|e| TmError::platform("staging identity", e.to_string()))?;
         let path = parent.join(format!(".TaskMan-setup-{guid:?}"));
         crate::win::create_protected_dir(&path)?;

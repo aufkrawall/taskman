@@ -100,7 +100,7 @@ fn validate_autostart_directory(path: &Path) -> Result<()> {
             "autostart path is not a real directory",
         ));
     }
-    if metadata.uid() != unsafe { libc::geteuid() } {
+    if metadata.uid() != rustix::process::geteuid().as_raw() {
         return Err(TmError::platform(
             "XDG autostart",
             "autostart directory is owned by another user",
@@ -314,28 +314,8 @@ fn write_owned_entry(path: &Path, contents: &str) -> Result<()> {
 }
 
 fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-
-    let from = CString::new(from.as_os_str().as_bytes())
-        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
-    let to = CString::new(to.as_os_str().as_bytes())
-        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
-    let result = unsafe {
-        libc::syscall(
-            libc::SYS_renameat2,
-            libc::AT_FDCWD,
-            from.as_ptr(),
-            libc::AT_FDCWD,
-            to.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    };
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    Ok(renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE)?)
 }
 
 fn remove_owned_entry(path: &Path) -> Result<()> {
@@ -383,8 +363,7 @@ fn validate_owned_regular_file(file: &File) -> Result<()> {
             "entry is not a regular file",
         ));
     }
-    // SAFETY: geteuid has no pointer arguments and cannot fail.
-    let effective_uid = unsafe { libc::geteuid() };
+    let effective_uid = rustix::process::geteuid().as_raw();
     if metadata.uid() != effective_uid {
         return Err(TmError::platform(
             "XDG autostart",

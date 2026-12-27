@@ -18,8 +18,10 @@
 
 use super::process_connections::process_socket_inodes;
 use crate::linux_net_accounting::{self as accounting, TcpAccountant, TcpSocket};
+use rustix::net::sockopt::{Timeout, set_socket_timeout};
+use rustix::net::{AddressFamily, RecvFlags, SendFlags, SocketFlags, SocketType, netlink};
 use std::collections::{HashMap, HashSet};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::OwnedFd;
 use std::time::{Duration, Instant};
 
 /// Delay before a failed owner lookup is repeated, doubled per failure. The
@@ -28,7 +30,7 @@ const OWNER_RETRY_FIRST: Duration = Duration::from_secs(2);
 const OWNER_RETRY_MAX: Duration = Duration::from_secs(60);
 
 /// A dump that does not finish within this long is abandoned for the tick.
-const RECV_TIMEOUT_US: u32 = 500_000;
+const RECV_TIMEOUT: Duration = Duration::from_micros(500_000);
 
 /// Bytes each process received and sent in the last window.
 pub(super) type Window = HashMap<u32, (u64, u64)>;
@@ -196,19 +198,7 @@ impl ProcessNet {
         for family in [libc::AF_INET as u8, libc::AF_INET6 as u8] {
             self.sequence = self.sequence.wrapping_add(1);
             let request = accounting::tcp_dump_request(family, self.sequence);
-            // SAFETY: `socket` is a live netlink socket and `request` a fully
-            // initialized buffer of the length passed.
-            let sent = unsafe {
-                libc::send(
-                    socket.as_raw_fd(),
-                    request.as_ptr().cast(),
-                    request.len(),
-                    0,
-                )
-            };
-            if sent < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
+            rustix::net::send(&socket, &request, SendFlags::empty())?;
             receive_dump(&socket, &mut sockets)?;
         }
         Ok(sockets)
@@ -216,66 +206,29 @@ impl ProcessNet {
 }
 
 fn open_sock_diag() -> std::io::Result<OwnedFd> {
-    // SAFETY: no pointer arguments; returns an owned descriptor or -1.
-    let raw = unsafe {
-        libc::socket(
-            libc::AF_NETLINK,
-            libc::SOCK_DGRAM | libc::SOCK_CLOEXEC,
-            libc::NETLINK_SOCK_DIAG,
-        )
-    };
-    if raw < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: `raw` is a fresh descriptor owned by nobody else.
-    let socket = unsafe { OwnedFd::from_raw_fd(raw) };
-    let timeout = libc::timeval {
-        tv_sec: 0,
-        // The field's type differs between C libraries.
-        tv_usec: RECV_TIMEOUT_US as _,
-    };
-    // SAFETY: `timeout` is a valid `timeval` for the duration of the call.
-    let set = unsafe {
-        libc::setsockopt(
-            socket.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_RCVTIMEO,
-            (&timeout as *const libc::timeval).cast(),
-            std::mem::size_of::<libc::timeval>() as libc::socklen_t,
-        )
-    };
-    if set < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
+    let socket = rustix::net::socket_with(
+        AddressFamily::NETLINK,
+        SocketType::DGRAM,
+        SocketFlags::CLOEXEC,
+        Some(netlink::SOCK_DIAG),
+    )?;
+    set_socket_timeout(&socket, Timeout::Recv, Some(RECV_TIMEOUT))?;
     Ok(socket)
 }
 
 fn receive_dump(socket: &OwnedFd, out: &mut Vec<TcpSocket>) -> std::io::Result<()> {
     let mut buffer = vec![0u8; 64 * 1024];
     loop {
-        // SAFETY: `buffer` is writable for its whole length.
-        let received = unsafe {
-            libc::recv(
-                socket.as_raw_fd(),
-                buffer.as_mut_ptr().cast(),
-                buffer.len(),
-                0,
-            )
-        };
-        if received < 0 {
-            let error = std::io::Error::last_os_error();
-            if error.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(error);
-        }
+        let (received, _) = rustix::io::retry_on_intr(|| {
+            rustix::net::recv(socket, &mut buffer[..], RecvFlags::empty())
+        })?;
         if received == 0 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
                 "sock_diag closed the dump early",
             ));
         }
-        let chunk = accounting::decode_dump(&buffer[..received as usize]);
+        let chunk = accounting::decode_dump(&buffer[..received]);
         out.extend(chunk.sockets);
         if let Some(code) = chunk.error {
             return Err(std::io::Error::from_raw_os_error(-code));

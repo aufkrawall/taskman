@@ -49,10 +49,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::win::win32::{api::GetSystemInfo, info::nt_system_bytes};
 use windows::Wdk::System::SystemInformation::{
-    NtQuerySystemInformation, SystemProcessInformation, SystemProcessorPerformanceInformation,
+    SystemProcessInformation, SystemProcessorPerformanceInformation,
 };
-use windows::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
+use windows::Win32::System::SystemInformation::SYSTEM_INFO;
 use windows::Win32::System::WindowsProgramming::{
     SYSTEM_PROCESS_INFORMATION, SYSTEM_THREAD_INFORMATION,
 };
@@ -509,17 +510,9 @@ impl CpuLoadAccountant {
         class: windows::Wdk::System::SystemInformation::SYSTEM_INFORMATION_CLASS,
     ) -> Option<usize> {
         loop {
-            let mut retlen: u32 = 0;
-            let status = unsafe {
-                NtQuerySystemInformation(
-                    class,
-                    buf.as_mut_ptr().cast(),
-                    buf.len() as u32,
-                    &mut retlen,
-                )
-            };
+            let (status, length) = nt_system_bytes(class, buf);
             if status.0 == STATUS_SUCCESS {
-                return Some(retlen.min(buf.len() as u32) as usize);
+                return Some(length.min(buf.len()));
             }
             if status.0 != STATUS_INFO_LENGTH_MISMATCH || buf.len() >= MAX_BUFFER_BYTES {
                 tracing::debug!(status = status.0, "NtQuerySystemInformation failed");
@@ -550,36 +543,21 @@ impl CpuLoadAccountant {
         let nb_cpu = logical_processor_count();
 
         self.core_buf.resize(24, 0);
-        let mut retlen: u32 = 0;
-        let status = unsafe {
-            NtQuerySystemInformation(
-                SystemProcessorPerformanceInformation,
-                self.core_buf.as_mut_ptr().cast(),
-                self.core_buf.len() as u32,
-                &mut retlen,
-            )
-        };
-        if status.0 == STATUS_INFO_LENGTH_MISMATCH && retlen >= 24 {
-            self.core_buf.resize(retlen as usize, 0);
-            let mut r2: u32 = 0;
-            let st2 = unsafe {
-                NtQuerySystemInformation(
-                    SystemProcessorPerformanceInformation,
-                    self.core_buf.as_mut_ptr().cast(),
-                    self.core_buf.len() as u32,
-                    &mut r2,
-                )
-            };
+        let class = SystemProcessorPerformanceInformation;
+        let (status, needed) = nt_system_bytes(class, &mut self.core_buf);
+        if status.0 == STATUS_INFO_LENGTH_MISMATCH && needed >= 24 {
+            self.core_buf.resize(needed, 0);
+            let (st2, written) = nt_system_bytes(class, &mut self.core_buf);
             if st2.0 == STATUS_SUCCESS {
-                let written = (r2 as usize).min(self.core_buf.len());
+                let written = written.min(self.core_buf.len());
                 return parse_cores(&self.core_buf, written, nb_cpu);
             }
             tracing::debug!(status = st2.0, "core perf query at probed size failed");
             return None;
         }
-        if status.0 == STATUS_SUCCESS && retlen >= 24 {
+        if status.0 == STATUS_SUCCESS && needed >= 24 {
             // Exotic build accepted the tiny buffer; use what it gave us.
-            return parse_cores(&self.core_buf, retlen as usize, nb_cpu);
+            return parse_cores(&self.core_buf, needed.min(self.core_buf.len()), nb_cpu);
         }
         tracing::debug!(status = status.0, "core perf probe failed");
         None
@@ -1232,7 +1210,7 @@ fn nonneg(v: i64) -> u64 {
 /// reports (`GetSystemInfo`), keeping per-core indices consistent app-wide.
 fn logical_processor_count() -> usize {
     let mut si = SYSTEM_INFO::default();
-    unsafe { GetSystemInfo(&mut si) };
+    GetSystemInfo(&mut si);
     (si.dwNumberOfProcessors as usize).max(1)
 }
 

@@ -7,16 +7,20 @@ use super::occlusion::collect_topmost_occluder_tids;
 use super::occlusion::is_topmost_location_candidate;
 use super::window::WindowCtx;
 use super::zorder::repair_live_taskbar_order;
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
-use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
-use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+use crate::win::win32::api::{
+    GetCurrentThreadId, GetForegroundWindow, GetWindowLongPtrW, GetWindowThreadProcessId, IsChild,
+    IsWindowVisible, UnhookWinEvent,
+};
+use crate::win::win32::info::window_attribute;
+use crate::win::win32::window::{on_win_event, post};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Dwm::DWMWA_CLOAKED;
+use windows::Win32::UI::Accessibility::HWINEVENTHOOK;
 use windows::Win32::UI::WindowsAndMessaging::{
     EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE,
     EVENT_OBJECT_REORDER, EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND,
     EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, GWL_STYLE,
-    GetForegroundWindow, GetWindowLongPtrW, GetWindowThreadProcessId, IsChild, IsWindowVisible,
-    OBJID_WINDOW, PostMessageW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WS_CHILD,
+    OBJID_WINDOW, WINEVENT_SKIPOWNPROCESS, WS_CHILD,
 };
 
 /// Global HWNDs and coalescing flags so WinEvent hooks (which carry no
@@ -73,9 +77,7 @@ pub(super) fn post_refresh() {
     let raw = LIVE_HWND.load(std::sync::atomic::Ordering::Acquire);
     if raw != 0 && !REFRESH_PENDING.swap(true, std::sync::atomic::Ordering::AcqRel) {
         let target = HWND(raw as *mut std::ffi::c_void);
-        let posted =
-            unsafe { PostMessageW(Some(target), WM_APP_REFRESH, WPARAM(0), LPARAM(0)).is_ok() };
-        if !posted {
+        if post(target, WM_APP_REFRESH).is_err() {
             REFRESH_PENDING.store(false, std::sync::atomic::Ordering::Release);
         }
     }
@@ -88,9 +90,7 @@ impl WindowCtx {
         LIVE_TRAY_HWND.store(0, std::sync::atomic::Ordering::Release);
         LIVE_OCCLUDER_HWND.store(0, std::sync::atomic::Ordering::Release);
         if !self.fg_loc_hook.is_invalid() {
-            unsafe {
-                let _ = UnhookWinEvent(self.fg_loc_hook);
-            }
+            let _ = UnhookWinEvent(self.fg_loc_hook);
             self.fg_loc_hook = HWINEVENTHOOK::default();
         }
         for hook in [
@@ -99,23 +99,17 @@ impl WindowCtx {
             &mut self.fs_cloak_hook,
         ] {
             if !hook.is_invalid() {
-                unsafe {
-                    let _ = UnhookWinEvent(*hook);
-                }
+                let _ = UnhookWinEvent(*hook);
                 *hook = HWINEVENTHOOK::default();
             }
         }
         if !self.tray_hook.is_invalid() {
-            unsafe {
-                let _ = UnhookWinEvent(self.tray_hook);
-            }
+            let _ = UnhookWinEvent(self.tray_hook);
             self.tray_hook = HWINEVENTHOOK::default();
         }
         for (_, hook) in self.topmost_hooks.drain(..) {
             if !hook.is_invalid() {
-                unsafe {
-                    let _ = UnhookWinEvent(hook);
-                }
+                let _ = UnhookWinEvent(hook);
             }
         }
         self.tracked_fg_tid = 0;
@@ -128,9 +122,9 @@ impl WindowCtx {
         let tid = if fs_hwnd.0.is_null() {
             0
         } else {
-            unsafe { GetWindowThreadProcessId(fs_hwnd, None) }
+            GetWindowThreadProcessId(fs_hwnd, None)
         };
-        let self_tid = unsafe { GetCurrentThreadId() };
+        let self_tid = GetCurrentThreadId();
         let target_tid = if tid != 0 && tid != self_tid { tid } else { 0 };
         if target_tid == self.tracked_fs_tid {
             return;
@@ -141,24 +135,14 @@ impl WindowCtx {
             &mut self.fs_cloak_hook,
         ] {
             if !hook.is_invalid() {
-                unsafe {
-                    let _ = UnhookWinEvent(*hook);
-                }
+                let _ = UnhookWinEvent(*hook);
                 *hook = HWINEVENTHOOK::default();
             }
         }
         self.tracked_fs_tid = target_tid;
         if target_tid != 0 {
-            let install_fs_hook = |min_ev: u32, max_ev: u32| unsafe {
-                SetWinEventHook(
-                    min_ev,
-                    max_ev,
-                    None,
-                    Some(fs_location_event_proc),
-                    0,
-                    target_tid,
-                    WINEVENT_OUTOFCONTEXT,
-                )
+            let install_fs_hook = |min_ev: u32, max_ev: u32| {
+                on_win_event(min_ev..=max_ev, fs_location_event_proc, target_tid, 0)
             };
             self.fs_lifecycle_hook = install_fs_hook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE);
             self.fs_cloak_hook = install_fs_hook(EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED);
@@ -178,36 +162,29 @@ impl WindowCtx {
             self.tracked_fs_tid == self.tracked_fg_tid && !self.fg_loc_hook.is_invalid();
         let wanted = self.tracked_fs_tid != 0 && !covered_by_fg_hook;
         if wanted && self.fs_loc_hook.is_invalid() {
-            self.fs_loc_hook = unsafe {
-                SetWinEventHook(
-                    EVENT_OBJECT_LOCATIONCHANGE,
-                    EVENT_OBJECT_LOCATIONCHANGE,
-                    None,
-                    Some(fs_location_event_proc),
-                    0,
-                    self.tracked_fs_tid,
-                    WINEVENT_OUTOFCONTEXT,
-                )
-            };
+            self.fs_loc_hook = on_win_event(
+                EVENT_OBJECT_LOCATIONCHANGE..=EVENT_OBJECT_LOCATIONCHANGE,
+                fs_location_event_proc,
+                self.tracked_fs_tid,
+                0,
+            );
         } else if !wanted && !self.fs_loc_hook.is_invalid() {
-            unsafe {
-                let _ = UnhookWinEvent(self.fs_loc_hook);
-            }
+            let _ = UnhookWinEvent(self.fs_loc_hook);
             self.fs_loc_hook = HWINEVENTHOOK::default();
         }
     }
 
     pub(super) fn sync_foreground_hook(&mut self) {
-        let fg = unsafe { GetForegroundWindow() };
+        let fg = GetForegroundWindow();
         LIVE_FG_HWND.store(fg.0 as isize, std::sync::atomic::Ordering::Release);
         let mut fg_pid = 0u32;
         let tid = if fg.0.is_null() {
             0
         } else {
-            unsafe { GetWindowThreadProcessId(fg, Some(&mut fg_pid)) }
+            GetWindowThreadProcessId(fg, Some(&mut fg_pid))
         };
-        let self_tid = unsafe { GetCurrentThreadId() };
-        let self_pid = unsafe { GetCurrentProcessId() };
+        let self_tid = GetCurrentThreadId();
+        let self_pid = std::process::id();
         let target_tid = foreground_hook_target_tid(tid, fg_pid, self_tid, self_pid);
         if target_tid == self.tracked_fg_tid {
             return;
@@ -215,25 +192,18 @@ impl WindowCtx {
         let previous_hook = std::mem::take(&mut self.fg_loc_hook);
         self.tracked_fg_tid = target_tid;
         if target_tid != 0 {
-            self.fg_loc_hook = unsafe {
-                SetWinEventHook(
-                    EVENT_OBJECT_LOCATIONCHANGE,
-                    EVENT_OBJECT_LOCATIONCHANGE,
-                    None,
-                    Some(fg_location_event_proc),
-                    0,
-                    target_tid,
-                    WINEVENT_OUTOFCONTEXT,
-                )
-            };
+            self.fg_loc_hook = on_win_event(
+                EVENT_OBJECT_LOCATIONCHANGE..=EVENT_OBJECT_LOCATIONCHANGE,
+                fg_location_event_proc,
+                target_tid,
+                0,
+            );
         }
         // Hand location coverage of a still-tracked fullscreen thread over
         // before dropping the old hook, so no move of it is missed.
         self.sync_fullscreen_location_hook();
         if !previous_hook.is_invalid() {
-            unsafe {
-                let _ = UnhookWinEvent(previous_hook);
-            }
+            let _ = UnhookWinEvent(previous_hook);
         }
     }
 
@@ -242,30 +212,23 @@ impl WindowCtx {
         let tid = if tray_hwnd.0.is_null() {
             0
         } else {
-            unsafe { GetWindowThreadProcessId(tray_hwnd, None) }
+            GetWindowThreadProcessId(tray_hwnd, None)
         };
         if tid == self.tracked_tray_tid {
             return;
         }
         if !self.tray_hook.is_invalid() {
-            unsafe {
-                let _ = UnhookWinEvent(self.tray_hook);
-            }
+            let _ = UnhookWinEvent(self.tray_hook);
             self.tray_hook = HWINEVENTHOOK::default();
         }
         self.tracked_tray_tid = tid;
         if tid != 0 {
-            self.tray_hook = unsafe {
-                SetWinEventHook(
-                    EVENT_OBJECT_SHOW,
-                    EVENT_OBJECT_LOCATIONCHANGE,
-                    None,
-                    Some(tray_event_proc),
-                    0,
-                    tid,
-                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-                )
-            };
+            self.tray_hook = on_win_event(
+                EVENT_OBJECT_SHOW..=EVENT_OBJECT_LOCATIONCHANGE,
+                tray_event_proc,
+                tid,
+                WINEVENT_SKIPOWNPROCESS,
+            );
         }
     }
 
@@ -286,9 +249,7 @@ impl WindowCtx {
                 true
             } else {
                 if !hook.is_invalid() {
-                    unsafe {
-                        let _ = UnhookWinEvent(hook);
-                    }
+                    let _ = UnhookWinEvent(hook);
                 }
                 false
             }
@@ -302,17 +263,12 @@ impl WindowCtx {
             {
                 continue;
             }
-            let hook = unsafe {
-                SetWinEventHook(
-                    EVENT_OBJECT_LOCATIONCHANGE,
-                    EVENT_OBJECT_LOCATIONCHANGE,
-                    None,
-                    Some(topmost_location_event_proc),
-                    0,
-                    tid,
-                    WINEVENT_OUTOFCONTEXT,
-                )
-            };
+            let hook = on_win_event(
+                EVENT_OBJECT_LOCATIONCHANGE..=EVENT_OBJECT_LOCATIONCHANGE,
+                topmost_location_event_proc,
+                tid,
+                0,
+            );
             if !hook.is_invalid() {
                 self.topmost_hooks.push((tid, hook));
             }
@@ -333,7 +289,7 @@ pub(super) fn foreground_hook_target_tid(
     }
 }
 
-pub(super) unsafe extern "system" fn fg_event_proc(
+pub(super) extern "system" fn fg_event_proc(
     _hook: HWINEVENTHOOK,
     event: u32,
     hwnd: HWND,
@@ -364,7 +320,7 @@ pub(super) unsafe extern "system" fn fg_event_proc(
     ) && (id_object != OBJID_WINDOW.0
         || id_child != 0
         || hwnd.0.is_null()
-        || (unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32 & WS_CHILD.0) != 0)
+        || (GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_CHILD.0) != 0)
     {
         return;
     }
@@ -389,7 +345,7 @@ pub(super) unsafe extern "system" fn fg_event_proc(
     post_refresh();
 }
 
-pub(super) unsafe extern "system" fn fs_location_event_proc(
+pub(super) extern "system" fn fs_location_event_proc(
     _hook: HWINEVENTHOOK,
     event: u32,
     hwnd: HWND,
@@ -410,7 +366,7 @@ pub(super) unsafe extern "system" fn fs_location_event_proc(
     }
 }
 
-pub(super) unsafe extern "system" fn fg_location_event_proc(
+pub(super) extern "system" fn fg_location_event_proc(
     _hook: HWINEVENTHOOK,
     _event: u32,
     hwnd: HWND,
@@ -434,7 +390,7 @@ pub(super) unsafe extern "system" fn fg_location_event_proc(
     }
 }
 
-pub(super) unsafe extern "system" fn topmost_location_event_proc(
+pub(super) extern "system" fn topmost_location_event_proc(
     _hook: HWINEVENTHOOK,
     event: u32,
     hwnd: HWND,
@@ -461,7 +417,7 @@ pub(super) static OWN_CLOAK_STATE: std::sync::atomic::AtomicU32 =
 /// during a virtual-desktop switch animation) was invisible in the logs. This
 /// thread-scoped hook on the widget's own thread records and logs it. The
 /// value is a `DWM_CLOAKED_*` mask: 1 = app, 2 = shell, 4 = inherited.
-pub(super) unsafe extern "system" fn own_cloak_event_proc(
+pub(super) extern "system" fn own_cloak_event_proc(
     _hook: HWINEVENTHOOK,
     event: u32,
     hwnd: HWND,
@@ -477,15 +433,7 @@ pub(super) unsafe extern "system" fn own_cloak_event_proc(
     {
         return;
     }
-    let mut cloaked: u32 = 0;
-    let _ = unsafe {
-        DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_CLOAKED,
-            (&mut cloaked as *mut u32).cast(),
-            std::mem::size_of::<u32>() as u32,
-        )
-    };
+    let cloaked: u32 = window_attribute(hwnd, DWMWA_CLOAKED).unwrap_or(0);
     OWN_CLOAK_STATE.store(cloaked, std::sync::atomic::Ordering::Release);
     tracing::debug!(
         event = if event == EVENT_OBJECT_CLOAKED {
@@ -494,26 +442,21 @@ pub(super) unsafe extern "system" fn own_cloak_event_proc(
             "uncloaked"
         },
         cloaked_mask = cloaked,
-        window_visible = unsafe { IsWindowVisible(hwnd).as_bool() },
+        window_visible = IsWindowVisible(hwnd).as_bool(),
         "taskbar monitor DWM cloak state changed (not a hide)"
     );
 }
 
 pub(super) fn install_own_cloak_hook() -> HWINEVENTHOOK {
-    unsafe {
-        SetWinEventHook(
-            EVENT_OBJECT_CLOAKED,
-            EVENT_OBJECT_UNCLOAKED,
-            None,
-            Some(own_cloak_event_proc),
-            0,
-            GetCurrentThreadId(),
-            WINEVENT_OUTOFCONTEXT,
-        )
-    }
+    on_win_event(
+        EVENT_OBJECT_CLOAKED..=EVENT_OBJECT_UNCLOAKED,
+        own_cloak_event_proc,
+        GetCurrentThreadId(),
+        0,
+    )
 }
 
-pub(super) unsafe extern "system" fn tray_event_proc(
+pub(super) extern "system" fn tray_event_proc(
     _hook: HWINEVENTHOOK,
     event: u32,
     hwnd: HWND,
@@ -527,7 +470,7 @@ pub(super) unsafe extern "system" fn tray_event_proc(
         return;
     }
     let tray_hwnd = HWND(tray as *mut std::ffi::c_void);
-    let is_tray_or_child = hwnd.0 as isize == tray || unsafe { IsChild(tray_hwnd, hwnd).as_bool() };
+    let is_tray_or_child = hwnd.0 as isize == tray || IsChild(tray_hwnd, hwnd).as_bool();
     if is_tray_or_child && taskbar_event_layout_update(event, id_object, id_child).is_some() {
         if hwnd == tray_hwnd {
             repair_live_taskbar_order();
@@ -553,22 +496,21 @@ mod tests {
     use crate::win::taskbar_monitor::test_support::{
         TestWindows, pump_until, rect, test_window_ctx, z_order_test_lock,
     };
-    use crate::win::taskbar_monitor::thread::{
-        create_elevated_monitor_window, create_monitor_window, register_window_class,
+    use crate::win::taskbar_monitor::test_support::{
+        create_test_window, destroy_test_window, elevated_monitor_window, monitor_window,
     };
-    use crate::win::taskbar_monitor::uia::ComMtaGuard;
     use crate::win::taskbar_monitor::zorder::{is_window_above, window_band};
+    use crate::win::win32::api::{GetDesktopWindow, GetShellWindow, SetWindowPos, ShowWindow};
+    use crate::win::win32::com;
+    use crate::win::win32::info::set_window_attribute;
+    use crate::win::win32::window::Message;
     use std::time::{Duration, Instant};
-    use windows::Win32::Foundation::HINSTANCE;
-    use windows::Win32::Graphics::Dwm::DwmSetWindowAttribute;
-    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::Com::COINIT_MULTITHREADED;
+
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, DispatchMessageW, GWL_EXSTYLE, GetDesktopWindow,
-        GetShellWindow, HWND_TOPMOST, MSG, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
-        SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, ShowWindow, TranslateMessage, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        GWL_EXSTYLE, HWND_TOPMOST, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, SWP_NOZORDER, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     };
-    use windows::core::{PCWSTR, w};
 
     #[test]
     fn taskbar_layout_hints_recheck_without_discarding_pixels() {
@@ -606,11 +548,10 @@ mod tests {
 
     #[test]
     fn sync_topmost_hooks_tracks_background_topmost_thread_moves() {
+        use crate::win::win32::api::MsgWaitForMultipleObjects;
         use std::sync::atomic::Ordering;
         use std::sync::mpsc;
-        use windows::Win32::UI::WindowsAndMessaging::{
-            MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_ALLINPUT,
-        };
+        use windows::Win32::UI::WindowsAndMessaging::QS_ALLINPUT;
 
         struct LiveGlobalsGuard {
             prev_elevated: bool,
@@ -628,7 +569,7 @@ mod tests {
         }
 
         let _zorder = z_order_test_lock();
-        let _com = ComMtaGuard::enter();
+        com::ensure(COINIT_MULTITHREADED);
         let _globals = LiveGlobalsGuard {
             prev_elevated: IN_ELEVATED_BAND.load(Ordering::Acquire),
             prev_hwnd: LIVE_HWND.load(Ordering::Acquire),
@@ -636,44 +577,29 @@ mod tests {
             prev_pending: REFRESH_PENDING.load(Ordering::Acquire),
         };
 
-        let hinstance = HINSTANCE(unsafe { GetModuleHandleW(None).unwrap() }.0);
-        let class_name = register_window_class(hinstance).unwrap();
-        let make_topmost_win = |x: i32, y: i32, w: i32, h: i32| unsafe {
-            CreateWindowExW(
+        let make_topmost_win = |x: i32, y: i32, w: i32, h: i32| {
+            create_test_window(
                 WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
-                class_name,
-                w!("sync_topmost_test"),
-                WS_POPUP,
-                x,
-                y,
-                w,
-                h,
-                None,
-                None,
-                Some(hinstance),
+                [x, y, w, h],
                 None,
             )
-            .unwrap()
         };
         let bar = rect(-26_000, -26_000, -24_080, -25_952);
         let tray = make_topmost_win(bar.left, bar.top, bar.width(), bar.height());
-        let (hwnd, _) =
-            create_elevated_monitor_window(hinstance, class_name, std::ptr::null_mut()).unwrap();
+        let (hwnd, _) = elevated_monitor_window();
         let _windows = TestWindows(vec![tray, hwnd]);
 
-        unsafe {
-            let _ = ShowWindow(tray, SW_SHOWNOACTIVATE);
-            SetWindowPos(
-                tray,
-                Some(HWND_TOPMOST),
-                bar.left,
-                bar.top,
-                bar.width(),
-                bar.height(),
-                SWP_NOACTIVATE,
-            )
-            .unwrap();
-        }
+        let _ = ShowWindow(tray, SW_SHOWNOACTIVATE);
+        SetWindowPos(
+            tray,
+            Some(HWND_TOPMOST),
+            bar.left,
+            bar.top,
+            bar.width(),
+            bar.height(),
+            SWP_NOACTIVATE,
+        )
+        .unwrap();
 
         #[derive(Clone, Copy)]
         enum BgCmd {
@@ -684,71 +610,47 @@ mod tests {
         let (cmd_tx, cmd_rx) = mpsc::channel::<BgCmd>();
         let (ready_tx, ready_rx) = mpsc::channel::<(isize, u32)>();
         let (ack_tx, ack_rx) = mpsc::channel::<()>();
-        let hinst_raw = hinstance.0 as usize;
-        let cls_raw = class_name.0 as usize;
         let bg_join = std::thread::spawn(move || {
-            let hinst = HINSTANCE(hinst_raw as *mut std::ffi::c_void);
-            let cls = PCWSTR(cls_raw as *const u16);
-            let bg = unsafe {
-                CreateWindowExW(
-                    WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
-                    cls,
-                    w!("sync_topmost_bg"),
-                    WS_POPUP,
-                    -26_000,
-                    -25_500,
-                    120,
-                    40,
-                    None,
-                    None,
-                    Some(hinst),
-                    None,
-                )
-                .unwrap()
-            };
-            unsafe {
-                let _ = ShowWindow(bg, SW_SHOWNOACTIVATE);
-                SetWindowPos(
-                    bg,
-                    Some(HWND_TOPMOST),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                )
-                .unwrap();
-            }
-            let _ = ready_tx.send((bg.0 as isize, unsafe { GetCurrentThreadId() }));
+            let bg = create_test_window(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+                [-26_000, -25_500, 120, 40],
+                None,
+            );
+            let _ = ShowWindow(bg, SW_SHOWNOACTIVATE);
+            SetWindowPos(
+                bg,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+            .unwrap();
+            let _ = ready_tx.send((bg.0 as isize, GetCurrentThreadId()));
             while let Ok(cmd) = cmd_rx.recv() {
                 match cmd {
                     BgCmd::Move => {
-                        unsafe {
-                            SetWindowPos(
-                                bg,
-                                None,
-                                -25_900,
-                                -25_500,
-                                120,
-                                40,
-                                SWP_NOZORDER | SWP_NOACTIVATE,
-                            )
-                            .unwrap();
-                        }
+                        SetWindowPos(
+                            bg,
+                            None,
+                            -25_900,
+                            -25_500,
+                            120,
+                            40,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        )
+                        .unwrap();
                         let _ = ack_tx.send(());
                     }
                     BgCmd::Hide => {
-                        unsafe {
-                            let _ = ShowWindow(bg, SW_HIDE);
-                        }
+                        let _ = ShowWindow(bg, SW_HIDE);
                         let _ = ack_tx.send(());
                     }
                     BgCmd::Exit => break,
                 }
             }
-            unsafe {
-                let _ = DestroyWindow(bg);
-            }
+            destroy_test_window(bg);
         });
 
         let (bg_raw, bg_tid) = ready_rx.recv().expect("background topmost thread ready");
@@ -769,12 +671,10 @@ mod tests {
                 .collect::<Vec<_>>(),
             is_window_above(bg_hwnd, tray),
             is_window_above(tray, bg_hwnd),
-            is_potential_occluder_window(bg_hwnd, hwnd, unsafe { GetDesktopWindow() }, unsafe {
-                GetShellWindow()
-            }),
+            is_potential_occluder_window(bg_hwnd, hwnd, GetDesktopWindow(), GetShellWindow()),
             is_topmost_or_elevated_window(bg_hwnd),
-            unsafe { GetWindowLongPtrW(bg_hwnd, GWL_EXSTYLE) },
-            unsafe { GetWindowLongPtrW(tray, GWL_EXSTYLE) },
+            GetWindowLongPtrW(bg_hwnd, GWL_EXSTYLE),
+            GetWindowLongPtrW(tray, GWL_EXSTYLE),
             window_band(bg_hwnd),
             window_band(tray),
         );
@@ -784,11 +684,9 @@ mod tests {
         ack_rx.recv().unwrap();
 
         let deadline = Instant::now() + Duration::from_secs(2);
-        let mut msg = MSG::default();
         while !REFRESH_PENDING.load(Ordering::Acquire) && Instant::now() < deadline {
-            while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
-                let _ = unsafe { TranslateMessage(&msg) };
-                unsafe { DispatchMessageW(&msg) };
+            while let Some(msg) = Message::take() {
+                msg.dispatch();
             }
             if REFRESH_PENDING.load(Ordering::Acquire) {
                 break;
@@ -797,9 +695,7 @@ mod tests {
                 .saturating_duration_since(Instant::now())
                 .as_millis()
                 .min(50) as u32;
-            unsafe {
-                let _ = MsgWaitForMultipleObjects(None, false, remaining_ms, QS_ALLINPUT);
-            }
+            let _ = MsgWaitForMultipleObjects(None, false, remaining_ms, QS_ALLINPUT);
         }
         assert!(
             REFRESH_PENDING.load(Ordering::Acquire),
@@ -807,7 +703,7 @@ mod tests {
              (candidate={}, rect={:?}, bg_ex={:#x})",
             is_topmost_location_candidate(bg_hwnd, OBJID_WINDOW.0, 0),
             visible_frame_rect(bg_hwnd),
-            unsafe { GetWindowLongPtrW(bg_hwnd, GWL_EXSTYLE) }
+            GetWindowLongPtrW(bg_hwnd, GWL_EXSTYLE)
         );
 
         cmd_tx.send(BgCmd::Hide).unwrap();
@@ -828,9 +724,7 @@ mod tests {
         use std::sync::mpsc;
 
         let _zorder = z_order_test_lock();
-        let hinstance = HINSTANCE(unsafe { GetModuleHandleW(None).unwrap() }.0);
-        let class_name = register_window_class(hinstance).unwrap();
-        let hwnd = create_monitor_window(hinstance, class_name, std::ptr::null_mut()).unwrap();
+        let hwnd = monitor_window();
         let _windows = TestWindows(vec![hwnd]);
 
         enum FsCmd {
@@ -842,46 +736,37 @@ mod tests {
         let (ack_tx, ack_rx) = mpsc::channel::<()>();
 
         let fs_join = std::thread::spawn(move || {
-            let hinstance = HINSTANCE(unsafe { GetModuleHandleW(None).unwrap() }.0);
-            let class_name = register_window_class(hinstance).unwrap();
-            let fs_hwnd =
-                create_monitor_window(hinstance, class_name, std::ptr::null_mut()).unwrap();
-            unsafe {
-                SetWindowPos(
-                    fs_hwnd,
-                    None,
-                    -22_000,
-                    -22_000,
-                    1920,
-                    1080,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                )
-                .unwrap();
-                let _ = ShowWindow(fs_hwnd, SW_SHOWNOACTIVATE);
-            }
-            let tid = unsafe { GetCurrentThreadId() };
+            let fs_hwnd = monitor_window();
+            SetWindowPos(
+                fs_hwnd,
+                None,
+                -22_000,
+                -22_000,
+                1920,
+                1080,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+            .unwrap();
+            let _ = ShowWindow(fs_hwnd, SW_SHOWNOACTIVATE);
+            let tid = GetCurrentThreadId();
             ready_tx.send((fs_hwnd.0 as isize, tid)).unwrap();
             while let Ok(cmd) = cmd_rx.recv() {
                 match cmd {
                     FsCmd::Move(width) => {
-                        unsafe {
-                            SetWindowPos(
-                                fs_hwnd,
-                                None,
-                                -22_000,
-                                -22_000,
-                                width,
-                                600,
-                                SWP_NOZORDER | SWP_NOACTIVATE,
-                            )
-                            .unwrap();
-                        }
+                        SetWindowPos(
+                            fs_hwnd,
+                            None,
+                            -22_000,
+                            -22_000,
+                            width,
+                            600,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        )
+                        .unwrap();
                         ack_tx.send(()).unwrap();
                     }
                     FsCmd::Exit => {
-                        unsafe {
-                            let _ = DestroyWindow(fs_hwnd);
-                        }
+                        destroy_test_window(fs_hwnd);
                         break;
                     }
                 }
@@ -928,16 +813,13 @@ mod tests {
 
     #[test]
     fn fullscreen_hook_wakes_immediately_when_suppressing_window_closes() {
+        use crate::win::win32::api::MsgWaitForMultipleObjects;
         use std::sync::atomic::Ordering;
         use std::sync::mpsc;
-        use windows::Win32::UI::WindowsAndMessaging::{
-            MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_ALLINPUT,
-        };
+        use windows::Win32::UI::WindowsAndMessaging::QS_ALLINPUT;
 
         let _zorder = z_order_test_lock();
-        let hinstance = HINSTANCE(unsafe { GetModuleHandleW(None).unwrap() }.0);
-        let class_name = register_window_class(hinstance).unwrap();
-        let hwnd = create_monitor_window(hinstance, class_name, std::ptr::null_mut()).unwrap();
+        let hwnd = monitor_window();
         let _windows = TestWindows(vec![hwnd]);
 
         let (close_tx, close_rx) = mpsc::channel::<()>();
@@ -945,29 +827,22 @@ mod tests {
         let (ready_tx, ready_rx) = mpsc::channel::<(isize, u32)>();
 
         let fs_join = std::thread::spawn(move || {
-            let hinstance = HINSTANCE(unsafe { GetModuleHandleW(None).unwrap() }.0);
-            let class_name = register_window_class(hinstance).unwrap();
-            let fs_hwnd =
-                create_monitor_window(hinstance, class_name, std::ptr::null_mut()).unwrap();
-            unsafe {
-                SetWindowPos(
-                    fs_hwnd,
-                    None,
-                    -22_000,
-                    -22_000,
-                    1920,
-                    1080,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                )
-                .unwrap();
-                let _ = ShowWindow(fs_hwnd, SW_SHOWNOACTIVATE);
-            }
-            let tid = unsafe { GetCurrentThreadId() };
+            let fs_hwnd = monitor_window();
+            SetWindowPos(
+                fs_hwnd,
+                None,
+                -22_000,
+                -22_000,
+                1920,
+                1080,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+            .unwrap();
+            let _ = ShowWindow(fs_hwnd, SW_SHOWNOACTIVATE);
+            let tid = GetCurrentThreadId();
             ready_tx.send((fs_hwnd.0 as isize, tid)).unwrap();
             let _ = close_rx.recv();
-            unsafe {
-                let _ = DestroyWindow(fs_hwnd);
-            }
+            destroy_test_window(fs_hwnd);
             let _ = exit_rx.recv();
         });
 
@@ -989,14 +864,12 @@ mod tests {
         close_tx.send(()).unwrap();
 
         let deadline = Instant::now() + Duration::from_secs(2);
-        let mut msg = MSG::default();
         while (!REFRESH_PENDING.load(Ordering::Acquire)
             || !FULLSCREEN_WAKE_PENDING.load(Ordering::Acquire))
             && Instant::now() < deadline
         {
-            while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
-                let _ = unsafe { TranslateMessage(&msg) };
-                unsafe { DispatchMessageW(&msg) };
+            while let Some(msg) = Message::take() {
+                msg.dispatch();
             }
             if REFRESH_PENDING.load(Ordering::Acquire)
                 && FULLSCREEN_WAKE_PENDING.load(Ordering::Acquire)
@@ -1007,9 +880,7 @@ mod tests {
                 .saturating_duration_since(Instant::now())
                 .as_millis()
                 .min(50) as u32;
-            unsafe {
-                let _ = MsgWaitForMultipleObjects(None, false, remaining_ms, QS_ALLINPUT);
-            }
+            let _ = MsgWaitForMultipleObjects(None, false, remaining_ms, QS_ALLINPUT);
         }
         assert!(
             REFRESH_PENDING.load(Ordering::Acquire)
@@ -1025,9 +896,7 @@ mod tests {
         ] {
             REFRESH_PENDING.store(false, Ordering::Release);
             FULLSCREEN_WAKE_PENDING.store(false, Ordering::Release);
-            unsafe {
-                fg_event_proc(HWINEVENTHOOK::default(), ev, hwnd, OBJID_WINDOW.0, 0, 0, 0);
-            }
+            fg_event_proc(HWINEVENTHOOK::default(), ev, hwnd, OBJID_WINDOW.0, 0, 0, 0);
             assert!(
                 REFRESH_PENDING.load(Ordering::Acquire)
                     && FULLSCREEN_WAKE_PENDING.load(Ordering::Acquire),
@@ -1078,12 +947,10 @@ mod tests {
             layout: LAYOUT_RECHECK_PENDING.load(Ordering::Acquire),
         };
 
-        let hinstance = HINSTANCE(unsafe { GetModuleHandleW(None).unwrap() }.0);
-        let class_name = register_window_class(hinstance).unwrap();
-        let hwnd = create_monitor_window(hinstance, class_name, std::ptr::null_mut()).unwrap();
-        let tray = create_monitor_window(hinstance, class_name, std::ptr::null_mut()).unwrap();
-        let occluder = create_monitor_window(hinstance, class_name, std::ptr::null_mut()).unwrap();
-        let unrelated = create_monitor_window(hinstance, class_name, std::ptr::null_mut()).unwrap();
+        let hwnd = monitor_window();
+        let tray = monitor_window();
+        let occluder = monitor_window();
+        let unrelated = monitor_window();
         let _windows = TestWindows(vec![hwnd, tray, occluder, unrelated]);
 
         LIVE_HWND.store(hwnd.0 as isize, Ordering::Release);
@@ -1092,31 +959,27 @@ mod tests {
 
         // Destroying an unrelated window must not wake refresh.
         REFRESH_PENDING.store(false, Ordering::Release);
-        unsafe {
-            fg_event_proc(
-                HWINEVENTHOOK::default(),
-                EVENT_OBJECT_DESTROY,
-                unrelated,
-                OBJID_WINDOW.0,
-                0,
-                0,
-                0,
-            );
-        }
+        fg_event_proc(
+            HWINEVENTHOOK::default(),
+            EVENT_OBJECT_DESTROY,
+            unrelated,
+            OBJID_WINDOW.0,
+            0,
+            0,
+            0,
+        );
         assert!(!REFRESH_PENDING.load(Ordering::Acquire));
 
         // Destroying the tracked occluder window must immediately wake refresh.
-        unsafe {
-            fg_event_proc(
-                HWINEVENTHOOK::default(),
-                EVENT_OBJECT_DESTROY,
-                occluder,
-                OBJID_WINDOW.0,
-                0,
-                0,
-                0,
-            );
-        }
+        fg_event_proc(
+            HWINEVENTHOOK::default(),
+            EVENT_OBJECT_DESTROY,
+            occluder,
+            OBJID_WINDOW.0,
+            0,
+            0,
+            0,
+        );
         assert!(
             REFRESH_PENDING.load(Ordering::Acquire),
             "EVENT_OBJECT_DESTROY for LIVE_OCCLUDER_HWND must wake refresh"
@@ -1125,17 +988,15 @@ mod tests {
         // EVENT_SYSTEM_MOVESIZEEND on a non-tray window must wake refresh without setting LAYOUT_RECHECK_PENDING.
         REFRESH_PENDING.store(false, Ordering::Release);
         LAYOUT_RECHECK_PENDING.store(false, Ordering::Release);
-        unsafe {
-            fg_event_proc(
-                HWINEVENTHOOK::default(),
-                EVENT_SYSTEM_MOVESIZEEND,
-                unrelated,
-                OBJID_WINDOW.0,
-                0,
-                0,
-                0,
-            );
-        }
+        fg_event_proc(
+            HWINEVENTHOOK::default(),
+            EVENT_SYSTEM_MOVESIZEEND,
+            unrelated,
+            OBJID_WINDOW.0,
+            0,
+            0,
+            0,
+        );
         assert!(REFRESH_PENDING.load(Ordering::Acquire));
         assert!(
             !LAYOUT_RECHECK_PENDING.load(Ordering::Acquire),
@@ -1144,17 +1005,15 @@ mod tests {
 
         // EVENT_SYSTEM_MOVESIZEEND on `LIVE_TRAY_HWND` must queue `LAYOUT_RECHECK_PENDING`.
         REFRESH_PENDING.store(false, Ordering::Release);
-        unsafe {
-            fg_event_proc(
-                HWINEVENTHOOK::default(),
-                EVENT_SYSTEM_MOVESIZEEND,
-                tray,
-                OBJID_WINDOW.0,
-                0,
-                0,
-                0,
-            );
-        }
+        fg_event_proc(
+            HWINEVENTHOOK::default(),
+            EVENT_SYSTEM_MOVESIZEEND,
+            tray,
+            OBJID_WINDOW.0,
+            0,
+            0,
+            0,
+        );
         assert!(REFRESH_PENDING.load(Ordering::Acquire));
         assert!(LAYOUT_RECHECK_PENDING.load(Ordering::Acquire));
     }
@@ -1182,9 +1041,7 @@ mod tests {
         use std::sync::mpsc;
 
         let _zorder = z_order_test_lock();
-        let hinstance = HINSTANCE(unsafe { GetModuleHandleW(None).unwrap() }.0);
-        let class_name = register_window_class(hinstance).unwrap();
-        let hwnd = create_monitor_window(hinstance, class_name, std::ptr::null_mut()).unwrap();
+        let hwnd = monitor_window();
         let _windows = TestWindows(vec![hwnd]);
 
         // `Some(width)` resizes the suppressor, `None` destroys it.
@@ -1192,59 +1049,47 @@ mod tests {
         let (ready_tx, ready_rx) = mpsc::channel::<(isize, u32)>();
         let (ack_tx, ack_rx) = mpsc::channel::<()>();
         let fs_join = std::thread::spawn(move || {
-            let hinstance = HINSTANCE(unsafe { GetModuleHandleW(None).unwrap() }.0);
-            let class_name = register_window_class(hinstance).unwrap();
-            let fs_hwnd =
-                create_monitor_window(hinstance, class_name, std::ptr::null_mut()).unwrap();
-            unsafe {
+            let fs_hwnd = monitor_window();
+            SetWindowPos(
+                fs_hwnd,
+                None,
+                -22_000,
+                -22_000,
+                1920,
+                1080,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+            .unwrap();
+            let _ = ShowWindow(fs_hwnd, SW_SHOWNOACTIVATE);
+            ready_tx
+                .send((fs_hwnd.0 as isize, GetCurrentThreadId()))
+                .unwrap();
+            while let Ok(Some(width)) = cmd_rx.recv() {
                 SetWindowPos(
                     fs_hwnd,
                     None,
                     -22_000,
                     -22_000,
-                    1920,
-                    1080,
+                    width,
+                    600,
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 )
                 .unwrap();
-                let _ = ShowWindow(fs_hwnd, SW_SHOWNOACTIVATE);
-            }
-            ready_tx
-                .send((fs_hwnd.0 as isize, unsafe { GetCurrentThreadId() }))
-                .unwrap();
-            while let Ok(Some(width)) = cmd_rx.recv() {
-                unsafe {
-                    SetWindowPos(
-                        fs_hwnd,
-                        None,
-                        -22_000,
-                        -22_000,
-                        width,
-                        600,
-                        SWP_NOZORDER | SWP_NOACTIVATE,
-                    )
-                    .unwrap();
-                }
                 ack_tx.send(()).unwrap();
             }
-            unsafe {
-                let _ = DestroyWindow(fs_hwnd);
-            }
+            destroy_test_window(fs_hwnd);
         });
         let (fs_raw, fs_tid) = ready_rx.recv().expect("fullscreen thread ready");
         let fs_hwnd = HWND(fs_raw as *mut std::ffi::c_void);
         LIVE_HWND.store(hwnd.0 as isize, Ordering::Release);
         LIVE_FG_HWND.store(0, Ordering::Release);
 
-        let install_fg_hook = |tid: u32| unsafe {
-            SetWinEventHook(
-                EVENT_OBJECT_LOCATIONCHANGE,
-                EVENT_OBJECT_LOCATIONCHANGE,
-                None,
-                Some(fg_location_event_proc),
-                0,
+        let install_fg_hook = |tid: u32| {
+            on_win_event(
+                EVENT_OBJECT_LOCATIONCHANGE..=EVENT_OBJECT_LOCATIONCHANGE,
+                fg_location_event_proc,
                 tid,
-                WINEVENT_OUTOFCONTEXT,
+                0,
             )
         };
         let resize_wakes_refresh = |width: i32| {
@@ -1286,17 +1131,15 @@ mod tests {
                 !ctx.fg_loc_hook.is_invalid() && ctx.fs_loc_hook.is_invalid(),
                 "the shared foreground hook must be the only one on the suppressor's thread"
             );
-            unsafe {
-                fg_location_event_proc(
-                    HWINEVENTHOOK::default(),
-                    EVENT_OBJECT_LOCATIONCHANGE,
-                    fs_hwnd,
-                    OBJID_WINDOW.0,
-                    0,
-                    fs_tid,
-                    0,
-                );
-            }
+            fg_location_event_proc(
+                HWINEVENTHOOK::default(),
+                EVENT_OBJECT_LOCATIONCHANGE,
+                fs_hwnd,
+                OBJID_WINDOW.0,
+                0,
+                fs_tid,
+                0,
+            );
         }
         assert!(
             REFRESH_PENDING.load(Ordering::Acquire),
@@ -1304,9 +1147,7 @@ mod tests {
         );
 
         // Foreground leaves the suppressor's thread: the dedicated hook takes over.
-        unsafe {
-            let _ = UnhookWinEvent(std::mem::take(&mut ctx.fg_loc_hook));
-        }
+        let _ = UnhookWinEvent(std::mem::take(&mut ctx.fg_loc_hook));
         ctx.tracked_fg_tid = 0;
         ctx.sync_fullscreen_location_hook();
         assert!(!ctx.fs_loc_hook.is_invalid());
@@ -1317,17 +1158,15 @@ mod tests {
                 ctx.fg_loc_hook.is_invalid() && !ctx.fs_loc_hook.is_invalid(),
                 "the dedicated hook must be the installed one once the foreground left"
             );
-            unsafe {
-                fs_location_event_proc(
-                    HWINEVENTHOOK::default(),
-                    EVENT_OBJECT_LOCATIONCHANGE,
-                    fs_hwnd,
-                    OBJID_WINDOW.0,
-                    0,
-                    fs_tid,
-                    0,
-                );
-            }
+            fs_location_event_proc(
+                HWINEVENTHOOK::default(),
+                EVENT_OBJECT_LOCATIONCHANGE,
+                fs_hwnd,
+                OBJID_WINDOW.0,
+                0,
+                fs_tid,
+                0,
+            );
         }
         assert!(
             REFRESH_PENDING.load(Ordering::Acquire),
@@ -1353,23 +1192,19 @@ mod tests {
         use windows::Win32::Graphics::Dwm::DWMWA_CLOAK;
 
         let _zorder = z_order_test_lock();
-        let hinstance = HINSTANCE(unsafe { GetModuleHandleW(None).unwrap() }.0);
-        let class_name = register_window_class(hinstance).unwrap();
-        let hwnd = create_monitor_window(hinstance, class_name, std::ptr::null_mut()).unwrap();
+        let hwnd = monitor_window();
         let _windows = TestWindows(vec![hwnd]);
-        unsafe {
-            SetWindowPos(
-                hwnd,
-                None,
-                -22_000,
-                -22_000,
-                100,
-                40,
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            )
-            .unwrap();
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        }
+        SetWindowPos(
+            hwnd,
+            None,
+            -22_000,
+            -22_000,
+            100,
+            40,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+        .unwrap();
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         LIVE_HWND.store(hwnd.0 as isize, Ordering::Release);
         OWN_CLOAK_STATE.store(0, Ordering::Release);
         let hook = install_own_cloak_hook();
@@ -1377,14 +1212,7 @@ mod tests {
 
         let set_cloak = |cloak: bool| {
             let value = windows::core::BOOL::from(cloak);
-            unsafe {
-                DwmSetWindowAttribute(
-                    hwnd,
-                    DWMWA_CLOAK,
-                    (&value as *const windows::core::BOOL).cast(),
-                    std::mem::size_of::<windows::core::BOOL>() as u32,
-                )
-            }
+            set_window_attribute(hwnd, DWMWA_CLOAK, &value)
         };
         let cloaked = set_cloak(true).is_ok()
             && pump_until(Duration::from_secs(2), || {
@@ -1394,9 +1222,7 @@ mod tests {
             && pump_until(Duration::from_secs(2), || {
                 OWN_CLOAK_STATE.load(Ordering::Acquire) == 0
             });
-        unsafe {
-            let _ = UnhookWinEvent(hook);
-        }
+        let _ = UnhookWinEvent(hook);
         LIVE_HWND.store(0, Ordering::Release);
         assert!(cloaked, "a DWM cloak of the widget itself must be observed");
         assert!(uncloaked, "the matching uncloak must be observed");

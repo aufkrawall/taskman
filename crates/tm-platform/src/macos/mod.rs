@@ -477,6 +477,7 @@ impl PlatformActions for MacActions {
             PriorityClass::BelowNormal => 5,
             PriorityClass::Low | PriorityClass::Unknown => 10,
         };
+        // SAFETY: takes numbers only.
         let rc = unsafe { libc::setpriority(libc::PRIO_PROCESS, pid, nice) };
         if rc == 0 {
             return Ok(());
@@ -541,6 +542,7 @@ impl PlatformActions for MacActions {
         ))
     }
     fn is_elevated(&self) -> bool {
+        // SAFETY: takes nothing and cannot fail.
         unsafe { libc::geteuid() == 0 }
     }
 
@@ -569,6 +571,7 @@ fn send_signal(pid: u32, sig: i32) -> Result<()> {
     let Ok(pid_t) = libc::pid_t::try_from(pid) else {
         return Err(tm_core::TmError::ProcessNotFound { pid });
     };
+    // SAFETY: takes numbers only.
     let rc = unsafe { libc::kill(pid_t, sig) };
     if rc == 0 {
         Ok(())
@@ -590,8 +593,10 @@ fn send_signal_checked(pid: u32, expected_start_epoch_s: Option<i64>, sig: i32) 
 
 fn bsd_info(pid: u32) -> Option<libc::proc_bsdinfo> {
     let pid_i32 = i32::try_from(pid).ok()?;
+    // SAFETY: plain integers, for which all zeros is valid.
     let mut info = unsafe { std::mem::zeroed::<libc::proc_bsdinfo>() };
     let expected = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: `info` is writable and as long as `expected` says.
     let rc = unsafe {
         libc::proc_pidinfo(
             pid_i32,
@@ -606,6 +611,7 @@ fn bsd_info(pid: u32) -> Option<libc::proc_bsdinfo> {
 
 fn macos_process_path(pid: u32) -> Option<PathBuf> {
     let mut buf = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    // SAFETY: the pointer and the length describe `buf`.
     let written = unsafe {
         libc::proc_pidpath(
             i32::try_from(pid).ok()?,

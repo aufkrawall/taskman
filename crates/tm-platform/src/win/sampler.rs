@@ -2645,55 +2645,36 @@ fn infer_elevation_from_account(p: &mut ProcessEntry) {
 /// `GetExitCodeProcess != STILL_ACTIVE` (259) provides an infallible kernel
 /// determination of whether the process has exited.
 fn is_process_terminated(pid: u32) -> bool {
-    use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use crate::win::win32::api::{GetExitCodeProcess, WaitForSingleObject};
+    use crate::win::win32::{OwnedHandle, RawWin32, handle::open_process};
+    use windows::Win32::Foundation::{ERROR_INVALID_PARAMETER, WAIT_OBJECT_0};
     use windows::Win32::System::Threading::{
-        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-        WaitForSingleObject,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
     };
 
     if pid <= 4 {
         return false;
     }
 
-    // SAFETY: every call below operates on a HANDLE returned by a successful
-    // `OpenProcess` (the `Ok` arms), takes no raw pointers from callers, and
-    // each opened handle is closed on ALL paths before returning — including
-    // the fallback chain, which opens at most one handle per branch. `pid` is
-    // a plain `u32` from the kernel process table. `WaitForSingleObject` uses
-    // a zero timeout, so nothing here can block the sampler tick.
-    unsafe {
-        // Try opening with PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION
-        if let Ok(handle) = OpenProcess(
-            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
-            false,
-            pid,
-        ) {
-            let signaled = WaitForSingleObject(handle, 0) == WAIT_OBJECT_0;
-            let mut exit_code = 0u32;
-            let has_exit_code =
-                GetExitCodeProcess(handle, &mut exit_code).is_ok() && exit_code != 259; // STILL_ACTIVE
-            let _ = CloseHandle(handle);
-            return signaled || has_exit_code;
-        }
+    // A zero timeout, so nothing here can block the sampler tick.
+    let signaled = |process: &OwnedHandle| WaitForSingleObject(process.raw(), 0) == WAIT_OBJECT_0;
+    let has_exit_code = |process: &OwnedHandle| {
+        const STILL_ACTIVE: u32 = 259;
+        let mut exit_code = 0u32;
+        GetExitCodeProcess(process.raw(), &mut exit_code).is_ok() && exit_code != STILL_ACTIVE
+    };
 
-        // Fallback: try just PROCESS_QUERY_LIMITED_INFORMATION
-        if let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
-            let mut exit_code = 0u32;
-            let exited = GetExitCodeProcess(handle, &mut exit_code).is_ok() && exit_code != 259; // STILL_ACTIVE
-            let _ = CloseHandle(handle);
-            return exited;
-        }
-
-        // Fallback: try just PROCESS_SYNCHRONIZE
-        if let Ok(handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
-            let signaled = WaitForSingleObject(handle, 0) == WAIT_OBJECT_0;
-            let _ = CloseHandle(handle);
-            return signaled;
-        }
-
-        // ERROR_INVALID_PARAMETER: PID does not exist in kernel process table.
-        let err = windows::Win32::Foundation::GetLastError();
-        err.0 == 87
+    if let Ok(process) = open_process(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, pid)
+    {
+        return signaled(&process) || has_exit_code(&process);
+    }
+    if let Ok(process) = open_process(PROCESS_QUERY_LIMITED_INFORMATION, pid) {
+        return has_exit_code(&process);
+    }
+    match open_process(PROCESS_SYNCHRONIZE, pid) {
+        Ok(process) => signaled(&process),
+        // The PID does not exist in the kernel process table.
+        Err(error) => error.code() == ERROR_INVALID_PARAMETER.to_hresult(),
     }
 }
 

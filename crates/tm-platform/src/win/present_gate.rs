@@ -90,16 +90,16 @@
 
 use std::sync::{Arc, Mutex};
 
+use crate::win::win32::api::{CreateSolidBrush, FillRect, GetUpdateRect, IsIconic, IsWindow};
+use crate::win::win32::info::window_attribute;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
-use windows::Win32::Graphics::Gdi::{
-    CreateSolidBrush, DeleteObject, FillRect, GetUpdateRect, HBRUSH, HDC, HGDIOBJ,
-};
+use windows::Win32::Graphics::Dwm::DWMWA_CLOAKED;
+use windows::Win32::Graphics::Gdi::{DeleteObject, HBRUSH, HDC, HGDIOBJ};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GCLP_HBRBACKGROUND, IsIconic, IsWindow, SC_MAXIMIZE, SC_RESTORE, SET_WINDOW_POS_FLAGS,
-    SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED, SWP_SHOWWINDOW, SetClassLongPtrW, WINDOWPOS,
-    WM_ERASEBKGND, WM_NCDESTROY, WM_SHOWWINDOW, WM_SIZE, WM_SYSCOMMAND, WM_WINDOWPOSCHANGED,
+    GCLP_HBRBACKGROUND, SC_MAXIMIZE, SC_RESTORE, SET_WINDOW_POS_FLAGS, SIZE_MAXIMIZED,
+    SIZE_MINIMIZED, SIZE_RESTORED, SWP_SHOWWINDOW, SetClassLongPtrW, WINDOWPOS, WM_ERASEBKGND,
+    WM_NCDESTROY, WM_SHOWWINDOW, WM_SIZE, WM_SYSCOMMAND, WM_WINDOWPOSCHANGED,
 };
 
 /// The subclass id. One gate per process, on one window, so any stable value
@@ -312,8 +312,7 @@ pub fn install_present_gate(hwnd: isize, background: [u8; 3], wake: Arc<dyn Fn()
         return;
     }
     let window = HWND(hwnd as *mut std::ffi::c_void);
-    // SAFETY: the handle came from the window owner; `IsWindow` only asks.
-    if !unsafe { IsWindow(Some(window)) }.as_bool() {
+    if !IsWindow(Some(window)).as_bool() {
         tracing::warn!(
             hwnd,
             "cannot install the presentation gate on a dead window"
@@ -325,8 +324,7 @@ pub fn install_present_gate(hwnd: isize, background: [u8; 3], wake: Arc<dyn Fn()
     // WM_ERASEBKGND and the class background share one brush, so it cannot be
     // deleted while either still refers to it; `teardown` hands the class back
     // first for exactly that reason.
-    // SAFETY: `CreateSolidBrush` allocates a GDI object this module owns.
-    let brush = unsafe { CreateSolidBrush(super::window_chrome::colorref(background)) };
+    let brush = CreateSolidBrush(super::window_chrome::colorref(background));
     // SAFETY: live window, real brush. Cannot fail; if it ever did, the
     // WM_ERASEBKGND handler below still covers the erase.
     let previous_class_brush =
@@ -408,9 +406,7 @@ fn teardown(window_live: bool) {
         return;
     }
     let window = HWND(hwnd as *mut std::ffi::c_void);
-    // SAFETY: `IsWindow` only asks about the handle; the window-owning thread
-    // is the one calling this.
-    let reachable = window_live || unsafe { IsWindow(Some(window)) }.as_bool();
+    let reachable = window_live || IsWindow(Some(window)).as_bool();
     if !reachable {
         // The window is gone, and with it the only handle that can hand the
         // class its background back. Deleting the brush now would leave the
@@ -564,7 +560,7 @@ fn decide(hwnd: HWND, message: u32, wparam: usize, lparam: LPARAM) -> Option<Dec
     };
     let facts = WindowFacts {
         // SAFETY: the message proves this handle is live on this thread.
-        iconic: unsafe { IsIconic(hwnd) }.as_bool(),
+        iconic: IsIconic(hwnd).as_bool(),
         pos_flags,
         held,
         was_iconic,
@@ -596,18 +592,7 @@ fn decide(hwnd: HWND, message: u32, wparam: usize, lparam: LPARAM) -> Option<Dec
 /// report what the window carries instead of what the gate asked for, and what
 /// keeps a failed read from reading as "not cloaked".
 fn read_cloak_bits(hwnd: isize) -> Option<u32> {
-    let mut value: u32 = 0;
-    // SAFETY: `value` is a live `u32` of the size the call is told to write,
-    // and DWM reports a handle it cannot read as an error instead of writing.
-    let read = unsafe {
-        DwmGetWindowAttribute(
-            HWND(hwnd as *mut std::ffi::c_void),
-            DWMWA_CLOAKED,
-            (&raw mut value).cast(),
-            std::mem::size_of::<u32>() as u32,
-        )
-    };
-    read.is_ok().then_some(value)
+    window_attribute(HWND(hwnd as *mut std::ffi::c_void), DWMWA_CLOAKED).ok()
 }
 
 /// Cloak `hwnd` through the shared helper and report the cloak state the
@@ -672,16 +657,13 @@ fn erase_with_gate_brush(hwnd: HWND, hdc: HDC) -> bool {
         return false;
     }
     let mut rect = RECT::default();
-    // SAFETY: live window from the message; `false` leaves the update region to
-    // be validated by the real paint, which eframe's software backend relies on
+    // `false` leaves the update region to be validated by the real paint, which eframe's software backend relies on
     // (`os_update_rect` reads the region before it validates it).
-    if !unsafe { GetUpdateRect(hwnd, Some(&raw mut rect), false) }.as_bool() {
+    if !GetUpdateRect(hwnd, Some(&mut rect), false).as_bool() {
         return false;
     }
-    // SAFETY: `hdc` is the device context `WM_ERASEBKGND` was sent with, and the
-    // brush is the one `install` created — `teardown` is the only thing that
-    // deletes it. `FillRect` answers zero when it could not fill.
-    unsafe { FillRect(hdc, &rect, HBRUSH(brush as *mut std::ffi::c_void)) != 0 }
+    // Zero when it could not fill, which includes a brush that is gone.
+    FillRect(hdc, &rect, HBRUSH(brush as *mut std::ffi::c_void)) != 0
 }
 
 /// The subclass that keeps the gate ahead of every window that appears.
@@ -697,7 +679,7 @@ unsafe extern "system" fn gate_subclass_proc(
     _data: usize,
 ) -> LRESULT {
     if message == WM_ERASEBKGND {
-        // SAFETY: `wParam` is the device context to erase into.
+        // `wParam` is the device context to erase into.
         if erase_with_gate_brush(hwnd, HDC(wparam.0 as *mut std::ffi::c_void)) {
             // Returning 1 claims the erase; the client area is now the app's
             // own colour rather than an undefined one.

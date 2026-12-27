@@ -21,16 +21,14 @@ use super::occlusion::{
 };
 use super::window::WindowCtx;
 use super::zorder::{ensure_just_above_taskbar, window_band};
+use crate::win::win32::api::{GetWindowLongPtrW, IsWindowVisible, KillTimer, SetTimer, ShowWindow};
+use crate::win::win32::gdi::{self, Region};
+use crate::win::win32::window::{set_extended_style, taskbar};
 use std::sync::Arc;
 use windows::Win32::Foundation::HWND;
-use windows::Win32::Graphics::Gdi::{
-    CombineRgn, CreateRectRgn, DeleteObject, HGDIOBJ, RGN_DIFF, SetWindowRgn,
-};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GWL_EXSTYLE, GetWindowLongPtrW, IsWindowVisible, KillTimer, SW_HIDE,
-    SW_SHOWNOACTIVATE, SetTimer, SetWindowLongPtrW, ShowWindow, WS_EX_TRANSPARENT,
+    GWL_EXSTYLE, SW_HIDE, SW_SHOWNOACTIVATE, WS_EX_TRANSPARENT,
 };
-use windows::core::w;
 
 /// Why the widget is off screen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -261,9 +259,7 @@ impl WindowCtx {
 
     pub(super) fn disarm_topmost_recheck(&mut self) {
         if self.topmost_recheck_armed && !self.hwnd.0.is_null() {
-            unsafe {
-                let _ = KillTimer(Some(self.hwnd), TOPMOST_RECHECK_TIMER_ID);
-            }
+            let _ = KillTimer(Some(self.hwnd), TOPMOST_RECHECK_TIMER_ID);
         }
         self.topmost_recheck_armed = false;
     }
@@ -272,14 +268,11 @@ impl WindowCtx {
         let should_arm = self.in_elevated_band && self.wants_topmost_recheck();
         if should_arm {
             if !self.topmost_recheck_armed && !self.hwnd.0.is_null() {
-                unsafe {
-                    let _ = SetTimer(
-                        Some(self.hwnd),
-                        TOPMOST_RECHECK_TIMER_ID,
-                        TOPMOST_RECHECK_MS,
-                        None,
-                    );
-                }
+                let _ = SetTimer(
+                    Some(self.hwnd),
+                    TOPMOST_RECHECK_TIMER_ID,
+                    TOPMOST_RECHECK_MS,
+                );
                 self.topmost_recheck_armed = true;
             }
         } else {
@@ -323,9 +316,9 @@ impl WindowCtx {
             self.disarm_topmost_recheck();
             return;
         }
-        let tray_hwnd = unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }.unwrap_or_default();
+        let tray_hwnd = taskbar();
         if tray_hwnd.0.is_null()
-            || unsafe { !IsWindowVisible(tray_hwnd).as_bool() }
+            || !IsWindowVisible(tray_hwnd).as_bool()
             || is_window_cloaked(tray_hwnd)
         {
             self.refresh(false);
@@ -340,10 +333,7 @@ impl WindowCtx {
     /// the occluder disappears, when we hide, and on teardown.
     pub(super) fn reset_clip(&mut self) {
         if self.state.clip.take().is_some() && !self.hwnd.0.is_null() {
-            unsafe {
-                // A null region removes the current one; the system releases it.
-                let _ = SetWindowRgn(self.hwnd, None, true);
-            }
+            gdi::remove_limit(self.hwnd);
         }
         self.publish_occluder();
     }
@@ -355,32 +345,22 @@ impl WindowCtx {
         if self.hwnd.0.is_null() || key.size.0 <= 0 || key.size.1 <= 0 {
             return false;
         }
-        unsafe {
-            let visible = CreateRectRgn(0, 0, key.size.0, key.size.1);
-            if visible.0.is_null() {
-                return false;
-            }
-            for rect in &key.local_rects {
-                let cut = CreateRectRgn(rect.left, rect.top, rect.right, rect.bottom);
-                if cut.0.is_null() {
-                    let _ = DeleteObject(HGDIOBJ(visible.0));
-                    return false;
-                }
-                let combined = CombineRgn(Some(visible), Some(visible), Some(cut), RGN_DIFF);
-                let _ = DeleteObject(HGDIOBJ(cut.0));
-                if combined.0 == 0 {
-                    // ERROR: the system region is untouched, release our copy.
-                    let _ = DeleteObject(HGDIOBJ(visible.0));
-                    return false;
-                }
-            }
-            // On success the window owns the region; on failure it stays ours.
-            if SetWindowRgn(self.hwnd, Some(visible), true) == 0 {
-                let _ = DeleteObject(HGDIOBJ(visible.0));
-                return false;
+        let whole = PixelRect {
+            left: 0,
+            top: 0,
+            right: key.size.0,
+            bottom: key.size.1,
+        };
+        let Some(visible) = Region::rectangle(whole.to_win32()) else {
+            return false;
+        };
+        for rect in &key.local_rects {
+            match Region::rectangle(rect.to_win32()) {
+                Some(cut) if visible.subtract(&cut) => {}
+                _ => return false,
             }
         }
-        true
+        visible.limit(self.hwnd)
     }
 
     /// Single decision point for all elevated-band occlusion checks. Partial
@@ -475,16 +455,16 @@ impl WindowCtx {
     /// Applies click-through (`interactive == false`) or input; a visible
     /// widget's phase follows the applied style.
     pub(super) fn set_interactive(&mut self, interactive: bool) -> bool {
-        let style = unsafe { GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) };
+        let style = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
         let next = if interactive {
             style & !(WS_EX_TRANSPARENT.0 as isize)
         } else {
             style | WS_EX_TRANSPARENT.0 as isize
         };
         if style != next {
-            unsafe { SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, next) };
+            set_extended_style(self.hwnd, next);
         }
-        let applied = unsafe { GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) } == next;
+        let applied = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) == next;
         if !applied && self.is_visible() {
             tracing::warn!("cannot update taskbar monitor hit testing; keeping it hidden");
         }
@@ -499,7 +479,7 @@ impl WindowCtx {
     }
 
     fn native_click_through(&self) -> bool {
-        let ex_style = unsafe { GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) } as u32;
+        let ex_style = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) as u32;
         ex_style & WS_EX_TRANSPARENT.0 != 0
     }
 
@@ -561,17 +541,15 @@ impl WindowCtx {
         self.publish_occluder();
         // The stacking-only WinEvent path can hide a popup whose safe ordering
         // failed. Reconcile native state instead of trusting our last refresh.
-        let native_visible = unsafe { IsWindowVisible(self.hwnd).as_bool() };
+        let native_visible = IsWindowVisible(self.hwnd).as_bool();
         if was_visible == visible && native_visible == visible {
             self.sync_topmost_recheck();
             return visible;
         }
         if native_visible != visible {
-            unsafe {
-                let _ = ShowWindow(self.hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
-            }
+            let _ = ShowWindow(self.hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
         }
-        let now_visible = unsafe { IsWindowVisible(self.hwnd).as_bool() };
+        let now_visible = IsWindowVisible(self.hwnd).as_bool();
         if now_visible != visible {
             self.state.visibility = match previous {
                 _ if !now_visible => Visibility::Hidden(HideReason::AwaitingRefresh),

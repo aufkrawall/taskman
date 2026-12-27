@@ -9,21 +9,16 @@ use super::identity::{
 use super::occlusion::scan_above_tray_in_band;
 use super::occlusion::{PrecheckedOcclusion, scan_above_tray};
 use super::zorder::is_window_above;
+use crate::win::win32::api::{
+    GetDesktopWindow, GetDpiForWindow, GetForegroundWindow, GetShellWindow, GetWindowLongPtrW,
+    GetWindowRect, IsIconic, IsWindowVisible, MonitorFromWindow, SHQueryUserNotificationState,
+};
+use crate::win::win32::window::{find_child, taskbar_auto_hides};
 use std::sync::Arc;
 use windows::Win32::Foundation::{HWND, RECT};
-use windows::Win32::Graphics::Gdi::{
-    HMONITOR, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromWindow,
-};
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Shell::{
-    ABM_GETSTATE, ABS_AUTOHIDE, APPBARDATA, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
-    SHAppBarMessage, SHQueryUserNotificationState,
-};
-use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, GWL_STYLE, GetDesktopWindow, GetForegroundWindow, GetShellWindow,
-    GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindowVisible, WS_CAPTION, WS_MAXIMIZE,
-};
-use windows::core::w;
+use windows::Win32::Graphics::Gdi::{HMONITOR, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY};
+use windows::Win32::UI::Shell::{QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN};
+use windows::Win32::UI::WindowsAndMessaging::{GWL_STYLE, WS_CAPTION, WS_MAXIMIZE};
 
 #[derive(Clone, Copy)]
 pub(super) struct TaskbarEnv {
@@ -52,91 +47,82 @@ pub(super) fn probe_taskbar_env(
     occlusion_probe: Option<PixelRect>,
     excluded_tids: Option<&[u32]>,
 ) -> TaskbarEnvProbe {
-    unsafe {
-        if tray_hwnd.0.is_null()
-            || !IsWindowVisible(tray_hwnd).as_bool()
-            || is_window_cloaked(tray_hwnd)
-        {
-            return TaskbarEnvProbe::Unavailable("tray_unavailable");
-        }
-        let mut tray_r = RECT::default();
-        if GetWindowRect(tray_hwnd, &mut tray_r).is_err() {
-            return TaskbarEnvProbe::Unavailable("tray_unavailable");
-        }
-        let taskbar_rect = PixelRect::from_win32(tray_r);
-        if taskbar_rect.is_empty() {
-            return TaskbarEnvProbe::Unavailable("tray_unavailable");
-        }
+    if tray_hwnd.0.is_null()
+        || !IsWindowVisible(tray_hwnd).as_bool()
+        || is_window_cloaked(tray_hwnd)
+    {
+        return TaskbarEnvProbe::Unavailable("tray_unavailable");
+    }
+    let mut tray_r = RECT::default();
+    if GetWindowRect(tray_hwnd, &mut tray_r).is_err() {
+        return TaskbarEnvProbe::Unavailable("tray_unavailable");
+    }
+    let taskbar_rect = PixelRect::from_win32(tray_r);
+    if taskbar_rect.is_empty() {
+        return TaskbarEnvProbe::Unavailable("tray_unavailable");
+    }
 
-        let monitor: HMONITOR = MonitorFromWindow(tray_hwnd, MONITOR_DEFAULTTOPRIMARY);
-        let mut mi = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
+    let monitor: HMONITOR = MonitorFromWindow(tray_hwnd, MONITOR_DEFAULTTOPRIMARY);
+    let Some(mi) = crate::win::win32::api::GetMonitorInfoW(monitor) else {
+        return TaskbarEnvProbe::Unavailable("monitor_unavailable");
+    };
+    let monitor_rect = PixelRect::from_win32(mi.rcMonitor);
+
+    if is_taskbar_autohidden(taskbar_rect, monitor_rect) {
+        return TaskbarEnvProbe::Unavailable("tray_autohidden");
+    }
+
+    let (fg_fs, fg_covers_monitor, fg_suppressor) =
+        fullscreen_covering_monitor_state(monitor, monitor_rect, tray_hwnd, own_hwnd);
+    if fg_covers_monitor {
+        return TaskbarEnvProbe::Fullscreen {
+            suppressor: fg_suppressor,
+            fg_covers_monitor: true,
         };
-        if !windows::Win32::Graphics::Gdi::GetMonitorInfoW(monitor, &mut mi).as_bool() {
-            return TaskbarEnvProbe::Unavailable("monitor_unavailable");
-        }
-        let monitor_rect = PixelRect::from_win32(mi.rcMonitor);
+    }
 
-        if is_taskbar_autohidden(taskbar_rect, monitor_rect) {
-            return TaskbarEnvProbe::Unavailable("tray_autohidden");
-        }
+    let summary = scan_above_tray(
+        tray_hwnd,
+        own_hwnd,
+        Some(monitor_rect),
+        occlusion_probe,
+        excluded_tids,
+    );
+    if let Some(above_suppressor) = summary.fullscreen_coverer {
+        return TaskbarEnvProbe::Fullscreen {
+            suppressor: Some(above_suppressor),
+            fg_covers_monitor: false,
+        };
+    }
+    if fg_fs {
+        return TaskbarEnvProbe::Fullscreen {
+            suppressor: fg_suppressor,
+            fg_covers_monitor: false,
+        };
+    }
 
-        let (fg_fs, fg_covers_monitor, fg_suppressor) =
-            fullscreen_covering_monitor_state(monitor, monitor_rect, tray_hwnd, own_hwnd);
-        if fg_covers_monitor {
-            return TaskbarEnvProbe::Fullscreen {
-                suppressor: fg_suppressor,
-                fg_covers_monitor: true,
-            };
-        }
+    let notify_hwnd = find_child(tray_hwnd, "TrayNotifyWnd");
+    let tray_notify_rect = notify_hwnd.and_then(|h| {
+        let mut r = RECT::default();
+        GetWindowRect(h, &mut r).ok()?;
+        let pr = PixelRect::from_win32(r);
+        (!pr.is_empty()).then_some(pr)
+    });
 
-        let summary = scan_above_tray(
+    let dpi = GetDpiForWindow(tray_hwnd);
+    let occlusion = summary.occlusion;
+    let occluder_rects = Arc::new(summary.occluder_rects);
+    TaskbarEnvProbe::Ready {
+        env: TaskbarEnv {
             tray_hwnd,
-            own_hwnd,
-            Some(monitor_rect),
-            occlusion_probe,
-            excluded_tids,
-        );
-        if let Some(above_suppressor) = summary.fullscreen_coverer {
-            return TaskbarEnvProbe::Fullscreen {
-                suppressor: Some(above_suppressor),
-                fg_covers_monitor: false,
-            };
-        }
-        if fg_fs {
-            return TaskbarEnvProbe::Fullscreen {
-                suppressor: fg_suppressor,
-                fg_covers_monitor: false,
-            };
-        }
-
-        let notify_hwnd = FindWindowExW(Some(tray_hwnd), None, w!("TrayNotifyWnd"), None).ok();
-        let tray_notify_rect = notify_hwnd.and_then(|h| {
-            if h.0.is_null() {
-                return None;
-            }
-            let mut r = RECT::default();
-            GetWindowRect(h, &mut r).ok()?;
-            let pr = PixelRect::from_win32(r);
-            (!pr.is_empty()).then_some(pr)
-        });
-
-        let dpi = GetDpiForWindow(tray_hwnd);
-        let occlusion = summary.occlusion;
-        let occluder_rects = Arc::new(summary.occluder_rects);
-        TaskbarEnvProbe::Ready {
-            env: TaskbarEnv {
-                tray_hwnd,
-                taskbar_rect,
-                tray_notify_rect,
-                dpi: if dpi == 0 { 96 } else { dpi },
-            },
-            prechecked_occlusion: occlusion_probe
-                .zip(occlusion)
-                .map(|(rect, check)| (rect, check, occluder_rects)),
-            topmost_tids: summary.topmost_tids,
-        }
+            taskbar_rect,
+            tray_notify_rect,
+            dpi: if dpi == 0 { 96 } else { dpi },
+        },
+        prechecked_occlusion: occlusion_probe
+            .zip(occlusion)
+            .map(|(rect, check)| (rect, check, occluder_rects)),
+        topmost_tids: summary.topmost_tids,
     }
 }
 
@@ -147,12 +133,7 @@ pub(super) fn is_taskbar_autohidden(taskbar_rect: PixelRect, monitor_rect: Pixel
     if !taskbar_slid_offscreen(taskbar_rect, monitor_rect) {
         return false;
     }
-    let mut abd = APPBARDATA {
-        cbSize: std::mem::size_of::<APPBARDATA>() as u32,
-        ..Default::default()
-    };
-    let state = unsafe { SHAppBarMessage(ABM_GETSTATE, &mut abd) };
-    (state as u32 & ABS_AUTOHIDE) != 0
+    taskbar_auto_hides()
 }
 
 pub(super) fn taskbar_slid_offscreen(taskbar_rect: PixelRect, monitor_rect: PixelRect) -> bool {
@@ -165,38 +146,38 @@ pub(super) fn taskbar_slid_offscreen(taskbar_rect: PixelRect, monitor_rect: Pixe
     (vis_right - vis_left) <= 8 || (vis_bottom - vis_top) <= 8
 }
 
-pub(super) unsafe fn fullscreen_covering_monitor_state(
+fn fullscreen_covering_monitor_state(
     taskbar_monitor: HMONITOR,
     monitor_rect: PixelRect,
     tray_hwnd: HWND,
     own_hwnd: HWND,
 ) -> (bool, bool, Option<HWND>) {
-    let fg = unsafe { GetForegroundWindow() };
+    let fg = GetForegroundWindow();
     if fg.0.is_null() || fg == tray_hwnd || fg == own_hwnd {
         return (false, false, None);
     }
-    let desktop = unsafe { GetDesktopWindow() };
-    let shell = unsafe { GetShellWindow() };
+    let desktop = GetDesktopWindow();
+    let shell = GetShellWindow();
     if fg == desktop || fg == shell {
         return (false, false, None);
     }
-    if unsafe { !IsWindowVisible(fg).as_bool() || IsIconic(fg).as_bool() } {
+    if !IsWindowVisible(fg).as_bool() || IsIconic(fg).as_bool() {
         return (false, false, None);
     }
     if is_window_cloaked(fg) || is_transparent_overlay(fg) {
         return (false, false, None);
     }
-    let fg_mon = unsafe { MonitorFromWindow(fg, MONITOR_DEFAULTTONULL) };
+    let fg_mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONULL);
     if fg_mon != taskbar_monitor {
         return (false, false, None);
     }
     if is_desktop_shell_class(fg) || is_non_occluding_shell_host_window(fg) {
         return (false, false, None);
     }
-    let fg_style = unsafe { GetWindowLongPtrW(fg, GWL_STYLE) } as u32;
+    let fg_style = GetWindowLongPtrW(fg, GWL_STYLE) as u32;
     let fg_covers = !is_captioned_maximized_style(fg_style) && {
         let mut fg_rect = RECT::default();
-        unsafe { GetWindowRect(fg, &mut fg_rect) }.is_ok()
+        GetWindowRect(fg, &mut fg_rect).is_ok()
             && PixelRect::from_win32(fg_rect).covers(monitor_rect)
     };
     if fg_covers {
@@ -208,7 +189,7 @@ pub(super) unsafe fn fullscreen_covering_monitor_state(
     // The Z-order test runs first: it stops at the tray and is false for every
     // ordinary foreground window, which skips the costlier shell query.
     if is_window_above(fg, tray_hwnd)
-        && let Ok(state) = unsafe { SHQueryUserNotificationState() }
+        && let Ok(state) = SHQueryUserNotificationState()
         && (state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE)
     {
         return (true, false, Some(fg));
@@ -280,16 +261,16 @@ pub(super) fn is_fullscreen_window_above_taskbar(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::win::taskbar_monitor::test_support::{create_test_window, destroy_test_window};
     use crate::win::taskbar_monitor::test_support::{rect, z_order_test_lock};
-    use crate::win::taskbar_monitor::thread::register_window_class;
-    use windows::Win32::Foundation::HINSTANCE;
-    use windows::Win32::Graphics::Dwm::DwmSetWindowAttribute;
-    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use crate::win::win32::api::{SetWindowPos, ShowWindow};
+    use crate::win::win32::info::set_window_attribute;
+    use crate::win::win32::window::set_extended_style;
+
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, GWL_EXSTYLE, HWND_TOPMOST, SW_HIDE, SW_SHOWNOACTIVATE,
-        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-        WS_POPUP,
+        GWL_EXSTYLE, HWND_TOPMOST, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        WS_EX_TRANSPARENT, WS_POPUP,
     };
     use windows::core::BOOL;
 
@@ -347,26 +328,10 @@ mod tests {
         use windows::Win32::Graphics::Dwm::DWMWA_CLOAK;
         use windows::Win32::UI::WindowsAndMessaging::HWND_TOP;
 
-        let hinstance = unsafe { GetModuleHandleW(None).unwrap() };
-        let class_name = register_window_class(HINSTANCE(hinstance.0)).unwrap();
         let mock_monitor = rect(-10_000, -10_000, -9_900, -9_900);
 
-        let make_win = |ex_style, x: i32, y: i32, w: i32, h: i32| unsafe {
-            CreateWindowExW(
-                ex_style,
-                class_name,
-                w!("above-taskbar visibility test"),
-                WS_POPUP,
-                x,
-                y,
-                w,
-                h,
-                None,
-                None,
-                Some(HINSTANCE(hinstance.0)),
-                None,
-            )
-            .unwrap()
+        let make_win = |ex_style, x: i32, y: i32, w: i32, h: i32| {
+            create_test_window(ex_style, [x, y, w, h], None)
         };
 
         let mock_tray = make_win(
@@ -392,31 +357,29 @@ mod tests {
             60,
         );
 
-        unsafe {
-            let _ = ShowWindow(mock_fullscreen, SW_SHOWNOACTIVATE);
-            let _ = ShowWindow(mock_tray, SW_SHOWNOACTIVATE);
-            let _ = ShowWindow(mock_switcher, SW_SHOWNOACTIVATE);
-            // Normal desktop: tray is TOPMOST above fullscreen/normal windows; switcher alone
-            // does not cover the monitor.
-            let _ = SetWindowPos(
-                mock_tray,
-                Some(HWND_TOPMOST),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
-            let _ = SetWindowPos(
-                mock_switcher,
-                Some(HWND_TOPMOST),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
-        }
+        let _ = ShowWindow(mock_fullscreen, SW_SHOWNOACTIVATE);
+        let _ = ShowWindow(mock_tray, SW_SHOWNOACTIVATE);
+        let _ = ShowWindow(mock_switcher, SW_SHOWNOACTIVATE);
+        // Normal desktop: tray is TOPMOST above fullscreen/normal windows; switcher alone
+        // does not cover the monitor.
+        let _ = SetWindowPos(
+            mock_tray,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+        let _ = SetWindowPos(
+            mock_switcher,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
         assert!(
             !is_fullscreen_window_above_taskbar(mock_monitor, mock_tray, HWND::default()),
             "taskbar above normal windows with Alt+Tab dialog on top must remain visible"
@@ -424,47 +387,42 @@ mod tests {
 
         // Fullscreen game active and user holds Alt+Tab: taskbar stays demoted behind
         // mock_fullscreen while mock_switcher sits on top of both.
-        unsafe {
-            let _ = SetWindowPos(
-                mock_tray,
-                Some(windows::Win32::UI::WindowsAndMessaging::HWND_BOTTOM),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
-            let _ = SetWindowPos(
-                mock_fullscreen,
-                Some(HWND_TOP),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
-        }
+        let _ = SetWindowPos(
+            mock_tray,
+            Some(windows::Win32::UI::WindowsAndMessaging::HWND_BOTTOM),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+        let _ = SetWindowPos(
+            mock_fullscreen,
+            Some(HWND_TOP),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
         assert!(
             is_fullscreen_window_above_taskbar(mock_monitor, mock_tray, HWND::default()),
             "fullscreen window behind Alt+Tab switcher and above demoted taskbar must hide widget"
         );
 
         // If the fullscreen window is click-through transparent, it must not suppress the widget.
-        let orig_ex = unsafe { GetWindowLongPtrW(mock_fullscreen, GWL_EXSTYLE) };
-        unsafe {
-            SetWindowLongPtrW(
-                mock_fullscreen,
-                GWL_EXSTYLE,
-                orig_ex | (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) as isize,
-            );
-        }
+        let orig_ex = GetWindowLongPtrW(mock_fullscreen, GWL_EXSTYLE);
+        set_extended_style(
+            mock_fullscreen,
+            orig_ex | (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) as isize,
+        );
+
         assert!(
             !is_fullscreen_window_above_taskbar(mock_monitor, mock_tray, HWND::default()),
             "click-through transparent overlay must not suppress taskbar monitor"
         );
-        unsafe {
-            SetWindowLongPtrW(mock_fullscreen, GWL_EXSTYLE, orig_ex);
-        }
+        set_extended_style(mock_fullscreen, orig_ex);
+
         assert!(is_fullscreen_window_above_taskbar(
             mock_monitor,
             mock_tray,
@@ -473,46 +431,26 @@ mod tests {
 
         // If the fullscreen window is cloaked (e.g. another virtual desktop), ignore it.
         let cloak_on = BOOL::from(true);
-        if unsafe {
-            DwmSetWindowAttribute(
-                mock_fullscreen,
-                DWMWA_CLOAK,
-                (&cloak_on as *const BOOL).cast(),
-                std::mem::size_of::<BOOL>() as u32,
-            )
-        }
-        .is_ok()
-        {
+        if set_window_attribute(mock_fullscreen, DWMWA_CLOAK, &cloak_on).is_ok() {
             assert!(
                 !is_fullscreen_window_above_taskbar(mock_monitor, mock_tray, HWND::default()),
                 "cloaked fullscreen window must not suppress taskbar monitor"
             );
             let cloak_off = BOOL::from(false);
-            let _ = unsafe {
-                DwmSetWindowAttribute(
-                    mock_fullscreen,
-                    DWMWA_CLOAK,
-                    (&cloak_off as *const BOOL).cast(),
-                    std::mem::size_of::<BOOL>() as u32,
-                )
-            };
+            let _ = set_window_attribute(mock_fullscreen, DWMWA_CLOAK, &cloak_off);
         }
 
         // Hiding the fullscreen window restores visibility.
-        unsafe {
-            let _ = ShowWindow(mock_fullscreen, SW_HIDE);
-        }
+        let _ = ShowWindow(mock_fullscreen, SW_HIDE);
         assert!(!is_fullscreen_window_above_taskbar(
             mock_monitor,
             mock_tray,
             HWND::default()
         ));
 
-        unsafe {
-            let _ = DestroyWindow(mock_switcher);
-            let _ = DestroyWindow(mock_fullscreen);
-            let _ = DestroyWindow(mock_tray);
-        }
+        destroy_test_window(mock_switcher);
+        destroy_test_window(mock_fullscreen);
+        destroy_test_window(mock_tray);
     }
 
     #[test]

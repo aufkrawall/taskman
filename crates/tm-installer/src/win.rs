@@ -18,14 +18,17 @@
 //!   administrator-only folder.
 
 use std::fs::File;
-use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use tm_core::error::{Result, TmError};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree, WAIT_OBJECT_0};
+use tm_platform::win::win32::{
+    OwnedHandle, RawWin32, api, com, file, from_wide, handle, module, registry, security, wide,
+    window,
+};
+use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Storage::FileSystem::{
     DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_NORMALIZED,
     FILE_NAME_OPENED, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ,
@@ -35,26 +38,12 @@ use windows::Win32::UI::Shell::{
     FOLDERID_Desktop, FOLDERID_ProgramData, FOLDERID_ProgramFiles, FOLDERID_Programs,
     FOLDERID_Windows,
 };
-use windows::core::{PCWSTR, PWSTR};
+use windows::core::PCWSTR;
 
 const GUI_EXE_NAME: &str = "taskman.exe";
 
 fn err(context: &'static str, detail: impl Into<String>) -> TmError {
     TmError::platform(context, detail)
-}
-
-/// NUL-terminated UTF-16 for Win32 `PCWSTR` parameters.
-fn wide(value: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
-    value
-        .as_ref()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect()
-}
-
-fn from_wide(raw: &[u16]) -> String {
-    let end = raw.iter().position(|&unit| unit == 0).unwrap_or(raw.len());
-    String::from_utf16_lossy(&raw[..end])
 }
 
 /// Case-folded absolute path text, the key used to compare image paths.
@@ -74,18 +63,12 @@ pub(crate) fn known_folder_for_user(
     folder: &windows::core::GUID,
     token: Option<HANDLE>,
 ) -> Result<PathBuf> {
-    use windows::Win32::System::Com::CoTaskMemFree;
-    use windows::Win32::UI::Shell::{KNOWN_FOLDER_FLAG, SHGetKnownFolderPath};
-    unsafe {
-        let raw = SHGetKnownFolderPath(folder, KNOWN_FOLDER_FLAG(0), token)
-            .map_err(|error| err("known folder", error.to_string()))?;
-        let text = raw.to_string().unwrap_or_default();
-        CoTaskMemFree(Some(raw.0.cast()));
-        if text.is_empty() {
-            return Err(err("known folder", "Windows returned an empty path"));
-        }
-        Ok(PathBuf::from(text))
+    let path = file::known_folder_of(folder, token)
+        .map_err(|error| err("known folder", error.to_string()))?;
+    if path.as_os_str().is_empty() {
+        return Err(err("known folder", "Windows returned an empty path"));
     }
+    Ok(path)
 }
 
 /// The protected install location. MUST stay identical to
@@ -123,10 +106,7 @@ pub fn desktop_dir() -> Result<PathBuf> {
 /// must be the first thing `main` does. It also confines DLLs that system
 /// components load dynamically on setup's behalf.
 pub fn restrict_dll_search_to_system32() -> Result<()> {
-    use windows::Win32::System::LibraryLoader::{
-        LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
-    };
-    unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) }
+    module::restrict_search_to_system32()
         .map_err(|error| err("restrict DLL search path", error.to_string()))
 }
 
@@ -166,10 +146,8 @@ pub fn setup_image() -> Result<&'static SetupImage> {
 
 fn setup_image_slot() -> &'static std::result::Result<SetupImage, String> {
     SETUP_IMAGE.get_or_init(|| {
-        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-        let module = unsafe { GetModuleHandleW(PCWSTR::null()) }
-            .map_err(|error| format!("cannot locate the setup image: {error}"))?;
-        SetupImage::pin_mapped(module.0.cast_const()).map_err(|error| error.to_string())
+        SetupImage::pin_mapped(module::own_instance().0.cast_const())
+            .map_err(|error| error.to_string())
     })
 }
 
@@ -251,34 +229,7 @@ impl SetupImage {
     /// else appears at either path in the meantime; an existing `dest` is
     /// never replaced.
     pub fn rename_to(&self, dest: &Path) -> Result<()> {
-        use windows::Win32::Storage::FileSystem::{
-            FILE_RENAME_INFO, FileRenameInfo, SetFileInformationByHandle,
-        };
-        let name: Vec<u16> = dest.as_os_str().encode_wide().collect();
-        let name_bytes = name.len() * std::mem::size_of::<u16>();
-        // The struct already holds one UTF-16 unit, which stays zero as the
-        // terminator. A u64 buffer keeps the HANDLE field aligned.
-        let size = std::mem::size_of::<FILE_RENAME_INFO>() + name_bytes;
-        let mut buffer = vec![0u64; size.div_ceil(8)];
-        let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
-        // SAFETY: `buffer` is zeroed (ReplaceIfExists = false, no root
-        // directory), 8-byte aligned and large enough for the header plus
-        // `name` and its terminator; the file name is written inside it.
-        unsafe {
-            (*info).FileNameLength = name_bytes as u32;
-            std::ptr::copy_nonoverlapping(
-                name.as_ptr(),
-                (&raw mut (*info).FileName).cast::<u16>(),
-                name.len(),
-            );
-            SetFileInformationByHandle(
-                HANDLE(self.file.as_raw_handle()),
-                FileRenameInfo,
-                info.cast_const().cast(),
-                size as u32,
-            )
-        }
-        .map_err(|error| {
+        file::rename_open_file(HANDLE(self.file.as_raw_handle()), dest).map_err(|error| {
             err(
                 "move setup executable",
                 format!("{}: {error}", dest.display()),
@@ -311,18 +262,7 @@ fn verify_mapped_image(file: &File, base: *const core::ffi::c_void) -> Result<()
 
 /// NT name (`\Device\HarddiskVolumeN\...`) of the file mapped at `base`.
 fn mapped_image_name(base: *const core::ffi::c_void) -> Result<Vec<u16>> {
-    use windows::Win32::System::ProcessStatus::K32GetMappedFileNameW;
-    use windows::Win32::System::Threading::GetCurrentProcess;
-    let mut buffer = vec![0u16; 32_768];
-    let len = unsafe { K32GetMappedFileNameW(GetCurrentProcess(), base, &mut buffer) } as usize;
-    if len == 0 || len >= buffer.len() {
-        return Err(err(
-            "setup image name",
-            std::io::Error::last_os_error().to_string(),
-        ));
-    }
-    buffer.truncate(len);
-    Ok(buffer)
+    file::mapped_file_name(base.addr()).map_err(|error| err("setup image name", error.to_string()))
 }
 
 /// The NT name a handle was opened with (`\Device\...`), same form as
@@ -340,36 +280,19 @@ fn normalized_path(file: &File) -> Result<PathBuf> {
     ))))
 }
 
-fn final_path(file: &File, flags: GETFINALPATHNAMEBYHANDLE_FLAGS) -> Result<Vec<u16>> {
-    use windows::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+fn final_path(open: &File, flags: GETFINALPATHNAMEBYHANDLE_FLAGS) -> Result<Vec<u16>> {
     let mut buffer = vec![0u16; 32_768];
-    let len = unsafe { GetFinalPathNameByHandleW(HANDLE(file.as_raw_handle()), &mut buffer, flags) }
-        as usize;
-    if len == 0 || len >= buffer.len() {
-        return Err(err(
-            "file path",
-            std::io::Error::last_os_error().to_string(),
-        ));
-    }
-    buffer.truncate(len);
-    Ok(buffer)
+    file::final_path_units(HANDLE(open.as_raw_handle()), flags, &mut buffer)
+        .map(<[u16]>::to_vec)
+        .ok_or_else(|| err("file path", std::io::Error::last_os_error().to_string()))
 }
 
 /// Volume serial number + 128-bit file ID: identity independent of names.
 fn file_id(file: &File) -> Result<(u64, [u8; 16])> {
-    use windows::Win32::Storage::FileSystem::{
-        FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
-    };
-    let mut info = FILE_ID_INFO::default();
-    unsafe {
-        GetFileInformationByHandleEx(
-            HANDLE(file.as_raw_handle()),
-            FileIdInfo,
-            (&raw mut info).cast(),
-            std::mem::size_of::<FILE_ID_INFO>() as u32,
-        )
-    }
-    .map_err(|error| err("file identity", error.to_string()))?;
+    use windows::Win32::Storage::FileSystem::{FILE_ID_INFO, FileIdInfo};
+    let info: FILE_ID_INFO =
+        tm_platform::win::win32::info::file_information(HANDLE(file.as_raw_handle()), FileIdInfo)
+            .map_err(|error| err("file identity", error.to_string()))?;
     Ok((info.VolumeSerialNumber, info.FileId.Identifier))
 }
 
@@ -393,143 +316,48 @@ pub fn is_elevated() -> bool {
 }
 
 pub(crate) fn sid_for_token(token: HANDLE) -> Result<String> {
-    use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
-    use windows::Win32::Security::{GetTokenInformation, TOKEN_USER, TokenUser};
-    unsafe {
-        let mut size = 0u32;
-        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut size);
-        if size == 0 {
-            return Err(err("token user", "cannot size the token user buffer"));
-        }
-        let mut buffer = vec![0u8; size as usize];
-        let filled = GetTokenInformation(
-            token,
-            TokenUser,
-            Some(buffer.as_mut_ptr().cast()),
-            size,
-            &mut size,
-        );
-        filled.map_err(|error| err("token user", error.to_string()))?;
-        let user = &*buffer.as_ptr().cast::<TOKEN_USER>();
-        let mut text = PWSTR::null();
-        ConvertSidToStringSidW(user.User.Sid, &mut text)
-            .map_err(|error| err("token user SID", error.to_string()))?;
-        let sid = text.to_string().unwrap_or_default();
-        let _ = LocalFree(Some(HLOCAL(text.0.cast())));
-        if sid.is_empty() {
-            return Err(err("token user SID", "Windows returned an empty SID"));
-        }
-        Ok(sid)
-    }
+    security::token_user(token)
+        .and_then(|sid| sid.to_text())
+        .map_err(|error| err("token user SID", error.to_string()))
 }
 
 // ---------------------------------------------------------------------------
 // Stopping a running Task Manager
 // ---------------------------------------------------------------------------
 
-struct OwnedHandle(HANDLE);
-
-impl Drop for OwnedHandle {
-    fn drop(&mut self) {
-        let _ = unsafe { CloseHandle(self.0) };
-    }
-}
-
-fn handle_image_path(handle: HANDLE) -> Option<PathBuf> {
-    use windows::Win32::System::Threading::{PROCESS_NAME_FORMAT, QueryFullProcessImageNameW};
-    unsafe {
-        let mut buffer = vec![0u16; 32_768];
-        let mut size = buffer.len() as u32;
-        QueryFullProcessImageNameW(
-            handle,
-            PROCESS_NAME_FORMAT(0),
-            PWSTR(buffer.as_mut_ptr()),
-            &mut size,
-        )
-        .ok()?;
-        Some(PathBuf::from(from_wide(&buffer[..size as usize])))
-    }
-}
-
 fn open_verified_gui_handle(pid: u32, wanted: &str) -> Option<OwnedHandle> {
     use windows::Win32::System::Threading::{
-        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+        PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        PROCESS_TERMINATE,
     };
-    let handle = unsafe {
-        OpenProcess(
-            PROCESS_TERMINATE | PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
-            false,
-            pid,
-        )
-    }
-    .ok()?;
-    let owned = OwnedHandle(handle);
-    let path = handle_image_path(owned.0)?;
-    (normalize(&path) == wanted).then_some(owned)
+    let access = PROCESS_TERMINATE | PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION;
+    let process = handle::open_process(access, pid).ok()?;
+    let path = handle::process_image_path(process.raw(), PROCESS_NAME_WIN32).ok()?;
+    (normalize(Path::new(&path)) == wanted).then_some(process)
 }
 
 fn verified_handles_for_image(wanted: &str) -> Vec<(u32, OwnedHandle)> {
-    use windows::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
-        TH32CS_SNAPPROCESS,
-    };
-    unsafe {
-        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
-            return Vec::new();
-        };
-        let _snapshot_guard = OwnedHandle(snapshot);
-        let mut entry = PROCESSENTRY32W {
-            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
-            ..Default::default()
-        };
-        let mut verified = Vec::new();
-        if Process32FirstW(snapshot, &mut entry).is_ok() {
-            loop {
-                let name = from_wide(&entry.szExeFile);
-                if name.eq_ignore_ascii_case(GUI_EXE_NAME)
-                    && let Some(handle) = open_verified_gui_handle(entry.th32ProcessID, wanted)
-                {
-                    verified.push((entry.th32ProcessID, handle));
-                }
-                if Process32NextW(snapshot, &mut entry).is_err() {
-                    break;
-                }
-            }
-        }
-        verified
-    }
+    handle::processes()
+        .unwrap_or_default()
+        .iter()
+        .filter(|entry| from_wide(&entry.szExeFile).eq_ignore_ascii_case(GUI_EXE_NAME))
+        .filter_map(|entry| {
+            let pid = entry.th32ProcessID;
+            Some((pid, open_verified_gui_handle(pid, wanted)?))
+        })
+        .collect()
 }
 
 /// Close windows belonging to `pid` so a cooperative exit can happen first.
 fn post_close_to_windows(pid: u32) {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindowThreadProcessId, IsWindow, PostMessageW, WM_CLOSE,
-    };
-    unsafe extern "system" fn enum_proc(
-        hwnd: windows::Win32::Foundation::HWND,
-        lparam: windows::Win32::Foundation::LPARAM,
-    ) -> windows::core::BOOL {
-        unsafe {
-            let target = lparam.0 as u32;
-            let mut owner = 0u32;
-            let _ = GetWindowThreadProcessId(hwnd, Some(&mut owner));
-            if owner == target && IsWindow(Some(hwnd)).as_bool() {
-                let _ = PostMessageW(
-                    Some(hwnd),
-                    WM_CLOSE,
-                    windows::Win32::Foundation::WPARAM(0),
-                    windows::Win32::Foundation::LPARAM(0),
-                );
-            }
+    window::enum_windows(|hwnd| {
+        let mut owner = 0u32;
+        api::GetWindowThreadProcessId(hwnd, Some(&mut owner));
+        if owner == pid {
+            let _ = window::post(hwnd, windows::Win32::UI::WindowsAndMessaging::WM_CLOSE);
         }
-        windows::core::BOOL(1)
-    }
-    let _ = unsafe {
-        EnumWindows(
-            Some(enum_proc),
-            windows::Win32::Foundation::LPARAM(pid as isize),
-        )
-    };
+        std::ops::ControlFlow::Continue(())
+    });
 }
 
 /// Stop every running `taskman.exe` whose image path is exactly `image`.
@@ -538,20 +366,20 @@ fn post_close_to_windows(pid: u32) {
 /// process handle); anything still alive after the deadline is terminated.
 /// Returns how many processes were stopped.
 pub fn stop_running_gui(image: &Path) -> Result<usize> {
-    use windows::Win32::System::Threading::{TerminateProcess, WaitForSingleObject};
+    use api::{TerminateProcess, WaitForSingleObject};
     let wanted = normalize(image);
     let mut stopped = 0usize;
     for (pid, handle) in verified_handles_for_image(&wanted) {
-        let mut exited = unsafe { WaitForSingleObject(handle.0, 0) } == WAIT_OBJECT_0;
+        let mut exited = WaitForSingleObject(handle.raw(), 0) == WAIT_OBJECT_0;
         if !exited {
             post_close_to_windows(pid);
             // Give the window a chance to close on its own; a task manager has no
             // unsaved state, so the deadline below is a UX courtesy, not a race.
-            exited = unsafe { WaitForSingleObject(handle.0, 3000) } == WAIT_OBJECT_0;
+            exited = WaitForSingleObject(handle.raw(), 3000) == WAIT_OBJECT_0;
         }
         if !exited {
-            let _ = unsafe { TerminateProcess(handle.0, 1) };
-            exited = unsafe { WaitForSingleObject(handle.0, 5000) } == WAIT_OBJECT_0;
+            let _ = TerminateProcess(handle.raw(), 1);
+            exited = WaitForSingleObject(handle.raw(), 5000) == WAIT_OBJECT_0;
         }
         if exited {
             stopped += 1;
@@ -577,33 +405,21 @@ fn with_shell_link<T>(
         &windows::Win32::System::Com::IPersistFile,
     ) -> Result<T>,
 ) -> Result<T> {
-    use windows::Win32::System::Com::{
-        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
-        CoUninitialize, IPersistFile,
-    };
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, IPersistFile};
     use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
     use windows::core::Interface;
 
-    unsafe {
-        // RPC_E_CHANGED_MODE means this thread already runs in another COM
-        // model; the calls below do not care which one it is.
-        let init = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let owned = init.is_ok();
-
-        let result = (|| -> Result<T> {
-            let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
-                .map_err(|error| err("create shortcut", error.to_string()))?;
-            let persist: IPersistFile = link
-                .cast()
-                .map_err(|error| err("shortcut persistence", error.to_string()))?;
-            job(&link, &persist)
-        })();
-
-        if owned {
-            CoUninitialize();
-        }
-        result
-    }
+    // A thread that already runs in another COM model keeps it; the calls
+    // below do not care which one it is.
+    // SAFETY: both interfaces are locals declared after the guard, so they are
+    // released before it, and `job` only borrows them.
+    let _com = unsafe { com::Apartment::enter(COINIT_APARTMENTTHREADED) };
+    let link: IShellLinkW =
+        com::create(&ShellLink).map_err(|error| err("create shortcut", error.to_string()))?;
+    let persist: IPersistFile = link
+        .cast()
+        .map_err(|error| err("shortcut persistence", error.to_string()))?;
+    job(&link, &persist)
 }
 
 /// Create a `.lnk` shortcut.
@@ -619,6 +435,7 @@ pub fn create_shortcut(
     let icon_w = wide(icon);
     let desc_w = wide(description);
     let lnk_w = wide(lnk);
+    // SAFETY: live interfaces, and NUL-terminated strings that outlive the calls.
     with_shell_link(|link, persist| unsafe {
         link.SetPath(PCWSTR(target_w.as_ptr()))
             .map_err(|error| err("shortcut target", error.to_string()))?;
@@ -643,6 +460,8 @@ pub fn shortcut_points_to(lnk: &Path, target: &Path) -> bool {
     }
     let lnk_w = wide(lnk);
     let mut path = [0u16; 1024];
+    // SAFETY: as above; the slice carries its own length, and the find data is
+    // optional.
     let read = with_shell_link(|link, persist| unsafe {
         persist
             .Load(PCWSTR(lnk_w.as_ptr()), STGM_READ)
@@ -663,121 +482,62 @@ const ARP_SUBKEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\T
 
 /// Register the uninstall entry shown in Windows Settings > Apps.
 pub fn write_arp(install_dir: &Path, version: &str, estimated_size_kb: u32) -> Result<()> {
-    use windows::Win32::System::Registry::{
-        HKEY_LOCAL_MACHINE, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
-        RegCreateKeyExW,
-    };
-
-    fn set_sz(key: windows::Win32::System::Registry::HKEY, name: &str, value: &str) -> Result<()> {
-        use windows::Win32::System::Registry::RegSetValueExW;
-        let name_w = wide(name);
-        let mut data = Vec::new();
-        for unit in value.encode_utf16() {
-            data.extend_from_slice(&unit.to_le_bytes());
-        }
-        data.extend_from_slice(&[0, 0]);
-        let status =
-            unsafe { RegSetValueExW(key, PCWSTR(name_w.as_ptr()), None, REG_SZ, Some(&data)) };
-        if status.is_ok() {
-            Ok(())
-        } else {
-            Err(err(
-                "write uninstall registry value",
-                format!("{} failed: win32 error {}", name, status.0),
-            ))
-        }
-    }
-
-    fn set_dword(
-        key: windows::Win32::System::Registry::HKEY,
-        name: &str,
-        value: u32,
-    ) -> Result<()> {
-        use windows::Win32::System::Registry::RegSetValueExW;
-        let name_w = wide(name);
-        let status = unsafe {
-            RegSetValueExW(
-                key,
-                PCWSTR(name_w.as_ptr()),
-                None,
-                REG_DWORD,
-                Some(&value.to_le_bytes()),
-            )
-        };
-        if status.is_ok() {
-            Ok(())
-        } else {
-            Err(err(
-                "write uninstall registry value",
-                format!("{} failed: win32 error {}", name, status.0),
-            ))
-        }
-    }
-
     let gui = install_dir.join(GUI_EXE_NAME);
     let setup = install_dir.join("taskman-setup.exe");
-    let mut key = windows::Win32::System::Registry::HKEY::default();
-    let subkey_w = wide(ARP_SUBKEY);
-    let status = unsafe {
-        RegCreateKeyExW(
-            HKEY_LOCAL_MACHINE,
-            PCWSTR(subkey_w.as_ptr()),
-            None,
-            PCWSTR::null(),
-            REG_OPTION_NON_VOLATILE,
-            KEY_SET_VALUE,
-            None,
-            &mut key,
-            None,
+    let key = registry::LOCAL_MACHINE
+        .options()
+        .access(windows::Win32::System::Registry::KEY_SET_VALUE.0)
+        .create()
+        .open(ARP_SUBKEY)
+        .map_err(|error| err("create uninstall registry key", error.to_string()))?;
+
+    let texts = [
+        ("DisplayName", tm_core::APP_NAME.to_string()),
+        ("DisplayVersion", version.to_string()),
+        ("Publisher", "aufkrawall".to_string()),
+        ("DisplayIcon", gui.to_string_lossy().into_owned()),
+        (
+            "InstallLocation",
+            install_dir.to_string_lossy().into_owned(),
+        ),
+        (
+            "UninstallString",
+            format!("\"{}\" --uninstall", setup.display()),
+        ),
+        (
+            "QuietUninstallString",
+            format!("\"{}\" --uninstall /S", setup.display()),
+        ),
+    ];
+    let numbers = [
+        ("NoModify", 1),
+        ("NoRepair", 1),
+        ("EstimatedSize", estimated_size_kb),
+    ];
+    let failed = |name: &str, error: windows::core::Error| {
+        err(
+            "write uninstall registry value",
+            format!("{name} failed: {error}"),
         )
     };
-    if !status.is_ok() {
-        return Err(err(
-            "create uninstall registry key",
-            format!("win32 error {}", status.0),
-        ));
+    for (name, value) in texts {
+        key.set_string(name, &value)
+            .map_err(|error| failed(name, error))?;
     }
-
-    let result = (|| -> Result<()> {
-        set_sz(key, "DisplayName", tm_core::APP_NAME)?;
-        set_sz(key, "DisplayVersion", version)?;
-        set_sz(key, "Publisher", "aufkrawall")?;
-        set_sz(key, "DisplayIcon", &gui.to_string_lossy())?;
-        set_sz(key, "InstallLocation", &install_dir.to_string_lossy())?;
-        set_sz(
-            key,
-            "UninstallString",
-            &format!("\"{}\" --uninstall", setup.to_string_lossy()),
-        )?;
-        set_sz(
-            key,
-            "QuietUninstallString",
-            &format!("\"{}\" --uninstall /S", setup.to_string_lossy()),
-        )?;
-        set_dword(key, "NoModify", 1)?;
-        set_dword(key, "NoRepair", 1)?;
-        set_dword(key, "EstimatedSize", estimated_size_kb)?;
-        Ok(())
-    })();
-    unsafe {
-        let _ = RegCloseKey(key);
+    for (name, value) in numbers {
+        key.set_u32(name, value)
+            .map_err(|error| failed(name, error))?;
     }
-    result
+    Ok(())
 }
 
 /// Remove the Add/Remove Programs entry. Missing key is success.
 pub fn remove_arp() -> Result<()> {
-    use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RegDeleteTreeW};
-    let subkey_w = wide(ARP_SUBKEY);
-    let status = unsafe { RegDeleteTreeW(HKEY_LOCAL_MACHINE, PCWSTR(subkey_w.as_ptr())) };
-    // 2 = ERROR_FILE_NOT_FOUND: nothing to remove is not a failure.
-    if status.is_ok() || status.0 == 2 {
-        Ok(())
-    } else {
-        Err(err(
-            "remove uninstall registry key",
-            format!("win32 error {}", status.0),
-        ))
+    match registry::LOCAL_MACHINE.remove_tree(ARP_SUBKEY) {
+        Err(error) if !registry::is_missing(&error) => {
+            Err(err("remove uninstall registry key", error.to_string()))
+        }
+        _ => Ok(()),
     }
 }
 
@@ -867,7 +627,6 @@ fn is_within(path: &Path, tree: &Path) -> bool {
 /// the move is done by handle, so [`restore_setup_image`] can only ever move
 /// this same file back.
 pub fn relocate_self_out_of(tree: &Path) -> Result<Option<PathBuf>> {
-    use windows::Win32::System::Com::CoCreateGuid;
     let image = setup_image()?;
     if !is_within(&image.current_path()?, tree) {
         return Ok(None);
@@ -878,8 +637,8 @@ pub fn relocate_self_out_of(tree: &Path) -> Result<Option<PathBuf>> {
             "install directory has no parent",
         )
     })?;
-    let guid = unsafe { CoCreateGuid() }
-        .map_err(|error| err("relocate setup executable", error.to_string()))?;
+    let guid =
+        api::CoCreateGuid().map_err(|error| err("relocate setup executable", error.to_string()))?;
     let dest = parent.join(format!(".TaskMan-setup-orphan-{guid:?}.exe"));
     image.rename_to(&dest)?;
     Ok(Some(dest))
@@ -895,16 +654,9 @@ pub fn restore_setup_image(to: &Path) -> Result<()> {
 /// Schedule `path` for deletion at reboot (best-effort cleanup of the
 /// relocated uninstaller). Requires elevation, which setup has.
 pub fn schedule_delete_at_reboot(path: &Path) -> Result<()> {
-    use windows::Win32::Storage::FileSystem::{MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileExW};
-    let from = wide(path);
-    unsafe {
-        MoveFileExW(
-            PCWSTR(from.as_ptr()),
-            PCWSTR::null(),
-            MOVEFILE_DELAY_UNTIL_REBOOT,
-        )
+    use windows::Win32::Storage::FileSystem::MOVEFILE_DELAY_UNTIL_REBOOT;
+    file::move_file(path, None, MOVEFILE_DELAY_UNTIL_REBOOT)
         .map_err(|error| err("schedule setup cleanup", error.to_string()))
-    }
 }
 
 /// Byte size of a directory tree (for the ARP `EstimatedSize` value).
@@ -930,10 +682,7 @@ pub fn dir_size_kb(dir: &Path) -> u32 {
 /// Attach to the parent console so `--help`/`--dry-run` output is visible even
 /// though release setup builds hide their console window. Copied from the app.
 pub fn attach_parent_console() {
-    use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
-    unsafe {
-        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
-    }
+    let _ = api::AttachConsole(windows::Win32::System::Console::ATTACH_PARENT_PROCESS);
 }
 
 // ---------------------------------------------------------------------------
@@ -944,37 +693,14 @@ pub fn attach_parent_console() {
 /// and Administrators. Atomic: the directory never exists with a weaker
 /// DACL. Fails if anything already exists at `path`.
 pub(crate) fn create_protected_dir(path: &Path) -> Result<()> {
-    use windows::Win32::Security::Authorization::{
-        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
-    };
-    use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
-    use windows::Win32::Storage::FileSystem::CreateDirectoryW;
-
-    let path_w = wide(path);
-    let acl = wide("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
-    unsafe {
-        let mut descriptor = PSECURITY_DESCRIPTOR::default();
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            PCWSTR(acl.as_ptr()),
-            SDDL_REVISION_1,
-            &mut descriptor,
-            None,
-        )
+    let descriptor = security::SecurityDescriptor::from_sddl("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")
         .map_err(|e| err("protected directory ACL", e.to_string()))?;
-        let attributes = SECURITY_ATTRIBUTES {
-            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: descriptor.0,
-            bInheritHandle: false.into(),
-        };
-        let result = CreateDirectoryW(PCWSTR(path_w.as_ptr()), Some(&attributes));
-        let _ = LocalFree(Some(HLOCAL(descriptor.0)));
-        result.map_err(|e| {
-            err(
-                "create protected directory",
-                format!("{}: {e}", path.display()),
-            )
-        })
-    }
+    file::create_directory(path, &descriptor).map_err(|e| {
+        err(
+            "create protected directory",
+            format!("{}: {e}", path.display()),
+        )
+    })
 }
 
 const SETUP_LOG_NAME: &str = "setup.log";
@@ -1063,9 +789,6 @@ pub fn remove_legacy_setup_log() -> Result<bool> {
 }
 
 fn remove_file_at_exact_path(path: &Path) -> Result<bool> {
-    use windows::Win32::Storage::FileSystem::{
-        FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
-    };
     let file = match std::fs::OpenOptions::new()
         .access_mode((DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE).0)
         .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
@@ -1094,16 +817,8 @@ fn remove_file_at_exact_path(path: &Path) -> Result<bool> {
             ),
         ));
     }
-    let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
-    unsafe {
-        SetFileInformationByHandle(
-            HANDLE(file.as_raw_handle()),
-            FileDispositionInfo,
-            (&raw const info).cast(),
-            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
-        )
-    }
-    .map_err(|error| err("remove legacy setup log", error.to_string()))?;
+    file::delete_open_file(HANDLE(file.as_raw_handle()))
+        .map_err(|error| err("remove legacy setup log", error.to_string()))?;
     Ok(true)
 }
 
@@ -1131,6 +846,8 @@ mod tests {
             let system = known_folder(&windows::Win32::UI::Shell::FOLDERID_System).unwrap();
             std::fs::copy(system.join("version.dll"), &path).unwrap();
             let path_w = wide(&path);
+            // SAFETY: the path is NUL-terminated, and as an image resource none
+            // of the DLL's code runs.
             let module = unsafe {
                 LoadLibraryExW(
                     PCWSTR(path_w.as_ptr()),
@@ -1154,9 +871,8 @@ mod tests {
 
     impl Drop for MappedCopy {
         fn drop(&mut self) {
-            unsafe {
-                let _ = windows::Win32::Foundation::FreeLibrary(self.module);
-            }
+            // SAFETY: loaded by `new`, and `base` is not used after this.
+            let _ = unsafe { windows::Win32::Foundation::FreeLibrary(self.module) };
         }
     }
 

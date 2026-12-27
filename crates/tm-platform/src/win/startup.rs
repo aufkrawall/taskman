@@ -4,18 +4,14 @@
 use std::collections::HashMap;
 use tm_core::error::{Result, TmError};
 use tm_core::model::{StartupImpact, StartupItem};
-use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_BINARY, REG_EXPAND_SZ,
-    REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegEnumValueW,
-    RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
-};
-use windows::core::PCWSTR;
+
+use super::win32::registry::{self, CURRENT_USER, Key, LOCAL_MACHINE, Type};
 
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const APPROVED_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved";
 
 struct RunLocation {
-    hive: HKEY,
+    hive: &'static Key,
     subkey: &'static str,
     approved_subkey: &'static str,
     label: &'static str,
@@ -23,19 +19,19 @@ struct RunLocation {
 
 const LOCATIONS: &[RunLocation] = &[
     RunLocation {
-        hive: HKEY_CURRENT_USER,
+        hive: CURRENT_USER,
         subkey: RUN_KEY,
         approved_subkey: "Run",
         label: r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
     },
     RunLocation {
-        hive: HKEY_LOCAL_MACHINE,
+        hive: LOCAL_MACHINE,
         subkey: RUN_KEY,
         approved_subkey: "Run",
         label: r"HKLM\Software\Microsoft\Windows\CurrentVersion\Run",
     },
     RunLocation {
-        hive: HKEY_LOCAL_MACHINE,
+        hive: LOCAL_MACHINE,
         subkey: r"Software\Wow6432Node\Microsoft\Windows\CurrentVersion\Run",
         approved_subkey: "Run32",
         label: r"HKLM\Software\Wow6432Node\...\Run",
@@ -98,8 +94,8 @@ pub fn list_startup() -> Vec<StartupItem> {
             continue;
         };
         let hive = match scope {
-            FolderScope::Common => HKEY_LOCAL_MACHINE,
-            FolderScope::User => HKEY_CURRENT_USER,
+            FolderScope::Common => LOCAL_MACHINE,
+            FolderScope::User => CURRENT_USER,
         };
         let approved = read_registry_binary(hive, &format!(r"{APPROVED_KEY}\StartupFolder"));
         for e in entries.flatten() {
@@ -183,49 +179,28 @@ fn set_reg_startup_enabled(rest: &str, enabled: bool) -> Result<()> {
         .find(|l| l.label == label)
         .ok_or_else(|| TmError::platform("startup", "unknown location"))?;
 
-    unsafe {
-        let key_path_wide = wstr(&format!(r"{APPROVED_KEY}\{}", loc.approved_subkey));
-        let mut key = HKEY::default();
-        let status = RegCreateKeyExW(
-            loc.hive,
-            PCWSTR::from_raw(key_path_wide.as_ptr()),
-            None,
-            PCWSTR::null(),
-            REG_OPTION_NON_VOLATILE,
-            KEY_WRITE | KEY_READ,
-            None,
-            &mut key,
-            None,
-        );
-        if status.is_err() {
-            return Err(TmError::platform("RegCreateKeyExW", format!("{status:?}")));
-        }
-        let name_w = wstr(value_name);
-        if enabled {
-            let status = RegDeleteValueW(key, PCWSTR::from_raw(name_w.as_ptr()));
-            // Missing value is fine.
-            if status.is_err() && status.0 != 2 {
-                let _ = RegCloseKey(key);
-                return Err(TmError::platform("RegDeleteValueW", format!("{status:?}")));
-            }
-        } else {
-            let data = disabled_approval_blob(std::time::SystemTime::now());
-            let status = RegSetValueExW(
-                key,
-                PCWSTR::from_raw(name_w.as_ptr()),
-                None,
-                REG_BINARY,
-                Some(&data),
-            );
-            if status.is_err() {
-                let _ = RegCloseKey(key);
-                return Err(TmError::platform("RegSetValueExW", format!("{status:?}")));
-            }
-        }
-        let _ = RegCloseKey(key);
-    }
+    let subkey = format!(r"{APPROVED_KEY}\{}", loc.approved_subkey);
+    set_approval(loc.hive, &subkey, value_name, enabled)?;
     tracing::info!(item = value_name, enabled, "startup item toggled");
     Ok(())
+}
+
+/// Write or remove the `StartupApproved` value that switches an item off.
+fn set_approval(hive: &Key, subkey: &str, name: &str, enabled: bool) -> Result<()> {
+    let key = hive
+        .create(subkey)
+        .map_err(|error| TmError::platform("RegCreateKeyExW", error.to_string()))?;
+    if enabled {
+        // Missing value is fine (already enabled); everything else must
+        // surface — silently swallowing access-denied made "enable" appear to
+        // succeed when it did nothing.
+        registry::remove_value(&key, name)
+            .map_err(|error| TmError::platform("RegDeleteValueW", error.to_string()))
+    } else {
+        let data = disabled_approval_blob(std::time::SystemTime::now());
+        key.set_bytes(name, Type::Bytes, &data)
+            .map_err(|error| TmError::platform("RegSetValueExW", error.to_string()))
+    }
 }
 
 fn set_folder_startup_enabled(rest: &str, enabled: bool) -> Result<()> {
@@ -244,62 +219,15 @@ fn set_folder_startup_enabled(rest: &str, enabled: bool) -> Result<()> {
         return Err(TmError::platform("startup", "folder id without file name"));
     }
     let hive = match scope {
-        FolderScope::Common => HKEY_LOCAL_MACHINE,
-        FolderScope::User => HKEY_CURRENT_USER,
+        FolderScope::Common => LOCAL_MACHINE,
+        FolderScope::User => CURRENT_USER,
     };
-    unsafe {
-        let mut key = HKEY::default();
-        let full = format!(r"{APPROVED_KEY}\StartupFolder");
-        let path_w = wstr(&full);
-        let status = RegCreateKeyExW(
-            hive,
-            PCWSTR::from_raw(path_w.as_ptr()),
-            None,
-            PCWSTR::null(),
-            REG_OPTION_NON_VOLATILE,
-            KEY_WRITE | KEY_READ,
-            None,
-            &mut key,
-            None,
-        );
-        if status.is_err() {
-            return Err(TmError::platform(
-                "RegCreateKeyExW(folder)",
-                format!("{status:?}"),
-            ));
-        }
-        let name_w = wstr(file_name);
-        if enabled {
-            // Missing value is fine (already enabled); everything else must
-            // surface — silently swallowing access-denied made "enable"
-            // appear to succeed when it did nothing.
-            let status = RegDeleteValueW(key, PCWSTR::from_raw(name_w.as_ptr()));
-            if status.is_err() && status.0 != 2 {
-                let _ = RegCloseKey(key);
-                return Err(TmError::platform(
-                    "RegDeleteValueW(folder)",
-                    format!("{status:?}"),
-                ));
-            }
-        } else {
-            let data = disabled_approval_blob(std::time::SystemTime::now());
-            let status = RegSetValueExW(
-                key,
-                PCWSTR::from_raw(name_w.as_ptr()),
-                None,
-                REG_BINARY,
-                Some(&data),
-            );
-            if status.is_err() {
-                let _ = RegCloseKey(key);
-                return Err(TmError::platform(
-                    "RegSetValueExW(folder)",
-                    format!("{status:?}"),
-                ));
-            }
-        }
-        let _ = RegCloseKey(key);
-    }
+    set_approval(
+        hive,
+        &format!(r"{APPROVED_KEY}\StartupFolder"),
+        file_name,
+        enabled,
+    )?;
     tracing::info!(item = file_name, enabled, "startup folder item toggled");
     Ok(())
 }
@@ -380,150 +308,43 @@ fn expand_env_vars(s: &str) -> String {
 
 // ------------------------------------------------------------------ registry helpers
 
-fn wstr(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain([0]).collect()
-}
+/// More values than this in one key are not startup entries.
+const MAX_VALUES: usize = 200;
 
-fn read_registry_values(hive: HKEY, subkey: &str) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    unsafe {
-        let path = wstr(subkey);
-        let mut key = HKEY::default();
-        if RegOpenKeyExW(
-            hive,
-            PCWSTR::from_raw(path.as_ptr()),
-            None,
-            KEY_READ,
-            &mut key,
-        )
-        .is_err()
-        {
-            return out;
-        }
-        let mut index: u32 = 0;
-        loop {
-            let mut name_buf = [0u16; 512];
-            let mut name_len: u32 = name_buf.len() as u32;
-            let mut kind: u32 = 0;
-            let mut data_len: u32 = 0;
-            let status = RegEnumValueW(
-                key,
-                index,
-                Some(windows::core::PWSTR(name_buf.as_mut_ptr())),
-                &mut name_len,
-                None,
-                Some(&mut kind),
-                None,
-                Some(&mut data_len),
-            );
-            if status.is_err() {
-                break;
-            }
-            let name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
-            let mut data = vec![0u8; data_len.clamp(1, 64 * 1024) as usize];
-            let mut actual = data.len() as u32;
-            let name_query = wstr(&name);
-            let ok = RegQueryValueExW(
-                key,
-                PCWSTR::from_raw(name_query.as_ptr()),
-                None,
-                Some(
-                    &mut kind as *mut u32 as *mut windows::Win32::System::Registry::REG_VALUE_TYPE,
-                ),
-                Some(data.as_mut_ptr()),
-                Some(&mut actual),
-            )
-            .is_ok();
+fn read_registry_values(hive: &Key, subkey: &str) -> Vec<(String, String)> {
+    let Ok(key) = hive.open(subkey) else {
+        return Vec::new();
+    };
+    let Ok(values) = key.values() else {
+        return Vec::new();
+    };
+    values
+        .take(MAX_VALUES)
+        .map(|(name, value)| {
             // REG_EXPAND_SZ is still text; its %VARS% are expanded where
             // the command is resolved. Shipping Windows entries use it
             // (SecurityHealth's `%windir%\...`), and they rendered as
             // "N bytes" with no publisher or impact.
-            let value = if ok && (kind == REG_SZ.0 || kind == REG_EXPAND_SZ.0) {
-                let wide: Vec<u16> = data[..(actual as usize).min(data.len())]
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                    .take_while(|&c| c != 0)
-                    .collect();
-                String::from_utf16_lossy(&wide)
-            } else if ok {
-                format!("{actual} bytes")
-            } else {
-                String::new()
+            let text = match value.ty() {
+                Type::String | Type::ExpandString => registry::decode(&value),
+                _ => format!("{} bytes", value.len()),
             };
-            out.push((name, value));
-            index += 1;
-            if index > 200 {
-                break;
-            }
-        }
-        let _ = RegCloseKey(key);
-    }
-    out
+            (name, text)
+        })
+        .collect()
 }
 
-fn read_registry_binary(hive: HKEY, subkey: &str) -> HashMap<String, Vec<u8>> {
-    let mut out = HashMap::new();
-    unsafe {
-        let path = wstr(subkey);
-        let mut key = HKEY::default();
-        if RegOpenKeyExW(
-            hive,
-            PCWSTR::from_raw(path.as_ptr()),
-            None,
-            KEY_READ,
-            &mut key,
-        )
-        .is_err()
-        {
-            return out;
-        }
-        let mut index: u32 = 0;
-        loop {
-            let mut name_buf = [0u16; 512];
-            let mut name_len: u32 = name_buf.len() as u32;
-            let mut kind: u32 = 0;
-            let mut data_len: u32 = 0;
-            let status = RegEnumValueW(
-                key,
-                index,
-                Some(windows::core::PWSTR(name_buf.as_mut_ptr())),
-                &mut name_len,
-                None,
-                Some(&mut kind),
-                None,
-                Some(&mut data_len),
-            );
-            if status.is_err() {
-                break;
-            }
-            let name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
-            let mut data = vec![0u8; data_len.clamp(1, 64 * 1024) as usize];
-            let mut actual = data.len() as u32;
-            let name_query = wstr(&name);
-            if RegQueryValueExW(
-                key,
-                PCWSTR::from_raw(name_query.as_ptr()),
-                None,
-                Some(
-                    &mut kind as *mut u32 as *mut windows::Win32::System::Registry::REG_VALUE_TYPE,
-                ),
-                Some(data.as_mut_ptr()),
-                Some(&mut actual),
-            )
-            .is_ok()
-            {
-                out.insert(name, data[..(actual as usize).min(data.len())].to_vec());
-            }
-            index += 1;
-            if index > 200 {
-                break;
-            }
-        }
-        let _ = RegCloseKey(key);
-    }
-    out
+fn read_registry_binary(hive: &Key, subkey: &str) -> HashMap<String, Vec<u8>> {
+    let Ok(key) = hive.open(subkey) else {
+        return HashMap::new();
+    };
+    let Ok(values) = key.values() else {
+        return HashMap::new();
+    };
+    values
+        .take(MAX_VALUES)
+        .map(|(name, value)| (name, value.to_vec()))
+        .collect()
 }
 
 /// Read a `StartupApproved` value as "is this item enabled".

@@ -6,46 +6,32 @@
 //! routing it through the LocalSystem core-service broker.
 
 use tm_core::error::{Result, TmError};
-use windows::Win32::Foundation::{
-    CloseHandle, ERROR_INVALID_PARAMETER, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
-};
+use windows::Win32::Foundation::{ERROR_INVALID_PARAMETER, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::System::Threading as th;
-use windows::core::PWSTR;
+
+use super::win32::handle::{open_process, process_image_path};
+use super::win32::{RawWin32, api};
 
 /// Return the PID that owns the current interactive desktop's shell window
 /// (`Progman` / `explorer.exe`), or `None` if no shell window is present.
 pub fn shell_window_owner_pid() -> Option<u32> {
-    use windows::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId};
-    unsafe {
-        let hwnd = GetShellWindow();
-        if hwnd.0.is_null() {
-            return None;
-        }
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        (pid > 4).then_some(pid)
+    use super::win32::api::{GetShellWindow, GetWindowThreadProcessId};
+    let hwnd = GetShellWindow();
+    if hwnd.0.is_null() {
+        return None;
     }
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    (pid > 4).then_some(pid)
 }
 
 fn ensure_explorer_image(process: HANDLE) -> Result<()> {
-    let mut buffer = vec![0u16; 32_768];
-    let mut length = buffer.len() as u32;
-    unsafe {
-        th::QueryFullProcessImageNameW(
-            process,
-            Default::default(),
-            PWSTR(buffer.as_mut_ptr()),
-            &mut length,
-        )
-    }
-    .map_err(|error| {
+    let path = process_image_path(process, th::PROCESS_NAME_WIN32).map_err(|error| {
         TmError::platform(
             "QueryFullProcessImageNameW(restart Explorer)",
             error.to_string(),
         )
     })?;
-    buffer.truncate(length as usize);
-    let path = String::from_utf16_lossy(&buffer);
     let explorer = std::path::Path::new(&path)
         .file_name()
         .and_then(|name| name.to_str())
@@ -86,7 +72,7 @@ pub fn restart(pid: u32, expected_start_epoch_s: Option<i64>) -> Result<()> {
 
     let access =
         th::PROCESS_TERMINATE | th::PROCESS_QUERY_LIMITED_INFORMATION | th::PROCESS_SYNCHRONIZE;
-    let process = unsafe { th::OpenProcess(access, false, pid) }.map_err(|error| {
+    let process = open_process(access, pid).map_err(|error| {
         if error.code() == ERROR_INVALID_PARAMETER.to_hresult() {
             TmError::ProcessNotFound { pid }
         } else {
@@ -94,7 +80,8 @@ pub fn restart(pid: u32, expected_start_epoch_s: Option<i64>) -> Result<()> {
         }
     })?;
 
-    let result = (|| -> Result<()> {
+    {
+        let process = process.raw();
         let actual = super::process_ops::creation_epoch_from_handle(process);
         if !actual.is_some_and(|a| tm_core::model::creation_timestamps_match(expected, a)) {
             return Err(TmError::ProcessNotFound { pid });
@@ -112,14 +99,14 @@ pub fn restart(pid: u32, expected_start_epoch_s: Option<i64>) -> Result<()> {
         super::process_ops::refuse_critical_process(pid)?;
         ensure_explorer_image(process)?;
 
-        unsafe { th::TerminateProcess(process, 1) }.map_err(|error| {
+        api::TerminateProcess(process, 1).map_err(|error| {
             TmError::platform("TerminateProcess(explorer.exe)", error.to_string())
         })?;
 
         // Do not deliberately create two shell generations. Wait until the
         // selected Explorer has actually exited before asking the user-session
         // shell to start its replacement.
-        let wait = unsafe { th::WaitForSingleObject(process, 10_000) };
+        let wait = api::WaitForSingleObject(process, 10_000);
         if wait == WAIT_TIMEOUT {
             return Err(TmError::platform(
                 "restart Windows Explorer",
@@ -136,10 +123,7 @@ pub fn restart(pid: u32, expected_start_epoch_s: Option<i64>) -> Result<()> {
         // IMPORTANT: launch locally under the GUI's interactive user token.
         // The core service runs as LocalSystem and must never own the new shell.
         super::process_ops::run_new_task("explorer.exe", false)
-    })();
-
-    let _ = unsafe { CloseHandle(process) };
-    result
+    }
 }
 
 #[cfg(test)]

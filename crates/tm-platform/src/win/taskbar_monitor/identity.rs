@@ -3,38 +3,26 @@
 
 use super::PixelRect;
 use super::zorder::window_band;
+use crate::win::win32::api::{
+    GetClassNameW, GetLayeredWindowAttributes, GetSystemWindowsDirectoryW, GetWindowLongPtrW,
+    GetWindowRect, GetWindowThreadProcessId,
+};
+use crate::win::win32::info::window_attribute;
+use crate::win::win32::{RawWin32, handle};
 use std::sync::OnceLock;
-use windows::Win32::Foundation::{CloseHandle, HWND, RECT};
-use windows::Win32::Graphics::Dwm::{
-    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
-};
-use windows::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
-use windows::Win32::System::Threading::{
-    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
-};
+use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
+use windows::Win32::System::Threading::{PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GetClassNameW, GetLayeredWindowAttributes, GetWindowLongPtrW, GetWindowRect,
-    GetWindowThreadProcessId, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, WS_EX_LAYERED,
-    WS_EX_TRANSPARENT,
+    GWL_EXSTYLE, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, WS_EX_LAYERED, WS_EX_TRANSPARENT,
 };
-use windows::core::PWSTR;
 
 pub(super) fn is_window_cloaked(hwnd: HWND) -> bool {
-    let mut cloaked: u32 = 0;
-    let ok = unsafe {
-        DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_CLOAKED,
-            (&mut cloaked as *mut u32).cast(),
-            std::mem::size_of::<u32>() as u32,
-        )
-    }
-    .is_ok();
-    ok && cloaked != 0
+    window_attribute::<u32>(hwnd, DWMWA_CLOAKED).is_ok_and(|cloaked| cloaked != 0)
 }
 
 pub(super) fn is_transparent_overlay(hwnd: HWND) -> bool {
-    let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+    let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
     if (ex_style & WS_EX_LAYERED.0) == 0 {
         return false;
     }
@@ -43,7 +31,7 @@ pub(super) fn is_transparent_overlay(hwnd: HWND) -> bool {
     }
     let mut alpha = 255u8;
     let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
-    unsafe { GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags)) }.is_ok()
+    GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags)).is_ok()
         && (flags & LWA_ALPHA) != LAYERED_WINDOW_ATTRIBUTES_FLAGS(0)
         && alpha == 0
 }
@@ -60,7 +48,7 @@ pub(super) struct ClassNameBuf {
 impl ClassNameBuf {
     pub(super) fn read(hwnd: HWND) -> Option<Self> {
         let mut buf = [0u16; 64];
-        let len = unsafe { GetClassNameW(hwnd, &mut buf) };
+        let len = GetClassNameW(hwnd, &mut buf);
         (len > 0).then_some(Self {
             buf,
             len: len as usize,
@@ -133,7 +121,7 @@ pub(super) fn windows_root_dir() -> &'static str {
     static ROOT: OnceLock<String> = OnceLock::new();
     ROOT.get_or_init(|| {
         let mut buf = [0u16; 260];
-        let len = unsafe { GetSystemWindowsDirectoryW(Some(&mut buf)) } as usize;
+        let len = GetSystemWindowsDirectoryW(Some(&mut buf)) as usize;
         let raw = if len > 0 && len <= buf.len() {
             String::from_utf16_lossy(&buf[..len])
         } else {
@@ -149,25 +137,8 @@ pub(super) fn process_image_path(pid: u32) -> Option<String> {
     if pid == 0 {
         return None;
     }
-    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
-    let mut buf = [0u16; 520];
-    let mut len = buf.len() as u32;
-    let ok = unsafe {
-        QueryFullProcessImageNameW(
-            handle,
-            PROCESS_NAME_WIN32,
-            PWSTR(buf.as_mut_ptr()),
-            &mut len,
-        )
-    }
-    .is_ok();
-    unsafe {
-        let _ = CloseHandle(handle);
-    }
-    if !ok || len == 0 {
-        return None;
-    }
-    Some(String::from_utf16_lossy(&buf[..len as usize]))
+    let process = handle::open_process(PROCESS_QUERY_LIMITED_INFORMATION, pid).ok()?;
+    handle::process_image_path(process.raw(), PROCESS_NAME_WIN32).ok()
 }
 
 pub(super) fn is_shell_host_overlay_class(class_name: &str) -> bool {
@@ -221,9 +192,7 @@ pub(super) fn is_non_occluding_shell_host_with_class(hwnd: HWND, cls: &ClassName
         return false;
     }
     let mut pid = 0u32;
-    unsafe {
-        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
-    }
+    let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
     let Some(image_path) = process_image_path(pid) else {
         return false;
     };
@@ -243,23 +212,14 @@ pub(super) fn is_taskbar_flyout_class(cls: Option<&ClassNameBuf>) -> bool {
 }
 
 pub(super) fn visible_frame_rect(hwnd: HWND) -> Option<PixelRect> {
-    let mut r = RECT::default();
-    if unsafe {
-        DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_EXTENDED_FRAME_BOUNDS,
-            (&mut r as *mut RECT).cast(),
-            std::mem::size_of::<RECT>() as u32,
-        )
-    }
-    .is_ok()
-    {
+    if let Ok(r) = window_attribute::<RECT>(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS) {
         let pr = PixelRect::from_win32(r);
         if !pr.is_empty() {
             return Some(pr);
         }
     }
-    if unsafe { GetWindowRect(hwnd, &mut r) }.is_ok() {
+    let mut r = RECT::default();
+    if GetWindowRect(hwnd, &mut r).is_ok() {
         let pr = PixelRect::from_win32(r);
         if !pr.is_empty() {
             return Some(pr);

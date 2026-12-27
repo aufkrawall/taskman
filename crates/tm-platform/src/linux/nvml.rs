@@ -53,24 +53,13 @@ type Init = unsafe extern "C" fn() -> c_int;
 type DeviceCount = unsafe extern "C" fn(*mut c_uint) -> c_int;
 /// `nvmlDeviceGetHandleByIndex_v2`.
 type HandleByIndex = unsafe extern "C" fn(c_uint, *mut *mut c_void) -> c_int;
-/// `nvmlDeviceGetPciInfo_v3` / `nvmlDeviceGetPciInfo`.
-type PciInfo = unsafe extern "C" fn(*mut c_void, *mut NvmlPciInfo) -> c_int;
 /// `nvmlDeviceGetName`.
 type DeviceName = unsafe extern "C" fn(*mut c_void, *mut c_char, c_uint) -> c_int;
 /// `nvmlSystemGetDriverVersion`.
 type DriverVersion = unsafe extern "C" fn(*mut c_char, c_uint) -> c_int;
-/// `nvmlDeviceGetUtilizationRates`.
-type Utilization = unsafe extern "C" fn(*mut c_void, *mut NvmlUtilization) -> c_int;
-/// `nvmlDeviceGetMemoryInfo`.
-type MemoryInfo = unsafe extern "C" fn(*mut c_void, *mut NvmlMemory) -> c_int;
-/// `nvmlDeviceGetTemperature`.
-type Temperature = unsafe extern "C" fn(*mut c_void, c_uint, *mut c_uint) -> c_int;
-/// `nvmlDeviceGetClockInfo` (a clock id, then the value).
-type ClockInfo = unsafe extern "C" fn(*mut c_void, c_uint, *mut c_uint) -> c_int;
-/// One plain `unsigned int` result: fan speed, power, PCIe link, ...
-type Quantity = unsafe extern "C" fn(*mut c_void, *mut c_uint) -> c_int;
-/// `nvmlDeviceGetCurrentClocksThrottleReasons`.
-type ThrottleReasons = unsafe extern "C" fn(*mut c_void, *mut c_ulonglong) -> c_int;
+/// A query that takes a sensor or clock id: `nvmlDeviceGetTemperature`,
+/// `nvmlDeviceGetClockInfo`.
+type SelectedQuantity = unsafe extern "C" fn(*mut c_void, c_uint, *mut c_uint) -> c_int;
 /// `nvmlDeviceGetGraphicsRunningProcesses_v3` / `…ComputeRunningProcesses_v3`.
 type RunningProcesses =
     unsafe extern "C" fn(*mut c_void, *mut c_uint, *mut NvmlProcessInfo) -> c_int;
@@ -135,6 +124,36 @@ const MAX_PROCESSES: c_uint = 4096;
 /// retry after an insufficient-size answer covers a busy server.
 const PROCESS_SAMPLES: usize = 128;
 
+/// A device handle the driver gave out. NVML is never shut down, so it never
+/// goes stale.
+#[derive(Clone, Copy)]
+struct Device(*mut c_void);
+
+/// An entry point that writes one `T` about a device. Only [`bind`] makes one,
+/// for a function of exactly that kind.
+struct Query<T>(unsafe extern "C" fn(*mut c_void, *mut T) -> c_int);
+
+impl<T: Default> Query<T> {
+    fn read(&self, device: Device, denied: &mut bool) -> Option<T> {
+        field(denied, |out| {
+            // SAFETY: the driver's own device handle and a writable `T`.
+            unsafe { (self.0)(device.0, out) }
+        })
+    }
+}
+
+/// [`Query`] for one of several sensors or clocks.
+struct SelectedQuery(SelectedQuantity);
+
+impl SelectedQuery {
+    fn read(&self, device: Device, which: c_uint, denied: &mut bool) -> Option<c_uint> {
+        field(denied, |out| {
+            // SAFETY: as for `Query`; the driver checks the id.
+            unsafe { (self.0)(device.0, which, out) }
+        })
+    }
+}
+
 /// Every entry point this module queries.
 ///
 /// The optional ones are `None` on a driver that does not publish them, which
@@ -142,24 +161,47 @@ const PROCESS_SAMPLES: usize = 128;
 struct Library {
     device_count: DeviceCount,
     handle_by_index: HandleByIndex,
-    pci_info: Option<PciInfo>,
+    pci_info: Option<Query<NvmlPciInfo>>,
     name: Option<DeviceName>,
     driver_version: Option<DriverVersion>,
-    utilization: Option<Utilization>,
-    memory: Option<MemoryInfo>,
-    temperature: Option<Temperature>,
-    fan_speed: Option<Quantity>,
-    power_usage: Option<Quantity>,
-    power_limit: Option<Quantity>,
-    clock_info: Option<ClockInfo>,
-    pcie_link_generation: Option<Quantity>,
-    pcie_link_width: Option<Quantity>,
-    throttle_reasons: Option<ThrottleReasons>,
+    utilization: Option<Query<NvmlUtilization>>,
+    memory: Option<Query<NvmlMemory>>,
+    temperature: Option<SelectedQuery>,
+    fan_speed: Option<Query<c_uint>>,
+    power_usage: Option<Query<c_uint>>,
+    power_limit: Option<Query<c_uint>>,
+    clock_info: Option<SelectedQuery>,
+    pcie_link_generation: Option<Query<c_uint>>,
+    pcie_link_width: Option<Query<c_uint>>,
+    throttle_reasons: Option<Query<c_ulonglong>>,
     graphics_processes: Option<RunningProcesses>,
     compute_processes: Option<RunningProcesses>,
     process_utilization: Option<ProcessUtilization>,
     encoder_utilization: Option<CodecUtilization>,
     decoder_utilization: Option<CodecUtilization>,
+}
+
+impl Library {
+    /// How many adapters there are, bounded.
+    fn device_count(&self, denied: &mut bool) -> Option<u32> {
+        field(denied, |out| {
+            // SAFETY: writes one number.
+            unsafe { (self.device_count)(out) }
+        })
+        .map(|count: c_uint| count.min(MAX_DEVICES))
+    }
+
+    /// The adapter at `index`, or the driver's reason for refusing it.
+    fn device(&self, index: u32) -> Result<Device, c_int> {
+        let mut handle: *mut c_void = std::ptr::null_mut();
+        // SAFETY: writes one handle; the driver checks the index.
+        let code = unsafe { (self.handle_by_index)(index, &mut handle) };
+        if code == NVML_SUCCESS && !handle.is_null() {
+            Ok(Device(handle))
+        } else {
+            Err(code)
+        }
+    }
 }
 
 /// One window's NVML answer for every adapter.
@@ -324,19 +366,21 @@ unsafe fn bind(handle: *mut c_void) -> Option<(Init, Library)> {
             // v3 is the modern PCI-info layout; older drivers publish only the
             // legacy name, and both fill the same struct.
             pci_info: resolve(handle, "nvmlDeviceGetPciInfo_v3")
-                .or_else(|| resolve(handle, "nvmlDeviceGetPciInfo")),
+                .or_else(|| resolve(handle, "nvmlDeviceGetPciInfo"))
+                .map(Query),
             name: resolve(handle, "nvmlDeviceGetName"),
             driver_version: resolve(handle, "nvmlSystemGetDriverVersion"),
-            utilization: resolve(handle, "nvmlDeviceGetUtilizationRates"),
-            memory: resolve(handle, "nvmlDeviceGetMemoryInfo"),
-            temperature: resolve(handle, "nvmlDeviceGetTemperature"),
-            fan_speed: resolve(handle, "nvmlDeviceGetFanSpeed"),
-            power_usage: resolve(handle, "nvmlDeviceGetPowerUsage"),
-            power_limit: resolve(handle, "nvmlDeviceGetEnforcedPowerLimit"),
-            clock_info: resolve(handle, "nvmlDeviceGetClockInfo"),
-            pcie_link_generation: resolve(handle, "nvmlDeviceGetCurrPcieLinkGeneration"),
-            pcie_link_width: resolve(handle, "nvmlDeviceGetCurrPcieLinkWidth"),
-            throttle_reasons: resolve(handle, "nvmlDeviceGetCurrentClocksThrottleReasons"),
+            utilization: resolve(handle, "nvmlDeviceGetUtilizationRates").map(Query),
+            memory: resolve(handle, "nvmlDeviceGetMemoryInfo").map(Query),
+            temperature: resolve(handle, "nvmlDeviceGetTemperature").map(SelectedQuery),
+            fan_speed: resolve(handle, "nvmlDeviceGetFanSpeed").map(Query),
+            power_usage: resolve(handle, "nvmlDeviceGetPowerUsage").map(Query),
+            power_limit: resolve(handle, "nvmlDeviceGetEnforcedPowerLimit").map(Query),
+            clock_info: resolve(handle, "nvmlDeviceGetClockInfo").map(SelectedQuery),
+            pcie_link_generation: resolve(handle, "nvmlDeviceGetCurrPcieLinkGeneration").map(Query),
+            pcie_link_width: resolve(handle, "nvmlDeviceGetCurrPcieLinkWidth").map(Query),
+            throttle_reasons: resolve(handle, "nvmlDeviceGetCurrentClocksThrottleReasons")
+                .map(Query),
             graphics_processes: resolve(handle, "nvmlDeviceGetGraphicsRunningProcesses_v3"),
             compute_processes: resolve(handle, "nvmlDeviceGetComputeRunningProcesses_v3"),
             process_utilization: resolve(handle, "nvmlDeviceGetProcessUtilization"),
@@ -377,13 +421,11 @@ fn enumerate() -> Sample {
         };
     };
     let mut denied = false;
-    let count = field(&mut denied, |out: &mut c_uint| unsafe {
-        (library.device_count)(out)
-    })
-    .map_or(0, |count| count.min(MAX_DEVICES));
+    let count = library.device_count(&mut denied).unwrap_or(0);
     let driver_version = library.driver_version.and_then(|get| {
-        read_text::<DRIVER_VERSION_BUFFER>(&mut denied, |buffer, length| unsafe {
-            get(buffer, length)
+        read_text::<DRIVER_VERSION_BUFFER>(&mut denied, |buffer, length| {
+            // SAFETY: writes at most `length` bytes to `buffer`.
+            unsafe { get(buffer, length) }
         })
     });
     let mut gpus = Vec::with_capacity(count as usize);
@@ -402,93 +444,69 @@ fn read_device(
     driver_version: Option<&str>,
     denied: &mut bool,
 ) -> Option<GpuSensors> {
-    let mut handle: *mut c_void = std::ptr::null_mut();
-    // SAFETY: `handle_by_index` takes the index the driver itself just reported
-    // and writes one device handle.
-    let code = unsafe { (library.handle_by_index)(index, &mut handle) };
-    if code != NVML_SUCCESS || handle.is_null() {
+    let device = match library.device(index) {
+        Ok(device) => device,
         // A device that fell off the bus, or a vGPU this token may not address,
         // is simply not in this snapshot.
-        note(denied, code);
-        return None;
-    }
+        Err(code) => {
+            note(denied, code);
+            return None;
+        }
+    };
     let mut gpu = GpuSensors {
         index,
         driver_version: driver_version.map(str::to_string),
         ..GpuSensors::default()
     };
-    if let Some(get) = library.pci_info
-        && let Some(info) = field(denied, |out: &mut NvmlPciInfo| unsafe { get(handle, out) })
-    {
-        gpu.pci_slot = info.slot();
+    let mut number = |query: &Option<Query<c_uint>>| query.as_ref()?.read(device, denied);
+    gpu.fan_pct = number(&library.fan_speed).and_then(nvml_percent);
+    gpu.power_w = number(&library.power_usage).and_then(nvml_milliwatts_to_watts);
+    gpu.power_limit_w = number(&library.power_limit).and_then(nvml_milliwatts_to_watts);
+    gpu.pcie_link_generation =
+        number(&library.pcie_link_generation).and_then(|generation| nvml_bounded(generation, 16));
+    gpu.pcie_link_width =
+        number(&library.pcie_link_width).and_then(|width| nvml_bounded(width, 32));
+
+    if let Some(query) = &library.pci_info {
+        gpu.pci_slot = query.read(device, denied).and_then(|info| info.slot());
     }
     if let Some(get) = library.name {
-        gpu.name = read_text::<NAME_BUFFER>(denied, |buffer, length| unsafe {
-            get(handle, buffer, length)
+        gpu.name = read_text::<NAME_BUFFER>(denied, |buffer, length| {
+            // SAFETY: the driver's own handle, and it writes at most `length`
+            // bytes to `buffer`.
+            unsafe { get(device.0, buffer, length) }
         });
     }
-    if let Some(get) = library.utilization
-        && let Some(usage) = field(denied, |out: &mut NvmlUtilization| unsafe {
-            get(handle, out)
-        })
+    if let Some(query) = &library.utilization
+        && let Some(usage) = query.read(device, denied)
     {
         gpu.utilization_pct = nvml_percent(usage.gpu);
         gpu.memory_utilization_pct = nvml_percent(usage.memory);
     }
-    if let Some(get) = library.memory
-        && let Some(memory) = field(denied, |out: &mut NvmlMemory| unsafe { get(handle, out) })
+    // A zero total means the driver has no memory sample, and `used` is only
+    // meaningful against a real total.
+    if let Some(query) = &library.memory
+        && let Some(memory) = query.read(device, denied)
+        && memory.total > 0
+        && memory.used <= memory.total
     {
-        // A zero total means the driver has no memory sample, and `used` is only
-        // meaningful against a real total.
-        if memory.total > 0 && memory.used <= memory.total {
-            gpu.memory_total_bytes = Some(memory.total);
-            gpu.memory_used_bytes = Some(memory.used);
-        }
+        gpu.memory_total_bytes = Some(memory.total);
+        gpu.memory_used_bytes = Some(memory.used);
     }
-    if let Some(get) = library.temperature {
-        gpu.temperature_c = field(denied, |out: &mut c_uint| unsafe {
-            get(handle, NVML_TEMPERATURE_GPU, out)
-        })
-        .and_then(nvml_temperature_c);
-        gpu.memory_temperature_c = field(denied, |out: &mut c_uint| unsafe {
-            get(handle, NVML_TEMPERATURE_MEMORY, out)
-        })
-        .and_then(nvml_temperature_c);
+    if let Some(query) = &library.temperature {
+        let mut read = |sensor| query.read(device, sensor, denied);
+        gpu.temperature_c = read(NVML_TEMPERATURE_GPU).and_then(nvml_temperature_c);
+        gpu.memory_temperature_c = read(NVML_TEMPERATURE_MEMORY).and_then(nvml_temperature_c);
     }
-    if let Some(get) = library.fan_speed {
-        gpu.fan_pct =
-            field(denied, |out: &mut c_uint| unsafe { get(handle, out) }).and_then(nvml_percent);
+    if let Some(query) = &library.clock_info {
+        let mut read = |clock| query.read(device, clock, denied);
+        gpu.graphics_clock_mhz = read(NVML_CLOCK_GRAPHICS).and_then(nvml_clock_mhz);
+        gpu.memory_clock_mhz = read(NVML_CLOCK_MEM).and_then(nvml_clock_mhz);
     }
-    if let Some(get) = library.power_usage {
-        gpu.power_w = field(denied, |out: &mut c_uint| unsafe { get(handle, out) })
-            .and_then(nvml_milliwatts_to_watts);
-    }
-    if let Some(get) = library.power_limit {
-        gpu.power_limit_w = field(denied, |out: &mut c_uint| unsafe { get(handle, out) })
-            .and_then(nvml_milliwatts_to_watts);
-    }
-    if let Some(get) = library.clock_info {
-        gpu.graphics_clock_mhz = field(denied, |out: &mut c_uint| unsafe {
-            get(handle, NVML_CLOCK_GRAPHICS, out)
-        })
-        .and_then(nvml_clock_mhz);
-        gpu.memory_clock_mhz = field(denied, |out: &mut c_uint| unsafe {
-            get(handle, NVML_CLOCK_MEM, out)
-        })
-        .and_then(nvml_clock_mhz);
-    }
-    if let Some(get) = library.pcie_link_generation {
-        gpu.pcie_link_generation = field(denied, |out: &mut c_uint| unsafe { get(handle, out) })
-            .and_then(|generation| nvml_bounded(generation, 16));
-    }
-    if let Some(get) = library.pcie_link_width {
-        gpu.pcie_link_width = field(denied, |out: &mut c_uint| unsafe { get(handle, out) })
-            .and_then(|width| nvml_bounded(width, 32));
-    }
-    if let Some(get) = library.throttle_reasons {
+    if let Some(query) = &library.throttle_reasons {
         // `c_ulonglong` is exactly the `u64` the model carries, so the raw mask
         // needs no conversion.
-        gpu.throttle_reasons = field(denied, |out: &mut c_ulonglong| unsafe { get(handle, out) });
+        gpu.throttle_reasons = query.read(device, denied);
     }
     Some(gpu)
 }
@@ -620,25 +638,18 @@ pub(super) fn process_usage() -> Option<(Vec<ProcessUsage>, Vec<AdapterEngines>)
         return unpublished("nvmlDeviceGetProcessUtilization");
     };
     let mut denied = false;
-    let count = field(&mut denied, |out: &mut c_uint| unsafe {
-        (library.device_count)(out)
-    })?
-    .min(MAX_DEVICES);
+    let count = library.device_count(&mut denied)?;
     let mut usage = Vec::new();
     let mut engines = Vec::new();
     for index in 0..count {
-        let mut handle: *mut c_void = std::ptr::null_mut();
-        // SAFETY: the index comes from the driver's own count.
-        let code = unsafe { (library.handle_by_index)(index, &mut handle) };
-        if code != NVML_SUCCESS || handle.is_null() {
+        let Ok(device) = library.device(index) else {
             continue;
-        }
-        let Some(slot) = library.pci_info.and_then(|get| {
-            field(&mut denied, |out: &mut NvmlPciInfo| unsafe {
-                get(handle, out)
-            })
-            .and_then(|info| info.slot())
-        }) else {
+        };
+        let Some(slot) = library
+            .pci_info
+            .as_ref()
+            .and_then(|query| query.read(device, &mut denied)?.slot())
+        else {
             continue;
         };
         let slot = crate::linux_sensors::normalize_pci_slot(&slot);
@@ -647,7 +658,7 @@ pub(super) fn process_usage() -> Option<(Vec<ProcessUsage>, Vec<AdapterEngines>)
             .into_iter()
             .flatten()
         {
-            for info in running_processes(query, handle) {
+            for info in running_processes(query, device) {
                 let entry = usage_entry(&mut by_pid, &slot, info.pid);
                 if info.used_gpu_memory != NVML_VALUE_NOT_AVAILABLE {
                     // A process in both lists reports the same allocation
@@ -659,7 +670,7 @@ pub(super) fn process_usage() -> Option<(Vec<ProcessUsage>, Vec<AdapterEngines>)
         }
         // A refused window is not an idle adapter, so the answer for the whole
         // host becomes "not measured" rather than a zero per process.
-        let samples = process_utilization(utilization, handle, index)?;
+        let samples = process_utilization(utilization, device, index)?;
         for (pid, pcts) in fold_samples(&samples) {
             let entry = usage_entry(&mut by_pid, &slot, pid);
             entry.sm_pct = pcts.sm;
@@ -672,7 +683,7 @@ pub(super) fn process_usage() -> Option<(Vec<ProcessUsage>, Vec<AdapterEngines>)
             let mut value: c_uint = 0;
             let mut period: c_uint = 0;
             // SAFETY: two writable `unsigned int`s for a live handle.
-            let code = unsafe { get(handle, &mut value, &mut period) };
+            let code = unsafe { get(device.0, &mut value, &mut period) };
             (code == NVML_SUCCESS)
                 .then(|| nvml_percent(value))
                 .flatten()
@@ -725,10 +736,10 @@ fn usage_entry<'a>(
 }
 
 /// One `…RunningProcesses_v3` query: size probe, then the list.
-fn running_processes(query: RunningProcesses, handle: *mut c_void) -> Vec<NvmlProcessInfo> {
+fn running_processes(query: RunningProcesses, device: Device) -> Vec<NvmlProcessInfo> {
     let mut count: c_uint = 0;
     // SAFETY: a null buffer with count 0 is the documented size probe.
-    let code = unsafe { query(handle, &mut count, std::ptr::null_mut()) };
+    let code = unsafe { query(device.0, &mut count, std::ptr::null_mut()) };
     if code == NVML_SUCCESS || code != NVML_ERROR_INSUFFICIENT_SIZE {
         return Vec::new();
     }
@@ -737,7 +748,7 @@ fn running_processes(query: RunningProcesses, handle: *mut c_void) -> Vec<NvmlPr
     let mut buffer = vec![NvmlProcessInfo::default(); capacity as usize];
     // SAFETY: `buffer` holds `capacity` elements of the driver's 24-byte
     // layout, and `capacity` tells the driver how many it may write.
-    let code = unsafe { query(handle, &mut capacity, buffer.as_mut_ptr()) };
+    let code = unsafe { query(device.0, &mut capacity, buffer.as_mut_ptr()) };
     if code != NVML_SUCCESS {
         return Vec::new();
     }
@@ -897,7 +908,7 @@ fn note_refusal(index: u32, last_named: Option<c_int>, code: c_int) {
 /// starts exactly where this one ended.
 fn process_utilization(
     query: ProcessUtilization,
-    handle: *mut c_void,
+    device: Device,
     index: u32,
 ) -> Option<Vec<NvmlProcessUtilizationSample>> {
     let mark = tm_core::sync::lock(windows()).get(&index).copied();
@@ -907,7 +918,7 @@ fn process_utilization(
     let mut count = PROCESS_SAMPLES as c_uint;
     // SAFETY: `buffer` is writable for the `count` samples the driver is told it
     // may write, each the 32-byte layout NVML defines.
-    let code = unsafe { query(handle, buffer.as_mut_ptr(), &mut count, since) };
+    let code = unsafe { query(device.0, buffer.as_mut_ptr(), &mut count, since) };
     let mut window = sample_window(code, count);
     if let Window::TooSmall(wanted) = window {
         // The documented pattern for this query: give the driver the room it
@@ -919,7 +930,7 @@ fn process_utilization(
             count = capacity as c_uint;
             // SAFETY: as above, with the larger buffer; it is the same window,
             // so `since` is unchanged.
-            let code = unsafe { query(handle, buffer.as_mut_ptr(), &mut count, since) };
+            let code = unsafe { query(device.0, buffer.as_mut_ptr(), &mut count, since) };
             window = sample_window(code, count);
         }
     }

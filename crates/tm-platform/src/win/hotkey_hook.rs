@@ -88,27 +88,28 @@
 //!   the notification area, and `THREAD_PRIORITY_HIGHEST` does not cover
 //!   that; see [`opt_out_of_power_throttling`].
 
+use crate::win::win32::api::{
+    AllowSetForegroundWindow, GetAsyncKeyState, GetCurrentThread, GetCurrentThreadId,
+    GetForegroundWindow, GetTickCount64, IsIconic, MsgWaitForMultipleObjects, PeekMessageW,
+    ResetEvent, SetEvent, SetThreadPriority, UnhookWindowsHookEx,
+};
+use crate::win::win32::info::set_thread_information;
+use crate::win::win32::window::{Message, post_to_thread};
+use crate::win::win32::{OwnedHandle, RawWin32, handle};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
-use windows::Win32::Foundation::{
-    CloseHandle, HANDLE, HWND, LPARAM, LRESULT, WAIT_OBJECT_0, WPARAM,
-};
-use windows::Win32::System::SystemInformation::GetTickCount64;
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::System::Threading::{
-    CreateEventW, GetCurrentThread, GetCurrentThreadId, ResetEvent, SetEvent, SetThreadInformation,
-    SetThreadPriority, THREAD_POWER_THROTTLING_CURRENT_VERSION,
-    THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE,
-    THREAD_PRIORITY_HIGHEST, ThreadPowerThrottling,
+    THREAD_POWER_THROTTLING_CURRENT_VERSION, THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+    THREAD_POWER_THROTTLING_STATE, THREAD_PRIORITY_HIGHEST, ThreadPowerThrottling,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VIRTUAL_KEY, VK_CONTROL, VK_ESCAPE, VK_LCONTROL, VK_LSHIFT, VK_LWIN, VK_MENU,
-    VK_RCONTROL, VK_RSHIFT, VK_RWIN, VK_SHIFT,
+    VIRTUAL_KEY, VK_CONTROL, VK_ESCAPE, VK_LCONTROL, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL,
+    VK_RSHIFT, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW,
-    HC_ACTION, HHOOK, IsIconic, KBDLLHOOKSTRUCT, MSG, MsgWaitForMultipleObjects, PM_NOREMOVE,
-    PM_REMOVE, PeekMessageW, PostThreadMessageW, QS_ALLINPUT, SetWindowsHookExW, TranslateMessage,
-    UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN,
+    CallNextHookEx, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, MSG, PM_NOREMOVE, QS_ALLINPUT,
+    SetWindowsHookExW, WH_KEYBOARD_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN,
     WM_SYSKEYUP,
 };
 
@@ -219,49 +220,27 @@ pub struct HotkeyHook {
     hook_thread_id: u32,
     join: Option<std::thread::JoinHandle<()>>,
     worker_join: Option<std::thread::JoinHandle<()>>,
-    events: Events,
+    events: Arc<Events>,
 }
 
 /// The three auto-reset events the hook and its worker share.
-#[derive(Clone, Copy)]
 struct Events {
     /// A press handed to the worker (or the worker being stopped).
-    trigger: HANDLE,
+    trigger: OwnedHandle,
     /// The IFEO registration changed.
-    registry: HANDLE,
+    registry: OwnedHandle,
     /// The UI confirmed it showed the window ([`SHOWN_EVENT`]).
-    shown: HANDLE,
+    shown: OwnedHandle,
 }
 
 impl Events {
     fn create() -> Option<Self> {
-        let create = || unsafe { CreateEventW(None, false, false, None) }.ok();
-        let trigger = create()?;
-        let Some(registry) = create() else {
-            close_handles(&[trigger]);
-            return None;
-        };
-        let Some(shown) = create() else {
-            close_handles(&[trigger, registry]);
-            return None;
-        };
+        let create = || handle::create_event(false, false).ok();
         Some(Self {
-            trigger,
-            registry,
-            shown,
+            trigger: create()?,
+            registry: create()?,
+            shown: create()?,
         })
-    }
-
-    fn close(self) {
-        close_handles(&[self.trigger, self.registry, self.shown]);
-    }
-}
-
-fn close_handles(handles: &[HANDLE]) {
-    for handle in handles {
-        unsafe {
-            let _ = CloseHandle(*handle);
-        }
     }
 }
 
@@ -272,11 +251,11 @@ impl HotkeyHook {
     {
         *tm_core::sync::lock(&HOOK_CALLBACK) = Some(Arc::new(on_hotkey));
 
-        let events = Events::create()?;
+        let events = Arc::new(Events::create()?);
         WORKER_BUSY.store(false, Ordering::Release);
         UI_STALLED.store(false, Ordering::Release);
-        TRIGGER_EVENT.store(events.trigger.0 as isize, Ordering::Release);
-        SHOWN_EVENT.store(events.shown.0 as isize, Ordering::Release);
+        TRIGGER_EVENT.store(events.trigger.raw().0 as isize, Ordering::Release);
+        SHOWN_EVENT.store(events.shown.raw().0 as isize, Ordering::Release);
         WORKER_RUNNING.store(true, Ordering::Release);
 
         // The hook thread comes up first and parks in its message loop with no
@@ -289,34 +268,28 @@ impl HotkeyHook {
             .name("tm-hotkey-hook".into())
             .spawn(move || hook_thread(&thread_id_clone, &ready_tx));
         let Ok(join) = join else {
-            teardown_events(events);
+            teardown_events();
             return None;
         };
         if ready_rx.recv().is_err() {
             let _ = join.join();
-            teardown_events(events);
+            teardown_events();
             return None;
         }
         let hook_thread_id = thread_id_atomic.load(Ordering::Acquire);
         HOOK_THREAD_ID.store(hook_thread_id, Ordering::Release);
 
-        // The raw values, not the globals: teardown clears `TRIGGER_EVENT`, and
-        // a worker that had not read it yet would then wait on a null handle
-        // and spin on `WAIT_FAILED` instead of blocking. `HANDLE` is not
-        // `Send`, so the isizes cross the thread boundary and are rebuilt on
-        // the far side.
-        let raw = [
-            events.trigger.0 as isize,
-            events.registry.0 as isize,
-            events.shown.0 as isize,
-        ];
+        // The events themselves, not the globals: teardown clears
+        // `TRIGGER_EVENT`, and a worker that had not read it yet would then
+        // wait on a null handle and spin on `WAIT_FAILED` instead of blocking.
+        let worker_events = Arc::clone(&events);
         let worker_join = std::thread::Builder::new()
             .name("tm-hotkey-worker".into())
-            .spawn(move || worker_thread(raw, hook_thread_id));
+            .spawn(move || worker_thread(&worker_events, hook_thread_id));
         let Ok(worker_join) = worker_join else {
             HOOK_THREAD_ID.store(0, Ordering::Release);
             stop_hook_thread(hook_thread_id, Some(join));
-            teardown_events(events);
+            teardown_events();
             return None;
         };
 
@@ -336,23 +309,19 @@ impl HotkeyHook {
 /// messages for Windows to deliver callbacks to it at all.
 fn hook_thread(thread_id: &AtomicU32, ready: &std::sync::mpsc::Sender<()>) {
     // Elevate hook thread priority so scheduling delays never lag system keyboard input.
-    unsafe {
-        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
-    }
+    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     opt_out_of_power_throttling();
 
-    let tid = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+    let tid = crate::win::win32::api::GetCurrentThreadId();
     thread_id.store(tid, Ordering::Release);
     // Force the queue into existence before anyone posts to it: a
     // `PostThreadMessageW` that arrives before the thread's first message call
     // is discarded, which would lose the very first install request.
     let mut msg = MSG::default();
-    unsafe {
-        let _ = PeekMessageW(&mut msg, None, WM_APP, WM_APP, PM_NOREMOVE);
-    }
+    let _ = PeekMessageW(&mut msg, None, WM_APP, WM_APP, PM_NOREMOVE);
     let _ = ready.send(());
 
-    while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
+    while let Some(msg) = Message::wait() {
         if msg.hwnd.0.is_null() {
             match msg.message {
                 WM_SET_HOOK => {
@@ -371,10 +340,7 @@ fn hook_thread(thread_id: &AtomicU32, ready: &std::sync::mpsc::Sender<()>) {
                 _ => {}
             }
         }
-        unsafe {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
+        msg.dispatch();
     }
 
     set_hook(false);
@@ -407,14 +373,7 @@ fn opt_out_of_power_throttling() {
         ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
         StateMask: 0,
     };
-    let result = unsafe {
-        SetThreadInformation(
-            GetCurrentThread(),
-            ThreadPowerThrottling,
-            std::ptr::from_ref(&state).cast(),
-            std::mem::size_of::<THREAD_POWER_THROTTLING_STATE>() as u32,
-        )
-    };
+    let result = set_thread_information(GetCurrentThread(), ThreadPowerThrottling, &state);
     if let Err(error) = result {
         // Not fatal, and not worth a warning: on a machine with no throttling
         // policy to opt out of there is nothing lost.
@@ -464,14 +423,14 @@ fn set_hook(wanted: bool) {
 }
 
 fn install_hook() -> windows::core::Result<HHOOK> {
+    // SAFETY: the callback has the documented signature and lives as long as
+    // the process; a low-level hook needs no module.
     unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_keyboard_proc), None, 0) }
 }
 
 fn unhook(raw: isize) {
     if raw != 0 {
-        unsafe {
-            let _ = UnhookWindowsHookEx(HHOOK(raw as *mut core::ffi::c_void));
-        }
+        let _ = UnhookWindowsHookEx(HHOOK(raw as *mut core::ffi::c_void));
     }
 }
 
@@ -495,8 +454,7 @@ fn begin_move_to_front() {
     };
     RETIRING_HOOK.store(current, Ordering::Release);
     CURRENT_HOOK.store(fresh.0 as isize, Ordering::Release);
-    let posted =
-        unsafe { PostThreadMessageW(GetCurrentThreadId(), WM_RETIRE_HOOK, WPARAM(0), LPARAM(0)) };
+    let posted = post_to_thread(GetCurrentThreadId(), WM_RETIRE_HOOK, 0);
     if posted.is_err() {
         // Nothing would ever remove the old copy, and two copies would see
         // every key twice for the rest of the session. Undo instead.
@@ -528,9 +486,7 @@ pub(crate) fn request_move_to_front() {
     if thread_id == 0 {
         return;
     }
-    unsafe {
-        let _ = PostThreadMessageW(thread_id, WM_MOVE_TO_FRONT, WPARAM(0), LPARAM(0));
-    }
+    let _ = post_to_thread(thread_id, WM_MOVE_TO_FRONT, 0);
 }
 
 /// The UI has shown its window for a show request. Called on the UI thread
@@ -541,9 +497,7 @@ pub(crate) fn notify_shown() {
     UI_STALLED.store(false, Ordering::Release);
     let shown = SHOWN_EVENT.load(Ordering::Acquire);
     if shown != 0 {
-        unsafe {
-            let _ = SetEvent(HANDLE(shown as *mut core::ffi::c_void));
-        }
+        let _ = SetEvent(HANDLE(shown as *mut core::ffi::c_void));
     }
 }
 
@@ -563,9 +517,9 @@ pub(crate) fn set_target_window(hwnd: isize) {
 /// thread's input queue to the foreground application's, and a thread that
 /// does not pump while two input queues are merged is exactly how the OTHER
 /// application ends up unable to process input.
-fn worker_thread(raw: [isize; 3], hook_thread_id: u32) {
+fn worker_thread(events: &Events, hook_thread_id: u32) {
     let [event, registry_event, shown_event] =
-        raw.map(|handle| HANDLE(handle as *mut core::ffi::c_void));
+        [&events.trigger, &events.registry, &events.shown].map(RawWin32::raw);
     let watch = super::taskmgr_replacement::ReplacementWatch::open();
     let mut armed = watch
         .as_ref()
@@ -577,9 +531,8 @@ fn worker_thread(raw: [isize; 3], hook_thread_id: u32) {
 
     while WORKER_RUNNING.load(Ordering::Acquire) {
         let timeout = if armed { u32::MAX } else { UNWATCHED_POLL_MS };
-        let waited = unsafe {
-            MsgWaitForMultipleObjects(Some(&[event, registry_event]), false, timeout, QS_ALLINPUT)
-        };
+        let waited =
+            MsgWaitForMultipleObjects(Some(&[event, registry_event]), false, timeout, QS_ALLINPUT);
         if !WORKER_RUNNING.load(Ordering::Acquire) {
             break;
         }
@@ -662,12 +615,10 @@ enum ShowOutcome {
 fn serve_press(trigger: HANDLE, shown: HANDLE) {
     use super::window_chrome::force_foreground_attached;
 
-    let started = unsafe { GetTickCount64() };
+    let started = GetTickCount64();
     // Drop a confirmation left over from a show nobody waited for (a tray
     // click, a launch) before asking for this one.
-    unsafe {
-        let _ = ResetEvent(shown);
-    }
+    let _ = ResetEvent(shown);
     let cb_opt = tm_core::sync::lock(&HOOK_CALLBACK).clone();
     if let Some(cb) = cb_opt {
         cb();
@@ -691,13 +642,13 @@ fn serve_press(trigger: HANDLE, shown: HANDLE) {
         && hwnd != 0
         && TARGET_WINDOW.load(Ordering::Acquire) == hwnd
         && force_foreground_attached(hwnd);
-    let waited_ms = unsafe { GetTickCount64() }.saturating_sub(started);
+    let waited_ms = GetTickCount64().saturating_sub(started);
     let moves_to_front = MOVES_TO_FRONT.load(Ordering::Relaxed);
     // What the user actually got, for the one case that cannot be checked
     // headlessly: a window in front, or one Windows kept behind the game.
     let window = HWND(hwnd as *mut core::ffi::c_void);
-    let in_front = hwnd != 0 && unsafe { GetForegroundWindow() } == window;
-    let minimized = hwnd != 0 && unsafe { IsIconic(window) }.as_bool();
+    let in_front = hwnd != 0 && GetForegroundWindow() == window;
+    let minimized = hwnd != 0 && IsIconic(window).as_bool();
     match outcome {
         ShowOutcome::Shown => {
             tracing::info!(
@@ -781,17 +732,15 @@ fn wait_for_shown(trigger: HANDLE, shown: HANDLE, timeout_ms: u32) -> Wake {
     const SHOWN: u32 = WAIT_OBJECT_0.0;
     const STOP: u32 = WAIT_OBJECT_0.0 + 1;
     const MESSAGES: u32 = WAIT_OBJECT_0.0 + 2;
-    let deadline = unsafe { GetTickCount64() } + u64::from(timeout_ms);
+    let deadline = GetTickCount64() + u64::from(timeout_ms);
     loop {
-        let remaining = deadline.saturating_sub(unsafe { GetTickCount64() });
-        let waited = unsafe {
-            MsgWaitForMultipleObjects(
-                Some(&[shown, trigger]),
-                false,
-                u32::try_from(remaining).unwrap_or(timeout_ms),
-                QS_ALLINPUT,
-            )
-        };
+        let remaining = deadline.saturating_sub(GetTickCount64());
+        let waited = MsgWaitForMultipleObjects(
+            Some(&[shown, trigger]),
+            false,
+            u32::try_from(remaining).unwrap_or(timeout_ms),
+            QS_ALLINPUT,
+        );
         match waited.0 {
             SHOWN => return Wake::Shown,
             STOP => return Wake::Stop,
@@ -827,7 +776,7 @@ fn start_fallback_instance() {
             // Only succeeds while this process may take the foreground itself
             // (TaskMan's own window was in front); otherwise Windows decides,
             // as it does for any launch from a background process.
-            let _ = unsafe { AllowSetForegroundWindow(child.id()) };
+            let _ = AllowSetForegroundWindow(child.id());
             tracing::info!(pid = child.id(), "started a fresh task manager");
         }
         Err(error) => tracing::warn!(%error, "could not start a fresh task manager"),
@@ -849,30 +798,19 @@ fn request_hook(hook_thread_id: u32, install: bool) {
     if hook_thread_id == 0 {
         return;
     }
-    unsafe {
-        let _ = PostThreadMessageW(
-            hook_thread_id,
-            WM_SET_HOOK,
-            WPARAM(usize::from(install)),
-            LPARAM(0),
-        );
-    }
+    let _ = post_to_thread(hook_thread_id, WM_SET_HOOK, usize::from(install));
 }
 
 /// Empty this thread's message queue. Nothing here owns a window, so there is
 /// nothing to dispatch to — the point is that the queue does not back up while
 /// another application's input queue is attached to it.
 fn drain_messages() {
-    let mut msg = MSG::default();
-    while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+    while let Some(msg) = Message::take() {
         if msg.message == WM_QUIT {
             WORKER_RUNNING.store(false, Ordering::Release);
             return;
         }
-        unsafe {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
+        msg.dispatch();
     }
 }
 
@@ -881,7 +819,7 @@ fn drain_messages() {
 fn stop_worker(worker_join: Option<std::thread::JoinHandle<()>>, event: HANDLE) {
     TRIGGER_EVENT.store(0, Ordering::Release);
     WORKER_RUNNING.store(false, Ordering::Release);
-    let _ = unsafe { SetEvent(event) };
+    let _ = SetEvent(event);
     if let Some(worker) = worker_join {
         let _ = worker.join();
     }
@@ -890,22 +828,19 @@ fn stop_worker(worker_join: Option<std::thread::JoinHandle<()>>, event: HANDLE) 
 
 fn stop_hook_thread(thread_id: u32, join: Option<std::thread::JoinHandle<()>>) {
     if thread_id != 0 {
-        unsafe {
-            let _ = PostThreadMessageW(thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
-        }
+        let _ = post_to_thread(thread_id, WM_QUIT, 0);
     }
     if let Some(join) = join {
         let _ = join.join();
     }
 }
 
-fn teardown_events(events: Events) {
+fn teardown_events() {
     TRIGGER_EVENT.store(0, Ordering::Release);
     SHOWN_EVENT.store(0, Ordering::Release);
     WORKER_RUNNING.store(false, Ordering::Release);
     WORKER_BUSY.store(false, Ordering::Release);
     UI_STALLED.store(false, Ordering::Release);
-    events.close();
 }
 
 impl Drop for HotkeyHook {
@@ -915,7 +850,7 @@ impl Drop for HotkeyHook {
         // Stop the WORKER first: it is the only thing that still reads
         // `TRIGGER_EVENT` and the registry watch, and it is what asks the hook
         // thread to unhook on its way out.
-        stop_worker(self.worker_join.take(), self.events.trigger);
+        stop_worker(self.worker_join.take(), self.events.trigger.raw());
         // Then the hook thread, which removes the hook as it leaves its loop.
         // Nobody may post to its id once it is gone and possibly recycled.
         HOOK_THREAD_ID.store(0, Ordering::Release);
@@ -926,8 +861,9 @@ impl Drop for HotkeyHook {
         REPLACEMENT_ENABLED.store(false, Ordering::Release);
 
         // Both threads are joined, so nothing but `notify_shown` can signal a
-        // handle now — and that runs on the UI thread, which is this one.
-        teardown_events(self.events);
+        // handle now — and that runs on the UI thread, which is this one. The
+        // handles close with `self.events`, after the globals are cleared.
+        teardown_events();
     }
 }
 
@@ -937,6 +873,7 @@ unsafe extern "system" fn low_level_keyboard_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     if code != HC_ACTION as i32 {
+        // SAFETY: the event goes on exactly as Windows delivered it.
         return unsafe { CallNextHookEx(None, code, wparam, lparam) };
     }
 
@@ -950,11 +887,9 @@ unsafe extern "system" fn low_level_keyboard_proc(
         // The key-state reads see the state BEFORE this event (see
         // `completes_chord`), which is what tells a fresh press from
         // auto-repeat.
-        if completes_chord(kbd.vkCode, |key| {
-            (unsafe { GetAsyncKeyState(i32::from(key.0)) }) < 0
-        }) {
-            let fg = unsafe { GetForegroundWindow() }.0 as isize;
-            let now_ms = unsafe { GetTickCount64() };
+        if completes_chord(kbd.vkCode, |key| (GetAsyncKeyState(i32::from(key.0))) < 0) {
+            let fg = GetForegroundWindow().0 as isize;
+            let now_ms = GetTickCount64();
             if should_move_to_front_for_foreground(fg, now_ms) {
                 begin_move_to_front();
             }
@@ -979,7 +914,7 @@ unsafe extern "system" fn low_level_keyboard_proc(
             // The application under that one sees Escape pressed and never
             // released. A release with no recent press is not ours.
             let matches_recent_press = down_tick != 0
-                && unsafe { GetTickCount64() }.saturating_sub(down_tick) <= CONSUMED_DOWN_TTL_MS;
+                && GetTickCount64().saturating_sub(down_tick) <= CONSUMED_DOWN_TTL_MS;
             if consumed && matches_recent_press {
                 return LRESULT(1);
             }
@@ -996,6 +931,7 @@ unsafe extern "system" fn low_level_keyboard_proc(
         }
     }
 
+    // SAFETY: as above.
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
@@ -1012,16 +948,16 @@ fn swallow_escape_press() -> bool {
         return false;
     }
 
-    let is_ctrl = unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) } < 0;
-    let is_shift = unsafe { GetAsyncKeyState(VK_SHIFT.0 as i32) } < 0;
-    let is_alt = unsafe { GetAsyncKeyState(VK_MENU.0 as i32) } < 0;
-    let is_win = (unsafe { GetAsyncKeyState(VK_LWIN.0 as i32) } < 0)
-        || (unsafe { GetAsyncKeyState(VK_RWIN.0 as i32) } < 0);
+    let is_ctrl = GetAsyncKeyState(VK_CONTROL.0 as i32) < 0;
+    let is_shift = GetAsyncKeyState(VK_SHIFT.0 as i32) < 0;
+    let is_alt = GetAsyncKeyState(VK_MENU.0 as i32) < 0;
+    let is_win =
+        (GetAsyncKeyState(VK_LWIN.0 as i32) < 0) || (GetAsyncKeyState(VK_RWIN.0 as i32) < 0);
     if !(is_ctrl && is_shift && !is_alt && !is_win) {
         return false;
     }
 
-    let now = unsafe { GetTickCount64() };
+    let now = GetTickCount64();
     if is_repeat_of_swallowed_press(
         CONSUMED_DOWN.load(Ordering::SeqCst),
         LAST_DOWN_TICK.load(Ordering::Relaxed),
@@ -1097,7 +1033,7 @@ fn claim_worker(target_published: bool) -> bool {
     if WORKER_BUSY.swap(true, Ordering::AcqRel) {
         return false;
     }
-    if unsafe { SetEvent(HANDLE(trigger as *mut core::ffi::c_void)) }.is_err() {
+    if SetEvent(HANDLE(trigger as *mut core::ffi::c_void)).is_err() {
         WORKER_BUSY.store(false, Ordering::Release);
         return false;
     }
@@ -1125,6 +1061,14 @@ mod tests {
         drop(hook);
     }
 
+    /// Deliver an Escape event to the hook callback.
+    fn escape(message: u32) -> LRESULT {
+        let event = escape_event();
+        let lparam = LPARAM(&raw const event as isize);
+        // SAFETY: `lparam` points at a live `KBDLLHOOKSTRUCT`.
+        unsafe { low_level_keyboard_proc(HC_ACTION as i32, WPARAM(message as usize), lparam) }
+    }
+
     fn escape_event() -> KBDLLHOOKSTRUCT {
         KBDLLHOOKSTRUCT {
             vkCode: VK_ESCAPE.0 as u32,
@@ -1139,17 +1083,13 @@ mod tests {
     fn escape_keyup_clears_consumed_down_without_modifiers() {
         let _serial = serialize();
         CONSUMED_DOWN.store(true, Ordering::SeqCst);
-        LAST_DOWN_TICK.store(unsafe { GetTickCount64() }, Ordering::Relaxed);
-        let kbd = escape_event();
-        let lparam = LPARAM(&kbd as *const _ as isize);
-        let res =
-            unsafe { low_level_keyboard_proc(HC_ACTION as i32, WPARAM(WM_KEYUP as usize), lparam) };
+        LAST_DOWN_TICK.store(GetTickCount64(), Ordering::Relaxed);
+        let res = escape(WM_KEYUP);
         assert_eq!(res, LRESULT(1));
         assert!(!CONSUMED_DOWN.load(Ordering::SeqCst));
 
         // Subsequent keyup when CONSUMED_DOWN is already false passes through (returns 0)
-        let res =
-            unsafe { low_level_keyboard_proc(HC_ACTION as i32, WPARAM(WM_KEYUP as usize), lparam) };
+        let res = escape(WM_KEYUP);
         assert_eq!(res, LRESULT(0));
     }
 
@@ -1165,13 +1105,10 @@ mod tests {
         // matching release was delivered somewhere else: auto-repeat would
         // otherwise have refreshed this while the combo was held.
         LAST_DOWN_TICK.store(
-            unsafe { GetTickCount64() }.saturating_sub(CONSUMED_DOWN_TTL_MS + 1),
+            GetTickCount64().saturating_sub(CONSUMED_DOWN_TTL_MS + 1),
             Ordering::Relaxed,
         );
-        let kbd = escape_event();
-        let lparam = LPARAM(&kbd as *const _ as isize);
-        let res =
-            unsafe { low_level_keyboard_proc(HC_ACTION as i32, WPARAM(WM_KEYUP as usize), lparam) };
+        let res = escape(WM_KEYUP);
         assert_eq!(
             res,
             LRESULT(0),
@@ -1191,18 +1128,13 @@ mod tests {
     fn escape_press_that_passes_through_releases_the_swallow() {
         let _serial = serialize();
         CONSUMED_DOWN.store(true, Ordering::SeqCst);
-        LAST_DOWN_TICK.store(unsafe { GetTickCount64() }, Ordering::Relaxed);
-        let kbd = escape_event();
-        let lparam = LPARAM(&kbd as *const _ as isize);
+        LAST_DOWN_TICK.store(GetTickCount64(), Ordering::Relaxed);
         // No modifiers are held on the test machine, so this press is
         // delivered, not swallowed.
-        let res = unsafe {
-            low_level_keyboard_proc(HC_ACTION as i32, WPARAM(WM_KEYDOWN as usize), lparam)
-        };
+        let res = escape(WM_KEYDOWN);
         assert_eq!(res, LRESULT(0));
         assert!(!CONSUMED_DOWN.load(Ordering::SeqCst));
-        let res =
-            unsafe { low_level_keyboard_proc(HC_ACTION as i32, WPARAM(WM_KEYUP as usize), lparam) };
+        let res = escape(WM_KEYUP);
         assert_eq!(
             res,
             LRESULT(0),
@@ -1234,8 +1166,8 @@ mod tests {
     #[test]
     fn combo_passes_through_when_nothing_can_answer_it() {
         let _serial = serialize();
-        let event = unsafe { CreateEventW(None, false, false, None) }.expect("event");
-        TRIGGER_EVENT.store(event.0 as isize, Ordering::Release);
+        let event = handle::create_event(false, false).expect("event");
+        TRIGGER_EVENT.store(event.raw().0 as isize, Ordering::Release);
         WORKER_BUSY.store(false, Ordering::Release);
         UI_STALLED.store(false, Ordering::Release);
 
@@ -1245,7 +1177,7 @@ mod tests {
         assert!(claim_worker(true));
         assert!(WORKER_BUSY.load(Ordering::Acquire));
         assert_eq!(
-            unsafe { windows::Win32::System::Threading::WaitForSingleObject(event, 0) },
+            crate::win::win32::api::WaitForSingleObject(event.raw(), 0),
             WAIT_OBJECT_0,
             "a claimed press must signal the worker"
         );
@@ -1257,9 +1189,6 @@ mod tests {
         WORKER_BUSY.store(false, Ordering::Release);
         TRIGGER_EVENT.store(0, Ordering::Release);
         assert!(!claim_worker(true), "a torn-down hook claims nothing");
-        unsafe {
-            let _ = CloseHandle(event);
-        }
     }
 
     /// A press the UI never answered was swallowed for nothing; until the UI
@@ -1268,8 +1197,8 @@ mod tests {
     #[test]
     fn an_unanswered_press_lets_the_combo_through_until_the_ui_answers() {
         let _serial = serialize();
-        let event = unsafe { CreateEventW(None, false, false, None) }.expect("event");
-        TRIGGER_EVENT.store(event.0 as isize, Ordering::Release);
+        let event = handle::create_event(false, false).expect("event");
+        TRIGGER_EVENT.store(event.raw().0 as isize, Ordering::Release);
         WORKER_BUSY.store(false, Ordering::Release);
 
         UI_STALLED.store(true, Ordering::Release);
@@ -1288,9 +1217,6 @@ mod tests {
 
         WORKER_BUSY.store(false, Ordering::Release);
         TRIGGER_EVENT.store(0, Ordering::Release);
-        unsafe {
-            let _ = CloseHandle(event);
-        }
     }
 
     /// The wait after a press ends the moment the UI confirms, or the moment
@@ -1302,18 +1228,14 @@ mod tests {
         let events = Events::create().expect("events");
         let started = std::time::Instant::now();
 
-        unsafe {
-            let _ = SetEvent(events.shown);
-        }
+        let _ = SetEvent(events.shown.raw());
         assert_eq!(
-            await_shown(0x1234, events.trigger, events.shown),
+            await_shown(0x1234, events.trigger.raw(), events.shown.raw()),
             ShowOutcome::Shown
         );
-        unsafe {
-            let _ = SetEvent(events.trigger);
-        }
+        let _ = SetEvent(events.trigger.raw());
         assert_eq!(
-            await_shown(0x1234, events.trigger, events.shown),
+            await_shown(0x1234, events.trigger.raw(), events.shown.raw()),
             ShowOutcome::Abandoned
         );
         assert!(
@@ -1321,7 +1243,6 @@ mod tests {
                 < std::time::Duration::from_millis(super::super::instance::FIRST_ACK_MS.into()),
             "neither wake-up may cost the acknowledgement deadline"
         );
-        events.close();
     }
 
     /// Only the keydown that completes a fresh Ctrl+Shift chord moves the
@@ -1412,7 +1333,7 @@ mod tests {
         let still_installed = |raw: isize| {
             // Unhooking succeeds only for a hook that still exists; for the
             // copies this test inspects that is also the cleanup.
-            unsafe { UnhookWindowsHookEx(HHOOK(raw as *mut core::ffi::c_void)) }.is_ok()
+            UnhookWindowsHookEx(HHOOK(raw as *mut core::ffi::c_void)).is_ok()
         };
 
         let thread_id = Arc::new(AtomicU32::new(0));
@@ -1426,10 +1347,7 @@ mod tests {
         wait_until("install", &|| CURRENT_HOOK.load(Ordering::Acquire) != 0);
         let first = CURRENT_HOOK.load(Ordering::Acquire);
 
-        unsafe {
-            PostThreadMessageW(thread_id, WM_MOVE_TO_FRONT, WPARAM(0), LPARAM(0))
-                .expect("post move");
-        }
+        post_to_thread(thread_id, WM_MOVE_TO_FRONT, 0).expect("post move");
         wait_until("move", &|| {
             let current = CURRENT_HOOK.load(Ordering::Acquire);
             current != 0 && current != first && RETIRING_HOOK.load(Ordering::Acquire) == 0
@@ -1459,11 +1377,7 @@ mod tests {
         let _serial = serialize();
         CONSUMED_DOWN.store(false, Ordering::SeqCst);
         REPLACEMENT_ENABLED.store(false, Ordering::Release);
-        let kbd = escape_event();
-        let lparam = LPARAM(&kbd as *const _ as isize);
-        let res = unsafe {
-            low_level_keyboard_proc(HC_ACTION as i32, WPARAM(WM_KEYDOWN as usize), lparam)
-        };
+        let res = escape(WM_KEYDOWN);
         assert_eq!(res, LRESULT(0), "Escape must not be swallowed");
         assert!(!CONSUMED_DOWN.load(Ordering::SeqCst));
     }

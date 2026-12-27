@@ -5,35 +5,33 @@ use crate::win::taskbar_monitor::test_support::{
     DpiContextGuard, TestWindows, create_topmost_test_window, rect, test_window_ctx,
     z_order_test_lock,
 };
-use crate::win::taskbar_monitor::thread::{
-    create_elevated_monitor_window, create_monitor_window, register_window_class,
+use crate::win::taskbar_monitor::test_support::{
+    create_test_window, destroy_test_window, elevated_monitor_window, monitor_window,
 };
 use crate::win::taskbar_monitor::uia::{
-    ComMtaGuard, UIA_MIN_SCAN_INTERVAL, UIA_STALE_LAYOUT_MAX_FAILURES, UiaCache, UiaShared,
+    UIA_MIN_SCAN_INTERVAL, UIA_STALE_LAYOUT_MAX_FAILURES, UiaCache, UiaShared,
 };
 use crate::win::taskbar_monitor::visibility::{HideReason, Visibility};
 use crate::win::taskbar_monitor::zorder::{is_window_above, repair_visible_taskbar_order};
+use crate::win::win32::api::{GetWindowLongPtrW, IsWindowVisible, ShowWindow};
+use crate::win::win32::com;
+use crate::win::win32::window::set_extended_style;
 use std::sync::Condvar;
 use tm_core::format::format_taskbar_pct;
-use windows::Win32::Foundation::HINSTANCE;
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Com::COINIT_MULTITHREADED;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE,
-    EVENT_OBJECT_REORDER, EVENT_OBJECT_SHOW, GWL_EXSTYLE, GetWindowLongPtrW, HWND_NOTOPMOST,
-    HWND_TOP, HWND_TOPMOST, IsWindowVisible, OBJID_WINDOW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SetWindowLongPtrW, ShowWindow, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_REORDER, EVENT_OBJECT_SHOW,
+    GWL_EXSTYLE, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, OBJID_WINDOW, SW_HIDE, SW_SHOWNOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
 
 #[test]
 fn taskbar_focus_refresh_keeps_confirmed_layout_and_window_visible() {
     let _zorder = z_order_test_lock();
     use std::sync::atomic::{AtomicUsize, Ordering};
-    let _com = ComMtaGuard::enter();
-    let hinstance = HINSTANCE(unsafe { GetModuleHandleW(None).unwrap() }.0);
-    let class_name = register_window_class(hinstance).unwrap();
-    let tray = create_monitor_window(hinstance, class_name, std::ptr::null_mut()).unwrap();
-    let hwnd = create_monitor_window(hinstance, class_name, std::ptr::null_mut()).unwrap();
+    com::ensure(COINIT_MULTITHREADED);
+    let tray = monitor_window();
+    let hwnd = monitor_window();
     let _windows = TestWindows(vec![tray, hwnd]);
     let bar = rect(-10_000, -10_000, -8_080, -9_952);
     let notify = rect(-8_300, -10_000, -8_080, -9_952);
@@ -43,29 +41,27 @@ fn taskbar_focus_refresh_keeps_confirmed_layout_and_window_visible() {
         tray_notify_rect: Some(notify),
         dpi: 96,
     };
-    unsafe {
-        SetWindowPos(
-            tray,
-            Some(HWND_TOPMOST),
-            bar.left,
-            bar.top,
-            bar.width(),
-            bar.height(),
-            SWP_NOACTIVATE,
-        )
-        .unwrap();
-        let _ = ShowWindow(tray, SW_SHOWNOACTIVATE);
-        SetWindowPos(
-            hwnd,
-            Some(HWND_TOPMOST),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-        )
-        .unwrap();
-    }
+    SetWindowPos(
+        tray,
+        Some(HWND_TOPMOST),
+        bar.left,
+        bar.top,
+        bar.width(),
+        bar.height(),
+        SWP_NOACTIVATE,
+    )
+    .unwrap();
+    let _ = ShowWindow(tray, SW_SHOWNOACTIVATE);
+    SetWindowPos(
+        hwnd,
+        Some(HWND_TOPMOST),
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+    )
+    .unwrap();
     let config = Config {
         enabled: true,
         ..Config::default()
@@ -118,18 +114,16 @@ fn taskbar_focus_refresh_keeps_confirmed_layout_and_window_visible() {
 
     // Reproduce focusing the tray: its band/geometry and occupied buttons stay
     // unchanged, but a layout notification arrives before the next UIA scan.
-    unsafe {
-        SetWindowPos(
-            tray,
-            Some(HWND_TOPMOST),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-        )
-        .unwrap();
-    }
+    SetWindowPos(
+        tray,
+        Some(HWND_TOPMOST),
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+    )
+    .unwrap();
     // Focus-time repair must not wait on the app state or UIA worker, nor
     // require processing the WM_APP_REFRESH posted after the hook returns.
     {
@@ -137,7 +131,7 @@ fn taskbar_focus_refresh_keeps_confirmed_layout_and_window_visible() {
         let _layout_state = ctx.uia_scanner.state.0.lock().unwrap();
         repair_visible_taskbar_order(hwnd, tray);
         assert!(is_window_above(hwnd, tray));
-        assert!(unsafe { IsWindowVisible(hwnd).as_bool() });
+        assert!(IsWindowVisible(hwnd).as_bool());
     }
     for event in [
         EVENT_OBJECT_REORDER,
@@ -291,12 +285,10 @@ fn taskbar_focus_refresh_keeps_confirmed_layout_and_window_visible() {
 
     // A failed hook-time positioning attempt may already have hidden the
     // native popup. A successful refresh must be able to show it again.
-    unsafe {
-        let _ = ShowWindow(hwnd, SW_HIDE);
-    }
+    let _ = ShowWindow(hwnd, SW_HIDE);
     assert!(ctx.is_visible());
     ctx.show();
-    assert!(unsafe { IsWindowVisible(hwnd).as_bool() });
+    assert!(IsWindowVisible(hwnd).as_bool());
     assert_eq!(notifications.load(Ordering::Relaxed), 5);
 
     // A root-window notification also invalidates if the queried geometry moved.
@@ -313,13 +305,10 @@ fn taskbar_focus_refresh_keeps_confirmed_layout_and_window_visible() {
 fn elevated_band_hides_on_overlapping_topmost_popup_and_restores() {
     let _zorder = z_order_test_lock();
     let _dpi = DpiContextGuard::per_monitor_v2();
-    let _com = ComMtaGuard::enter();
-    let hinstance = HINSTANCE(unsafe { GetModuleHandleW(None).unwrap() }.0);
-    let class_name = register_window_class(hinstance).unwrap();
-    let tray = create_topmost_test_window(hinstance, class_name);
-    let (hwnd, _) =
-        create_elevated_monitor_window(hinstance, class_name, std::ptr::null_mut()).unwrap();
-    let popup = create_monitor_window(hinstance, class_name, std::ptr::null_mut()).unwrap();
+    com::ensure(COINIT_MULTITHREADED);
+    let tray = create_topmost_test_window();
+    let (hwnd, _) = elevated_monitor_window();
+    let popup = monitor_window();
     let _windows = TestWindows(vec![tray, hwnd, popup]);
 
     let bar = rect(-30_000, -30_000, -28_080, -29_952);
@@ -330,19 +319,17 @@ fn elevated_band_hides_on_overlapping_topmost_popup_and_restores() {
         tray_notify_rect: Some(notify),
         dpi: 96,
     };
-    unsafe {
-        let _ = ShowWindow(tray, SW_SHOWNOACTIVATE);
-        SetWindowPos(
-            tray,
-            Some(HWND_TOPMOST),
-            bar.left,
-            bar.top,
-            bar.width(),
-            bar.height(),
-            SWP_NOACTIVATE,
-        )
-        .unwrap();
-    }
+    let _ = ShowWindow(tray, SW_SHOWNOACTIVATE);
+    SetWindowPos(
+        tray,
+        Some(HWND_TOPMOST),
+        bar.left,
+        bar.top,
+        bar.width(),
+        bar.height(),
+        SWP_NOACTIVATE,
+    )
+    .unwrap();
 
     let config = Config {
         enabled: true,
@@ -380,93 +367,82 @@ fn elevated_band_hides_on_overlapping_topmost_popup_and_restores() {
     let widget_rect = ctx.last_rect().expect("visible widget rect");
 
     // Non-overlapping topmost popup leaves the widget visible.
-    unsafe {
-        let _ = ShowWindow(popup, SW_SHOWNOACTIVATE);
-        SetWindowPos(
-            popup,
-            Some(HWND_TOPMOST),
-            bar.left,
-            bar.bottom + 200,
-            200,
-            100,
-            SWP_NOACTIVATE,
-        )
-        .unwrap();
-    }
+    let _ = ShowWindow(popup, SW_SHOWNOACTIVATE);
+    SetWindowPos(
+        popup,
+        Some(HWND_TOPMOST),
+        bar.left,
+        bar.bottom + 200,
+        200,
+        100,
+        SWP_NOACTIVATE,
+    )
+    .unwrap();
     ctx.refresh_taskbar_env(&config, &metrics, env, false);
     assert!(ctx.is_visible());
 
     // Overlapping topmost popup (menu, flyout, or always-on-top window) hides the widget.
-    unsafe {
-        SetWindowPos(
-            popup,
-            Some(HWND_TOPMOST),
-            widget_rect.left,
-            widget_rect.top,
-            widget_rect.width().max(40),
-            widget_rect.height().max(24),
-            SWP_NOACTIVATE,
-        )
-        .unwrap();
-    }
+    SetWindowPos(
+        popup,
+        Some(HWND_TOPMOST),
+        widget_rect.left,
+        widget_rect.top,
+        widget_rect.width().max(40),
+        widget_rect.height().max(24),
+        SWP_NOACTIVATE,
+    )
+    .unwrap();
     ctx.refresh_taskbar_env(&config, &metrics, env, false);
     assert!(
-        !ctx.is_visible() && unsafe { !IsWindowVisible(hwnd).as_bool() },
+        !ctx.is_visible() && !IsWindowVisible(hwnd).as_bool(),
         "Band-16 widget must hide when a topmost popup overlaps its footprint"
     );
 
     // Click-through transparent overlay does not occlude the widget.
-    let orig_ex = unsafe { GetWindowLongPtrW(popup, GWL_EXSTYLE) };
-    unsafe {
-        SetWindowLongPtrW(popup, GWL_EXSTYLE, orig_ex | WS_EX_TRANSPARENT.0 as isize);
-    }
+    let orig_ex = GetWindowLongPtrW(popup, GWL_EXSTYLE);
+    set_extended_style(popup, orig_ex | WS_EX_TRANSPARENT.0 as isize);
+
     ctx.refresh_taskbar_env(&config, &metrics, env, false);
     assert!(ctx.is_visible());
 
     // Non-topmost overlapping window behind the tray also does not hide the widget.
-    unsafe {
-        SetWindowLongPtrW(popup, GWL_EXSTYLE, orig_ex);
-        SetWindowPos(
-            popup,
-            Some(HWND_NOTOPMOST),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-        )
-        .unwrap();
-    }
+    set_extended_style(popup, orig_ex);
+    SetWindowPos(
+        popup,
+        Some(HWND_NOTOPMOST),
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+    )
+    .unwrap();
     ctx.refresh_taskbar_env(&config, &metrics, env, false);
     assert!(
         ctx.is_visible(),
         "non-topmost window behind tray must not occlude Band-16 widget \
          (popup_above_tray={}, tray_ex={:#x}, popup_ex={:#x}, occluded={})",
         is_window_above(popup, tray),
-        unsafe { GetWindowLongPtrW(tray, GWL_EXSTYLE) },
-        unsafe { GetWindowLongPtrW(popup, GWL_EXSTYLE) },
+        GetWindowLongPtrW(tray, GWL_EXSTYLE),
+        GetWindowLongPtrW(popup, GWL_EXSTYLE),
         is_rect_occluded_above_taskbar(tray, hwnd, widget_rect),
     );
 
     // Restoring the overlapping topmost popup hides again, and hiding it restores visibility.
-    unsafe {
-        SetWindowPos(
-            popup,
-            Some(HWND_TOPMOST),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-        )
-        .unwrap();
-    }
+    SetWindowPos(
+        popup,
+        Some(HWND_TOPMOST),
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+    )
+    .unwrap();
     ctx.refresh_taskbar_env(&config, &metrics, env, false);
     assert!(!ctx.is_visible());
 
-    unsafe {
-        let _ = ShowWindow(popup, SW_HIDE);
-    }
+    let _ = ShowWindow(popup, SW_HIDE);
     ctx.refresh_taskbar_env(&config, &metrics, env, false);
     assert!(ctx.is_visible());
 }
@@ -474,45 +450,41 @@ fn elevated_band_hides_on_overlapping_topmost_popup_and_restores() {
 #[test]
 fn band1_fallback_restores_order_when_elevated_band_disabled() {
     let _zorder = z_order_test_lock();
-    let _com = ComMtaGuard::enter();
-    let hinstance = HINSTANCE(unsafe { GetModuleHandleW(None).unwrap() }.0);
-    let class_name = register_window_class(hinstance).unwrap();
-    let tray = create_topmost_test_window(hinstance, class_name);
-    let hwnd = create_topmost_test_window(hinstance, class_name);
+    com::ensure(COINIT_MULTITHREADED);
+    let tray = create_topmost_test_window();
+    let hwnd = create_topmost_test_window();
     let _windows = TestWindows(vec![tray, hwnd]);
 
-    unsafe {
-        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        SetWindowPos(
-            hwnd,
-            Some(HWND_TOPMOST),
-            -25_000,
-            -25_000,
-            160,
-            40,
-            SWP_NOACTIVATE,
-        )
-        .unwrap();
-        let _ = ShowWindow(tray, SW_SHOWNOACTIVATE);
-        SetWindowPos(
-            tray,
-            Some(HWND_TOPMOST),
-            -25_100,
-            -25_000,
-            1920,
-            48,
-            SWP_NOACTIVATE,
-        )
-        .unwrap();
-    }
+    let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    SetWindowPos(
+        hwnd,
+        Some(HWND_TOPMOST),
+        -25_000,
+        -25_000,
+        160,
+        40,
+        SWP_NOACTIVATE,
+    )
+    .unwrap();
+    let _ = ShowWindow(tray, SW_SHOWNOACTIVATE);
+    SetWindowPos(
+        tray,
+        Some(HWND_TOPMOST),
+        -25_100,
+        -25_000,
+        1920,
+        48,
+        SWP_NOACTIVATE,
+    )
+    .unwrap();
     assert!(
         is_window_above(tray, hwnd),
         "tray must start above hwnd (tray_ex={:#x}, hwnd_ex={:#x}, hwnd_above_tray={}, tray_visible={}, hwnd_visible={})",
-        unsafe { GetWindowLongPtrW(tray, GWL_EXSTYLE) },
-        unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) },
+        GetWindowLongPtrW(tray, GWL_EXSTYLE),
+        GetWindowLongPtrW(hwnd, GWL_EXSTYLE),
         is_window_above(hwnd, tray),
-        unsafe { IsWindowVisible(tray).as_bool() },
-        unsafe { IsWindowVisible(hwnd).as_bool() },
+        IsWindowVisible(tray).as_bool(),
+        IsWindowVisible(hwnd).as_bool(),
     );
 
     let ctx = test_window_ctx(hwnd, false);
@@ -524,11 +496,9 @@ fn band1_fallback_restores_order_when_elevated_band_disabled() {
 fn fullscreen_suppression_restores_immediately_on_cached_layout_without_stealing_clicks() {
     let _zorder = z_order_test_lock();
     use std::sync::atomic::{AtomicUsize, Ordering};
-    let _com = ComMtaGuard::enter();
-    let hinstance = HINSTANCE(unsafe { GetModuleHandleW(None).unwrap() }.0);
-    let class_name = register_window_class(hinstance).unwrap();
-    let tray = create_monitor_window(hinstance, class_name, std::ptr::null_mut()).unwrap();
-    let hwnd = create_monitor_window(hinstance, class_name, std::ptr::null_mut()).unwrap();
+    com::ensure(COINIT_MULTITHREADED);
+    let tray = monitor_window();
+    let hwnd = monitor_window();
     let _windows = TestWindows(vec![tray, hwnd]);
     let bar = rect(-10_000, -10_000, -8_080, -9_952);
     let notify = rect(-8_300, -10_000, -8_080, -9_952);
@@ -538,29 +508,27 @@ fn fullscreen_suppression_restores_immediately_on_cached_layout_without_stealing
         tray_notify_rect: Some(notify),
         dpi: 96,
     };
-    unsafe {
-        SetWindowPos(
-            tray,
-            Some(HWND_TOPMOST),
-            bar.left,
-            bar.top,
-            bar.width(),
-            bar.height(),
-            SWP_NOACTIVATE,
-        )
-        .unwrap();
-        let _ = ShowWindow(tray, SW_SHOWNOACTIVATE);
-        SetWindowPos(
-            hwnd,
-            Some(HWND_TOPMOST),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-        )
-        .unwrap();
-    }
+    SetWindowPos(
+        tray,
+        Some(HWND_TOPMOST),
+        bar.left,
+        bar.top,
+        bar.width(),
+        bar.height(),
+        SWP_NOACTIVATE,
+    )
+    .unwrap();
+    let _ = ShowWindow(tray, SW_SHOWNOACTIVATE);
+    SetWindowPos(
+        hwnd,
+        Some(HWND_TOPMOST),
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+    )
+    .unwrap();
     let config = Config {
         enabled: true,
         ..Config::default()
@@ -612,7 +580,7 @@ fn fullscreen_suppression_restores_immediately_on_cached_layout_without_stealing
     ctx.pending_uia_scan = true;
     ctx.hide(HideReason::Fullscreen { suppressor: None });
     assert!(!ctx.is_visible());
-    assert!(!unsafe { IsWindowVisible(hwnd).as_bool() });
+    assert!(!IsWindowVisible(hwnd).as_bool());
     assert_eq!(notifications.load(Ordering::Relaxed), 2);
 
     // Simulate Alt+Tab out of fullscreen with updated metrics before the
@@ -621,7 +589,7 @@ fn fullscreen_suppression_restores_immediately_on_cached_layout_without_stealing
     metrics.cpu_pct = Some(42.0);
     ctx.refresh_taskbar_env(&config, &metrics, env, false);
     assert!(
-        ctx.is_visible() && unsafe { IsWindowVisible(hwnd).as_bool() },
+        ctx.is_visible() && IsWindowVisible(hwnd).as_bool(),
         "widget must reappear immediately on cached layout when returning from fullscreen"
     );
     assert!(
@@ -655,7 +623,7 @@ fn fullscreen_suppression_restores_immediately_on_cached_layout_without_stealing
     changed_env.taskbar_rect.top -= 4;
     ctx.refresh_taskbar_env(&config, &metrics, changed_env, false);
     assert!(
-        !ctx.is_visible() && unsafe { !IsWindowVisible(hwnd).as_bool() },
+        !ctx.is_visible() && !IsWindowVisible(hwnd).as_bool(),
         "changed taskbar geometry after fullscreen must wait for fresh UIA scan"
     );
 }
@@ -666,46 +634,41 @@ fn elevated_band_recheck_detects_background_topmost_promotion_and_demotion() {
 
     let _zorder = z_order_test_lock();
     let _dpi = DpiContextGuard::per_monitor_v2();
-    let _com = ComMtaGuard::enter();
-    let hinstance = HINSTANCE(unsafe { GetModuleHandleW(None).unwrap() }.0);
-    let class_name = register_window_class(hinstance).unwrap();
+    com::ensure(COINIT_MULTITHREADED);
 
-    let tray = create_topmost_test_window(hinstance, class_name);
-    let (hwnd, _) =
-        create_elevated_monitor_window(hinstance, class_name, std::ptr::null()).unwrap();
+    let tray = create_topmost_test_window();
+    let (hwnd, _) = elevated_monitor_window();
     let _windows = TestWindows(vec![tray, hwnd]);
     let bar = rect(-26_500, -26_500, -24_580, -26_452);
     let widget_rect = rect(-25_100, -26_500, -24_980, -26_452);
-    unsafe {
-        let _ = ShowWindow(tray, SW_SHOWNOACTIVATE);
-        // The mock tray is deliberately NOT topmost. When the test process is
-        // not in the foreground, Windows inserts a newly promoted topmost
-        // window below the existing topmost windows instead of at the top, so
-        // a topmost mock tray would make the promotion below depend on which
-        // app has focus. Every topmost window is above every non-topmost one,
-        // so the promotion is deterministic against a non-topmost tray.
-        SetWindowPos(
-            tray,
-            Some(HWND_NOTOPMOST),
-            bar.left,
-            bar.top,
-            bar.width(),
-            bar.height(),
-            SWP_NOACTIVATE,
-        )
-        .unwrap();
-        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        SetWindowPos(
-            hwnd,
-            Some(HWND_TOPMOST),
-            widget_rect.left,
-            widget_rect.top,
-            widget_rect.width(),
-            widget_rect.height(),
-            SWP_NOACTIVATE,
-        )
-        .unwrap();
-    }
+    let _ = ShowWindow(tray, SW_SHOWNOACTIVATE);
+    // The mock tray is deliberately NOT topmost. When the test process is
+    // not in the foreground, Windows inserts a newly promoted topmost
+    // window below the existing topmost windows instead of at the top, so
+    // a topmost mock tray would make the promotion below depend on which
+    // app has focus. Every topmost window is above every non-topmost one,
+    // so the promotion is deterministic against a non-topmost tray.
+    SetWindowPos(
+        tray,
+        Some(HWND_NOTOPMOST),
+        bar.left,
+        bar.top,
+        bar.width(),
+        bar.height(),
+        SWP_NOACTIVATE,
+    )
+    .unwrap();
+    let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    SetWindowPos(
+        hwnd,
+        Some(HWND_TOPMOST),
+        widget_rect.left,
+        widget_rect.top,
+        widget_rect.width(),
+        widget_rect.height(),
+        SWP_NOACTIVATE,
+    )
+    .unwrap();
     let tray_raw = tray.0 as isize;
 
     #[derive(Clone, Copy)]
@@ -720,84 +683,67 @@ fn elevated_band_recheck_detects_background_topmost_promotion_and_demotion() {
     let bg_join = std::thread::spawn(move || {
         let _dpi = DpiContextGuard::per_monitor_v2();
         let tray = HWND(tray_raw as *mut std::ffi::c_void);
-        let hinst = HINSTANCE(unsafe { GetModuleHandleW(None).unwrap() }.0);
-        let cls = register_window_class(hinst).unwrap();
-        let bg = unsafe {
-            CreateWindowExW(
-                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
-                cls,
-                w!("bg_promote_test"),
-                WS_POPUP,
+        let bg = create_test_window(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+            [
                 widget_rect.left,
                 widget_rect.top,
                 widget_rect.width(),
                 widget_rect.height(),
-                None,
-                None,
-                Some(hinst),
-                None,
-            )
-            .unwrap()
-        };
-        unsafe {
-            let _ = ShowWindow(bg, SW_SHOWNOACTIVATE);
-            // Start visible, non-topmost and directly behind `tray` without
-            // stealing desktop focus.
-            SetWindowPos(
-                bg,
-                Some(tray),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            )
-            .unwrap();
-        }
+            ],
+            None,
+        );
+        let _ = ShowWindow(bg, SW_SHOWNOACTIVATE);
+        // Start visible, non-topmost and directly behind `tray` without
+        // stealing desktop focus.
+        SetWindowPos(
+            bg,
+            Some(tray),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        )
+        .unwrap();
         ready_tx
-            .send((unsafe { GetCurrentThreadId() }, bg.0 as isize))
+            .send((GetCurrentThreadId(), bg.0 as isize))
             .unwrap();
         while let Ok(cmd) = cmd_rx.recv() {
             match cmd {
                 BgZCmd::PromoteTopmost => {
-                    unsafe {
-                        SetWindowPos(
-                            bg,
-                            Some(HWND_TOPMOST),
-                            0,
-                            0,
-                            0,
-                            0,
-                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                        )
-                        .unwrap();
-                    }
+                    SetWindowPos(
+                        bg,
+                        Some(HWND_TOPMOST),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    )
+                    .unwrap();
                     ack_tx.send(()).unwrap();
                 }
                 BgZCmd::DemoteNoTopmost => {
-                    unsafe {
-                        // Inserting after a non-topmost window also clears
-                        // topmost status (HWND_NOTOPMOST alone would land it
-                        // above the non-topmost mock tray).
-                        SetWindowPos(
-                            bg,
-                            Some(tray),
-                            0,
-                            0,
-                            0,
-                            0,
-                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                        )
-                        .unwrap();
-                    }
+                    // Inserting after a non-topmost window also clears
+                    // topmost status (HWND_NOTOPMOST alone would land it
+                    // above the non-topmost mock tray).
+                    SetWindowPos(
+                        bg,
+                        Some(tray),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    )
+                    .unwrap();
                     ack_tx.send(()).unwrap();
                 }
                 BgZCmd::Exit => break,
             }
         }
-        unsafe {
-            let _ = DestroyWindow(bg);
-        }
+        destroy_test_window(bg);
     });
 
     let (bg_tid, bg_raw) = ready_rx.recv().unwrap();
@@ -824,7 +770,7 @@ fn elevated_band_recheck_detects_background_topmost_promotion_and_demotion() {
     );
     assert!(!ctx.recheck_topmost_occlusion_with_tray(tray));
     assert!(
-        !ctx.is_visible() && unsafe { !IsWindowVisible(hwnd).as_bool() },
+        !ctx.is_visible() && !IsWindowVisible(hwnd).as_bool(),
         "pure Z-order promotion of an overlapping background window must hide elevated widget"
     );
     assert!(ctx.hidden_by_occlusion());
@@ -856,41 +802,37 @@ fn elevated_band_recheck_detects_background_topmost_promotion_and_demotion() {
 fn recheck_topmost_occlusion_prefers_blocked_candidate_rect_over_stale_last_rect() {
     let _zorder = z_order_test_lock();
     let _dpi = DpiContextGuard::per_monitor_v2();
-    let hinstance = HINSTANCE(unsafe { GetModuleHandleW(None).unwrap() }.0);
-    let class_name = register_window_class(hinstance).unwrap();
-    let tray = create_topmost_test_window(hinstance, class_name);
-    let hwnd = create_monitor_window(hinstance, class_name, std::ptr::null()).unwrap();
-    let popup_old = create_topmost_test_window(hinstance, class_name);
-    let popup_new = create_topmost_test_window(hinstance, class_name);
+    let tray = create_topmost_test_window();
+    let hwnd = monitor_window();
+    let popup_old = create_topmost_test_window();
+    let popup_new = create_topmost_test_window();
     let _windows = TestWindows(vec![hwnd, tray, popup_old, popup_new]);
 
     let rect_old = rect(-22_500, -24_000, -22_400, -23_960);
     let rect_new = rect(-22_900, -24_000, -22_800, -23_960);
-    unsafe {
+    SetWindowPos(
+        tray,
+        Some(HWND_TOPMOST),
+        -24_000,
+        -24_000,
+        1920,
+        48,
+        SWP_NOACTIVATE,
+    )
+    .unwrap();
+    let _ = ShowWindow(tray, SW_SHOWNOACTIVATE);
+    for (popup, r) in [(popup_old, rect_old), (popup_new, rect_new)] {
         SetWindowPos(
-            tray,
-            Some(HWND_TOPMOST),
-            -24_000,
-            -24_000,
-            1920,
-            48,
+            popup,
+            Some(HWND_TOP),
+            r.left,
+            r.top,
+            r.width(),
+            r.height(),
             SWP_NOACTIVATE,
         )
         .unwrap();
-        let _ = ShowWindow(tray, SW_SHOWNOACTIVATE);
-        for (popup, r) in [(popup_old, rect_old), (popup_new, rect_new)] {
-            SetWindowPos(
-                popup,
-                Some(HWND_TOP),
-                r.left,
-                r.top,
-                r.width(),
-                r.height(),
-                SWP_NOACTIVATE,
-            )
-            .unwrap();
-            let _ = ShowWindow(popup, SW_SHOWNOACTIVATE);
-        }
+        let _ = ShowWindow(popup, SW_SHOWNOACTIVATE);
     }
 
     let mut ctx = test_window_ctx(hwnd, true);
@@ -908,9 +850,7 @@ fn recheck_topmost_occlusion_prefers_blocked_candidate_rect_over_stale_last_rect
     assert!(!ctx.recheck_topmost_occlusion_with_tray(tray));
 
     // Clear the blocked candidate slot while `rect_old` stays occluded by `popup_old`.
-    unsafe {
-        let _ = ShowWindow(popup_new, SW_HIDE);
-    }
+    let _ = ShowWindow(popup_new, SW_HIDE);
     assert!(
         ctx.recheck_topmost_occlusion_with_tray(tray),
         "recheck must inspect the occluded footprint before stale `last_rect()`"
@@ -1004,10 +944,8 @@ fn uia_unavailable_scans_do_not_spin_and_back_off_progressively() {
     }
 
     // Verify WindowCtx::refresh_taskbar_env does not wake refresh in a loop after failure.
-    let hinstance = HINSTANCE(unsafe { GetModuleHandleW(None).unwrap() }.0);
-    let class_name = register_window_class(hinstance).unwrap();
-    let tray = create_monitor_window(hinstance, class_name, std::ptr::null()).unwrap();
-    let hwnd = create_monitor_window(hinstance, class_name, std::ptr::null()).unwrap();
+    let tray = monitor_window();
+    let hwnd = monitor_window();
     let _windows = TestWindows(vec![tray, hwnd]);
     let env = TaskbarEnv {
         tray_hwnd: tray,
@@ -1051,11 +989,9 @@ fn tray_notify_resize_repositions_on_cached_layout_without_hiding_or_discarding_
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let _zorder = z_order_test_lock();
-    let _com = ComMtaGuard::enter();
-    let hinstance = HINSTANCE(unsafe { GetModuleHandleW(None).unwrap() }.0);
-    let class_name = register_window_class(hinstance).unwrap();
-    let tray = create_monitor_window(hinstance, class_name, std::ptr::null_mut()).unwrap();
-    let hwnd = create_monitor_window(hinstance, class_name, std::ptr::null_mut()).unwrap();
+    com::ensure(COINIT_MULTITHREADED);
+    let tray = monitor_window();
+    let hwnd = monitor_window();
     let _windows = TestWindows(vec![tray, hwnd]);
     let bar = rect(-10_000, -10_000, -8_080, -9_952);
     let notify_initial = rect(-8_300, -10_000, -8_080, -9_952);
@@ -1065,29 +1001,27 @@ fn tray_notify_resize_repositions_on_cached_layout_without_hiding_or_discarding_
         tray_notify_rect: Some(notify_initial),
         dpi: 96,
     };
-    unsafe {
-        SetWindowPos(
-            tray,
-            Some(HWND_TOPMOST),
-            bar.left,
-            bar.top,
-            bar.width(),
-            bar.height(),
-            SWP_NOACTIVATE,
-        )
-        .unwrap();
-        let _ = ShowWindow(tray, SW_SHOWNOACTIVATE);
-        SetWindowPos(
-            hwnd,
-            Some(HWND_TOPMOST),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-        )
-        .unwrap();
-    }
+    SetWindowPos(
+        tray,
+        Some(HWND_TOPMOST),
+        bar.left,
+        bar.top,
+        bar.width(),
+        bar.height(),
+        SWP_NOACTIVATE,
+    )
+    .unwrap();
+    let _ = ShowWindow(tray, SW_SHOWNOACTIVATE);
+    SetWindowPos(
+        hwnd,
+        Some(HWND_TOPMOST),
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+    )
+    .unwrap();
 
     let config = Config {
         enabled: true,
@@ -1149,7 +1083,7 @@ fn tray_notify_resize_repositions_on_cached_layout_without_hiding_or_discarding_
     };
     ctx.refresh_taskbar_env(&config, &metrics, expanded_env, false);
     assert!(
-        ctx.is_visible() && unsafe { IsWindowVisible(hwnd).as_bool() },
+        ctx.is_visible() && IsWindowVisible(hwnd).as_bool(),
         "TrayNotifyWnd resize must not hide the taskbar monitor"
     );
     assert_eq!(
@@ -1205,24 +1139,20 @@ fn occlusion_result_rejects_unverified_band1_occluder_when_tray_missing_from_enu
     );
 
     let _zorder = z_order_test_lock();
-    let hinstance = HINSTANCE(unsafe { GetModuleHandleW(None).unwrap() }.0);
-    let class_name = register_window_class(hinstance).unwrap();
-    let tray = create_topmost_test_window(hinstance, class_name);
-    let hwnd = create_monitor_window(hinstance, class_name, std::ptr::null_mut()).unwrap();
+    let tray = create_topmost_test_window();
+    let hwnd = monitor_window();
     let _windows = TestWindows(vec![tray, hwnd]);
-    unsafe {
-        let _ = ShowWindow(tray, SW_SHOWNOACTIVATE);
-        SetWindowPos(
-            tray,
-            Some(HWND_TOPMOST),
-            -24_000,
-            -24_000,
-            400,
-            48,
-            SWP_NOACTIVATE,
-        )
-        .unwrap();
-    }
+    let _ = ShowWindow(tray, SW_SHOWNOACTIVATE);
+    SetWindowPos(
+        tray,
+        Some(HWND_TOPMOST),
+        -24_000,
+        -24_000,
+        400,
+        48,
+        SWP_NOACTIVATE,
+    )
+    .unwrap();
 
     let mut ctx = test_window_ctx(hwnd, true);
     ctx.last_size = (120, 40);
@@ -1244,11 +1174,9 @@ fn occlusion_result_rejects_unverified_band1_occluder_when_tray_missing_from_enu
 #[test]
 fn core_geometry_change_remeasures_layout_and_refills_the_bar_after_pending_uia_wait() {
     let _zorder = z_order_test_lock();
-    let _com = ComMtaGuard::enter();
-    let hinstance = HINSTANCE(unsafe { GetModuleHandleW(None).unwrap() }.0);
-    let class_name = register_window_class(hinstance).unwrap();
-    let tray = create_monitor_window(hinstance, class_name, std::ptr::null_mut()).unwrap();
-    let hwnd = create_monitor_window(hinstance, class_name, std::ptr::null_mut()).unwrap();
+    com::ensure(COINIT_MULTITHREADED);
+    let tray = monitor_window();
+    let hwnd = monitor_window();
     let _windows = TestWindows(vec![tray, hwnd]);
     let small_bar = rect(-10_000, -10_000, -8_080, -9_970);
     let notify_initial = rect(-8_300, -10_000, -8_080, -9_952);
@@ -1258,29 +1186,27 @@ fn core_geometry_change_remeasures_layout_and_refills_the_bar_after_pending_uia_
         tray_notify_rect: Some(notify_initial),
         dpi: 96,
     };
-    unsafe {
-        SetWindowPos(
-            tray,
-            Some(HWND_TOPMOST),
-            small_bar.left,
-            small_bar.top,
-            small_bar.width(),
-            small_bar.height(),
-            SWP_NOACTIVATE,
-        )
-        .unwrap();
-        let _ = ShowWindow(tray, SW_SHOWNOACTIVATE);
-        SetWindowPos(
-            hwnd,
-            Some(HWND_TOPMOST),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-        )
-        .unwrap();
-    }
+    SetWindowPos(
+        tray,
+        Some(HWND_TOPMOST),
+        small_bar.left,
+        small_bar.top,
+        small_bar.width(),
+        small_bar.height(),
+        SWP_NOACTIVATE,
+    )
+    .unwrap();
+    let _ = ShowWindow(tray, SW_SHOWNOACTIVATE);
+    SetWindowPos(
+        hwnd,
+        Some(HWND_TOPMOST),
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+    )
+    .unwrap();
 
     let config = Config {
         enabled: true,

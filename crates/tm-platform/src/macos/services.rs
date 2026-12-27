@@ -49,6 +49,7 @@ pub fn control_label(label: &str, action: super::super::actions::ServiceAction) 
         // launchctl is invoked directly (no shell), so the uid must be
         // interpolated here: "$(id -u)" would stay literal and the kickstart
         // target would never resolve.
+        // SAFETY: takes nothing and cannot fail.
         let uid = unsafe { libc::getuid() };
         cmd.args(["kickstart", "-k", &format!("gui/{uid}/{label}")]);
     } else {

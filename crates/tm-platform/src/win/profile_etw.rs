@@ -30,12 +30,12 @@ use std::time::{Duration, Instant};
 
 use tm_core::error::{Result, TmError};
 use windows::Win32::System::Diagnostics::Etw::{
-    EVENT_RECORD, PerfInfoGuid, SYSTEM_PROCESS_KW_THREAD, SYSTEM_PROFILE_KW_GENERAL,
-    SystemProcessProviderGuid, SystemProfileProviderGuid, ThreadGuid,
+    PerfInfoGuid, SYSTEM_PROCESS_KW_THREAD, SYSTEM_PROFILE_KW_GENERAL, SystemProcessProviderGuid,
+    SystemProfileProviderGuid, ThreadGuid,
 };
 
 use super::etw::{
-    self, LoggerKind, Provider, Session, TraceContext, TraceRole, plausible_client_id,
+    self, Event, LoggerKind, Provider, Session, TraceContext, TraceRole, plausible_client_id,
 };
 use crate::actions::{ProcessModule, ProcessModuleCodeSamples, ProcessModuleCodeWindow};
 
@@ -170,6 +170,35 @@ struct Shared {
 }
 
 impl TraceContext for Shared {
+    fn on_event(&self, event: Event<'_>) {
+        let header = event.header;
+        let provider = header.ProviderId;
+        if provider == SystemProfileProviderGuid || provider == PerfInfoGuid {
+            if header.EventDescriptor.Opcode != SAMPLE_PROFILE_EVENT_TYPE {
+                return;
+            }
+            let sample = event
+                .payload
+                .and_then(|payload| parse_sampled_profile(payload, etw::pointer_bytes(header)));
+            self.record_sample(header.ProcessId, sample, event.payload_len());
+            return;
+        }
+        if provider != ThreadGuid {
+            return;
+        }
+        let Some(payload) = event.payload else {
+            return;
+        };
+        let Some((pid, tid)) = parse_thread_event(payload) else {
+            return;
+        };
+        match header.EventDescriptor.Opcode {
+            OPCODE_THREAD_START | OPCODE_THREAD_DC_START => self.track_thread(pid, tid),
+            OPCODE_THREAD_STOP | OPCODE_THREAD_DC_STOP => self.forget_thread(tid),
+            _ => {}
+        }
+    }
+
     fn stop(&self) {
         self.live.store(false, Ordering::Relaxed);
     }
@@ -289,7 +318,6 @@ impl ProcessModuleTrace {
                 },
             ],
             shared,
-            on_event,
             "tm-profile-etw",
         )
         .map_err(String::from)?;
@@ -378,50 +406,6 @@ impl ProcessModuleTrace {
             tracked_threads,
             modules: module_samples,
         })
-    }
-}
-
-fn pointer_bytes(record: &EVENT_RECORD) -> usize {
-    const EVENT_HEADER_FLAG_32_BIT_HEADER: u16 = 0x0020;
-    if record.EventHeader.Flags & EVENT_HEADER_FLAG_32_BIT_HEADER != 0 {
-        4
-    } else {
-        8
-    }
-}
-
-/// ETW record callback. The hot path is allocation-free except for the
-/// page-count map's first insertion for a page.
-unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
-    let Some(record) = (unsafe { record.as_ref() }) else {
-        return;
-    };
-    let Some(shared) = (unsafe { etw::context_of::<Shared>(record) }) else {
-        return;
-    };
-    let provider = record.EventHeader.ProviderId;
-    if provider == SystemProfileProviderGuid || provider == PerfInfoGuid {
-        if record.EventHeader.EventDescriptor.Opcode != SAMPLE_PROFILE_EVENT_TYPE {
-            return;
-        }
-        let sample = unsafe { etw::payload_of(record) }
-            .and_then(|payload| parse_sampled_profile(payload, pointer_bytes(record)));
-        shared.record_sample(record.EventHeader.ProcessId, sample, record.UserDataLength);
-        return;
-    }
-    if provider != ThreadGuid {
-        return;
-    }
-    let Some(payload) = (unsafe { etw::payload_of(record) }) else {
-        return;
-    };
-    let Some((pid, tid)) = parse_thread_event(payload) else {
-        return;
-    };
-    match record.EventHeader.EventDescriptor.Opcode {
-        OPCODE_THREAD_START | OPCODE_THREAD_DC_START => shared.track_thread(pid, tid),
-        OPCODE_THREAD_STOP | OPCODE_THREAD_DC_STOP => shared.forget_thread(tid),
-        _ => {}
     }
 }
 
@@ -582,24 +566,21 @@ mod tests {
             state: Mutex::new(State::new(42, HashSet::from([0x1234]))),
             live: AtomicBool::new(true),
         });
-        let context = Arc::into_raw(Arc::clone(&shared));
-        let mut payload = sample_payload(8, 0x7FF0_1122_3344, 0x1234);
-        let mut record = EVENT_RECORD {
-            EventHeader: windows::Win32::System::Diagnostics::Etw::EVENT_HEADER {
-                ProviderId: PerfInfoGuid,
-                ProcessId: 42,
-                ..Default::default()
-            },
-            UserContext: context.cast_mut().cast(),
-            UserData: payload.as_mut_ptr().cast(),
-            UserDataLength: payload.len() as u16,
+        let payload = sample_payload(8, 0x7FF0_1122_3344, 0x1234);
+        let mut header = windows::Win32::System::Diagnostics::Etw::EVENT_HEADER {
+            ProviderId: PerfInfoGuid,
+            ProcessId: 42,
             ..Default::default()
         };
-        record.EventHeader.EventDescriptor.Opcode = SAMPLE_PROFILE_EVENT_TYPE;
-        record.EventHeader.EventDescriptor.Id = 0;
-        unsafe {
-            on_event(&mut record);
-        }
+        let deliver = |header: &windows::Win32::System::Diagnostics::Etw::EVENT_HEADER| {
+            shared.on_event(Event {
+                header,
+                payload: Some(&payload),
+            });
+        };
+        header.EventDescriptor.Opcode = SAMPLE_PROFILE_EVENT_TYPE;
+        header.EventDescriptor.Id = 0;
+        deliver(&header);
         assert_eq!(
             shared.state.lock().unwrap().pages.get(&0x7FF0_1122_3000),
             Some(&1)
@@ -607,15 +588,10 @@ mod tests {
 
         // A manifest-style Id is not the MOF event type and must not be
         // mistaken for a sample.
-        record.EventHeader.EventDescriptor.Opcode = 0;
-        record.EventHeader.EventDescriptor.Id = u16::from(SAMPLE_PROFILE_EVENT_TYPE);
-        unsafe {
-            on_event(&mut record);
-        }
+        header.EventDescriptor.Opcode = 0;
+        header.EventDescriptor.Id = u16::from(SAMPLE_PROFILE_EVENT_TYPE);
+        deliver(&header);
         assert_eq!(shared.state.lock().unwrap().events_seen, 1);
-        unsafe {
-            drop(Arc::from_raw(context));
-        }
     }
 
     #[test]

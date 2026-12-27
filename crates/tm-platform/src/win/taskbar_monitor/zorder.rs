@@ -3,15 +3,20 @@
 
 use super::hooks::{IN_ELEVATED_BAND, LIVE_HWND, LIVE_TRAY_HWND};
 use super::identity::is_window_cloaked;
-use std::sync::OnceLock;
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM};
-use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
-use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GW_HWNDPREV, GWL_EXSTYLE, GetWindow, GetWindowLongPtrW, HMENU, HWND_NOTOPMOST,
-    HWND_TOP, HWND_TOPMOST, IsWindowVisible, SW_HIDE, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOOWNERZORDER, SWP_NOSENDCHANGING, SWP_NOSIZE, SetWindowPos, ShowWindow, WS_EX_TOPMOST,
+use crate::win::win32::api::{
+    GetWindow, GetWindowLongPtrW, IsWindowVisible, SetWindowPos, ShowWindow,
 };
-use windows::core::{BOOL, PCWSTR, s, w};
+use crate::win::win32::module::Library;
+use crate::win::win32::window::enum_windows;
+use std::ops::ControlFlow;
+use std::sync::OnceLock;
+use windows::Win32::Foundation::{HINSTANCE, HWND};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GW_HWNDPREV, GWL_EXSTYLE, HMENU, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, SW_HIDE,
+    SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSENDCHANGING, SWP_NOSIZE,
+    WS_EX_TOPMOST,
+};
+use windows::core::{BOOL, PCWSTR};
 
 // Native Task Manager's band (`ZBID_SYSTEM_TOOLS`), strictly above
 // `Shell_TrayWnd` in band 1 (`ZBID_DESKTOP`) without Explorer ownership.
@@ -24,18 +29,6 @@ pub(super) struct ZOrderScan {
     pub(super) saw_anchor: bool,
 }
 
-pub(super) unsafe extern "system" fn z_order_enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    let scan = unsafe { &mut *(lparam.0 as *mut ZOrderScan) };
-    if hwnd == scan.anchor {
-        scan.saw_anchor = true;
-        return BOOL(0);
-    }
-    if hwnd == scan.target {
-        scan.saw_target = true;
-    }
-    BOOL(1)
-}
-
 pub(super) fn is_window_above(target: HWND, anchor: HWND) -> bool {
     let mut scan = ZOrderScan {
         target,
@@ -43,12 +36,14 @@ pub(super) fn is_window_above(target: HWND, anchor: HWND) -> bool {
         saw_target: false,
         saw_anchor: false,
     };
-    unsafe {
-        let _ = EnumWindows(
-            Some(z_order_enum_cb),
-            LPARAM(&mut scan as *mut ZOrderScan as isize),
-        );
-    }
+    enum_windows(|hwnd| {
+        if hwnd == scan.anchor {
+            scan.saw_anchor = true;
+            return ControlFlow::Break(());
+        }
+        scan.saw_target |= hwnd == scan.target;
+        ControlFlow::Continue(())
+    });
     scan.saw_anchor && scan.saw_target
 }
 
@@ -63,44 +58,40 @@ pub(super) struct TaskbarZOrder {
     pub(super) visible_after_widget: bool,
 }
 
-pub(super) unsafe extern "system" fn taskbar_z_order_enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    let scan = unsafe { &mut *(lparam.0 as *mut TaskbarZOrder) };
+fn visit_taskbar_z_order(scan: &mut TaskbarZOrder, hwnd: HWND) -> ControlFlow<()> {
     if hwnd == scan.tray {
         scan.saw_tray = true;
-        return BOOL(0);
+        return ControlFlow::Break(());
     }
     if hwnd == scan.widget {
         scan.saw_widget = true;
-    } else if unsafe { IsWindowVisible(hwnd).as_bool() }
+    } else if IsWindowVisible(hwnd).as_bool()
         && !is_window_cloaked(hwnd)
-        && ((unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST.0) != 0)
-            == scan.topmost
+        && ((GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0) == scan.topmost
         && (scan.tray_band.is_none() || window_band(hwnd) == scan.tray_band)
     {
         scan.predecessor = Some(hwnd);
         scan.visible_after_widget |= scan.saw_widget;
     }
-    BOOL(1)
+    ControlFlow::Continue(())
 }
 
 pub(super) fn hide_and_demote_widget(hwnd: HWND) {
-    unsafe {
-        let _ = SetWindowPos(
-            hwnd,
-            Some(HWND_NOTOPMOST),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE
-                | SWP_NOSIZE
-                | SWP_NOACTIVATE
-                | SWP_NOOWNERZORDER
-                | SWP_NOSENDCHANGING
-                | SWP_HIDEWINDOW,
-        );
-        let _ = ShowWindow(hwnd, SW_HIDE);
-    }
+    let _ = SetWindowPos(
+        hwnd,
+        Some(HWND_NOTOPMOST),
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE
+            | SWP_NOSIZE
+            | SWP_NOACTIVATE
+            | SWP_NOOWNERZORDER
+            | SWP_NOSENDCHANGING
+            | SWP_HIDEWINDOW,
+    );
+    let _ = ShowWindow(hwnd, SW_HIDE);
 }
 
 /// Keeps `widget_hwnd` above `tray_hwnd`, never climbing in front of visible
@@ -108,17 +99,16 @@ pub(super) fn hide_and_demote_widget(hwnd: HWND) {
 /// remaining pinned as `TOPMOST` if Explorer itself was demoted behind a
 /// fullscreen window.
 pub(super) fn ensure_just_above_taskbar(widget_hwnd: HWND, tray_hwnd: HWND) -> bool {
-    let tray_topmost =
-        (unsafe { GetWindowLongPtrW(tray_hwnd, GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST.0) != 0;
+    let tray_topmost = (GetWindowLongPtrW(tray_hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0;
     let widget_topmost =
-        (unsafe { GetWindowLongPtrW(widget_hwnd, GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST.0) != 0;
+        (GetWindowLongPtrW(widget_hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0;
     let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING;
 
-    if !unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(tray_hwnd)).as_bool() } {
+    if !crate::win::win32::api::IsWindow(Some(tray_hwnd)).as_bool() {
         hide_and_demote_widget(widget_hwnd);
         return false;
     }
-    let prev = unsafe { GetWindow(tray_hwnd, GW_HWNDPREV) }.unwrap_or_default();
+    let prev = GetWindow(tray_hwnd, GW_HWNDPREV).unwrap_or_default();
     if prev == widget_hwnd && widget_topmost == tray_topmost {
         return true;
     }
@@ -135,12 +125,7 @@ pub(super) fn ensure_just_above_taskbar(widget_hwnd: HWND, tray_hwnd: HWND) -> b
         saw_widget: false,
         visible_after_widget: false,
     };
-    unsafe {
-        let _ = EnumWindows(
-            Some(taskbar_z_order_enum_cb),
-            LPARAM(&mut scan as *mut TaskbarZOrder as isize),
-        );
-    }
+    enum_windows(|hwnd| visit_taskbar_z_order(&mut scan, hwnd));
     if !scan.saw_tray {
         hide_and_demote_widget(widget_hwnd);
         return false;
@@ -159,12 +144,12 @@ pub(super) fn ensure_just_above_taskbar(widget_hwnd: HWND, tray_hwnd: HWND) -> b
     } else {
         HWND_TOP
     };
-    match unsafe { SetWindowPos(widget_hwnd, Some(insert_after), 0, 0, 0, 0, flags) } {
+    match SetWindowPos(widget_hwnd, Some(insert_after), 0, 0, 0, 0, flags) {
         Ok(()) => true,
         Err(error) => {
             // An inaccessible predecessor (e.g. a higher-integrity window) is not
             // permission to raise above it. Hide and demote only our own popup.
-            let was_visible = unsafe { IsWindowVisible(widget_hwnd).as_bool() };
+            let was_visible = IsWindowVisible(widget_hwnd).as_bool();
             hide_and_demote_widget(widget_hwnd);
             if was_visible {
                 tracing::warn!(%error, "cannot position taskbar monitor; keeping it hidden");
@@ -181,7 +166,8 @@ pub(super) fn ensure_just_above_taskbar(widget_hwnd: HWND, tray_hwnd: HWND) -> b
 pub(super) fn repair_visible_taskbar_order(widget_hwnd: HWND, tray_hwnd: HWND) {
     if !widget_hwnd.0.is_null()
         && !tray_hwnd.0.is_null()
-        && unsafe { IsWindowVisible(widget_hwnd).as_bool() && IsWindowVisible(tray_hwnd).as_bool() }
+        && IsWindowVisible(widget_hwnd).as_bool()
+        && IsWindowVisible(tray_hwnd).as_bool()
     {
         ensure_just_above_taskbar(widget_hwnd, tray_hwnd);
     }
@@ -225,22 +211,21 @@ pub(super) struct BandExports {
 
 pub(super) fn band_exports() -> BandExports {
     static EXPORTS: OnceLock<BandExports> = OnceLock::new();
-    *EXPORTS.get_or_init(|| unsafe {
-        let Ok(user32) = GetModuleHandleW(w!("user32.dll")) else {
+    *EXPORTS.get_or_init(|| {
+        let Ok(user32) = Library::loaded("user32.dll") else {
             return BandExports {
                 create_in_band: None,
                 get_band: None,
             };
         };
-        let create_in_band = GetProcAddress(user32, s!("CreateWindowInBand")).map(|p| {
-            std::mem::transmute::<unsafe extern "system" fn() -> isize, CreateWindowInBandFn>(p)
-        });
-        let get_band = GetProcAddress(user32, s!("GetWindowBand")).map(|p| {
-            std::mem::transmute::<unsafe extern "system" fn() -> isize, GetWindowBandFn>(p)
-        });
-        BandExports {
-            create_in_band,
-            get_band,
+        // SAFETY: undocumented, but the signatures have not changed since
+        // Windows 8: `CreateWindowInBand` is `CreateWindowExW` plus the band,
+        // and `GetWindowBand` writes one number.
+        unsafe {
+            BandExports {
+                create_in_band: user32.export(c"CreateWindowInBand"),
+                get_band: user32.export(c"GetWindowBand"),
+            }
         }
     })
 }
@@ -248,6 +233,7 @@ pub(super) fn band_exports() -> BandExports {
 pub(super) fn window_band(hwnd: HWND) -> Option<u32> {
     let get_band = band_exports().get_band?;
     let mut band = 0u32;
+    // SAFETY: writes one number to `band`; the handle is validated.
     let ok = unsafe { get_band(hwnd, &mut band) };
     ok.as_bool().then_some(band)
 }
@@ -258,40 +244,36 @@ mod tests {
     use crate::win::taskbar_monitor::test_support::{
         DpiContextGuard, TestWindows, create_topmost_test_window, rect, z_order_test_lock,
     };
-    use crate::win::taskbar_monitor::thread::{
-        create_elevated_monitor_window, create_monitor_window, register_window_class,
+    use crate::win::taskbar_monitor::test_support::{
+        create_test_window, destroy_test_window, elevated_monitor_window, monitor_window,
     };
-    use crate::win::taskbar_monitor::uia::ComMtaGuard;
+    use crate::win::win32::com;
+    use windows::Win32::System::Com::COINIT_MULTITHREADED;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, SW_SHOWNOACTIVATE, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW, WS_POPUP,
+        SW_SHOWNOACTIVATE, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     };
 
     #[test]
     fn z_order_check_handles_more_than_128_intervening_windows() {
         let _zorder = z_order_test_lock();
-        let hinstance = HINSTANCE(unsafe { GetModuleHandleW(None).unwrap() }.0);
-        let class_name = register_window_class(hinstance).unwrap();
         let mut windows = TestWindows(Vec::new());
         for _ in 0..162 {
-            let hwnd = create_monitor_window(hinstance, class_name, std::ptr::null_mut()).unwrap();
+            let hwnd = monitor_window();
             // Each window goes directly behind the one before. Raising each to
             // `HWND_TOP` instead does not order them: where that puts a
             // background program's window depends on the foreground window.
             let behind = windows.0.last().copied().unwrap_or(HWND_TOP);
             windows.0.push(hwnd);
-            unsafe {
-                SetWindowPos(
-                    hwnd,
-                    Some(behind),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                )
-                .unwrap();
-            }
+            SetWindowPos(
+                hwnd,
+                Some(behind),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+            .unwrap();
         }
         let top = windows.0[0];
         let bottom = *windows.0.last().unwrap();
@@ -303,25 +285,9 @@ mod tests {
     #[test]
     fn widget_stays_above_taskbar_and_below_menus_and_topmost_windows() {
         let _zorder = z_order_test_lock();
-        let hinstance = unsafe { GetModuleHandleW(None).unwrap() };
-        let class_name = register_window_class(HINSTANCE(hinstance.0)).unwrap();
 
-        let make_win = |ex_style, owner: Option<HWND>| unsafe {
-            CreateWindowExW(
-                ex_style,
-                class_name,
-                w!("z-order test"),
-                WS_POPUP,
-                -200,
-                -200,
-                10,
-                10,
-                owner,
-                None,
-                Some(HINSTANCE(hinstance.0)),
-                None,
-            )
-            .unwrap()
+        let make_win = |ex_style, owner: Option<HWND>| {
+            create_test_window(ex_style, [-200, -200, 10, 10], owner)
         };
 
         let mock_tray = make_win(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST, None);
@@ -331,20 +297,18 @@ mod tests {
             None,
         );
 
-        unsafe {
-            let _ = ShowWindow(mock_tray, SW_SHOWNOACTIVATE);
-            let _ = ShowWindow(widget, SW_SHOWNOACTIVATE);
-            let _ = ShowWindow(mock_menu, SW_SHOWNOACTIVATE);
-            let _ = SetWindowPos(
-                mock_menu,
-                Some(HWND_TOPMOST),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
-        }
+        let _ = ShowWindow(mock_tray, SW_SHOWNOACTIVATE);
+        let _ = ShowWindow(widget, SW_SHOWNOACTIVATE);
+        let _ = ShowWindow(mock_menu, SW_SHOWNOACTIVATE);
+        let _ = SetWindowPos(
+            mock_menu,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
 
         // Both initial placement and steady-state ticks must keep the unowned widget
         // above mock_tray while keeping mock_menu on top.
@@ -356,35 +320,17 @@ mod tests {
         assert!(is_window_above(widget, mock_tray));
         assert!(is_window_above(mock_menu, widget));
 
-        unsafe {
-            let _ = DestroyWindow(widget);
-            let _ = DestroyWindow(mock_menu);
-            let _ = DestroyWindow(mock_tray);
-        }
+        destroy_test_window(widget);
+        destroy_test_window(mock_menu);
+        destroy_test_window(mock_tray);
     }
 
     #[test]
     fn widget_demotes_with_taskbar_behind_fullscreen_and_restores_on_exit() {
         let _zorder = z_order_test_lock();
-        let hinstance = unsafe { GetModuleHandleW(None).unwrap() };
-        let class_name = register_window_class(HINSTANCE(hinstance.0)).unwrap();
 
-        let make_win = |ex_style, owner: Option<HWND>| unsafe {
-            CreateWindowExW(
-                ex_style,
-                class_name,
-                w!("fullscreen z-order test"),
-                WS_POPUP,
-                -200,
-                -200,
-                10,
-                10,
-                owner,
-                None,
-                Some(HINSTANCE(hinstance.0)),
-                None,
-            )
-            .unwrap()
+        let make_win = |ex_style, owner: Option<HWND>| {
+            create_test_window(ex_style, [-200, -200, 10, 10], owner)
         };
 
         let mock_tray = make_win(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST, None);
@@ -393,21 +339,19 @@ mod tests {
         // Match production: no ownership or input-queue attachment to Explorer.
         let widget = make_win(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, None);
 
-        unsafe {
-            let _ = ShowWindow(mock_fullscreen, SW_SHOWNOACTIVATE);
-            let _ = ShowWindow(mock_tray, SW_SHOWNOACTIVATE);
-            let _ = ShowWindow(widget, SW_SHOWNOACTIVATE);
-            let _ = ShowWindow(mock_menu, SW_SHOWNOACTIVATE);
-            let _ = SetWindowPos(
-                mock_menu,
-                Some(HWND_TOPMOST),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
-        }
+        let _ = ShowWindow(mock_fullscreen, SW_SHOWNOACTIVATE);
+        let _ = ShowWindow(mock_tray, SW_SHOWNOACTIVATE);
+        let _ = ShowWindow(widget, SW_SHOWNOACTIVATE);
+        let _ = ShowWindow(mock_menu, SW_SHOWNOACTIVATE);
+        let _ = SetWindowPos(
+            mock_menu,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
 
         ensure_just_above_taskbar(widget, mock_tray);
         assert!(is_window_above(widget, mock_tray));
@@ -415,26 +359,24 @@ mod tests {
 
         // Simulate Explorer demoting Shell_TrayWnd, then process its shell event.
         // Only our window may be repositioned; Explorer remains in the normal band.
-        unsafe {
-            let _ = SetWindowPos(
-                mock_tray,
-                Some(mock_fullscreen),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
-        }
+        let _ = SetWindowPos(
+            mock_tray,
+            Some(mock_fullscreen),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
         ensure_just_above_taskbar(widget, mock_tray);
-        let widget_ex = unsafe { GetWindowLongPtrW(widget, GWL_EXSTYLE) } as u32;
+        let widget_ex = GetWindowLongPtrW(widget, GWL_EXSTYLE) as u32;
         assert_eq!(
             widget_ex & WS_EX_TOPMOST.0,
             0,
             "widget must not stay TOPMOST when taskbar itself was demoted"
         );
         assert_eq!(
-            unsafe { GetWindowLongPtrW(mock_tray, GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST.0,
+            GetWindowLongPtrW(mock_tray, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0,
             0
         );
         assert!(
@@ -443,51 +385,44 @@ mod tests {
         );
 
         // Simulate exiting fullscreen: Shell_TrayWnd re-enters TOPMOST band.
-        unsafe {
-            let _ = SetWindowPos(
-                mock_tray,
-                Some(HWND_TOPMOST),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
-            let _ = SetWindowPos(
-                mock_menu,
-                Some(HWND_TOPMOST),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
-        }
+        let _ = SetWindowPos(
+            mock_tray,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+        let _ = SetWindowPos(
+            mock_menu,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
         ensure_just_above_taskbar(widget, mock_tray);
         assert!(is_window_above(widget, mock_tray));
         assert!(is_window_above(mock_menu, widget));
 
-        unsafe {
-            let _ = DestroyWindow(widget);
-            let _ = DestroyWindow(mock_menu);
-            let _ = DestroyWindow(mock_fullscreen);
-            let _ = DestroyWindow(mock_tray);
-        }
+        destroy_test_window(widget);
+        destroy_test_window(mock_menu);
+        destroy_test_window(mock_fullscreen);
+        destroy_test_window(mock_tray);
     }
 
     #[test]
     fn elevated_band_window_stays_above_activated_tray_without_z_order_repair() {
         let _zorder = z_order_test_lock();
-        let _com = ComMtaGuard::enter();
-        let hinstance = HINSTANCE(unsafe { GetModuleHandleW(None).unwrap() }.0);
-        let class_name = register_window_class(hinstance).unwrap();
-        let tray = create_topmost_test_window(hinstance, class_name);
-        let (hwnd, in_elevated_band) =
-            create_elevated_monitor_window(hinstance, class_name, std::ptr::null_mut()).unwrap();
+        com::ensure(COINIT_MULTITHREADED);
+        let tray = create_topmost_test_window();
+        let (hwnd, in_elevated_band) = elevated_monitor_window();
         let _windows = TestWindows(vec![tray, hwnd]);
 
         assert!(
-            unsafe { GetWindow(hwnd, windows::Win32::UI::WindowsAndMessaging::GW_OWNER) }
+            GetWindow(hwnd, windows::Win32::UI::WindowsAndMessaging::GW_OWNER)
                 .unwrap_or_default()
                 .0
                 .is_null(),
@@ -500,30 +435,28 @@ mod tests {
         }
 
         let bar = rect(-20_000, -20_000, -18_080, -19_952);
-        unsafe {
-            let _ = ShowWindow(tray, SW_SHOWNOACTIVATE);
-            SetWindowPos(
-                tray,
-                Some(HWND_TOPMOST),
-                bar.left,
-                bar.top,
-                bar.width(),
-                bar.height(),
-                SWP_NOACTIVATE,
-            )
-            .unwrap();
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            SetWindowPos(
-                hwnd,
-                Some(HWND_TOPMOST),
-                bar.left + 100,
-                bar.top + 4,
-                160,
-                40,
-                SWP_NOACTIVATE,
-            )
-            .unwrap();
-        }
+        let _ = ShowWindow(tray, SW_SHOWNOACTIVATE);
+        SetWindowPos(
+            tray,
+            Some(HWND_TOPMOST),
+            bar.left,
+            bar.top,
+            bar.width(),
+            bar.height(),
+            SWP_NOACTIVATE,
+        )
+        .unwrap();
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            bar.left + 100,
+            bar.top + 4,
+            160,
+            40,
+            SWP_NOACTIVATE,
+        )
+        .unwrap();
         assert!(is_window_above(hwnd, tray));
 
         // Simulate Band-1 taskbar activation moving `tray` to the top of Band 1.
@@ -532,26 +465,6 @@ mod tests {
         // `ensure_just_above_taskbar` must recover the order cleanly.
         if in_elevated_band {
             for _ in 0..3 {
-                unsafe {
-                    SetWindowPos(
-                        tray,
-                        Some(HWND_TOPMOST),
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                    )
-                    .unwrap();
-                }
-                assert!(
-                    is_window_above(hwnd, tray),
-                    "Band-{TASKBAR_MONITOR_BAND} widget must never fall below activated Band-1 tray"
-                );
-                assert!(unsafe { IsWindowVisible(hwnd).as_bool() });
-            }
-        } else {
-            unsafe {
                 SetWindowPos(
                     tray,
                     Some(HWND_TOPMOST),
@@ -562,7 +475,23 @@ mod tests {
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
                 )
                 .unwrap();
+                assert!(
+                    is_window_above(hwnd, tray),
+                    "Band-{TASKBAR_MONITOR_BAND} widget must never fall below activated Band-1 tray"
+                );
+                assert!(IsWindowVisible(hwnd).as_bool());
             }
+        } else {
+            SetWindowPos(
+                tray,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+            .unwrap();
             assert!(ensure_just_above_taskbar(hwnd, tray));
             assert!(is_window_above(hwnd, tray));
         }
@@ -572,71 +501,66 @@ mod tests {
     fn band1_ensure_just_above_taskbar_ignores_cross_band_topmost_windows() {
         let _zorder = z_order_test_lock();
         let _dpi = DpiContextGuard::per_monitor_v2();
-        let hinstance = HINSTANCE(unsafe { GetModuleHandleW(None).unwrap() }.0);
-        let class_name = register_window_class(hinstance).unwrap();
-        let tray = create_topmost_test_window(hinstance, class_name);
-        let widget = create_monitor_window(hinstance, class_name, std::ptr::null_mut()).unwrap();
-        let (higher_band_win, elevated) =
-            create_elevated_monitor_window(hinstance, class_name, std::ptr::null_mut()).unwrap();
+        let tray = create_topmost_test_window();
+        let widget = monitor_window();
+        let (higher_band_win, elevated) = elevated_monitor_window();
         let _windows = TestWindows(vec![tray, widget, higher_band_win]);
         if !elevated {
             return;
         }
 
-        unsafe {
-            let _ = ShowWindow(tray, SW_SHOWNOACTIVATE);
-            SetWindowPos(
-                tray,
-                Some(HWND_TOPMOST),
-                -25_000,
-                -25_000,
-                400,
-                40,
-                SWP_NOACTIVATE,
-            )
-            .unwrap();
-            let _ = ShowWindow(higher_band_win, SW_SHOWNOACTIVATE);
-            SetWindowPos(
-                higher_band_win,
-                Some(HWND_TOPMOST),
-                -25_000,
-                -25_100,
-                400,
-                140,
-                SWP_NOACTIVATE,
-            )
-            .unwrap();
-            let _ = ShowWindow(widget, SW_SHOWNOACTIVATE);
-            SetWindowPos(
-                widget,
-                Some(HWND_TOPMOST),
-                -24_900,
-                -25_000,
-                120,
-                40,
-                SWP_NOACTIVATE,
-            )
-            .unwrap();
-            // Put Band-1 tray above Band-1 widget so repair must choose a Band-1 anchor
-            // without picking `higher_band_win` (band 16) as `insert_after`.
-            SetWindowPos(
-                tray,
-                Some(HWND_TOPMOST),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE,
-            )
-            .unwrap();
-        }
+        let _ = ShowWindow(tray, SW_SHOWNOACTIVATE);
+        SetWindowPos(
+            tray,
+            Some(HWND_TOPMOST),
+            -25_000,
+            -25_000,
+            400,
+            40,
+            SWP_NOACTIVATE,
+        )
+        .unwrap();
+        let _ = ShowWindow(higher_band_win, SW_SHOWNOACTIVATE);
+        SetWindowPos(
+            higher_band_win,
+            Some(HWND_TOPMOST),
+            -25_000,
+            -25_100,
+            400,
+            140,
+            SWP_NOACTIVATE,
+        )
+        .unwrap();
+        let _ = ShowWindow(widget, SW_SHOWNOACTIVATE);
+        SetWindowPos(
+            widget,
+            Some(HWND_TOPMOST),
+            -24_900,
+            -25_000,
+            120,
+            40,
+            SWP_NOACTIVATE,
+        )
+        .unwrap();
+        // Put Band-1 tray above Band-1 widget so repair must choose a Band-1 anchor
+        // without picking `higher_band_win` (band 16) as `insert_after`.
+        SetWindowPos(
+            tray,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE,
+        )
+        .unwrap();
 
         assert!(
             ensure_just_above_taskbar(widget, tray),
             "cross-band higher window above Band-1 tray must not break Band-1 repair"
         );
         assert!(
-            unsafe { IsWindowVisible(widget).as_bool() },
+            IsWindowVisible(widget).as_bool(),
             "Band-1 widget must stay visible when higher-band window sits above tray"
         );
         assert!(

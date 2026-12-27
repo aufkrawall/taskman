@@ -17,10 +17,11 @@
 
 use crate::actions::{ProcessThread, ProcessThreads, ThreadState};
 use crate::win::cpu_load::{CpuLoadAccountant, Offsets, read_i64, read_u32, read_usize};
+use crate::win::win32::{RawWin32, api, handle};
 use tm_core::error::{Result, TmError};
 use windows::Wdk::System::SystemInformation::SYSTEM_INFORMATION_CLASS;
 use windows::Wdk::System::Threading::{NtQueryInformationThread, ThreadQuerySetWin32StartAddress};
-use windows::Win32::Foundation::{CloseHandle, FILETIME};
+use windows::Win32::Foundation::FILETIME;
 use windows::Win32::System::Threading as th;
 use windows::Win32::System::WindowsProgramming::{
     SYSTEM_PROCESS_INFORMATION, SYSTEM_THREAD_INFORMATION,
@@ -236,46 +237,40 @@ struct HandleRead {
 fn read_thread_handle(pid: u32, tid: u32, created_raw: i64) -> Option<HandleRead> {
     // The start address wants full query access; the limited right still
     // reaches the cycle counter where the full one is refused.
-    let handle = unsafe { th::OpenThread(th::THREAD_QUERY_INFORMATION, false, tid) }
-        .or_else(|_| unsafe { th::OpenThread(th::THREAD_QUERY_LIMITED_INFORMATION, false, tid) })
+    let thread = handle::open_thread(th::THREAD_QUERY_INFORMATION, tid)
+        .or_else(|_| handle::open_thread(th::THREAD_QUERY_LIMITED_INFORMATION, tid))
         .ok()?;
-    let result = (|| {
-        if unsafe { th::GetProcessIdOfThread(handle) } != pid {
-            return None;
-        }
-        let mut create = FILETIME::default();
-        let mut exit = FILETIME::default();
-        let mut kernel = FILETIME::default();
-        let mut user = FILETIME::default();
-        unsafe { th::GetThreadTimes(handle, &mut create, &mut exit, &mut kernel, &mut user) }
-            .ok()?;
-        let raw = (i64::from(create.dwHighDateTime) << 32) | i64::from(create.dwLowDateTime);
-        if raw != created_raw {
-            return None;
-        }
-        let mut cycles = 0u64;
-        let cycles = unsafe {
-            windows::Win32::System::WindowsProgramming::QueryThreadCycleTime(handle, &mut cycles)
-        }
+    if api::GetProcessIdOfThread(thread.raw()) != pid {
+        return None;
+    }
+    let mut create = FILETIME::default();
+    let mut exit = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    api::GetThreadTimes(thread.raw(), &mut create, &mut exit, &mut kernel, &mut user).ok()?;
+    let raw = (i64::from(create.dwHighDateTime) << 32) | i64::from(create.dwLowDateTime);
+    if raw != created_raw {
+        return None;
+    }
+    let mut cycles = 0u64;
+    let cycles = api::QueryThreadCycleTime(thread.raw(), &mut cycles)
         .ok()
         .map(|()| cycles);
-        let mut start = 0usize;
-        let status = unsafe {
-            NtQueryInformationThread(
-                handle,
-                ThreadQuerySetWin32StartAddress,
-                (&mut start as *mut usize).cast(),
-                std::mem::size_of::<usize>() as u32,
-                std::ptr::null_mut(),
-            )
-        };
-        Some(HandleRead {
-            cycles,
-            start_address: (status.is_ok() && start != 0).then_some(start as u64),
-        })
-    })();
-    let _ = unsafe { CloseHandle(handle) };
-    result
+    let mut start = 0usize;
+    // SAFETY: the pointer and the size describe `start`.
+    let status = unsafe {
+        NtQueryInformationThread(
+            thread.raw(),
+            ThreadQuerySetWin32StartAddress,
+            (&raw mut start).cast(),
+            size_of::<usize>() as u32,
+            std::ptr::null_mut(),
+        )
+    };
+    Some(HandleRead {
+        cycles,
+        start_address: (status.is_ok() && start != 0).then_some(start as u64),
+    })
 }
 
 #[cfg(test)]
@@ -354,11 +349,13 @@ mod tests {
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
         let parked = std::thread::spawn(move || {
-            ready_tx.send(unsafe { th::GetCurrentThreadId() }).unwrap();
+            ready_tx
+                .send(crate::win::win32::api::GetCurrentThreadId())
+                .unwrap();
             let _ = stop_rx.recv();
         });
         let parked_tid = ready_rx.recv().expect("parked thread id");
-        let me = unsafe { th::GetCurrentThreadId() };
+        let me = crate::win::win32::api::GetCurrentThreadId();
 
         let first = list_process_threads(pid, None).expect("own threads");
         let current = first

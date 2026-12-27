@@ -35,32 +35,29 @@
 //! The app publishes where they do ([`update_overlays`]), and those spots are
 //! ordinary client area: whatever is painted on top gets the click.
 
+use crate::win::win32::api::{
+    GetAncestor, GetClientRect, GetCursorPos, GetDpiForWindow, GetForegroundWindow,
+    GetMonitorInfoW, GetSystemMetricsForDpi, IsIconic, IsWindowVisible, IsZoomed, MonitorFromRect,
+    ScreenToClient, SetWindowPos, ShowWindow, WindowFromPoint,
+};
+use crate::win::win32::module::Library;
+use crate::win::win32::window::{has_auto_hide_bar, post, taskbar_auto_hides, track_mouse_leave};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, ScreenToClient,
-};
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent,
-};
+use windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST;
 use windows::Win32::UI::Shell::{
-    ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETAUTOHIDEBAREX, ABM_GETSTATE, ABS_AUTOHIDE,
-    APPBARDATA, DefSubclassProc, RemoveWindowSubclass, SHAppBarMessage, SetWindowSubclass,
+    ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, DefSubclassProc, RemoveWindowSubclass,
+    SetWindowSubclass,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GA_ROOT, GetAncestor, GetClientRect, GetCursorPos, GetForegroundWindow, HTBOTTOM, HTBOTTOMLEFT,
-    HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTCLOSE, HTLEFT, HTMAXBUTTON, HTMINBUTTON, HTRIGHT, HTTOP,
-    HTTOPLEFT, HTTOPRIGHT, IsIconic, IsWindowVisible, IsZoomed, NCCALCSIZE_PARAMS, PostMessageW,
-    SM_CXFRAME, SM_CXPADDEDBORDER, SM_CYFRAME, SPI_SETWORKAREA, SW_MAXIMIZE, SW_MINIMIZE,
-    SW_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SetWindowPos, ShowWindow, WM_ACTIVATE, WM_CLOSE, WM_DISPLAYCHANGE, WM_NCACTIVATE,
-    WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE,
-    WM_NCMOUSEMOVE, WM_SETTINGCHANGE, WM_SHOWWINDOW, WM_SIZE, WindowFromPoint,
+    GA_ROOT, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTCLOSE, HTLEFT,
+    HTMAXBUTTON, HTMINBUTTON, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, NCCALCSIZE_PARAMS, SM_CXFRAME,
+    SM_CXPADDEDBORDER, SM_CYFRAME, SPI_SETWORKAREA, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WM_ACTIVATE, WM_CLOSE,
+    WM_DISPLAYCHANGE, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN,
+    WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_SETTINGCHANGE, WM_SHOWWINDOW, WM_SIZE,
 };
-use windows::core::{s, w};
 
 const SUBCLASS_ID: usize = 0x544D_5442; // "TMTB"
 
@@ -174,13 +171,10 @@ type DwmExtendFrameFn = unsafe extern "system" fn(HWND, *const Margins) -> i32;
 
 fn dwm_extend_frame_fn() -> Option<DwmExtendFrameFn> {
     static FN: OnceLock<Option<DwmExtendFrameFn>> = OnceLock::new();
-    *FN.get_or_init(|| unsafe {
-        let lib = LoadLibraryW(w!("dwmapi.dll")).ok()?;
-        let proc = GetProcAddress(lib, s!("DwmExtendFrameIntoClientArea"))?;
-        Some(std::mem::transmute::<
-            unsafe extern "system" fn() -> isize,
-            DwmExtendFrameFn,
-        >(proc))
+    *FN.get_or_init(|| {
+        let dwmapi = Library::load_system("dwmapi.dll").ok()?;
+        // SAFETY: the documented signature.
+        unsafe { dwmapi.export(c"DwmExtendFrameIntoClientArea") }
     })
 }
 
@@ -228,6 +222,8 @@ pub fn install(hwnd_raw: isize, wake: Wake) {
         return;
     }
     let hwnd = HWND(hwnd_raw as *mut _);
+    // SAFETY: the procedure has the documented signature, lives as long as the
+    // process and ignores its reference data.
     let ok = unsafe { SetWindowSubclass(hwnd, Some(titlebar_subclass_proc), SUBCLASS_ID, 0) };
     if !ok.as_bool() {
         return;
@@ -245,7 +241,7 @@ pub fn install(hwnd_raw: isize, wake: Wake) {
         state.leave_tracked = false;
         // `WM_NCACTIVATE` only reports changes, and the window may already be
         // foreground (or not) by the time the subclass goes in.
-        state.active = unsafe { GetForegroundWindow() } == hwnd;
+        state.active = GetForegroundWindow() == hwnd;
     }
 
     // Extend the DWM frame 1 px into the top edge so Windows 11 keeps rounded
@@ -257,9 +253,8 @@ pub fn install(hwnd_raw: isize, wake: Wake) {
             cy_top_height: 1,
             cy_bottom_height: 0,
         };
-        unsafe {
-            let _ = extend(hwnd, &margins);
-        }
+        // SAFETY: reads `margins`, which has the layout of `MARGINS`.
+        let _ = unsafe { extend(hwnd, &margins) };
     }
 
     recalculate_frame(hwnd);
@@ -267,43 +262,30 @@ pub fn install(hwnd_raw: isize, wake: Wake) {
 
 /// Make Windows ask for the client area again (`WM_NCCALCSIZE`).
 fn recalculate_frame(hwnd: HWND) {
-    unsafe {
-        let _ = SetWindowPos(
-            hwnd,
-            None,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE,
-        );
-    }
+    let _ = SetWindowPos(
+        hwnd,
+        None,
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE,
+    );
 }
 
 /// The screen edges with an auto-hide taskbar on the monitor of `window`, as
 /// `[left, top, right, bottom]`.
 fn auto_hide_edges(window: &RECT) -> [bool; 4] {
-    let mut data = APPBARDATA {
-        cbSize: std::mem::size_of::<APPBARDATA>() as u32,
-        ..Default::default()
-    };
     // Synchronous messages to Explorer: without auto-hide it stays at one.
-    if unsafe { SHAppBarMessage(ABM_GETSTATE, &mut data) } as u32 & ABS_AUTOHIDE == 0 {
+    if !taskbar_auto_hides() {
         return [false; 4];
     }
-    let mut monitor = MONITORINFO {
-        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-        ..Default::default()
+    let handle = MonitorFromRect(window, MONITOR_DEFAULTTONEAREST);
+    let Some(monitor) = GetMonitorInfoW(handle) else {
+        return [false; 4];
     };
-    let handle = unsafe { MonitorFromRect(window, MONITOR_DEFAULTTONEAREST) };
-    if !unsafe { GetMonitorInfoW(handle, &mut monitor) }.as_bool() {
-        return [false; 4];
-    }
-    [ABE_LEFT, ABE_TOP, ABE_RIGHT, ABE_BOTTOM].map(|edge| {
-        data.uEdge = edge;
-        data.rc = monitor.rcMonitor;
-        unsafe { SHAppBarMessage(ABM_GETAUTOHIDEBAREX, &mut data) != 0 }
-    })
+    [ABE_LEFT, ABE_TOP, ABE_RIGHT, ABE_BOTTOM]
+        .map(|edge| has_auto_hide_bar(edge, monitor.rcMonitor))
 }
 
 /// The client area of a maximized window whose frame hangs over the work area
@@ -411,19 +393,19 @@ fn client_hit(
 
 /// Height of the top resize strip in physical pixels (0 when maximized).
 fn top_resize_px(hwnd: HWND) -> i32 {
-    if unsafe { IsZoomed(hwnd) }.as_bool() {
+    if IsZoomed(hwnd).as_bool() {
         0
     } else {
-        let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
-        unsafe { GetSystemMetricsForDpi(SM_CYFRAME, dpi) }.max(4)
+        let dpi = GetDpiForWindow(hwnd).max(96);
+        GetSystemMetricsForDpi(SM_CYFRAME, dpi).max(4)
     }
 }
 
 /// Whether `hwnd` is the top-level window actually exposed to the pointer at
 /// `screen_pt` (not covered by another application, menu or shell popup).
 fn window_is_exposed_at(hwnd: HWND, screen_pt: POINT) -> bool {
-    let hit = unsafe { WindowFromPoint(screen_pt) };
-    !hit.0.is_null() && unsafe { GetAncestor(hit, GA_ROOT) } == hwnd
+    let hit = WindowFromPoint(screen_pt);
+    !hit.0.is_null() && GetAncestor(hit, GA_ROOT) == hwnd
 }
 
 /// Pixels per egui point, falling back to the window DPI while the app has not
@@ -432,7 +414,7 @@ fn scale_for(hwnd: HWND, layout: &TitlebarLayout) -> f32 {
     if layout.ppp.is_finite() && layout.ppp > 0.0 {
         layout.ppp
     } else {
-        unsafe { GetDpiForWindow(hwnd) }.max(96) as f32 / 96.0
+        GetDpiForWindow(hwnd).max(96) as f32 / 96.0
     }
 }
 
@@ -450,11 +432,11 @@ fn resolve_hover(hwnd: HWND) -> Option<CaptionButton> {
     };
     // A window the shell is not showing — hidden to the tray, minimized — has
     // nothing under the cursor, whatever the last mouse message claimed.
-    if !unsafe { IsWindowVisible(hwnd) }.as_bool() || unsafe { IsIconic(hwnd) }.as_bool() {
+    if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
         return None;
     }
     let mut point = POINT::default();
-    if unsafe { GetCursorPos(&mut point) }.is_err() {
+    if GetCursorPos(&mut point).is_err() {
         return None;
     }
     // Another window (or a shell popup such as Snap Layouts) sitting over the
@@ -462,11 +444,11 @@ fn resolve_hover(hwnd: HWND) -> Option<CaptionButton> {
     if !window_is_exposed_at(hwnd, point) {
         return None;
     }
-    if !unsafe { ScreenToClient(hwnd, &mut point) }.as_bool() {
+    if !ScreenToClient(hwnd, &mut point).as_bool() {
         return None;
     }
     let mut client = RECT::default();
-    if unsafe { GetClientRect(hwnd, &mut client) }.is_err() {
+    if GetClientRect(hwnd, &mut client).is_err() {
         return None;
     }
     let scale = scale_for(hwnd, &layout);
@@ -539,13 +521,7 @@ fn track_nonclient_leave(hwnd: HWND) {
     if !tm_core::sync::lock(&STATE).take_leave_registration() {
         return;
     }
-    let mut request = TRACKMOUSEEVENT {
-        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-        dwFlags: TME_LEAVE | TME_NONCLIENT,
-        hwndTrack: hwnd,
-        dwHoverTime: 0,
-    };
-    if let Err(error) = unsafe { TrackMouseEvent(&mut request) } {
+    if let Err(error) = track_mouse_leave(hwnd, true) {
         // No registration exists: try again on the next non-client move
         // rather than believing a leave is coming.
         tm_core::sync::lock(&STATE).leave_tracked = false;
@@ -554,7 +530,7 @@ fn track_nonclient_leave(hwnd: HWND) {
 }
 
 fn execute_caption_button(hwnd: HWND, btn: u8) {
-    unsafe {
+    {
         match btn {
             1 => {
                 let _ = ShowWindow(hwnd, SW_MINIMIZE);
@@ -567,7 +543,7 @@ fn execute_caption_button(hwnd: HWND, btn: u8) {
                 }
             }
             3 => {
-                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                let _ = post(hwnd, WM_CLOSE);
             }
             _ => {}
         }
@@ -583,20 +559,18 @@ unsafe extern "system" fn titlebar_subclass_proc(
     _ref_data: usize,
 ) -> LRESULT {
     match msg {
-        WM_NCCALCSIZE if wparam.0 != 0 => {
+        WM_NCCALCSIZE if wparam.0 != 0 && lparam.0 != 0 => {
+            // SAFETY: with a nonzero `wParam` Windows passes its own
+            // `NCCALCSIZE_PARAMS`, which nothing else uses during the message.
             let params = unsafe { &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS) };
-            let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
-            let frame_x = unsafe {
-                GetSystemMetricsForDpi(SM_CXFRAME, dpi)
-                    + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi)
-            };
-            let frame_y = unsafe {
-                GetSystemMetricsForDpi(SM_CYFRAME, dpi)
-                    + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi)
-            };
+            let dpi = GetDpiForWindow(hwnd).max(96);
+            let frame_x = GetSystemMetricsForDpi(SM_CXFRAME, dpi)
+                + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+            let frame_y = GetSystemMetricsForDpi(SM_CYFRAME, dpi)
+                + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
 
             let r = &mut params.rgrc[0];
-            if unsafe { IsZoomed(hwnd) }.as_bool() {
+            if IsZoomed(hwnd).as_bool() {
                 *r = maximized_client(*r, [frame_x, frame_y], auto_hide_edges(r));
             } else {
                 // Keep native left/right/bottom resize borders, drop the top caption.
@@ -613,6 +587,7 @@ unsafe extern "system" fn titlebar_subclass_proc(
             // button the cursor is actually over.
             refresh_hover(hwnd);
 
+            // SAFETY: the message goes on exactly as Windows delivered it.
             let def = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
             // Preserve native edge resizing corners/sides first.
             match def.0 as u32 {
@@ -624,10 +599,10 @@ unsafe extern "system" fn titlebar_subclass_proc(
             let sx = (lparam.0 as i16) as i32;
             let sy = ((lparam.0 >> 16) as i16) as i32;
             let mut pt = POINT { x: sx, y: sy };
-            let _ = unsafe { ScreenToClient(hwnd, &mut pt) };
+            let _ = ScreenToClient(hwnd, &mut pt);
 
             let mut client = RECT::default();
-            let _ = unsafe { GetClientRect(hwnd, &mut client) };
+            let _ = GetClientRect(hwnd, &mut client);
             let (layout, overlays) = {
                 let state = tm_core::sync::lock(&STATE);
                 (state.layout.unwrap_or_default(), state.overlays.clone())
@@ -652,10 +627,11 @@ unsafe extern "system" fn titlebar_subclass_proc(
         }
         WM_DISPLAYCHANGE | WM_SETTINGCHANGE
             if (msg == WM_DISPLAYCHANGE || wparam.0 as u32 == SPI_SETWORKAREA.0)
-                && unsafe { IsZoomed(hwnd) }.as_bool() =>
+                && IsZoomed(hwnd).as_bool() =>
         {
             // The taskbar may have started or stopped hiding itself, or moved
             // to another edge, without the window changing its size.
+            // SAFETY: as above.
             let result = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
             recalculate_frame(hwnd);
             return result;
@@ -713,6 +689,7 @@ unsafe extern "system" fn titlebar_subclass_proc(
             }
         }
         WM_NCDESTROY => {
+            // SAFETY: removes what `install` added, on the thread of the window.
             let _ =
                 unsafe { RemoveWindowSubclass(hwnd, Some(titlebar_subclass_proc), SUBCLASS_ID) };
             INSTALLED.store(false, Ordering::Relaxed);
@@ -723,6 +700,7 @@ unsafe extern "system" fn titlebar_subclass_proc(
         }
         _ => {}
     }
+    // SAFETY: as above.
     unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
 }
 
@@ -882,39 +860,19 @@ mod tests {
     /// recorded state follows it, and the app is woken exactly when it changes.
     #[test]
     fn deactivating_the_frame_is_recorded_and_wakes_the_app_once() {
+        use crate::win::win32::window::{OwnedWindow, WindowSpec};
         use std::sync::atomic::AtomicUsize;
-        use windows::Win32::Foundation::HINSTANCE;
-        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-        use windows::Win32::UI::WindowsAndMessaging::{
-            CreateWindowExW, DestroyWindow, SendMessageW, WS_EX_TOOLWINDOW, WS_POPUP,
-        };
+        use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WS_EX_TOOLWINDOW, WS_POPUP};
 
-        struct Destroy(HWND);
-        impl Drop for Destroy {
-            fn drop(&mut self) {
-                let _ = unsafe { DestroyWindow(self.0) };
-            }
-        }
-
-        let module = unsafe { GetModuleHandleW(None) }.expect("module handle");
-        let hwnd = unsafe {
-            CreateWindowExW(
-                WS_EX_TOOLWINDOW,
-                w!("STATIC"),
-                w!("Titlebar activation"),
-                WS_POPUP,
-                0,
-                0,
-                200,
-                100,
-                None,
-                None,
-                Some(HINSTANCE(module.0)),
-                None,
-            )
-        }
+        let window = OwnedWindow::create(&WindowSpec {
+            class: "STATIC",
+            ex_style: WS_EX_TOOLWINDOW,
+            style: WS_POPUP,
+            place: [0, 0, 200, 100],
+            ..Default::default()
+        })
         .expect("test window");
-        let _destroy = Destroy(hwnd);
+        let hwnd = window.hwnd();
 
         let wakes = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&wakes);
@@ -928,6 +886,7 @@ mod tests {
         // A hidden test window is not the foreground window.
         assert!(!window_active());
 
+        // SAFETY: the message carries a flag and no pointer.
         let send = |active: usize| unsafe {
             SendMessageW(hwnd, WM_NCACTIVATE, Some(WPARAM(active)), Some(LPARAM(0)));
         };
@@ -940,7 +899,7 @@ mod tests {
         assert!(!window_active());
         assert_eq!(wakes.load(Ordering::SeqCst), 2);
 
-        drop(_destroy);
+        drop(window);
         assert!(!is_active());
         assert!(window_active(), "nothing installed is never dimmed");
     }
@@ -1003,48 +962,35 @@ mod tests {
     /// repaints while another window is in front cannot paint a ghost hover.
     #[test]
     fn an_occluded_window_is_not_exposed_at_the_covered_point() {
-        use windows::Win32::Foundation::HINSTANCE;
-        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use crate::win::win32::window::{OwnedWindow, WindowSpec};
         use windows::Win32::UI::WindowsAndMessaging::{
-            CreateWindowExW, DestroyWindow, HWND_TOPMOST, SW_SHOWNOACTIVATE, WS_EX_NOACTIVATE,
-            WS_EX_TOOLWINDOW, WS_POPUP,
+            HWND_TOPMOST, SW_SHOWNOACTIVATE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
         };
 
-        struct Destroy(HWND);
-        impl Drop for Destroy {
-            fn drop(&mut self) {
-                let _ = unsafe { DestroyWindow(self.0) };
-            }
-        }
-
-        let module = unsafe { GetModuleHandleW(None) }.expect("module handle");
-        let make = |x: i32, y: i32| {
-            unsafe {
-                CreateWindowExW(
-                    WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-                    w!("STATIC"),
-                    w!("Titlebar occlusion"),
-                    WS_POPUP,
-                    x,
-                    y,
-                    80,
-                    80,
-                    None,
-                    None,
-                    Some(HINSTANCE(module.0)),
-                    None,
-                )
-            }
+        let make = || {
+            OwnedWindow::create(&WindowSpec {
+                class: "STATIC",
+                ex_style: WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                style: WS_POPUP,
+                place: [40, 40, 80, 80],
+                ..Default::default()
+            })
             .expect("test window")
         };
-        let back = Destroy(make(40, 40));
-        let front = Destroy(make(40, 40));
-        unsafe {
-            let _ = ShowWindow(back.0, SW_SHOWNOACTIVATE);
-            let _ = ShowWindow(front.0, SW_SHOWNOACTIVATE);
-            let _ = SetWindowPos(front.0, Some(HWND_TOPMOST), 40, 40, 80, 80, SWP_NOACTIVATE);
-        }
+        let back = make();
+        let front = make();
+        let _ = ShowWindow(back.hwnd(), SW_SHOWNOACTIVATE);
+        let _ = ShowWindow(front.hwnd(), SW_SHOWNOACTIVATE);
+        let _ = SetWindowPos(
+            front.hwnd(),
+            Some(HWND_TOPMOST),
+            40,
+            40,
+            80,
+            80,
+            SWP_NOACTIVATE,
+        );
         let point = POINT { x: 80, y: 80 };
-        assert!(!window_is_exposed_at(back.0, point));
+        assert!(!window_is_exposed_at(back.hwnd(), point));
     }
 }

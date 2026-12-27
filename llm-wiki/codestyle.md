@@ -31,10 +31,23 @@ when it clearly differs.
 - Targeted `#[allow(...)]` is acceptable only when justified inline, e.g.
   `#[allow(dead_code)] // kept for future committed-limit charts`. It is not
   a way to silence fixable lints.
-- Keep `unsafe` minimal. Where it is unavoidable (Win32 FFI), keep the block
-  narrow and document non-obvious pointer/lifetime invariants with a
-  `SAFETY:` comment (see `crates/tm-platform/src/win/net_etw.rs` and
-  `net_info.rs`).
+- `unsafe` rules. `tm-core`, `tm-ui` and `tm-service` forbid it. Elsewhere:
+  - Look for a safe function first: `tm_platform::win::win32` on Windows
+    (also for the installer and the app), `rustix` and `linux/sys.rs` on Linux,
+    `windows-registry` for the registry.
+  - `win32::api` re-declares only functions that no argument can make
+    unsound. Do not add one that takes a raw pointer, a callback, a structure
+    with its own size field or a window message, or that ends the life of a
+    handle; wrap it with checked inputs in the matching `win32` module instead.
+  - Handles, keys, GDI objects and mappings are owned by a type that releases
+    them. Read OS buffers through `AlignedBuf` and `Pod`, never with a pointer
+    cast of a `Vec<u8>`.
+  - Load system DLLs with `win32::module::Library::load_system`, so that no
+    other folder is searched.
+  - No references into memory the kernel changes (`sys::SharedMemory`).
+  - Every `unsafe` block has a `SAFETY:` comment that says why it is sound.
+    Clippy enforces it (`undocumented_unsafe_blocks`), and that no safe
+    code claims one (`unnecessary_safety_comment`).
 
 ## Common Tree Conventions
 

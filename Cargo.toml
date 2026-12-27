@@ -34,6 +34,19 @@ windows = { version = "0.101", features = [
 ] }
 windows-service = "0.8.1"
 
+[workspace.lints.rust]
+# Rules for `unsafe`: llm-wiki/codestyle.md.
+unsafe_op_in_unsafe_fn = "warn"
+# Rust 1.97 promotes otherwise harmless Zig/lld stderr (notably the deprecated
+# `-O1` optimization spelling) to a compiler warning during Linux zigbuilds.
+# `unknown_lints` keeps this compatible with the workspace's older MSRV.
+unknown_lints = "allow"
+linker_messages = "allow"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "warn"
+unnecessary_safety_comment = "warn"
+
 [profile.release]
 # Compile-time-first choice: thin LTO + parallel codegen units keep release
 # builds fast and multicore; fat LTO bought single-digit milliseconds of
@@ -80,15 +93,15 @@ opt-level = 2
 #
 # To update, or to try a local checkout, see llm-wiki/build.md, "The egui fork".
 [patch.crates-io]
-emath = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.38.1-clearcpu.8" }
-ecolor = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.38.1-clearcpu.8" }
-epaint = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.38.1-clearcpu.8" }
-epaint_default_fonts = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.38.1-clearcpu.8" }
-egui = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.38.1-clearcpu.8" }
-egui-winit = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.38.1-clearcpu.8" }
-egui_glow = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.38.1-clearcpu.8" }
-egui-wgpu = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.38.1-clearcpu.8" }
-eframe = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.38.1-clearcpu.8" }
+emath = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.38.1-clearcpu.9" }
+ecolor = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.38.1-clearcpu.9" }
+epaint = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.38.1-clearcpu.9" }
+epaint_default_fonts = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.38.1-clearcpu.9" }
+egui = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.38.1-clearcpu.9" }
+egui-winit = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.38.1-clearcpu.9" }
+egui_glow = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.38.1-clearcpu.9" }
+egui-wgpu = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.38.1-clearcpu.9" }
+eframe = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.38.1-clearcpu.9" }
 
 # --- Vendored winit patch -----------------------------------------------------
 #

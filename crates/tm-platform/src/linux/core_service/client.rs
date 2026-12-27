@@ -77,7 +77,7 @@
 //! its own thread — so a status row cannot be blocked by a request on the wire.
 
 use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
+use std::os::fd::BorrowedFd;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, TryLockError};
@@ -531,7 +531,7 @@ fn transact_with_fd(
     let mut written = 0usize;
     if let Some(fd) = fd {
         loop {
-            match send_chunk_with_fd(socket, &frame, fd.as_raw_fd(), deadline) {
+            match send_chunk_with_fd(socket, &frame, fd, deadline) {
                 Ok(0) => {
                     return Err(AttemptError {
                         sent: false,
@@ -589,38 +589,11 @@ fn transact_with_fd(
 fn send_chunk_with_fd(
     socket: &UnixStream,
     buf: &[u8],
-    fd: RawFd,
+    fd: BorrowedFd<'_>,
     deadline: Instant,
 ) -> io::Result<usize> {
     socket.set_write_timeout(Some(remaining(deadline)?))?;
-    let mut iov = libc::iovec {
-        iov_base: buf.as_ptr().cast::<libc::c_void>().cast_mut(),
-        iov_len: buf.len(),
-    };
-    let cmsg_space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) } as usize;
-    let mut cmsg_buf = vec![0u64; cmsg_space.div_ceil(std::mem::size_of::<u64>())];
-    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-    msg.msg_iov = &raw mut iov;
-    msg.msg_iovlen = 1;
-    msg.msg_control = cmsg_buf.as_mut_ptr().cast::<libc::c_void>();
-    msg.msg_controllen = cmsg_space as _;
-    unsafe {
-        let cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
-        (*cmsg).cmsg_level = libc::SOL_SOCKET;
-        (*cmsg).cmsg_type = libc::SCM_RIGHTS;
-        (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<RawFd>() as u32) as _;
-        std::ptr::copy_nonoverlapping(
-            (&raw const fd).cast::<u8>(),
-            libc::CMSG_DATA(cmsg),
-            std::mem::size_of::<RawFd>(),
-        );
-    }
-    let rc = unsafe { libc::sendmsg(socket.as_raw_fd(), &raw const msg, 0) };
-    if rc < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(rc as usize)
-    }
+    crate::linux::sys::send_with_fd(socket, buf, fd)
 }
 
 #[cfg(test)]

@@ -20,8 +20,12 @@ use windows::Win32::System::Performance::{
     PDH_HCOUNTER, PDH_HQUERY, PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData,
     PdhGetFormattedCounterArrayW, PdhOpenQueryW,
 };
-use windows::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
 use windows::core::PCWSTR;
+
+use super::win32::buffer::{AlignedBuf, pod};
+use super::win32::{info, wide};
+
+pod! { MemoryListInformation, PDH_FMT_COUNTERVALUE_ITEM_W }
 
 /// Keep an expensive provider warm this long after its demand disappeared,
 /// so tab flips do not rebuild PDH queries constantly.
@@ -168,7 +172,7 @@ struct QueryGroup {
     counters: Vec<Counter>,
     collections_done: u32,
     warm: bool,
-    scratch: super::aligned::AlignedBuf,
+    scratch: AlignedBuf,
     last_needed: Instant,
 }
 
@@ -179,7 +183,7 @@ impl QueryGroup {
             counters: Vec::new(),
             collections_done: 0,
             warm: false,
-            scratch: super::aligned::AlignedBuf::zeroed(0),
+            scratch: AlignedBuf::zeroed(0),
             last_needed: Instant::now(),
         }
     }
@@ -188,39 +192,39 @@ impl QueryGroup {
         if self.query.is_some() || paths.is_empty() {
             return;
         }
-        unsafe {
-            let mut q = PDH_HQUERY::default();
-            let status = PdhOpenQueryW(PCWSTR::null(), 0, &mut q);
-            if status != 0 {
-                tracing::debug!(
-                    status,
-                    "PdhOpenQueryW failed; perf counter group unavailable"
-                );
-                return;
-            }
-            for path in paths {
-                let wide: Vec<u16> = path.encode_utf16().chain([0]).collect();
-                let mut hcounter = PDH_HCOUNTER::default();
-                let status =
-                    PdhAddEnglishCounterW(q, PCWSTR::from_raw(wide.as_ptr()), 0, &mut hcounter);
-                if status != 0 {
-                    tracing::debug!(status, path, "PdhAddEnglishCounterW failed");
-                    continue;
-                }
-                self.counters.push(Counter {
-                    handle: hcounter,
-                    path,
-                });
-            }
-            tracing::info!(counters = self.counters.len(), "PDH query group opened");
-            self.query = Some(q);
-            self.collections_done = 0;
-            self.warm = false;
+        let mut query = PDH_HQUERY::default();
+        // SAFETY: `query` is a live output and the data source is absent.
+        let status = unsafe { PdhOpenQueryW(PCWSTR::null(), 0, &mut query) };
+        if status != 0 {
+            tracing::debug!(
+                status,
+                "PdhOpenQueryW failed; perf counter group unavailable"
+            );
+            return;
         }
+        for path in paths {
+            let name = wide(path);
+            let mut handle = PDH_HCOUNTER::default();
+            // SAFETY: the query is open, `name` is NUL-terminated, and
+            // `handle` is a live output.
+            let status =
+                unsafe { PdhAddEnglishCounterW(query, PCWSTR(name.as_ptr()), 0, &mut handle) };
+            if status != 0 {
+                tracing::debug!(status, path, "PdhAddEnglishCounterW failed");
+                continue;
+            }
+            self.counters.push(Counter { handle, path });
+        }
+        tracing::info!(counters = self.counters.len(), "PDH query group opened");
+        self.query = Some(query);
+        self.collections_done = 0;
+        self.warm = false;
     }
 
     fn close(&mut self) {
         if let Some(q) = self.query.take() {
+            // SAFETY: the query is open and is closed once. That frees its
+            // counters too, whose handles are dropped right below.
             unsafe {
                 let _ = PdhCloseQuery(q);
             }
@@ -242,10 +246,9 @@ impl QueryGroup {
         }
         self.last_needed = Instant::now();
         let q = self.query.expect("checked");
-        unsafe {
-            if PdhCollectQueryData(q) != 0 {
-                return false;
-            }
+        // SAFETY: the query is open.
+        if unsafe { PdhCollectQueryData(q) } != 0 {
+            return false;
         }
         self.collections_done = self.collections_done.saturating_add(1);
         if !self.warm {
@@ -272,50 +275,53 @@ impl QueryGroup {
     /// previous collection has no rate yet: PDH reports 0 for it, marked as invalid.
     /// Taken at its word, a drive that was just plugged in would be 0 % idle.
     fn read_pairs(&mut self, handle: PDH_HCOUNTER) -> Vec<(String, f64)> {
-        let mut out = Vec::new();
-        unsafe {
-            let mut size: u32 = 0;
-            let mut count: u32 = 0;
-            let _status =
-                PdhGetFormattedCounterArrayW(handle, PDH_FMT_DOUBLE, &mut size, &mut count, None);
-            if size == 0 {
-                return out;
-            }
-            self.scratch.resize(size as usize);
-            let buf = &mut self.scratch;
-            let mut count2: u32 = 0;
-            let status = PdhGetFormattedCounterArrayW(
+        let mut size: u32 = 0;
+        let mut count: u32 = 0;
+        // SAFETY: `handle` is a counter of this group's open query. Without a
+        // buffer the call only reports the size it needs.
+        let _status = unsafe {
+            PdhGetFormattedCounterArrayW(handle, PDH_FMT_DOUBLE, &mut size, &mut count, None)
+        };
+        if size == 0 {
+            return Vec::new();
+        }
+        self.scratch.resize(size as usize);
+        let buf = &mut self.scratch;
+        // SAFETY: as above, and `size` is the length of the buffer.
+        let status = unsafe {
+            PdhGetFormattedCounterArrayW(
                 handle,
                 PDH_FMT_DOUBLE,
                 &mut size,
-                &mut count2,
-                Some(buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W),
-            );
-            if status != 0 {
-                return out;
-            }
-            let items = std::slice::from_raw_parts(
-                buf.as_ptr() as *const PDH_FMT_COUNTERVALUE_ITEM_W,
-                count2 as usize,
-            );
-            for item in items {
-                if !matches!(
+                &mut count,
+                Some(buf.as_mut_ptr().cast()),
+            )
+        };
+        if status != 0 {
+            return Vec::new();
+        }
+        let items: &[PDH_FMT_COUNTERVALUE_ITEM_W] =
+            buf.records(0, count as usize).unwrap_or_default();
+        items
+            .iter()
+            .filter(|item| {
+                matches!(
                     item.FmtValue.CStatus,
                     PDH_CSTATUS_VALID_DATA | PDH_CSTATUS_NEW_DATA
-                ) {
-                    continue;
-                }
-                let name = item.szName.to_string().unwrap_or_default();
-                let val = item.FmtValue.Anonymous.doubleValue;
-                out.push((name, val));
-            }
-        }
-        out
+                )
+            })
+            .map(|item| {
+                // SAFETY: `PDH_FMT_DOUBLE` asks for this member of the union,
+                // and any eight bytes are a valid `f64`.
+                let value = unsafe { item.FmtValue.Anonymous.doubleValue };
+                (buf.text(item.szName).unwrap_or_default(), value)
+            })
+            .collect()
     }
 }
 
-// SAFETY: PDH handles are process-global and only used from the engine thread
-// (guarded by the Mutex around `PdhCounters`); the raw pointers are opaque.
+// SAFETY: a PDH handle is not tied to the thread that opened it, and the group
+// owns its handles: moving it moves every use of them.
 unsafe impl Send for QueryGroup {}
 
 const GPU_ENGINE_PATH: &str = "\\GPU Engine(*)\\Utilization Percentage";
@@ -937,30 +943,22 @@ pub struct WinMemory {
 }
 
 pub fn query_windows_memory() -> WinMemory {
-    let mut perf = PERFORMANCE_INFORMATION::default();
-    unsafe {
-        if GetPerformanceInfo(
-            &mut perf,
-            std::mem::size_of::<PERFORMANCE_INFORMATION>() as u32,
-        )
-        .is_err()
-        {
-            return WinMemory {
-                cached: 0,
-                commit_total: 0,
-                commit_limit: 0,
-                paged_pool: 0,
-                non_paged_pool: 0,
-            };
-        }
-        let page = perf.PageSize as u64;
-        WinMemory {
-            cached: perf.SystemCache as u64 * page,
-            commit_total: perf.CommitTotal as u64 * page,
-            commit_limit: perf.CommitLimit as u64 * page,
-            paged_pool: perf.KernelPaged as u64 * page,
-            non_paged_pool: perf.KernelNonpaged as u64 * page,
-        }
+    let Some(perf) = info::performance_information() else {
+        return WinMemory {
+            cached: 0,
+            commit_total: 0,
+            commit_limit: 0,
+            paged_pool: 0,
+            non_paged_pool: 0,
+        };
+    };
+    let page = perf.PageSize as u64;
+    WinMemory {
+        cached: perf.SystemCache as u64 * page,
+        commit_total: perf.CommitTotal as u64 * page,
+        commit_limit: perf.CommitLimit as u64 * page,
+        paged_pool: perf.KernelPaged as u64 * page,
+        non_paged_pool: perf.KernelNonpaged as u64 * page,
     }
 }
 
@@ -983,7 +981,6 @@ pub struct WinMemoryLists {
 
 /// `SystemMemoryListInformation`.
 const SYSTEM_MEMORY_LIST_INFORMATION_CLASS: i32 = 80;
-const STATUS_SUCCESS: i32 = 0;
 const PRIORITY_BUCKETS: usize = 8;
 
 #[repr(C)]
@@ -1003,34 +1000,12 @@ struct MemoryListInformation {
 /// the caller then leaves the model fields at 0 and the bar is not drawn —
 /// never a fabricated empty list.
 pub fn query_windows_memory_lists() -> Option<WinMemoryLists> {
-    use windows::Wdk::System::SystemInformation::{
-        NtQuerySystemInformation, SYSTEM_INFORMATION_CLASS,
-    };
+    use windows::Wdk::System::SystemInformation::SYSTEM_INFORMATION_CLASS;
 
-    let mut info = MemoryListInformation::default();
-    let status = unsafe {
-        NtQuerySystemInformation(
-            SYSTEM_INFORMATION_CLASS(SYSTEM_MEMORY_LIST_INFORMATION_CLASS),
-            std::ptr::from_mut(&mut info).cast(),
-            std::mem::size_of::<MemoryListInformation>() as u32,
-            std::ptr::null_mut(),
-        )
-    };
-    if status.0 != STATUS_SUCCESS {
-        return None;
-    }
-    let mut perf = PERFORMANCE_INFORMATION::default();
-    let page_size = unsafe {
-        if GetPerformanceInfo(
-            &mut perf,
-            std::mem::size_of::<PERFORMANCE_INFORMATION>() as u32,
-        )
-        .is_err()
-        {
-            return None;
-        }
-        perf.PageSize as u64
-    };
+    let info: MemoryListInformation = info::nt_system(SYSTEM_INFORMATION_CLASS(
+        SYSTEM_MEMORY_LIST_INFORMATION_CLASS,
+    ))?;
+    let page_size = info::performance_information()?.PageSize as u64;
     if page_size == 0 {
         return None;
     }
@@ -1048,18 +1023,9 @@ pub fn query_windows_memory_lists() -> Option<WinMemoryLists> {
 
 /// System-wide handle/thread counts from GetPerformanceInfo.
 pub fn global_handle_thread_count() -> (usize, usize) {
-    let mut perf = PERFORMANCE_INFORMATION::default();
-    unsafe {
-        if GetPerformanceInfo(
-            &mut perf,
-            std::mem::size_of::<PERFORMANCE_INFORMATION>() as u32,
-        )
-        .is_err()
-        {
-            return (0, 0);
-        }
+    info::performance_information().map_or((0, 0), |perf| {
         (perf.HandleCount as usize, perf.ThreadCount as usize)
-    }
+    })
 }
 
 #[cfg(test)]
@@ -1080,17 +1046,8 @@ mod tests {
             eprintln!("kernel refused the page-list query; nothing to verify");
             return;
         };
-        let mut perf = PERFORMANCE_INFORMATION::default();
-        let total_bytes = unsafe {
-            assert!(
-                GetPerformanceInfo(
-                    &mut perf,
-                    std::mem::size_of::<PERFORMANCE_INFORMATION>() as u32
-                )
-                .is_ok()
-            );
-            perf.PhysicalTotal as u64 * perf.PageSize as u64
-        };
+        let perf = info::performance_information().expect("performance information");
+        let total_bytes = perf.PhysicalTotal as u64 * perf.PageSize as u64;
         let sum = lists.standby_bytes + lists.free_bytes + lists.modified_bytes;
         assert!(
             sum <= total_bytes,

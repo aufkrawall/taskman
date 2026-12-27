@@ -5,9 +5,7 @@
 
 use std::fs::File;
 use std::io::{Read, Seek, Write};
-use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -15,37 +13,29 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tm_core::error::{Result, TmError};
 use tm_core::model::PriorityClass;
-use windows::Win32::Foundation::{
-    CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
-    HANDLE, HLOCAL, LocalFree,
-};
-use windows::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-    ConvertStringSidToSidW, SDDL_REVISION_1,
-};
+use windows::Win32::Foundation::{ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED};
 use windows::Win32::Security::{
-    DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION, GetTokenInformation, LookupAccountSidW,
-    OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
-    SECURITY_ATTRIBUTES, SID_NAME_USE, SetFileSecurityW, SidTypeUser, TOKEN_QUERY, TOKEN_USER,
-    TokenUser,
+    DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
+    PROTECTED_DACL_SECURITY_INFORMATION, SidTypeUser, TOKEN_QUERY,
 };
 use windows::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_MODE, FILE_SHARE_READ, GetFileInformationByHandle,
-    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_EXISTING,
-    PIPE_ACCESS_DUPLEX,
+    BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAGS_AND_ATTRIBUTES,
+    FILE_SHARE_READ, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, PIPE_ACCESS_DUPLEX,
 };
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, GetNamedPipeServerProcessId,
-    PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT, WaitNamedPipeW,
+    ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
+    PIPE_TYPE_BYTE, PIPE_WAIT, WaitNamedPipeW,
 };
-use windows::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
-    QueryFullProcessImageNameW,
-};
+use windows::Win32::System::Threading::{PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::core::{PCWSTR, PWSTR};
 
+use super::win32::api::{
+    GetCurrentProcess, GetFileInformationByHandle, GetNamedPipeClientProcessId,
+    GetNamedPipeServerProcessId,
+};
+use super::win32::security::{self, SecurityDescriptor, Sid};
+use super::win32::{RawWin32, file, handle, registry, wide};
 use crate::actions::{
     Capabilities, CoreServiceState, ModuleUnloadOutcome, PlatformActions, ProcessModule,
     ProcessModuleCodeWindow, ServiceAction, TaskManagerReplacementState, UserSessionAction,
@@ -435,14 +425,6 @@ impl std::fmt::Display for BrokerCallError {
     }
 }
 
-fn wide(value: &str) -> Vec<u16> {
-    value.encode_utf16().chain([0]).collect()
-}
-
-fn path_wide(path: &Path) -> Vec<u16> {
-    path.as_os_str().encode_wide().chain([0]).collect()
-}
-
 fn normalized_path(path: &Path) -> std::io::Result<String> {
     let canonical = std::fs::canonicalize(path)?;
     let value = canonical.to_string_lossy();
@@ -483,27 +465,14 @@ fn hex(bytes: &[u8]) -> String {
 
 fn process_image_path(pid: u32) -> std::result::Result<PathBuf, BrokerCallError> {
     let process =
-        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.map_err(|error| {
+        handle::open_process(PROCESS_QUERY_LIMITED_INFORMATION, pid).map_err(|error| {
             BrokerCallError::Rejected(format!("cannot open client process: {error}"))
         })?;
-    let mut buffer = vec![0u16; 32768];
-    let mut length = buffer.len() as u32;
-    let result = unsafe {
-        QueryFullProcessImageNameW(
-            process,
-            Default::default(),
-            PWSTR(buffer.as_mut_ptr()),
-            &mut length,
-        )
-    };
-    unsafe {
-        let _ = CloseHandle(process);
-    }
-    result.map_err(|error| {
-        BrokerCallError::Rejected(format!("cannot resolve client process image: {error}"))
-    })?;
-    buffer.truncate(length as usize);
-    Ok(PathBuf::from(String::from_utf16_lossy(&buffer)))
+    handle::process_image_path(process.raw(), PROCESS_NAME_WIN32)
+        .map(PathBuf::from)
+        .map_err(|error| {
+            BrokerCallError::Rejected(format!("cannot resolve client process image: {error}"))
+        })
 }
 
 fn write_frame(
@@ -567,31 +536,9 @@ fn read_frame(
     Ok(payload)
 }
 
-pub(super) struct SecurityDescriptor(pub(super) PSECURITY_DESCRIPTOR);
-
-impl Drop for SecurityDescriptor {
-    fn drop(&mut self) {
-        if !self.0.0.is_null() {
-            unsafe {
-                let _ = LocalFree(Some(HLOCAL(self.0.0)));
-            }
-        }
-    }
-}
-
 pub(super) fn security_descriptor(sddl: &str) -> Result<SecurityDescriptor> {
-    let encoded = wide(sddl);
-    let mut descriptor = PSECURITY_DESCRIPTOR::default();
-    unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            PCWSTR(encoded.as_ptr()),
-            SDDL_REVISION_1,
-            &mut descriptor,
-            None,
-        )
-        .map_err(|error| TmError::platform("parse security descriptor", error.to_string()))?;
-    }
-    Ok(SecurityDescriptor(descriptor))
+    SecurityDescriptor::from_sddl(sddl)
+        .map_err(|error| TmError::platform("parse security descriptor", error.to_string()))
 }
 
 fn pipe_sddl(authorized_sid: &str) -> Result<String> {
@@ -633,46 +580,9 @@ fn valid_sid_text(value: &str) -> bool {
 /// costs nothing legitimate and closes that widening path. Resolution is
 /// local: the account is logged on and its SID is already known to LSA.
 fn sid_is_user_account(sid_text: &str) -> bool {
-    let encoded = wide(sid_text);
-    let mut sid = windows::Win32::Security::PSID::default();
-    if unsafe { ConvertStringSidToSidW(PCWSTR(encoded.as_ptr()), &mut sid) }.is_err() {
-        return false;
-    }
-    let mut name_len: u32 = 0;
-    let mut domain_len: u32 = 0;
-    let mut kind = SID_NAME_USE(0);
-    // First call only sizes both output buffers; it always fails.
-    let _ = unsafe {
-        LookupAccountSidW(
-            PCWSTR::null(),
-            sid,
-            None,
-            &mut name_len,
-            None,
-            &mut domain_len,
-            &mut kind,
-        )
-    };
-    let mut name = vec![0u16; name_len.max(1) as usize];
-    let mut domain = vec![0u16; domain_len.max(1) as usize];
-    let resolved = unsafe {
-        LookupAccountSidW(
-            PCWSTR::null(),
-            sid,
-            Some(PWSTR(name.as_mut_ptr())),
-            &mut name_len,
-            Some(PWSTR(domain.as_mut_ptr())),
-            &mut domain_len,
-            &mut kind,
-        )
-    };
-    // SAFETY: `sid` was allocated by the successful `ConvertStringSidToSidW`
-    // above and is freed on THIS path unconditionally; the buffer handed to
-    // `LookupAccountSidW` is only read while `sid` is alive.
-    unsafe {
-        let _ = LocalFree(Some(HLOCAL(sid.0)));
-    }
-    resolved.is_ok() && kind == SidTypeUser
+    Sid::parse(sid_text)
+        .and_then(|sid| sid.account().ok())
+        .is_some_and(|account| account.kind == SidTypeUser)
 }
 
 /// Context shared by every error that means "the installed generation does
@@ -1850,25 +1760,22 @@ fn open_client_pipe() -> std::result::Result<File, BrokerCallError> {
     open_client_pipe_with_retry(PIPE_BUSY_RETRY)
 }
 
+/// Open the client end of a broker pipe.
+///
+/// Exact rights match the user ACE (data read/write, attributes, and
+/// synchronize) and avoid requesting FILE_CREATE_PIPE_INSTANCE through
+/// GENERIC_WRITE. See USER_PIPE_ACCESS for why the attribute right is part of
+/// the request.
+fn open_pipe_client(name: &str) -> std::io::Result<File> {
+    std::fs::OpenOptions::new()
+        .access_mode(USER_PIPE_ACCESS)
+        .share_mode(0)
+        .open(name)
+}
+
 fn open_client_pipe_with_retry(
     busy_retry: std::time::Duration,
 ) -> std::result::Result<File, BrokerCallError> {
-    let name = wide(PIPE_NAME);
-    let open = || unsafe {
-        // Exact rights match the user ACE (data read/write, attributes, and
-        // synchronize) and avoid requesting FILE_CREATE_PIPE_INSTANCE through
-        // GENERIC_WRITE. See USER_PIPE_ACCESS for why the attribute right is
-        // part of the request.
-        CreateFileW(
-            PCWSTR(name.as_ptr()),
-            USER_PIPE_ACCESS,
-            FILE_SHARE_MODE(0),
-            None,
-            OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL,
-            None,
-        )
-    };
     // The broker accepts on a single thread, so two GUI threads calling at the
     // same instant routinely collide and one of them sees ERROR_PIPE_BUSY.
     // WaitNamedPipeW only reports that AN instance became free - another
@@ -1876,16 +1783,13 @@ fn open_client_pipe_with_retry(
     // enough to report a healthy service as missing. Retry until a deadline
     // instead; this is an eventful wait on instance availability, not a sleep.
     let deadline = std::time::Instant::now() + busy_retry;
+    let name = wide(PIPE_NAME);
     loop {
-        let error = match open() {
-            // SAFETY: `handle` comes from a successful `CreateFileW` on this
-            // same pipe (raw HANDLE, not previously wrapped); transferring it
-            // into `File` gives it exactly one owner, so the retry loop above
-            // never wraps — and thus never closes — the same handle twice.
-            Ok(handle) => return Ok(unsafe { File::from_raw_handle(handle.0) }),
+        let error = match open_pipe_client(PIPE_NAME) {
+            Ok(pipe) => return Ok(pipe),
             Err(error) => error,
         };
-        if error.code() != ERROR_PIPE_BUSY.to_hresult() {
+        if error.raw_os_error() != Some(ERROR_PIPE_BUSY.0 as i32) {
             return Err(BrokerCallError::Unavailable(error.to_string()));
         }
         if std::time::Instant::now() >= deadline {
@@ -1895,16 +1799,15 @@ fn open_client_pipe_with_retry(
         }
         // A timeout here is not conclusive: the deadline above owns the
         // decision, and another attempt may still find a free instance.
+        // SAFETY: `name` is NUL-terminated.
         let _ = unsafe { WaitNamedPipeW(PCWSTR(name.as_ptr()), PIPE_BUSY_WAIT_MS) };
     }
 }
 
 fn server_pid(pipe: &File) -> std::result::Result<u32, BrokerCallError> {
     let mut pid = 0;
-    unsafe {
-        GetNamedPipeServerProcessId(HANDLE(pipe.as_raw_handle()), &mut pid)
-            .map_err(|error| BrokerCallError::Rejected(error.to_string()))?;
-    }
+    GetNamedPipeServerProcessId(pipe.raw(), &mut pid)
+        .map_err(|error| BrokerCallError::Rejected(error.to_string()))?;
     if pid == 0 {
         return Err(BrokerCallError::Rejected(
             "pipe server did not report a process identity".into(),
@@ -1973,10 +1876,8 @@ fn verify_pipe_server(
 
 fn client_pid(pipe: &File) -> Result<u32> {
     let mut pid = 0;
-    unsafe {
-        GetNamedPipeClientProcessId(HANDLE(pipe.as_raw_handle()), &mut pid)
-            .map_err(|error| TmError::platform("named-pipe client PID", error.to_string()))?;
-    }
+    GetNamedPipeClientProcessId(pipe.raw(), &mut pid)
+        .map_err(|error| TmError::platform("named-pipe client PID", error.to_string()))?;
     if pid == 0 {
         return Err(TmError::platform(
             "named-pipe client PID",
@@ -1988,16 +1889,14 @@ fn client_pid(pipe: &File) -> Result<u32> {
 
 fn create_pipe_instance(pipe_name: &str, sddl: &str, first: bool) -> Result<File> {
     let descriptor = security_descriptor(sddl)?;
-    let attributes = SECURITY_ATTRIBUTES {
-        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: descriptor.0.0,
-        bInheritHandle: false.into(),
-    };
+    let attributes = descriptor.attributes();
     let name = wide(pipe_name);
     let mut open_mode = PIPE_ACCESS_DUPLEX.0;
     if first {
         open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE.0;
     }
+    // SAFETY: `name` is NUL-terminated, and `attributes` carries its own size
+    // and points to a descriptor that outlives the call.
     let handle = unsafe {
         CreateNamedPipeW(
             PCWSTR(name.as_ptr()),
@@ -2020,10 +1919,9 @@ fn create_pipe_instance(pipe_name: &str, sddl: &str, first: bool) -> Result<File
         return Err(TmError::platform("CreateNamedPipeW", error.to_string()));
     }
     // SAFETY: `handle` is the fresh, validity-checked result of
-    // `CreateNamedPipeW` above (the invalid case returned early); wrapping it
-    // once in `File` makes the kernel pipe instance and its ACL subject to
-    // ordinary Rust drop — there is no second owner.
-    Ok(unsafe { File::from_raw_handle(handle.0) })
+    // `CreateNamedPipeW` above (the invalid case returned early), so there is
+    // no second owner.
+    Ok(File::from(unsafe { handle::own(handle) }))
 }
 
 /// Every one of the pipe's `PIPE_INSTANCE_CAP` instances is in use.
@@ -2043,7 +1941,9 @@ enum AcceptOutcome {
 }
 
 fn connect_pipe(pipe: &File) -> AcceptOutcome {
-    match unsafe { ConnectNamedPipe(HANDLE(pipe.as_raw_handle()), None) } {
+    // SAFETY: a synchronous pipe needs no `OVERLAPPED`, and this one was
+    // created without `FILE_FLAG_OVERLAPPED`.
+    match unsafe { ConnectNamedPipe(pipe.raw(), None) } {
         Ok(()) => AcceptOutcome::Connected,
         Err(error) if error.code() == ERROR_PIPE_CONNECTED.to_hresult() => AcceptOutcome::Connected,
         // ERROR_NO_DATA means the client end was already closed when we got
@@ -3370,30 +3270,11 @@ pub fn live_pids_for_test() -> std::collections::HashSet<u32> {
 
 /// PIDs that currently exist, from a ToolHelp snapshot (~1 ms).
 fn live_pids() -> std::collections::HashSet<u32> {
-    use windows::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
-        TH32CS_SNAPPROCESS,
-    };
-    let mut pids = std::collections::HashSet::new();
-    unsafe {
-        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
-            return pids;
-        };
-        let mut entry = PROCESSENTRY32W {
-            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
-            ..Default::default()
-        };
-        if Process32FirstW(snapshot, &mut entry).is_ok() {
-            loop {
-                pids.insert(entry.th32ProcessID);
-                if Process32NextW(snapshot, &mut entry).is_err() {
-                    break;
-                }
-            }
-        }
-        let _ = CloseHandle(snapshot);
-    }
-    pids
+    handle::processes()
+        .unwrap_or_default()
+        .iter()
+        .map(|entry| entry.th32ProcessID)
+        .collect()
 }
 
 fn dispatch(
@@ -4224,125 +4105,30 @@ fn gui_command(executable: &Path, args: &[String]) -> String {
 }
 
 fn set_client_redirect_marker(path: Option<&Path>) -> Result<()> {
-    use windows::Win32::System::Registry::{
-        HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
-        RegCreateKeyExW, RegDeleteValueW, RegSetValueExW,
-    };
-
-    let key_path = wide(CLIENT_REGISTRY_KEY);
-    let value_name = wide(CLIENT_REGISTRY_VALUE);
-    unsafe {
-        let mut key = Default::default();
-        let status = RegCreateKeyExW(
-            HKEY_CURRENT_USER,
-            PCWSTR(key_path.as_ptr()),
-            None,
-            PCWSTR::null(),
-            REG_OPTION_NON_VOLATILE,
-            KEY_READ | KEY_WRITE,
-            None,
-            &mut key,
-            None,
-        );
-        if status.is_err() {
-            return Err(TmError::platform(
-                "open core service client marker",
-                format!("{status:?}"),
-            ));
-        }
-        let result = if let Some(path) = path {
-            let value = path_wide(path);
-            let bytes = std::slice::from_raw_parts(value.as_ptr().cast::<u8>(), value.len() * 2);
-            let status =
-                RegSetValueExW(key, PCWSTR(value_name.as_ptr()), None, REG_SZ, Some(bytes));
-            if status.is_err() {
-                Err(TmError::platform(
-                    "write core service client marker",
-                    format!("{status:?}"),
-                ))
-            } else {
-                Ok(())
-            }
-        } else {
-            let status = RegDeleteValueW(key, PCWSTR(value_name.as_ptr()));
-            if status.is_err() && status.0 != ERROR_FILE_NOT_FOUND.0 {
-                Err(TmError::platform(
-                    "delete core service client marker",
-                    format!("{status:?}"),
-                ))
-            } else {
-                Ok(())
-            }
-        };
-        let _ = RegCloseKey(key);
-        result
+    let key = registry::CURRENT_USER
+        .create(CLIENT_REGISTRY_KEY)
+        .map_err(|error| TmError::platform("open core service client marker", error.to_string()))?;
+    match path {
+        Some(path) => key
+            .set_hstring(CLIENT_REGISTRY_VALUE, &path.as_os_str().into())
+            .map_err(|error| {
+                TmError::platform("write core service client marker", error.to_string())
+            }),
+        None => registry::remove_value(&key, CLIENT_REGISTRY_VALUE).map_err(|error| {
+            TmError::platform("delete core service client marker", error.to_string())
+        }),
     }
 }
 
 fn client_redirect_marker() -> Option<PathBuf> {
-    use windows::Win32::System::Registry::{
-        HKEY_CURRENT_USER, KEY_READ, REG_SZ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
-    };
-
-    let key_path = wide(CLIENT_REGISTRY_KEY);
-    let value_name = wide(CLIENT_REGISTRY_VALUE);
-    unsafe {
-        let mut key = Default::default();
-        if RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            PCWSTR(key_path.as_ptr()),
-            None,
-            KEY_READ,
-            &mut key,
-        )
-        .is_err()
-        {
-            return None;
-        }
-        let mut kind = REG_SZ;
-        let mut bytes = 0u32;
-        let size = RegQueryValueExW(
-            key,
-            PCWSTR(value_name.as_ptr()),
-            None,
-            Some(&mut kind),
-            None,
-            Some(&mut bytes),
-        );
-        if size.is_err()
-            || kind != REG_SZ
-            || !(2..=64 * 1024).contains(&bytes)
-            || !bytes.is_multiple_of(2)
-        {
-            let _ = RegCloseKey(key);
-            return None;
-        }
-        let mut data = vec![0u8; bytes as usize];
-        let read = RegQueryValueExW(
-            key,
-            PCWSTR(value_name.as_ptr()),
-            None,
-            Some(&mut kind),
-            Some(data.as_mut_ptr()),
-            Some(&mut bytes),
-        );
-        let _ = RegCloseKey(key);
-        if read.is_err()
-            || kind != REG_SZ
-            || bytes < 2
-            || !bytes.is_multiple_of(2)
-            || bytes as usize > data.len()
-        {
-            return None;
-        }
-        let wide: Vec<u16> = data[..bytes as usize]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|bytes| u16::from_le_bytes(*bytes))
-            .take_while(|character| *character != 0)
-            .collect();
-        (!wide.is_empty()).then(|| PathBuf::from(String::from_utf16_lossy(&wide)))
+    use registry::Text;
+    match registry::text(
+        registry::CURRENT_USER,
+        CLIENT_REGISTRY_KEY,
+        CLIENT_REGISTRY_VALUE,
+    ) {
+        Text::Text(path) if !path.is_empty() => Some(PathBuf::from(path)),
+        _ => None,
     }
 }
 
@@ -4443,15 +4229,7 @@ fn save_service_policy_to(
         let _ = std::fs::remove_file(&temporary);
         return Err(error);
     }
-    let from = path_wide(&temporary);
-    let to = path_wide(destination);
-    if let Err(error) = unsafe {
-        MoveFileExW(
-            PCWSTR(from.as_ptr()),
-            PCWSTR(to.as_ptr()),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    } {
+    if let Err(error) = move_into_place(&temporary, destination) {
         let _ = std::fs::remove_file(&temporary);
         return Err(TmError::platform("write service policy", error.to_string()));
     }
@@ -4459,6 +4237,16 @@ fn save_service_policy_to(
         set_path_security(destination, SERVICE_DATA_SDDL)?;
     }
     Ok(())
+}
+
+/// Replace `destination` with a finished temporary file, on disk before this
+/// returns.
+fn move_into_place(temporary: &Path, destination: &Path) -> windows::core::Result<()> {
+    file::move_file(
+        temporary,
+        Some(destination),
+        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+    )
 }
 
 fn save_service_policy(policy: &ServicePolicy) -> Result<()> {
@@ -4549,16 +4337,8 @@ fn owned_service_log_name(name: &std::ffi::OsStr) -> bool {
 }
 
 fn known_folder(id: &windows::core::GUID) -> Result<PathBuf> {
-    let value = unsafe {
-        windows::Win32::UI::Shell::SHGetKnownFolderPath(id, Default::default(), None)
-            .map_err(|error| TmError::platform("SHGetKnownFolderPath", error.to_string()))?
-    };
-    let path = unsafe { value.to_string() }
-        .map_err(|error| TmError::platform("known folder path", error.to_string()))?;
-    unsafe {
-        windows::Win32::System::Com::CoTaskMemFree(Some(value.0.cast()));
-    }
-    Ok(PathBuf::from(path))
+    file::known_folder(id)
+        .map_err(|error| TmError::platform("SHGetKnownFolderPath", error.to_string()))
 }
 
 fn ensure_elevated(operation: &'static str) -> Result<()> {
@@ -4607,20 +4387,17 @@ fn ensure_secure_directory(path: &Path, sddl: &str) -> Result<()> {
 }
 
 fn set_path_security(path: &Path, sddl: &str) -> Result<()> {
-    let descriptor = security_descriptor(sddl)?;
-    let encoded = path_wide(path);
-    let information = OWNER_SECURITY_INFORMATION
-        | GROUP_SECURITY_INFORMATION
-        | DACL_SECURITY_INFORMATION
-        | PROTECTED_DACL_SECURITY_INFORMATION;
-    let changed = unsafe { SetFileSecurityW(PCWSTR(encoded.as_ptr()), information, descriptor.0) };
-    if !changed.as_bool() {
-        return Err(TmError::platform(
-            "SetFileSecurityW",
-            format!("{}: {}", path.display(), std::io::Error::last_os_error()),
-        ));
-    }
-    Ok(())
+    security_descriptor(sddl)?
+        .apply_to_file(
+            path,
+            OWNER_SECURITY_INFORMATION
+                | GROUP_SECURITY_INFORMATION
+                | DACL_SECURITY_INFORMATION
+                | PROTECTED_DACL_SECURITY_INFORMATION,
+        )
+        .map_err(|error| {
+            TmError::platform("SetFileSecurityW", format!("{}: {error}", path.display()))
+        })
 }
 
 fn pinned_source(path: &Path) -> Result<File> {
@@ -4654,11 +4431,8 @@ fn pinned_source(path: &Path) -> Result<File> {
 
 fn ensure_single_link(file: &File, path: &Path, operation: &'static str) -> Result<()> {
     let mut information = BY_HANDLE_FILE_INFORMATION::default();
-    unsafe {
-        GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut information).map_err(
-            |error| TmError::platform(operation, format!("{}: {error}", path.display())),
-        )?;
-    }
+    GetFileInformationByHandle(file.raw(), &mut information)
+        .map_err(|error| TmError::platform(operation, format!("{}: {error}", path.display())))?;
     if information.nNumberOfLinks != 1 {
         return Err(TmError::platform(
             operation,
@@ -4713,16 +4487,7 @@ fn replace_file_from_pinned_source(source: &Path, destination: &Path, sddl: &str
         let _ = std::fs::remove_file(&temporary);
         return Err(error);
     }
-    let from = path_wide(&temporary);
-    let to = path_wide(destination);
-    let moved = unsafe {
-        MoveFileExW(
-            PCWSTR(from.as_ptr()),
-            PCWSTR(to.as_ptr()),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if let Err(error) = moved {
+    if let Err(error) = move_into_place(&temporary, destination) {
         let _ = std::fs::remove_file(&temporary);
         return Err(TmError::platform(
             "install protected binary",
@@ -4743,52 +4508,15 @@ fn replace_file_from_pinned_source(source: &Path, destination: &Path, sddl: &str
 }
 
 pub(super) fn current_user_sid() -> Result<String> {
-    let mut token = HANDLE::default();
-    unsafe {
-        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)
-            .map_err(|error| TmError::platform("OpenProcessToken", error.to_string()))?;
+    let token = handle::open_process_token(GetCurrentProcess(), TOKEN_QUERY)
+        .map_err(|error| TmError::platform("OpenProcessToken", error.to_string()))?;
+    let value = security::token_user(token.raw())
+        .and_then(|sid| sid.to_text())
+        .map_err(|error| TmError::platform("user SID", error.to_string()))?;
+    if !valid_sid_text(&value) {
+        return Err(TmError::platform("user SID", "converted SID is malformed"));
     }
-    let result = (|| -> Result<String> {
-        let mut required = 0u32;
-        let _ = unsafe { GetTokenInformation(token, TokenUser, None, 0, &mut required) };
-        if required < std::mem::size_of::<TOKEN_USER>() as u32 || required > 64 * 1024 {
-            return Err(TmError::platform(
-                "GetTokenInformation",
-                "invalid token-user buffer size",
-            ));
-        }
-        let word = std::mem::size_of::<usize>();
-        let mut buffer = vec![0usize; (required as usize).div_ceil(word)];
-        unsafe {
-            GetTokenInformation(
-                token,
-                TokenUser,
-                Some(buffer.as_mut_ptr().cast()),
-                required,
-                &mut required,
-            )
-            .map_err(|error| TmError::platform("GetTokenInformation", error.to_string()))?;
-        }
-        let user = unsafe { &*(buffer.as_ptr().cast::<TOKEN_USER>()) };
-        let mut text = PWSTR::null();
-        unsafe {
-            ConvertSidToStringSidW(user.User.Sid, &mut text)
-                .map_err(|error| TmError::platform("ConvertSidToStringSidW", error.to_string()))?;
-        }
-        let value = unsafe { text.to_string() }
-            .map_err(|error| TmError::platform("user SID", error.to_string()))?;
-        unsafe {
-            let _ = LocalFree(Some(HLOCAL(text.0.cast())));
-        }
-        if !valid_sid_text(&value) {
-            return Err(TmError::platform("user SID", "converted SID is malformed"));
-        }
-        Ok(value)
-    })();
-    unsafe {
-        let _ = CloseHandle(token);
-    }
-    result
+    Ok(value)
 }
 
 fn write_manifest(manifest: &BrokerManifest) -> Result<()> {
@@ -4823,15 +4551,7 @@ fn write_manifest(manifest: &BrokerManifest) -> Result<()> {
         let _ = std::fs::remove_file(&temporary);
         return Err(error);
     }
-    let from = path_wide(&temporary);
-    let to = path_wide(&destination);
-    if let Err(error) = unsafe {
-        MoveFileExW(
-            PCWSTR(from.as_ptr()),
-            PCWSTR(to.as_ptr()),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    } {
+    if let Err(error) = move_into_place(&temporary, &destination) {
         let _ = std::fs::remove_file(&temporary);
         return Err(TmError::platform(
             "write broker manifest",
@@ -4869,6 +4589,8 @@ fn set_required_service_privileges(service: &windows_service::service::Service) 
     let info = SERVICE_REQUIRED_PRIVILEGES_INFOW {
         pmszRequiredPrivileges: PWSTR(privileges.as_mut_ptr()),
     };
+    // SAFETY: the structure belongs to this level and points to a doubly
+    // NUL-terminated list; both outlive the call. The service handle is open.
     unsafe {
         ChangeServiceConfig2W(
             SC_HANDLE(service.raw_handle()),
@@ -6377,20 +6099,7 @@ mod tests {
 
         // Open and immediately close a client end, exactly as a cancelled
         // call does.
-        let wide_name = wide(&name);
-        let client = unsafe {
-            CreateFileW(
-                PCWSTR(wide_name.as_ptr()),
-                USER_PIPE_ACCESS,
-                FILE_SHARE_MODE(0),
-                None,
-                OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL,
-                None,
-            )
-        }
-        .expect("client end");
-        unsafe { CloseHandle(client) }.expect("close client end");
+        drop(open_pipe_client(&name).expect("client end"));
 
         assert!(
             matches!(connect_pipe(&pipe), AcceptOutcome::ClientVanished),

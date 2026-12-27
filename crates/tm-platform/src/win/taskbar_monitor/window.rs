@@ -21,18 +21,20 @@ use super::{
     UIA_SETTLE_DELAY_MS, UIA_SETTLE_TIMER_ID,
 };
 use crate::taskbar_monitor::{Action, Config, Metrics};
+use crate::win::win32::api::{
+    GetCurrentThreadId, GetCursorPos, GetForegroundWindow, GetWindowRect, KillTimer, SetTimer,
+    SetWindowPos,
+};
+use crate::win::win32::window::taskbar;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Gdi::{AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION, HDC};
-use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Accessibility::HWINEVENTHOOK;
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GetCursorPos, GetForegroundWindow, GetWindowRect, KillTimer, SWP_NOACTIVATE,
-    SWP_NOOWNERZORDER, SWP_NOSENDCHANGING, SWP_NOZORDER, SetTimer, SetWindowPos, ULW_ALPHA,
+    SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOSENDCHANGING, SWP_NOZORDER, ULW_ALPHA,
     UpdateLayeredWindow,
 };
-use windows::core::w;
 
 pub(super) struct WindowCtx {
     pub(super) hwnd: HWND,
@@ -95,9 +97,7 @@ impl WindowCtx {
 
     pub(super) fn hide_tooltip(&mut self) {
         if !self.hwnd.0.is_null() {
-            unsafe {
-                let _ = KillTimer(Some(self.hwnd), TOOLTIP_TIMER_ID);
-            }
+            let _ = KillTimer(Some(self.hwnd), TOOLTIP_TIMER_ID);
         }
         if let Some(tooltip) = self.tooltip.as_mut() {
             tooltip.hide();
@@ -114,9 +114,7 @@ impl WindowCtx {
             !disk_tooltip(&guard.config, &guard.metrics).is_empty()
         };
         if has_text && !self.hwnd.0.is_null() {
-            unsafe {
-                let _ = SetTimer(Some(self.hwnd), TOOLTIP_TIMER_ID, TOOLTIP_DELAY_MS, None);
-            }
+            let _ = SetTimer(Some(self.hwnd), TOOLTIP_TIMER_ID, TOOLTIP_DELAY_MS);
         }
     }
 
@@ -183,22 +181,13 @@ impl WindowCtx {
             self.last_compact = false;
         }
         if arm_settle && !self.hwnd.0.is_null() {
-            unsafe {
-                let _ = SetTimer(
-                    Some(self.hwnd),
-                    UIA_SETTLE_TIMER_ID,
-                    UIA_SETTLE_DELAY_MS,
-                    None,
-                );
-            }
+            let _ = SetTimer(Some(self.hwnd), UIA_SETTLE_TIMER_ID, UIA_SETTLE_DELAY_MS);
         }
     }
 
     pub(super) fn disarm_fullscreen_exit_recheck(&mut self) {
         if self.fullscreen_recheck_armed && !self.hwnd.0.is_null() {
-            unsafe {
-                let _ = KillTimer(Some(self.hwnd), FULLSCREEN_EXIT_TIMER_ID);
-            }
+            let _ = KillTimer(Some(self.hwnd), FULLSCREEN_EXIT_TIMER_ID);
         }
         self.fullscreen_recheck_armed = false;
         self.fullscreen_recheck_remaining = 0;
@@ -206,7 +195,7 @@ impl WindowCtx {
 
     pub(super) fn excluded_topmost_tids(&self) -> [u32; 3] {
         [
-            unsafe { GetCurrentThreadId() },
+            GetCurrentThreadId(),
             self.tracked_fg_tid,
             self.tracked_tray_tid,
         ]
@@ -232,10 +221,10 @@ impl WindowCtx {
         // Track the active foreground window's thread even when hidden during
         // fullscreen so exiting fullscreen (F11 / Esc / resize) wakes immediately.
         self.sync_foreground_hook();
-        let tray_hwnd = unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }.unwrap_or_default();
+        let tray_hwnd = taskbar();
         self.sync_tray_hook(tray_hwnd);
 
-        let fg_raw = unsafe { GetForegroundWindow() }.0 as isize;
+        let fg_raw = GetForegroundWindow().0 as isize;
         let fg_changed = fg_raw != self.last_fg_hwnd;
         self.last_fg_hwnd = fg_raw;
 
@@ -276,14 +265,11 @@ impl WindowCtx {
                         self.fullscreen_recheck_remaining = FULLSCREEN_EXIT_MAX_RETRIES;
                     }
                     if self.fullscreen_recheck_remaining > 0 && !self.hwnd.0.is_null() {
-                        unsafe {
-                            let _ = SetTimer(
-                                Some(self.hwnd),
-                                FULLSCREEN_EXIT_TIMER_ID,
-                                FULLSCREEN_EXIT_RECHECK_MS,
-                                None,
-                            );
-                        }
+                        let _ = SetTimer(
+                            Some(self.hwnd),
+                            FULLSCREEN_EXIT_TIMER_ID,
+                            FULLSCREEN_EXIT_RECHECK_MS,
+                        );
                         self.fullscreen_recheck_armed = true;
                     } else {
                         self.disarm_fullscreen_exit_recheck();
@@ -614,17 +600,15 @@ impl WindowCtx {
                 }
             }
             if self.last_pos != Some((x, y)) {
-                unsafe {
-                    let _ = SetWindowPos(
-                        self.hwnd,
-                        None,
-                        x,
-                        y,
-                        w,
-                        h,
-                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING,
-                    );
-                }
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    None,
+                    x,
+                    y,
+                    w,
+                    h,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING,
+                );
                 self.last_pos = Some((x, y));
             }
             if let Some((check, rects)) = deferred_occlusion
@@ -776,17 +760,15 @@ impl WindowCtx {
         }
 
         if self.last_pos != Some((x, y)) {
-            unsafe {
-                let _ = SetWindowPos(
-                    self.hwnd,
-                    None,
-                    x,
-                    y,
-                    w,
-                    h,
-                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING,
-                );
-            }
+            let _ = SetWindowPos(
+                self.hwnd,
+                None,
+                x,
+                y,
+                w,
+                h,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING,
+            );
             self.last_pos = Some((x, y));
         }
         if let Some((check, rects)) = deferred_occlusion
@@ -871,6 +853,8 @@ impl WindowCtx {
             SourceConstantAlpha: 255,
             AlphaFormat: AC_SRC_ALPHA as u8,
         };
+        // SAFETY: every pointer comes from a local that outlives the call, and
+        // `src_dc` is a handle the call validates.
         let result = unsafe {
             UpdateLayeredWindow(
                 self.hwnd,
@@ -906,7 +890,7 @@ impl WindowCtx {
 pub(super) fn cursor_inside_window(hwnd: HWND) -> bool {
     let mut cur = POINT::default();
     let mut wr = RECT::default();
-    let ok = unsafe { GetCursorPos(&mut cur).is_ok() && GetWindowRect(hwnd, &mut wr).is_ok() };
+    let ok = GetCursorPos(&mut cur).is_ok() && GetWindowRect(hwnd, &mut wr).is_ok();
     ok && cur.x >= wr.left && cur.x < wr.right && cur.y >= wr.top && cur.y < wr.bottom
 }
 

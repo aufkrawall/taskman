@@ -17,8 +17,9 @@ use std::path::PathBuf;
 
 use windows::Wdk::System::SystemInformation::{NtQuerySystemInformation, SYSTEM_INFORMATION_CLASS};
 use windows::Win32::Foundation::{HANDLE, UNICODE_STRING};
-use windows::Win32::Storage::FileSystem::QueryDosDeviceW;
 use windows::core::PWSTR;
+
+use super::win32::file::dos_devices;
 
 /// `SystemProcessIdInformation`. Not in the `windows` crate's enum, and not
 /// documented beyond "reserved"; the layout below has been stable since
@@ -41,7 +42,7 @@ struct SystemProcessIdInformation {
 /// name it.
 pub(crate) fn of_pid(pid: u32) -> Option<PathBuf> {
     let nt_path = nt_path_of_pid(pid)?;
-    Some(PathBuf::from(dos_path(&nt_path, &device_map())))
+    Some(PathBuf::from(dos_path(&nt_path, &dos_devices())))
 }
 
 /// Raw NT device path of `pid`'s image.
@@ -60,14 +61,20 @@ fn nt_path_of_pid(pid: u32) -> Option<String> {
     let class = SYSTEM_INFORMATION_CLASS(SYSTEM_PROCESS_ID_INFORMATION_CLASS);
     let size = std::mem::size_of::<SystemProcessIdInformation>() as u32;
 
-    let status = unsafe {
-        NtQuerySystemInformation(
-            class,
-            std::ptr::from_mut(&mut info).cast(),
-            size,
-            std::ptr::null_mut(),
-        )
+    let query = |info: &mut SystemProcessIdInformation| {
+        // SAFETY: the pointer and the size describe `info`. The kernel writes
+        // the name to `image_name.Buffer`, which is null or points to
+        // `MaximumLength` writable bytes that outlive the call.
+        unsafe {
+            NtQuerySystemInformation(
+                class,
+                std::ptr::from_mut(info).cast(),
+                size,
+                std::ptr::null_mut(),
+            )
+        }
     };
+    let status = query(&mut info);
     // A zero-length request must come back asking for room. Anything else
     // means the process is gone or the class is unavailable.
     if status.0 != STATUS_INFO_LENGTH_MISMATCH {
@@ -80,14 +87,7 @@ fn nt_path_of_pid(pid: u32) -> Option<String> {
     let mut buffer: Vec<u16> = vec![0; wanted.div_ceil(2)];
     info.image_name.Buffer = PWSTR(buffer.as_mut_ptr());
     info.image_name.Length = 0;
-    let status = unsafe {
-        NtQuerySystemInformation(
-            class,
-            std::ptr::from_mut(&mut info).cast(),
-            size,
-            std::ptr::null_mut(),
-        )
-    };
+    let status = query(&mut info);
     if status.0 != STATUS_SUCCESS {
         return None;
     }
@@ -121,38 +121,6 @@ fn strip_device_prefix<'a>(nt_path: &'a str, device: &str) -> Option<&'a str> {
     (tail.is_empty() || tail.starts_with('\\')).then_some(tail)
 }
 
-/// Drive letter to NT device name for every mounted volume.
-fn device_map() -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    for letter in b'A'..=b'Z' {
-        let dos = format!("{}:", letter as char);
-        let wide: Vec<u16> = dos.encode_utf16().chain(std::iter::once(0)).collect();
-        let mut target = [0u16; 512];
-        let len = unsafe {
-            QueryDosDeviceW(
-                windows::core::PCWSTR(wide.as_ptr()),
-                Some(target.as_mut_slice()),
-            )
-        };
-        if len == 0 {
-            continue;
-        }
-        // The result is a NUL-separated list; only the first entry is the
-        // volume this letter currently resolves to.
-        let device: String = String::from_utf16_lossy(&target[..len as usize])
-            .split('\0')
-            .next()
-            .unwrap_or_default()
-            .to_string();
-        if !device.is_empty() {
-            out.push((device, dos));
-        }
-    }
-    // Longest device name first, so a prefix can never shadow a longer one.
-    out.sort_by_key(|(device, _)| std::cmp::Reverse(device.len()));
-    out
-}
-
 /// Translate an NT image path reported by ETW into the same DOS form the
 /// process/module UI uses.
 ///
@@ -162,7 +130,7 @@ fn device_map() -> Vec<(String, String)> {
 /// is not in the map remains a readable NT path, never a dropped module.
 pub(crate) fn etw_dos_path(nt_path: &str) -> String {
     static DEVICES: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
-    dos_path(nt_path, DEVICES.get_or_init(device_map).as_slice())
+    dos_path(nt_path, DEVICES.get_or_init(dos_devices).as_slice())
 }
 
 /// Cached image paths for the processes no handle can be opened for.
@@ -194,14 +162,14 @@ impl ImagePaths {
         }
         let resolved = nt_path_of_pid(pid).map(|nt_path| {
             if self.devices.is_empty() {
-                self.devices = device_map();
+                self.devices = dos_devices();
             }
             let mut dos = dos_path(&nt_path, &self.devices);
             if dos == nt_path {
                 // A volume mounted since the map was built (a USB disk, a
                 // mounted image). Rebuild once and try again before giving up
                 // and showing the raw device path.
-                self.devices = device_map();
+                self.devices = dos_devices();
                 dos = dos_path(&nt_path, &self.devices);
             }
             PathBuf::from(dos)
@@ -318,38 +286,13 @@ mod tests {
     #[cfg(target_os = "windows")]
     #[test]
     fn a_system_process_is_named_without_a_handle() {
-        use windows::Win32::Foundation::CloseHandle;
-        use windows::Win32::System::Diagnostics::ToolHelp::{
-            CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
-            TH32CS_SNAPPROCESS,
-        };
-
         let mut named = Vec::new();
-        unsafe {
-            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).expect("snapshot");
-            let mut entry = PROCESSENTRY32W {
-                dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
-                ..Default::default()
-            };
-            if Process32FirstW(snapshot, &mut entry).is_ok() {
-                loop {
-                    let end = entry
-                        .szExeFile
-                        .iter()
-                        .position(|c| *c == 0)
-                        .unwrap_or(entry.szExeFile.len());
-                    let name = String::from_utf16_lossy(&entry.szExeFile[..end]);
-                    if name.eq_ignore_ascii_case("wininit.exe")
-                        || name.eq_ignore_ascii_case("services.exe")
-                    {
-                        named.push((entry.th32ProcessID, name));
-                    }
-                    if Process32NextW(snapshot, &mut entry).is_err() {
-                        break;
-                    }
-                }
+        for entry in crate::win::win32::handle::processes().expect("process list") {
+            let name = crate::win::win32::from_wide(&entry.szExeFile);
+            if name.eq_ignore_ascii_case("wininit.exe") || name.eq_ignore_ascii_case("services.exe")
+            {
+                named.push((entry.th32ProcessID, name));
             }
-            let _ = CloseHandle(snapshot);
         }
         assert!(!named.is_empty(), "neither wininit nor services is running");
 

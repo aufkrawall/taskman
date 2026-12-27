@@ -6,12 +6,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use crate::win::win32::api::{GetLastError, SetLastError};
+use crate::win::win32::info::window_attribute;
+use crate::win::win32::module::Library;
+use crate::win::win32::window::{enum_child_windows, enum_windows, send_with_timeout};
+use crate::win::win32::{RawWin32, com, from_wide, handle};
+use std::ops::ControlFlow;
 use windows::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_INVALID_WINDOW_HANDLE, ERROR_SUCCESS, GetLastError, HWND, LPARAM,
-    SetLastError, WPARAM,
+    ERROR_ACCESS_DENIED, ERROR_INVALID_WINDOW_HANDLE, ERROR_SUCCESS, HWND,
 };
-use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
-use windows::core::{s, w};
 
 #[derive(Clone, Default)]
 pub struct WindowOwners {
@@ -164,13 +167,8 @@ fn win_probe_worker(shared: Arc<(Mutex<AsyncWinProbeState>, Condvar)>) {
             let hwnd = HWND(raw as *mut std::ffi::c_void);
             // Skip frames that are already hung so cross-process COM does not
             // stall behind a wedged ApplicationFrameHost.
-            let hung =
-                unsafe { windows::Win32::UI::WindowsAndMessaging::IsHungAppWindow(hwnd).as_bool() };
-            let aumid = if hung {
-                None
-            } else {
-                unsafe { window_app_id(hwnd) }
-            };
+            let hung = crate::win::win32::api::IsHungAppWindow(hwnd).as_bool();
+            let aumid = if hung { None } else { window_app_id(hwnd) };
             resolved_aumids.push((raw, aumid));
         }
 
@@ -198,13 +196,10 @@ fn win_probe_worker(shared: Arc<(Mutex<AsyncWinProbeState>, Condvar)>) {
 pub fn window_owners() -> WindowOwners {
     static ASYNC_PROBE: OnceLock<AsyncWinProbe> = OnceLock::new();
     let mut scan = Scan::default();
-    scan.owners.complete = unsafe {
-        windows::Win32::UI::WindowsAndMessaging::EnumWindows(
-            Some(enum_cb),
-            windows::Win32::Foundation::LPARAM(&mut scan as *mut _ as isize),
-        )
-        .is_ok()
-    };
+    scan.owners.complete = enum_windows(|hwnd| {
+        visit_top_level(&mut scan, hwnd);
+        ControlFlow::Continue(())
+    });
     let sequence = SCAN_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let (not_responding, cached_aumids) = ASYNC_PROBE.get_or_init(AsyncWinProbe::start).exchange(
         std::mem::take(&mut scan.hung_candidates),
@@ -292,9 +287,9 @@ fn window_role(class: &str, cloaked: u32, hosts_core: bool) -> WindowRole {
     WindowRole::AppWindow
 }
 
-unsafe fn window_class(hwnd: HWND) -> String {
+fn window_class(hwnd: HWND) -> String {
     let mut buffer = [0u16; 256];
-    let len = unsafe { windows::Win32::UI::WindowsAndMessaging::GetClassNameW(hwnd, &mut buffer) };
+    let len = crate::win::win32::api::GetClassNameW(hwnd, &mut buffer);
     if len <= 0 {
         return String::new();
     }
@@ -303,20 +298,10 @@ unsafe fn window_class(hwnd: HWND) -> String {
 
 /// Raw `DWMWA_CLOAKED` value; 0 (visible to the compositor) when DWM refuses
 /// the query, so a failed attribute read never hides a window.
-unsafe fn cloaked_state(hwnd: HWND) -> u32 {
-    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+fn cloaked_state(hwnd: HWND) -> u32 {
+    use windows::Win32::Graphics::Dwm::DWMWA_CLOAKED;
 
-    let mut cloaked: u32 = 0;
-    let ok = unsafe {
-        DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_CLOAKED,
-            &mut cloaked as *mut u32 as *mut _,
-            std::mem::size_of::<u32>() as u32,
-        )
-    }
-    .is_ok();
-    if ok { cloaked } else { 0 }
+    window_attribute(hwnd, DWMWA_CLOAKED).unwrap_or(0)
 }
 
 /// Owning PID and `CoreWindow` handle hosted inside an `ApplicationFrameWindow`.
@@ -327,32 +312,18 @@ unsafe fn cloaked_state(hwnd: HWND) -> u32 {
 /// Task Manager names the app the user sees. Targeting the hosted `CoreWindow`
 /// for responsiveness also probes the app's own UI thread rather than the
 /// shared frame broker.
-unsafe fn hosted_app_window(frame: HWND) -> Option<(u32, HWND)> {
-    use windows::Win32::Foundation::LPARAM;
-    use windows::Win32::UI::WindowsAndMessaging::{EnumChildWindows, GetWindowThreadProcessId};
-
-    unsafe extern "system" fn child_cb(child: HWND, lparam: LPARAM) -> windows::core::BOOL {
-        unsafe {
-            if window_class(child).eq_ignore_ascii_case(UWP_CORE_CLASS) {
-                let mut pid = 0u32;
-                GetWindowThreadProcessId(child, Some(&mut pid));
-                if pid != 0 {
-                    *(lparam.0 as *mut Option<(u32, HWND)>) = Some((pid, child));
-                    return windows::core::BOOL(0);
-                }
+fn hosted_app_window(frame: HWND) -> Option<(u32, HWND)> {
+    let mut found = None;
+    enum_child_windows(frame, |child| {
+        if window_class(child).eq_ignore_ascii_case(UWP_CORE_CLASS) {
+            let pid = window_pid(child);
+            if pid != 0 {
+                found = Some((pid, child));
+                return ControlFlow::Break(());
             }
         }
-        windows::core::BOOL(1)
-    }
-
-    let mut found: Option<(u32, HWND)> = None;
-    let _ = unsafe {
-        EnumChildWindows(
-            Some(frame),
-            Some(child_cb),
-            LPARAM(&mut found as *mut Option<(u32, HWND)> as isize),
-        )
-    };
+        ControlFlow::Continue(())
+    });
     found
 }
 
@@ -390,35 +361,27 @@ fn is_interactive_band(class: &str, band: Option<u32>) -> bool {
 fn hung_window_from_ghost_window(hwnd: HWND) -> Option<HWND> {
     type HungWindowFromGhostWindowFn = unsafe extern "system" fn(HWND) -> HWND;
     static FN: OnceLock<Option<HungWindowFromGhostWindowFn>> = OnceLock::new();
-    let get_orig = (*FN.get_or_init(|| unsafe {
-        let Ok(user32) = GetModuleHandleW(w!("user32.dll")) else {
-            return None;
-        };
-        GetProcAddress(user32, s!("HungWindowFromGhostWindow")).map(|p| {
-                std::mem::transmute::<
-                    unsafe extern "system" fn() -> isize,
-                    HungWindowFromGhostWindowFn,
-                >(p)
-            })
+    let get_orig = (*FN.get_or_init(|| {
+        let user32 = Library::loaded("user32.dll").ok()?;
+        // SAFETY: undocumented; takes and returns a window handle.
+        unsafe { user32.export(c"HungWindowFromGhostWindow") }
     }))?;
+    // SAFETY: the signature above; the handle is validated.
     let orig = unsafe { get_orig(hwnd) };
     (!orig.is_invalid() && orig != hwnd).then_some(orig)
 }
 
-unsafe fn window_pid(hwnd: HWND) -> u32 {
+fn window_pid(hwnd: HWND) -> u32 {
     let mut pid = 0u32;
-    unsafe {
-        windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(hwnd, Some(&mut pid));
-    }
+    crate::win::win32::api::GetWindowThreadProcessId(hwnd, Some(&mut pid));
     pid
 }
 
-unsafe fn owner_is_visible(hwnd: HWND) -> bool {
-    use windows::Win32::UI::WindowsAndMessaging::{GW_OWNER, GetWindow, IsWindowVisible};
-    match unsafe { GetWindow(hwnd, GW_OWNER) } {
-        Ok(owner) if !owner.is_invalid() && owner != hwnd => {
-            unsafe { IsWindowVisible(owner) }.as_bool()
-        }
+fn owner_is_visible(hwnd: HWND) -> bool {
+    use crate::win::win32::api::{GetWindow, IsWindowVisible};
+    use windows::Win32::UI::WindowsAndMessaging::GW_OWNER;
+    match GetWindow(hwnd, GW_OWNER) {
+        Ok(owner) if !owner.is_invalid() && owner != hwnd => IsWindowVisible(owner).as_bool(),
         _ => false,
     }
 }
@@ -431,73 +394,69 @@ enum EligibleWindow {
     Ignore,
 }
 
-unsafe fn classify_top_level(hwnd: HWND, allow_cloaked: bool) -> EligibleWindow {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GWL_EXSTYLE, GetWindowLongPtrW, IsWindowVisible,
-    };
+fn classify_top_level(hwnd: HWND, allow_cloaked: bool) -> EligibleWindow {
+    use crate::win::win32::api::{GetWindowLongPtrW, IsWindowVisible};
+    use windows::Win32::UI::WindowsAndMessaging::GWL_EXSTYLE;
 
-    unsafe {
-        if !IsWindowVisible(hwnd).as_bool() {
-            return EligibleWindow::Ignore;
-        }
-        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-        if !is_interactive_style(ex_style)
-            || !is_unowned_or_appwindow(ex_style, owner_is_visible(hwnd))
-        {
-            return EligibleWindow::Ignore;
-        }
-        let class = window_class(hwnd);
-        if should_skip_class(&class) {
-            return EligibleWindow::Ignore;
-        }
-        let hosted = if class.eq_ignore_ascii_case(UWP_FRAME_CLASS) {
-            hosted_app_window(hwnd)
-        } else {
-            None
-        };
-        let cloaked = if allow_cloaked {
-            0
-        } else {
-            cloaked_state(hwnd)
-        };
-        match window_role(&class, cloaked, hosted.is_some()) {
-            WindowRole::AppWindow => {
-                if !is_interactive_band(&class, super::taskbar_monitor::window_band(hwnd)) {
-                    return EligibleWindow::Ignore;
-                }
-                if let Some((pid, core_hwnd)) = hosted {
-                    return EligibleWindow::App {
-                        pid,
-                        probe_hwnd: core_hwnd,
-                    };
-                }
-                let pid = window_pid(hwnd);
-                if pid == 0 {
-                    EligibleWindow::Ignore
-                } else {
-                    EligibleWindow::App {
-                        pid,
-                        probe_hwnd: hwnd,
-                    }
+    if !IsWindowVisible(hwnd).as_bool() {
+        return EligibleWindow::Ignore;
+    }
+    let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+    if !is_interactive_style(ex_style) || !is_unowned_or_appwindow(ex_style, owner_is_visible(hwnd))
+    {
+        return EligibleWindow::Ignore;
+    }
+    let class = window_class(hwnd);
+    if should_skip_class(&class) {
+        return EligibleWindow::Ignore;
+    }
+    let hosted = if class.eq_ignore_ascii_case(UWP_FRAME_CLASS) {
+        hosted_app_window(hwnd)
+    } else {
+        None
+    };
+    let cloaked = if allow_cloaked {
+        0
+    } else {
+        cloaked_state(hwnd)
+    };
+    match window_role(&class, cloaked, hosted.is_some()) {
+        WindowRole::AppWindow => {
+            if !is_interactive_band(&class, super::taskbar_monitor::window_band(hwnd)) {
+                return EligibleWindow::Ignore;
+            }
+            if let Some((pid, core_hwnd)) = hosted {
+                return EligibleWindow::App {
+                    pid,
+                    probe_hwnd: core_hwnd,
+                };
+            }
+            let pid = window_pid(hwnd);
+            if pid == 0 {
+                EligibleWindow::Ignore
+            } else {
+                EligibleWindow::App {
+                    pid,
+                    probe_hwnd: hwnd,
                 }
             }
-            WindowRole::DetachedFrame => {
-                if is_interactive_band(&class, super::taskbar_monitor::window_band(hwnd)) {
-                    EligibleWindow::DetachedFrame(hwnd)
-                } else {
-                    EligibleWindow::Ignore
-                }
-            }
-            WindowRole::HiddenCore => {
-                let pid = window_pid(hwnd);
-                if pid == 0 {
-                    EligibleWindow::Ignore
-                } else {
-                    EligibleWindow::HiddenCore { pid, hwnd }
-                }
-            }
-            WindowRole::Ignore => EligibleWindow::Ignore,
         }
+        WindowRole::DetachedFrame => {
+            if is_interactive_band(&class, super::taskbar_monitor::window_band(hwnd)) {
+                EligibleWindow::DetachedFrame(hwnd)
+            } else {
+                EligibleWindow::Ignore
+            }
+        }
+        WindowRole::HiddenCore => {
+            let pid = window_pid(hwnd);
+            if pid == 0 {
+                EligibleWindow::Ignore
+            } else {
+                EligibleWindow::HiddenCore { pid, hwnd }
+            }
+        }
+        WindowRole::Ignore => EligibleWindow::Ignore,
     }
 }
 
@@ -526,25 +485,13 @@ fn hung_from_probe(outcome: ProbeOutcome) -> bool {
 /// via filtered `PeekMessage` or a transient hitch) still answers and refutes
 /// a false-positive `IsHungAppWindow` report.
 fn probe_window_responds(hwnd: HWND, timeout_ms: u32) -> ProbeOutcome {
-    use windows::Win32::UI::WindowsAndMessaging::{SMTO_BLOCK, SendMessageTimeoutW, WM_NULL};
+    use windows::Win32::UI::WindowsAndMessaging::{SMTO_BLOCK, WM_NULL};
 
-    let mut result: usize = 0;
-    unsafe { SetLastError(ERROR_SUCCESS) };
-    let sent = unsafe {
-        SendMessageTimeoutW(
-            hwnd,
-            WM_NULL,
-            WPARAM(0),
-            LPARAM(0),
-            SMTO_BLOCK,
-            timeout_ms,
-            Some(&mut result),
-        )
-    };
-    if sent.0 != 0 {
+    SetLastError(ERROR_SUCCESS);
+    if send_with_timeout(hwnd, WM_NULL, SMTO_BLOCK, timeout_ms) {
         return ProbeOutcome::Responded;
     }
-    match unsafe { GetLastError() } {
+    match GetLastError() {
         ERROR_ACCESS_DENIED => ProbeOutcome::AccessDenied,
         ERROR_INVALID_WINDOW_HANDLE => ProbeOutcome::InvalidWindow,
         _ => ProbeOutcome::TimedOut,
@@ -600,53 +547,42 @@ fn resolve_hung_candidates(
 /// Only eligible interactive windows reach here; final `not_responding`
 /// membership is verified post-scan via [`resolve_hung_candidates`] and then
 /// debounced by `sampler::NotRespondingHold`.
-unsafe fn record(scan: &mut Scan, pid: u32, hwnd: HWND) {
+fn record(scan: &mut Scan, pid: u32, hwnd: HWND) {
     scan.owners.visible.insert(pid);
-    if unsafe { windows::Win32::UI::WindowsAndMessaging::IsHungAppWindow(hwnd) }.as_bool() {
-        let tid = unsafe {
-            windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(hwnd, None)
-        };
+    if crate::win::win32::api::IsHungAppWindow(hwnd).as_bool() {
+        let tid = crate::win::win32::api::GetWindowThreadProcessId(hwnd, None);
         scan.hung_candidates.push((pid, tid, hwnd));
     }
 }
 
-unsafe extern "system" fn enum_cb(
-    hwnd: HWND,
-    lparam: windows::Win32::Foundation::LPARAM,
-) -> windows::core::BOOL {
-    use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+fn visit_top_level(scan: &mut Scan, hwnd: HWND) {
+    use crate::win::win32::api::IsWindowVisible;
 
-    unsafe {
-        if !IsWindowVisible(hwnd).as_bool() {
-            return windows::core::BOOL(1);
-        }
-
-        // SAFETY: lparam points at our Scan for the duration of EnumWindows.
-        let scan = &mut *(lparam.0 as *mut Scan);
-
-        // Resolve DWM ghost windows back to the underlying hung window so
-        // `dwm.exe` is never blamed while real ghosted hangs remain detectable.
-        if let Some(orig) = hung_window_from_ghost_window(hwnd) {
-            if let EligibleWindow::App { pid, probe_hwnd } = classify_top_level(orig, true) {
-                record(scan, pid, probe_hwnd);
-                note_window(scan, pid, orig);
-            }
-            return windows::core::BOOL(1);
-        }
-
-        match classify_top_level(hwnd, false) {
-            EligibleWindow::App { pid, probe_hwnd } => {
-                record(scan, pid, probe_hwnd);
-                // The top-level window, not the probe target: a Store app's
-                // title and activation belong to its frame.
-                note_window(scan, pid, hwnd);
-            }
-            EligibleWindow::DetachedFrame(frame) => scan.detached_frames.push(frame),
-            EligibleWindow::HiddenCore { pid, hwnd } => scan.hidden_cores.push((pid, hwnd)),
-            EligibleWindow::Ignore => {}
-        }
+    if !IsWindowVisible(hwnd).as_bool() {
+        return;
     }
-    windows::core::BOOL(1)
+
+    // Resolve DWM ghost windows back to the underlying hung window so
+    // `dwm.exe` is never blamed while real ghosted hangs remain detectable.
+    if let Some(orig) = hung_window_from_ghost_window(hwnd) {
+        if let EligibleWindow::App { pid, probe_hwnd } = classify_top_level(orig, true) {
+            record(scan, pid, probe_hwnd);
+            note_window(scan, pid, orig);
+        }
+        return;
+    }
+
+    match classify_top_level(hwnd, false) {
+        EligibleWindow::App { pid, probe_hwnd } => {
+            record(scan, pid, probe_hwnd);
+            // The top-level window, not the probe target: a Store app's
+            // title and activation belong to its frame.
+            note_window(scan, pid, hwnd);
+        }
+        EligibleWindow::DetachedFrame(frame) => scan.detached_frames.push(frame),
+        EligibleWindow::HiddenCore { pid, hwnd } => scan.hidden_cores.push((pid, hwnd)),
+        EligibleWindow::Ignore => {}
+    }
 }
 
 /// "Switch to": bring `pid`'s top-level window `handle` to the foreground.
@@ -657,33 +593,29 @@ unsafe extern "system" fn enum_cb(
 /// never block the caller. TaskMan is the foreground process while its menu
 /// is used, which is what allows `SetForegroundWindow` to succeed.
 pub fn switch_to_window(pid: u32, handle: u64) -> tm_core::error::Result<()> {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        IsIconic, IsWindow, SW_RESTORE, SetForegroundWindow, ShowWindowAsync,
-    };
+    use crate::win::win32::api::{IsIconic, IsWindow, SetForegroundWindow, ShowWindowAsync};
+    use windows::Win32::UI::WindowsAndMessaging::SW_RESTORE;
     let hwnd = HWND(handle as usize as *mut std::ffi::c_void);
-    // SAFETY: every call below validates the handle itself; nothing is
-    // dereferenced.
-    unsafe {
-        let owned = handle != 0
-            && IsWindow(Some(hwnd)).as_bool()
-            && (window_pid(hwnd) == pid
-                || hosted_app_window(hwnd).is_some_and(|(app, _)| app == pid)
-                || frame_claims_app(hwnd, pid));
-        if !owned {
-            return Err(tm_core::TmError::platform(
-                "switch to window",
-                "the window was closed",
-            ));
-        }
-        if IsIconic(hwnd).as_bool() {
-            let _ = ShowWindowAsync(hwnd, SW_RESTORE);
-        }
-        if !SetForegroundWindow(hwnd).as_bool() {
-            return Err(tm_core::TmError::platform(
-                "switch to window",
-                "Windows did not bring the window to the foreground",
-            ));
-        }
+    // Every call below validates the handle itself.
+    let owned = handle != 0
+        && IsWindow(Some(hwnd)).as_bool()
+        && (window_pid(hwnd) == pid
+            || hosted_app_window(hwnd).is_some_and(|(app, _)| app == pid)
+            || frame_claims_app(hwnd, pid));
+    if !owned {
+        return Err(tm_core::TmError::platform(
+            "switch to window",
+            "the window was closed",
+        ));
+    }
+    if IsIconic(hwnd).as_bool() {
+        let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+    }
+    if !SetForegroundWindow(hwnd).as_bool() {
+        return Err(tm_core::TmError::platform(
+            "switch to window",
+            "Windows did not bring the window to the foreground",
+        ));
     }
     Ok(())
 }
@@ -694,10 +626,10 @@ pub fn switch_to_window(pid: u32, handle: u64) -> tm_core::error::Result<()> {
 /// never sends a message. `GetWindowTextW` would send `WM_GETTEXT` to
 /// TaskMan's own window, from this sampler thread to the UI thread, which can
 /// then stall the scan for as long as the UI thread is busy.
-unsafe fn note_window(scan: &mut Scan, pid: u32, top: HWND) {
-    use windows::Win32::UI::WindowsAndMessaging::InternalGetWindowText;
+fn note_window(scan: &mut Scan, pid: u32, top: HWND) {
+    use crate::win::win32::api::InternalGetWindowText;
     let mut buffer = [0u16; 512];
-    let len = unsafe { InternalGetWindowText(top, &mut buffer) };
+    let len = InternalGetWindowText(top, &mut buffer);
     let len = usize::try_from(len).unwrap_or(0).min(buffer.len());
     scan.owners
         .windows
@@ -741,12 +673,12 @@ fn pair_minimized_views(scan: &mut Scan, cached_aumids: &HashMap<isize, Option<S
     let paired = paired_app_frames(&frames, &scan.hidden_cores, process_app_id);
     for (pid, hwnd) in std::mem::take(&mut scan.hidden_cores) {
         if paired.contains_key(&pid) {
-            unsafe { record(scan, pid, hwnd) };
+            record(scan, pid, hwnd);
         }
     }
     for (pid, frames) in paired {
         for frame in frames {
-            unsafe { note_window(scan, pid, frame) };
+            note_window(scan, pid, frame);
         }
     }
 }
@@ -779,48 +711,26 @@ fn paired_app_frames(
 /// Whether `frame` is an `ApplicationFrameWindow` that shows `pid`'s app while
 /// the view is detached (minimized): the frame carries the app's user model id.
 /// A hung frame is not asked; its property store is a cross-process call.
-unsafe fn frame_claims_app(frame: HWND, pid: u32) -> bool {
-    unsafe {
-        if !window_class(frame).eq_ignore_ascii_case(UWP_FRAME_CLASS)
-            || windows::Win32::UI::WindowsAndMessaging::IsHungAppWindow(frame).as_bool()
-        {
-            return false;
-        }
-        let Some(app) = process_app_id(pid) else {
-            return false;
-        };
-        ensure_com();
-        window_app_id(frame).is_some_and(|id| id == app)
+fn frame_claims_app(frame: HWND, pid: u32) -> bool {
+    if !window_class(frame).eq_ignore_ascii_case(UWP_FRAME_CLASS)
+        || crate::win::win32::api::IsHungAppWindow(frame).as_bool()
+    {
+        return false;
     }
+    let Some(app) = process_app_id(pid) else {
+        return false;
+    };
+    ensure_com();
+    window_app_id(frame).is_some_and(|id| id == app)
 }
 
-thread_local! {
-    /// COM apartment for the shell property store below. The sampling thread
-    /// has none of its own, and a thread that already is in one answers
-    /// `RPC_E_CHANGED_MODE`, which serves just as well — so the result is
-    /// deliberately ignored. Never uninitialized: the apartment lasts as long
-    /// as the thread that opened it.
-    static COM_READY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
+/// COM for the shell property store below. The sampling thread has none of its
+/// own; one that a thread already has serves just as well.
 fn ensure_com() {
-    COM_READY.with(|ready| {
-        if !ready.get() {
-            unsafe {
-                let _ = windows::Win32::System::Com::CoInitializeEx(
-                    None,
-                    windows::Win32::System::Com::COINIT_MULTITHREADED,
-                );
-            }
-            ready.set(true);
-        }
-    });
+    com::ensure(windows::Win32::System::Com::COINIT_MULTITHREADED);
 }
 
-/// Application user model id the shell attached to a window, lowercased
-/// (`AppUserModelID`s are case-insensitive). `None` when the window carries
-/// none, which is the normal answer for every non-packaged window.
-unsafe fn window_app_id(hwnd: HWND) -> Option<String> {
+fn window_app_id(hwnd: HWND) -> Option<String> {
     use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
     use windows::Win32::System::Com::CoTaskMemFree;
     use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
@@ -828,6 +738,8 @@ unsafe fn window_app_id(hwnd: HWND) -> Option<String> {
         IPropertyStore, SHGetPropertyStoreForWindow,
     };
 
+    // SAFETY: a live property store. `text` is a NUL-terminated string that
+    // the caller frees, after it has been copied.
     unsafe {
         let store: IPropertyStore = SHGetPropertyStoreForWindow(hwnd).ok()?;
         let value = store.GetValue(&PKEY_AppUserModel_ID).ok()?;
@@ -842,34 +754,33 @@ unsafe fn window_app_id(hwnd: HWND) -> Option<String> {
 /// Application user model id of a packaged process, lowercased. `None` for
 /// every ordinary desktop process (`APPMODEL_ERROR_NO_APPLICATION`).
 fn process_app_id(pid: u32) -> Option<String> {
-    use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS};
     use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
-    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    use windows::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION;
 
-    unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        // Application user model ids stay well below this; a longer one is
-        // reported as no match instead of being queried a second time.
-        let mut len = 512u32;
-        let mut buffer = vec![0u16; len as usize];
-        let status = GetApplicationUserModelId(
-            handle,
+    let process = handle::open_process(PROCESS_QUERY_LIMITED_INFORMATION, pid).ok()?;
+    // Application user model ids stay well below this; a longer one is
+    // reported as no match instead of being queried a second time.
+    let mut buffer = [0u16; 512];
+    let mut len = buffer.len() as u32;
+    // SAFETY: `len` is the size of `buffer` in UTF-16 units.
+    let status = unsafe {
+        GetApplicationUserModelId(
+            process.raw(),
             &mut len,
             Some(windows::core::PWSTR(buffer.as_mut_ptr())),
-        );
-        let _ = CloseHandle(handle);
-        if status != ERROR_SUCCESS {
-            return None;
-        }
-        // `len` counts the terminating NUL.
-        let id = String::from_utf16_lossy(&buffer[..(len as usize).saturating_sub(1)]);
-        (!id.is_empty()).then(|| id.to_ascii_lowercase())
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return None;
     }
+    let id = from_wide(&buffer);
+    (!id.is_empty()).then(|| id.to_ascii_lowercase())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::win::win32::window::{OwnedWindow, WindowSpec};
 
     fn hwnd(raw: usize) -> HWND {
         HWND(raw as *mut std::ffi::c_void)
@@ -1151,43 +1062,25 @@ mod tests {
         );
     }
 
-    struct OwnedHwnd(HWND);
-    impl Drop for OwnedHwnd {
-        fn drop(&mut self) {
-            unsafe {
-                let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(self.0);
-            }
-        }
-    }
-
     fn create_test_popup(
         ex_style: windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE,
         visible: bool,
         owner: Option<HWND>,
-    ) -> OwnedHwnd {
-        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, WS_POPUP, WS_VISIBLE};
+    ) -> OwnedWindow {
+        use windows::Win32::UI::WindowsAndMessaging::{WS_POPUP, WS_VISIBLE};
         let mut style = WS_POPUP;
         if visible {
             style |= WS_VISIBLE;
         }
-        let handle = unsafe {
-            CreateWindowExW(
-                ex_style,
-                w!("STATIC"),
-                w!("tm-enum-test"),
-                style,
-                0,
-                0,
-                16,
-                16,
-                owner,
-                None,
-                None,
-                None,
-            )
-        }
-        .expect("create test window");
-        OwnedHwnd(handle)
+        OwnedWindow::create(&WindowSpec {
+            class: "STATIC",
+            title: "tm-enum-test",
+            ex_style,
+            style,
+            place: [0, 0, 16, 16],
+            owner,
+        })
+        .expect("create test window")
     }
 
     #[test]
@@ -1202,74 +1095,67 @@ mod tests {
         let noactivate = create_test_popup(WS_EX_NOACTIVATE, true, None);
         let tool = create_test_popup(WS_EX_TOOLWINDOW, true, None);
         let noactivate_app = create_test_popup(WS_EX_NOACTIVATE | WS_EX_APPWINDOW, true, None);
-        let owned_visible = create_test_popup(WINDOW_EX_STYLE(0), true, Some(visible_owner.0));
-        let owned_app = create_test_popup(WS_EX_APPWINDOW, true, Some(visible_owner.0));
-        let owned_hidden = create_test_popup(WINDOW_EX_STYLE(0), true, Some(hidden_owner.0));
+        let owned_visible = create_test_popup(WINDOW_EX_STYLE(0), true, Some(visible_owner.hwnd()));
+        let owned_app = create_test_popup(WS_EX_APPWINDOW, true, Some(visible_owner.hwnd()));
+        let owned_hidden = create_test_popup(WINDOW_EX_STYLE(0), true, Some(hidden_owner.hwnd()));
 
-        unsafe {
-            assert_eq!(
-                classify_top_level(visible_owner.0, false),
-                EligibleWindow::App {
-                    pid: me,
-                    probe_hwnd: visible_owner.0,
-                }
-            );
-            assert_eq!(
-                classify_top_level(noactivate.0, false),
-                EligibleWindow::Ignore
-            );
-            assert_eq!(classify_top_level(tool.0, false), EligibleWindow::Ignore);
-            assert_eq!(
-                classify_top_level(noactivate_app.0, false),
-                EligibleWindow::App {
-                    pid: me,
-                    probe_hwnd: noactivate_app.0,
-                }
-            );
-            assert_eq!(
-                classify_top_level(owned_visible.0, false),
-                EligibleWindow::Ignore
-            );
-            assert_eq!(
-                classify_top_level(owned_app.0, false),
-                EligibleWindow::App {
-                    pid: me,
-                    probe_hwnd: owned_app.0,
-                }
-            );
-            assert_eq!(
-                classify_top_level(owned_hidden.0, false),
-                EligibleWindow::App {
-                    pid: me,
-                    probe_hwnd: owned_hidden.0,
-                }
-            );
-        }
+        assert_eq!(
+            classify_top_level(visible_owner.hwnd(), false),
+            EligibleWindow::App {
+                pid: me,
+                probe_hwnd: visible_owner.hwnd(),
+            }
+        );
+        assert_eq!(
+            classify_top_level(noactivate.hwnd(), false),
+            EligibleWindow::Ignore
+        );
+        assert_eq!(
+            classify_top_level(tool.hwnd(), false),
+            EligibleWindow::Ignore
+        );
+        assert_eq!(
+            classify_top_level(noactivate_app.hwnd(), false),
+            EligibleWindow::App {
+                pid: me,
+                probe_hwnd: noactivate_app.hwnd(),
+            }
+        );
+        assert_eq!(
+            classify_top_level(owned_visible.hwnd(), false),
+            EligibleWindow::Ignore
+        );
+        assert_eq!(
+            classify_top_level(owned_app.hwnd(), false),
+            EligibleWindow::App {
+                pid: me,
+                probe_hwnd: owned_app.hwnd(),
+            }
+        );
+        assert_eq!(
+            classify_top_level(owned_hidden.hwnd(), false),
+            EligibleWindow::App {
+                pid: me,
+                probe_hwnd: owned_hidden.hwnd(),
+            }
+        );
     }
 
     #[test]
     fn real_probe_distinguishes_pumping_from_blocked_window_threads() {
-        use windows::Win32::Foundation::CloseHandle;
-        use windows::Win32::System::Threading::{
-            CreateEventW, GetCurrentThreadId, INFINITE, SetEvent, WaitForSingleObject,
-        };
-        use windows::Win32::UI::WindowsAndMessaging::{
-            DispatchMessageW, GetMessageW, MSG, PostThreadMessageW, TranslateMessage,
-            WINDOW_EX_STYLE, WM_QUIT,
-        };
+        use crate::win::win32::api::{GetCurrentThreadId, SetEvent, WaitForSingleObject};
+        use crate::win::win32::window::{Message, post_to_thread};
+        use windows::Win32::System::Threading::INFINITE;
+        use windows::Win32::UI::WindowsAndMessaging::{WINDOW_EX_STYLE, WM_QUIT};
 
         // 1. Live pumping message loop responds immediately to `WM_NULL`.
         let (tx, rx) = std::sync::mpsc::channel();
         let pumping_handle = std::thread::spawn(move || {
             let win = create_test_popup(WINDOW_EX_STYLE(0), false, None);
-            let tid = unsafe { GetCurrentThreadId() };
-            tx.send((win.0.0 as isize, tid)).unwrap();
-            let mut msg = MSG::default();
-            while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
-                unsafe {
-                    let _ = TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
-                }
+            let tid = GetCurrentThreadId();
+            tx.send((win.hwnd().0 as isize, tid)).unwrap();
+            while let Some(msg) = Message::wait() {
+                msg.dispatch();
             }
         });
         let (pump_raw, pump_tid) = rx.recv().unwrap();
@@ -1278,37 +1164,24 @@ mod tests {
             probe_window_responds(pump_hwnd, 200),
             ProbeOutcome::Responded
         );
-        unsafe {
-            let _ = PostThreadMessageW(pump_tid, WM_QUIT, WPARAM(0), LPARAM(0));
-        }
+        let _ = post_to_thread(pump_tid, WM_QUIT, 0);
         pumping_handle.join().unwrap();
 
         // 2. Blocked window thread that does not pump times out at `WM_NULL`.
-        struct OwnedEvent(windows::Win32::Foundation::HANDLE);
-        impl Drop for OwnedEvent {
-            fn drop(&mut self) {
-                unsafe {
-                    let _ = CloseHandle(self.0);
-                }
-            }
-        }
-        let event = OwnedEvent(unsafe { CreateEventW(None, true, false, None) }.unwrap());
-        let event_isize = event.0.0 as isize;
+        let event = Arc::new(handle::create_event(true, false).unwrap());
+        let blocked_until = Arc::clone(&event);
         let (tx_hung, rx_hung) = std::sync::mpsc::channel();
 
         let blocked_handle = std::thread::spawn(move || {
             let win = create_test_popup(WINDOW_EX_STYLE(0), false, None);
-            tx_hung.send(win.0.0 as isize).unwrap();
-            let ev = windows::Win32::Foundation::HANDLE(event_isize as *mut std::ffi::c_void);
-            let _ = unsafe { WaitForSingleObject(ev, INFINITE) };
+            tx_hung.send(win.hwnd().0 as isize).unwrap();
+            let _ = WaitForSingleObject(blocked_until.raw(), INFINITE);
         });
 
         let hung_raw = rx_hung.recv().unwrap();
         let hung_hwnd = HWND(hung_raw as *mut std::ffi::c_void);
         assert_eq!(probe_window_responds(hung_hwnd, 40), ProbeOutcome::TimedOut);
-        unsafe {
-            let _ = SetEvent(event.0);
-        }
+        let _ = SetEvent(event.raw());
         blocked_handle.join().unwrap();
     }
 }

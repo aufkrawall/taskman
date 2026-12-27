@@ -52,6 +52,7 @@ pub fn render(
     fg: [u8; 3],
     antialias: Antialias,
 ) -> windows::core::Result<Vec<u32>> {
+    // SAFETY: no arguments that could be wrong.
     let factory: IDWriteFactory1 = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }?;
     let face = system_face(&factory)?;
 
@@ -62,6 +63,7 @@ pub fn render(
         "one advance per character"
     );
     let mut glyphs = vec![0u16; codepoints.len()];
+    // SAFETY: both arrays are as long as the count.
     unsafe {
         face.GetGlyphIndices(
             codepoints.as_ptr(),
@@ -70,6 +72,7 @@ pub fn render(
         )
     }?;
     // Gamma 1.8, contrast 0.5 for ClearType and 1.0 for grayscale, ClearType level 1.
+    // SAFETY: takes numbers only.
     let params = unsafe {
         factory.CreateCustomRenderingParams(
             1.8,
@@ -82,7 +85,9 @@ pub fn render(
     }?;
 
     let bitmap = Bitmap::new(width, height)?;
+    // SAFETY: no options.
     let d2d: ID2D1Factory = unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }?;
+    // SAFETY: the properties are only read.
     let target = unsafe {
         d2d.CreateDCRenderTarget(&D2D1_RENDER_TARGET_PROPERTIES {
             r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
@@ -111,6 +116,7 @@ pub fn render(
         isSideways: BOOL(0),
         bidiLevel: 0,
     };
+    // SAFETY: the DC and everything the glyph run points to outlive the drawing.
     let drawn = unsafe {
         target
             .BindDC(
@@ -168,12 +174,15 @@ impl Bitmap {
             ..Default::default()
         };
         let mut bits = std::ptr::null_mut();
+        // SAFETY: no DC to be compatible with means the screen.
         let dc = unsafe { CreateCompatibleDC(None) };
+        // SAFETY: a new bitmap, and `bits` receives its pixels' address.
         let bitmap = match unsafe {
             CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0)
         } {
             Ok(bitmap) => bitmap,
             Err(error) => {
+                // SAFETY: created above and not used again.
                 let _ = unsafe { DeleteDC(dc) };
                 return Err(error);
             }
@@ -181,6 +190,7 @@ impl Bitmap {
         Ok(Self {
             dc,
             bitmap,
+            // SAFETY: both were created above.
             previous: unsafe { SelectObject(dc, HGDIOBJ(bitmap.0)) },
             bits: bits.cast(),
             len: (width * height) as usize,
@@ -199,6 +209,7 @@ impl Bitmap {
 
 impl Drop for Bitmap {
     fn drop(&mut self) {
+        // SAFETY: all three belong to this value and are not used after it.
         unsafe {
             SelectObject(self.dc, self.previous);
             let _ = DeleteObject(HGDIOBJ(self.bitmap.0));
@@ -211,6 +222,7 @@ impl Drop for Bitmap {
 /// Segoe UI.
 fn system_face(factory: &IDWriteFactory1) -> windows::core::Result<IDWriteFontFace> {
     let mut collection: Option<IDWriteFontCollection> = None;
+    // SAFETY: writes one interface.
     unsafe { factory.GetSystemFontCollection(&mut collection, false) }?;
     let collection = collection.ok_or_else(windows::core::Error::empty)?;
     face_in(&collection, w!("Segoe UI Variable Text"))
@@ -223,11 +235,14 @@ fn face_in(
 ) -> windows::core::Result<IDWriteFontFace> {
     let mut index = 0u32;
     let mut exists = BOOL(0);
+    // SAFETY: the name is a literal, and the outputs are live.
     unsafe { collection.FindFamilyName(family, &mut index, &mut exists) }?;
     if !exists.as_bool() {
         return Err(windows::core::Error::empty());
     }
+    // SAFETY: the collection checks the index.
     let family = unsafe { collection.GetFontFamily(index) }?;
+    // SAFETY: takes numbers only.
     let font = unsafe {
         family.GetFirstMatchingFont(
             DWRITE_FONT_WEIGHT_NORMAL,
@@ -235,5 +250,6 @@ fn face_in(
             DWRITE_FONT_STYLE_NORMAL,
         )
     }?;
+    // SAFETY: no arguments.
     unsafe { font.CreateFontFace() }
 }

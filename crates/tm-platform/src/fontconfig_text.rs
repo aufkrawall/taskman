@@ -359,38 +359,25 @@ fn run_command_bounded(
 }
 
 #[cfg(target_os = "linux")]
-fn capture_to_deadline<R: std::os::fd::AsRawFd>(
+fn capture_to_deadline<R: std::os::fd::AsFd>(
     reader: &mut R,
     deadline: std::time::Instant,
     output_limit: usize,
 ) -> Option<Vec<u8>> {
-    let fd = reader.as_raw_fd();
+    use rustix::event::PollFlags;
+    use rustix::io::Errno;
     let mut output = Vec::new();
     loop {
         let now = std::time::Instant::now();
         if now >= deadline {
             return None;
         }
-        let remaining_ms = deadline
-            .saturating_duration_since(now)
-            .as_millis()
-            .clamp(1, i32::MAX as u128) as i32;
-        let mut pollfd = libc::pollfd {
-            fd,
-            events: libc::POLLIN | libc::POLLHUP | libc::POLLERR,
-            revents: 0,
-        };
-        // SAFETY: `pollfd` points to one initialized descriptor for the duration of the
-        // call, and the timeout is bounded.
-        let ready = unsafe { libc::poll(&mut pollfd, 1, remaining_ms) };
-        if ready < 0 {
-            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-                continue;
-            }
-            return None;
-        }
-        if ready == 0 {
-            return None;
+        let events = PollFlags::IN | PollFlags::HUP | PollFlags::ERR;
+        match crate::linux::sys::wait(&*reader, events, deadline - now) {
+            Ok(ready) if ready.is_empty() => return None,
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
         }
 
         let remaining_output = output_limit.saturating_add(1).saturating_sub(output.len());
@@ -399,19 +386,12 @@ fn capture_to_deadline<R: std::os::fd::AsRawFd>(
         }
         let mut chunk = [0u8; 4096];
         let want = remaining_output.min(chunk.len());
-        // SAFETY: `chunk` is writable for `want` bytes and the descriptor is owned by
-        // `reader`; `poll` reported it ready.
-        let read = unsafe { libc::read(fd, chunk.as_mut_ptr().cast(), want) };
-        if read < 0 {
-            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-                continue;
-            }
-            return None;
+        match rustix::io::read(&*reader, &mut chunk[..want]) {
+            Ok(0) => return Some(output),
+            Ok(read) => output.extend_from_slice(&chunk[..read]),
+            Err(Errno::INTR) => continue,
+            Err(_) => return None,
         }
-        if read == 0 {
-            return Some(output);
-        }
-        output.extend_from_slice(&chunk[..read as usize]);
         if output.len() > output_limit {
             return None;
         }
@@ -471,17 +451,16 @@ impl PollBackoff {
 /// kernels or seccomp profiles without `pidfd_open` fall back to the caller's backoff.
 struct ChildWaiter {
     #[cfg(target_os = "linux")]
-    pidfd: Option<libc::c_int>,
+    pidfd: Option<std::os::fd::OwnedFd>,
 }
 
 impl ChildWaiter {
     #[cfg(target_os = "linux")]
     fn new(child: &std::process::Child) -> Self {
-        // SAFETY: `pidfd_open` only reads the pid; a negative result means the kernel or a
-        // seccomp profile refused it, which is not an error for this caller.
-        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id() as libc::pid_t, 0) };
+        // None means the kernel or a seccomp profile refused it, which is not an error for
+        // this caller.
         Self {
-            pidfd: (fd >= 0).then_some(fd as libc::c_int),
+            pidfd: crate::linux::sys::exit_descriptor(child.id()),
         }
     }
 
@@ -504,22 +483,14 @@ impl ChildWaiter {
     /// turn the park back into the spin it replaced.
     #[cfg(target_os = "linux")]
     fn wait_on_child(&self, remaining: std::time::Duration) -> bool {
-        self.pidfd.is_some_and(|fd| poll_child_exit(fd, remaining))
+        self.pidfd
+            .as_ref()
+            .is_some_and(|fd| poll_child_exit(fd, remaining))
     }
 
     #[cfg(not(target_os = "linux"))]
     fn wait_on_child(&self, _remaining: std::time::Duration) -> bool {
         false
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl Drop for ChildWaiter {
-    fn drop(&mut self) {
-        if let Some(fd) = self.pidfd {
-            // SAFETY: `fd` is the descriptor `new` opened and nothing else owns it.
-            let _ = unsafe { libc::close(fd) };
-        }
     }
 }
 
@@ -532,23 +503,10 @@ impl Drop for ChildWaiter {
 /// and a refused capability as `POLLERR`, both with a positive return value, so any other
 /// readiness has to fall back to the backoff as well.
 #[cfg(target_os = "linux")]
-fn poll_child_exit(fd: libc::c_int, remaining: std::time::Duration) -> bool {
-    let timeout_ms = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
-    let mut pollfd = libc::pollfd {
-        fd,
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    // SAFETY: `pollfd` describes one live descriptor for the duration of the call and the
-    // timeout is bounded; a timeout or an interrupted call just re-enters the caller's loop.
-    let ready = unsafe { libc::poll(&mut pollfd, 1, timeout_ms) };
-    if ready < 0 {
-        return false;
-    }
-    if ready == 0 {
-        return true;
-    }
-    pollfd.revents & libc::POLLIN != 0
+fn poll_child_exit(fd: &std::os::fd::OwnedFd, remaining: std::time::Duration) -> bool {
+    use rustix::event::PollFlags;
+    crate::linux::sys::wait(fd, PollFlags::IN, remaining)
+        .is_ok_and(|ready| ready.is_empty() || ready.contains(PollFlags::IN))
 }
 
 #[cfg(target_os = "linux")]

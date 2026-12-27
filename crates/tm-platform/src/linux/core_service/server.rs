@@ -44,22 +44,21 @@
 //! is invented: an unreadable field stays `None`, never a fabricated zero.
 
 use std::collections::HashSet;
-use std::ffi::CString;
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::ffi::OsStrExt;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::actions::{
     ConnectionProtocol, FileIoAccountingState, ServiceAction, TcpState, ThreadState,
 };
+use crate::linux::sys;
 use crate::linux_core_service::{
     ACTION_DEADLINE_MS, ActionRequest, ClientImage, DUMP_DEADLINE_MS, INSTALL_ROOT,
     InstalledClient, MANIFEST_PATH, MAX_MANIFEST_BYTES, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES,
@@ -73,6 +72,9 @@ use crate::linux_core_service::{
 };
 use crate::linux_sensors::SensorSnapshot;
 use crate::linux_telemetry;
+use rustix::event::{PollFd, PollFlags};
+use rustix::io::Errno;
+use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
 use tm_core::error::TmError;
 use tm_core::model::{DumpType, PriorityClass};
 
@@ -131,7 +133,7 @@ const CLIENT_REFRESH_WINDOW_MS: u64 = 30_000;
 const ACCEPT_RESOURCE_BACKOFF: Duration = Duration::from_millis(20);
 
 /// How long the self-check waits for its one probe connection.
-const SOCKET_PROBE_TIMEOUT_MS: i32 = 1_000;
+const SOCKET_PROBE_TIMEOUT: Duration = Duration::from_millis(1_000);
 
 /// A listener that cannot accept this many times in a row is broken (not busy:
 /// a full queue does not fail `accept`), so the failure stops being invisible.
@@ -177,8 +179,7 @@ const BROKER_WARNING_WINDOW_MS: u64 = 5_000;
 /// only satisfiable by uid 0 or by that explicit manifest exemption. Passing
 /// `--dev` means being root already, so it cannot widen anyone's privileges.
 pub fn run_service(dev: bool) -> Result<(), String> {
-    // SAFETY: geteuid has no preconditions and cannot fail.
-    let uid = unsafe { libc::geteuid() };
+    let uid = rustix::process::geteuid().as_raw();
     if uid != 0 {
         return Err(format!(
             "the Linux core service must run as root (euid 0), this process has uid {uid}"
@@ -299,7 +300,7 @@ pub fn run_service(dev: bool) -> Result<(), String> {
         "linux core service listening"
     );
 
-    let result = accept_loop(&listener, wake_fd, &state, &work_tx);
+    let result = accept_loop(&listener, wake_fd.as_fd(), &state, &work_tx);
     // Dropping the only sender ends both workers' `recv`, so a clean stop does
     // not abandon a privileged thread mid-flight.
     drop(work_tx);
@@ -392,10 +393,8 @@ pub fn selfcheck() -> Result<String, String> {
         "protocol": PROTOCOL_VERSION,
         "service_version": SERVICE_VERSION,
         "pid": std::process::id(),
-        // SAFETY: getuid/geteuid have no preconditions and cannot fail.
-        "uid": unsafe { libc::getuid() },
-        // SAFETY: as above.
-        "euid": unsafe { libc::geteuid() },
+        "uid": rustix::process::getuid().as_raw(),
+        "euid": rustix::process::geteuid().as_raw(),
         "manifest": manifest_json,
         "install": install_json,
         "socket": {
@@ -938,8 +937,7 @@ impl ServiceState {
             pid: std::process::id(),
             // The broker's real uid, not the peer's: this describes the service
             // that answered.
-            // SAFETY: getuid has no preconditions and cannot fail.
-            uid: unsafe { libc::getuid() },
+            uid: rustix::process::getuid().as_raw(),
             started_unix_s: self.started_unix_s,
             uptime_s: self.started.elapsed().as_secs(),
             socket: SOCKET_PATH.to_string(),
@@ -1004,26 +1002,11 @@ fn load_manifest() -> Result<Manifest, String> {
 
 /// Read a root-owned file that must not be swapped underneath the check.
 fn read_protected_text(path: &Path, label: &str) -> Result<String, String> {
-    let c_path = CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| format!("{} contains a NUL byte", path.display()))?;
-    // SAFETY: `c_path` is a valid NUL-terminated path and `open` only reads the
-    // flags; it returns a fresh descriptor that nothing else owns.
-    let descriptor = unsafe {
-        libc::open(
-            c_path.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if descriptor < 0 {
-        return Err(format!(
-            "{} could not be opened: {}",
-            path.display(),
-            io::Error::last_os_error()
-        ));
-    }
-    // SAFETY: `open` returned a fresh descriptor nothing else owns, so taking
-    // ownership here is what releases it exactly once.
-    let file = unsafe { std::fs::File::from_raw_fd(descriptor) };
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|error| format!("{} could not be opened: {error}", path.display()))?;
     let metadata = file
         .metadata()
         .map_err(|error| format!("{} could not be inspected: {error}", path.display()))?;
@@ -1369,7 +1352,7 @@ fn prepare_listener() -> Result<UnixListener, String> {
         .map_err(|error| format!("could not make {SOCKET_PATH} non-blocking: {error}"))?;
     // std creates a socket with `SOCK_CLOEXEC`, but no privileged descriptor may
     // survive an exec, so it is also asserted here where it is visible.
-    set_close_on_exec(listener.as_raw_fd())
+    set_close_on_exec(&listener)
         .map_err(|error| format!("could not mark {SOCKET_PATH} close-on-exec: {error}"))?;
     Ok(listener)
 }
@@ -1437,41 +1420,21 @@ fn remove_stale_socket(path: &Path) -> Result<(), String> {
     }
 }
 
-fn set_close_on_exec(descriptor: RawFd) -> io::Result<()> {
-    // SAFETY: `fcntl` only reads/writes the descriptor's own flags, and the
-    // descriptor is owned by the caller for the duration of the call.
-    let descriptor_flags = unsafe { libc::fcntl(descriptor, libc::F_SETFD, libc::FD_CLOEXEC) };
-    if descriptor_flags < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
+fn set_close_on_exec(descriptor: impl AsFd) -> io::Result<()> {
+    Ok(rustix::io::fcntl_setfd(
+        descriptor,
+        rustix::io::FdFlags::CLOEXEC,
+    )?)
 }
 
 fn peer_credentials(stream: &UnixStream) -> io::Result<PeerCredentials> {
-    // SAFETY: `ucred` is plain old data, the length is its own size, and
-    // `getsockopt` writes at most that many bytes into it.
-    let mut credentials: libc::ucred = unsafe { std::mem::zeroed() };
-    let mut length = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    // SAFETY: the pointer and the length describe `credentials`, and the stream
-    // owns a live descriptor for the duration of the call.
-    let result = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            (&raw mut credentials).cast::<libc::c_void>(),
-            &mut length,
-        )
-    };
-    if result != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let pid = u32::try_from(credentials.pid)
+    let peer = sys::peer(stream)?;
+    let pid = u32::try_from(peer.pid)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "peer pid is negative"))?;
     Ok(PeerCredentials {
         pid,
-        uid: credentials.uid,
-        gid: credentials.gid,
+        uid: peer.uid,
+        gid: peer.gid,
     })
 }
 
@@ -1518,35 +1481,23 @@ fn resolve_peer_image(pid: u32) -> Result<ClientImage, Refusal> {
 
 /// Open the executable the kernel reports for `pid`, close-on-exec.
 fn open_proc_executable(pid: u32) -> io::Result<std::fs::File> {
-    let path = CString::new(format!("/proc/{pid}/exe"))
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "pid contains a NUL byte"))?;
-    // SAFETY: `path` is a valid NUL-terminated string and `open` only reads the
-    // flags; it returns a fresh descriptor that nothing else owns.
-    let descriptor = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
-    if descriptor < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: the descriptor is fresh and unowned, so taking ownership here
-    // releases it exactly once.
-    Ok(unsafe { std::fs::File::from_raw_fd(descriptor) })
+    std::fs::File::open(format!("/proc/{pid}/exe"))
 }
 
 // ------------------------------------------------------------------ signals
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
-/// Write end of the self-pipe, only ever written by [`on_stop_signal`]; `-1`
-/// until the pipe exists, so a signal before startup cannot write fd 0.
-static WAKE_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
+/// Write end of the self-pipe, set before the handler is installed and never
+/// closed.
+static WAKE_WRITE_END: OnceLock<OwnedFd> = OnceLock::new();
 
 extern "C" fn on_stop_signal(_signal: libc::c_int) {
+    // Only what a signal handler may do: two atomic accesses and one `write`,
+    // a plain system call that leaves the interrupted thread's `errno` alone.
+    // The pipe is non-blocking, and full means that a wake-up is pending.
     STOP_REQUESTED.store(true, Ordering::Release);
-    let descriptor = WAKE_WRITE_FD.load(Ordering::Acquire);
-    if descriptor >= 0 {
-        let byte = 1u8;
-        // SAFETY: `write` is async-signal-safe, the pipe is non-blocking, and
-        // its write end is never closed while the process lives, so this cannot
-        // block or touch memory the handler does not own.
-        unsafe { libc::write(descriptor, (&raw const byte).cast::<libc::c_void>(), 1) };
+    if let Some(pipe) = WAKE_WRITE_END.get() {
+        let _ = rustix::io::write(pipe, &[1]);
     }
 }
 
@@ -1559,34 +1510,25 @@ extern "C" fn on_stop_signal(_signal: libc::c_int) {
 /// syscall in the accept thread returns `EINTR` instead of being resumed. That
 /// does NOT bound a worker: `read_frame` retries `Interrupted`, so a worker's
 /// socket read is bounded by `REQUEST_TIMEOUT`, not by the signal.
-fn install_stop_signal() -> Result<RawFd, String> {
-    let mut descriptors: [libc::c_int; 2] = [0; 2];
-    // SAFETY: `descriptors` is the two-element array `pipe2` requires.
-    if unsafe { libc::pipe2(descriptors.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
-        return Err(format!(
-            "could not create the signal wake pipe: {}",
-            io::Error::last_os_error()
-        ));
-    }
-    WAKE_WRITE_FD.store(descriptors[1], Ordering::Release);
-    // SAFETY: `sigaction` is plain old data; an all-zero value is the empty
-    // handler table, which the two fields below fill in.
-    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
-    // Casting a function item through `*const ()` keeps the address rustc's
+fn install_stop_signal() -> Result<OwnedFd, String> {
+    use rustix::pipe::{PipeFlags, pipe_with};
+    let (read_end, write_end) = pipe_with(PipeFlags::CLOEXEC | PipeFlags::NONBLOCK)
+        .map_err(|error| format!("could not create the signal wake pipe: {error}"))?;
+    WAKE_WRITE_END
+        .set(write_end)
+        .map_err(|_| "the stop signals are already installed".to_string())?;
+    // SAFETY: all zeros is a valid `sigaction`, and its fields are filled in
+    // below. Casting the handler through `*const ()` keeps the address `rustc`'s
     // `function_casts_as_integer` lint objects to a single, explicit step.
+    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
     action.sa_sigaction = on_stop_signal as *const () as libc::sighandler_t;
     action.sa_flags = 0;
-    // SAFETY: `sa_mask` is the all-zero set, i.e. valid storage for the empty
-    // set `sigemptyset` writes.
-    if unsafe { libc::sigemptyset(&mut action.sa_mask) } != 0 {
-        return Err(format!(
-            "could not initialize the signal set: {}",
-            io::Error::last_os_error()
-        ));
-    }
+    // SAFETY: writes the empty set into `action`.
+    unsafe { libc::sigemptyset(&mut action.sa_mask) };
     for signal in [libc::SIGTERM, libc::SIGINT] {
-        // SAFETY: `action` is a fully initialized handler table and a null old
-        // table is allowed.
+        // SAFETY: `action` is complete, its handler has the signature that zero
+        // flags ask for and does only what a handler may, and a null old action
+        // is allowed.
         if unsafe { libc::sigaction(signal, &action, std::ptr::null_mut()) } != 0 {
             return Err(format!(
                 "could not install the signal handler: {}",
@@ -1594,7 +1536,7 @@ fn install_stop_signal() -> Result<RawFd, String> {
             ));
         }
     }
-    Ok(descriptors[0])
+    Ok(read_end)
 }
 
 // --------------------------------------------------------------- accept loop
@@ -1608,44 +1550,31 @@ struct ClientWork {
 /// connections to the worker pool without ever blocking on it.
 fn accept_loop(
     listener: &UnixListener,
-    wake_fd: RawFd,
+    wake_fd: BorrowedFd<'_>,
     state: &ServiceState,
     work_tx: &SyncSender<ClientWork>,
 ) -> Result<(), String> {
-    let listener_fd = listener.as_raw_fd();
     let mut consecutive_failures = 0u32;
     while !STOP_REQUESTED.load(Ordering::Acquire) {
         let mut polled = [
-            libc::pollfd {
-                fd: listener_fd,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: wake_fd,
-                events: libc::POLLIN,
-                revents: 0,
-            },
+            PollFd::new(listener, PollFlags::IN),
+            PollFd::new(&wake_fd, PollFlags::IN),
         ];
         // No timeout: the only ways out are a ready listener and a stop, and a
         // stop always arrives through the pipe. A timeout here would be a poll
         // interval dressed up as an event.
-        // SAFETY: the array and its length match, and both descriptors stay
-        // owned by this function's caller for the whole loop.
-        let ready = unsafe { libc::poll(polled.as_mut_ptr(), polled.len() as libc::nfds_t, -1) };
-        if ready < 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(format!("poll on the listening socket failed: {error}"));
+        match sys::poll(&mut polled, None) {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(format!("poll on the listening socket failed: {error}")),
         }
-        if polled[1].revents != 0 {
+        let [listening, woken] = polled.map(|entry| entry.revents());
+        if !woken.is_empty() {
             // Either a stop was requested or the wake pipe broke; both mean the
             // broker is finished.
             break;
         }
-        if polled[0].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP) == 0 {
+        if !listening.intersects(PollFlags::IN | PollFlags::ERR | PollFlags::HUP) {
             continue;
         }
         // The listener is non-blocking, so a connection withdrawn between poll
@@ -1695,16 +1624,8 @@ fn is_resource_exhaustion(error: &io::Error) -> bool {
 ///
 /// A plain sleep here would make a stop wait for the whole back-off; polling the
 /// wake pipe keeps the shutdown event-driven.
-fn wait_for_stop(wake_fd: RawFd, duration: Duration) {
-    let mut polled = [libc::pollfd {
-        fd: wake_fd,
-        events: libc::POLLIN,
-        revents: 0,
-    }];
-    let timeout = i32::try_from(duration.as_millis()).unwrap_or(i32::MAX);
-    // SAFETY: the array and its length match, and `wake_fd` stays owned by the
-    // caller for the whole loop.
-    unsafe { libc::poll(polled.as_mut_ptr(), 1, timeout) };
+fn wait_for_stop(wake_fd: BorrowedFd<'_>, duration: Duration) {
+    let _ = sys::wait(wake_fd, PollFlags::IN, duration);
 }
 
 /// Authenticate the peer, then queue the connection.
@@ -1730,7 +1651,7 @@ fn enqueue(
             return Ok(());
         }
     };
-    if let Err(error) = set_close_on_exec(stream.as_raw_fd())
+    if let Err(error) = set_close_on_exec(&stream)
         && broker_warning_allowed()
     {
         tracing::warn!(%error, "could not mark an accepted connection close-on-exec");
@@ -2094,7 +2015,7 @@ fn read_frame_with_fd(
     max_bytes: usize,
 ) -> io::Result<Option<(Vec<u8>, Option<OwnedFd>)>> {
     let mut len_buf = [0u8; 4];
-    let (read, attached_fd) = recv_len_prefix_with_fd(stream, &mut len_buf)?;
+    let (read, attached_fd) = sys::recv_with_fd(stream, &mut len_buf)?;
     if read == 0 {
         return Ok(None);
     }
@@ -2113,64 +2034,6 @@ fn read_frame_with_fd(
     let mut s = stream;
     s.read_exact(&mut body)?;
     Ok(Some((body, attached_fd)))
-}
-
-fn recv_len_prefix_with_fd(
-    stream: &UnixStream,
-    len_buf: &mut [u8; 4],
-) -> io::Result<(usize, Option<OwnedFd>)> {
-    let cmsg_space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32 * 4) } as usize;
-    let mut cmsg_buf = vec![0u64; cmsg_space.div_ceil(std::mem::size_of::<u64>())];
-    let mut iov = libc::iovec {
-        iov_base: len_buf.as_mut_ptr().cast::<libc::c_void>(),
-        iov_len: len_buf.len(),
-    };
-    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-    msg.msg_iov = &raw mut iov;
-    msg.msg_iovlen = 1;
-    msg.msg_control = cmsg_buf.as_mut_ptr().cast::<libc::c_void>();
-    msg.msg_controllen = cmsg_space as _;
-    let rc = loop {
-        let rc = unsafe { libc::recvmsg(stream.as_raw_fd(), &raw mut msg, libc::MSG_CMSG_CLOEXEC) };
-        if rc < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-            continue;
-        }
-        break rc;
-    };
-    if rc < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let mut fds = Vec::new();
-    unsafe {
-        let mut cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
-        while !cmsg.is_null() {
-            if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
-                let data_ptr = libc::CMSG_DATA(cmsg);
-                let header_len = libc::CMSG_LEN(0) as usize;
-                let data_len = ((*cmsg).cmsg_len as usize).saturating_sub(header_len);
-                let count = data_len / std::mem::size_of::<RawFd>();
-                for i in 0..count {
-                    let mut raw: RawFd = -1;
-                    std::ptr::copy_nonoverlapping(
-                        data_ptr.add(i * std::mem::size_of::<RawFd>()),
-                        (&raw mut raw).cast::<u8>(),
-                        std::mem::size_of::<RawFd>(),
-                    );
-                    if raw >= 0 {
-                        fds.push(OwnedFd::from_raw_fd(raw));
-                    }
-                }
-            }
-            cmsg = libc::CMSG_NXTHDR(&raw const msg, cmsg);
-        }
-    }
-    if (msg.msg_flags & libc::MSG_CTRUNC) != 0 || fds.len() > 1 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "unexpected SCM_RIGHTS control data",
-        ));
-    }
-    Ok((rc as usize, fds.into_iter().next()))
 }
 
 fn modules_response(pid: u32, start_ticks: i64) -> Response {
@@ -2520,7 +2383,7 @@ fn run_action(state: &ServiceState, peer_pid: u32, action: ActionRequest) -> Res
             if let Some(refusal) = mutation_target_refusal(pid, peer_pid) {
                 return refusal;
             }
-            match send_signal_checked(pid, Some(start_ticks), libc::SIGSTOP) {
+            match send_signal_checked(pid, Some(start_ticks), rustix::process::Signal::STOP) {
                 Ok(()) => Response::Done,
                 Err(error) => error_response(error),
             }
@@ -2529,7 +2392,7 @@ fn run_action(state: &ServiceState, peer_pid: u32, action: ActionRequest) -> Res
             if let Some(refusal) = mutation_target_refusal(pid, peer_pid) {
                 return refusal;
             }
-            match send_signal_checked(pid, Some(start_ticks), libc::SIGCONT) {
+            match send_signal_checked(pid, Some(start_ticks), rustix::process::Signal::CONT) {
                 Ok(()) => Response::Done,
                 Err(error) => error_response(error),
             }
@@ -3007,103 +2870,42 @@ fn socket_directory_problem(path: &Path) -> Option<String> {
 ///
 /// `UnixStream::connect` blocks indefinitely on a full backlog, so the self-check
 /// does the connect itself: a non-blocking socket plus `poll` means the probe
-/// costs one descriptor for at most [`SOCKET_PROBE_TIMEOUT_MS`] and leaves
+/// costs one descriptor for at most [`SOCKET_PROBE_TIMEOUT`] and leaves
 /// nothing behind (a helper thread could not be cancelled and would outlive the
 /// report).
 fn probe_connection(path: &Path) -> &'static str {
-    let Ok((address, length)) = unix_socket_address(path) else {
+    let Ok(address) = SocketAddrUnix::new(path) else {
         return "unavailable";
     };
-    // SAFETY: the family/type/protocol combination is valid, and the returned
-    // descriptor is owned here from the next line on.
-    let descriptor = unsafe {
-        libc::socket(
-            libc::AF_UNIX,
-            libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
-            0,
-        )
-    };
-    if descriptor < 0 {
+    let Ok(socket) = rustix::net::socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+        None,
+    ) else {
         return "unavailable";
-    }
-    // SAFETY: `address` is a fully initialized `sockaddr_un` of `length` bytes.
-    let connected = unsafe {
-        libc::connect(
-            descriptor,
-            (&raw const address).cast::<libc::sockaddr>(),
-            length,
-        )
     };
-    let outcome = if connected == 0 {
-        "connected"
-    } else {
-        let error = io::Error::last_os_error();
+    match rustix::net::connect(&socket, &address) {
+        Ok(()) => "connected",
         // The listener exists and the handshake is in flight; wait for it.
         // Anything else (a full backlog answers EAGAIN here) did not connect.
-        match error.raw_os_error() {
-            Some(libc::EINPROGRESS) => wait_for_connect(descriptor),
-            _ => "refused",
-        }
-    };
-    // SAFETY: the descriptor was created here and is closed exactly once.
-    unsafe { libc::close(descriptor) };
-    outcome
+        Err(Errno::INPROGRESS) => wait_for_connect(&socket),
+        Err(_) => "refused",
+    }
 }
 
 /// Wait for a pending non-blocking connect, then read its outcome.
-fn wait_for_connect(descriptor: RawFd) -> &'static str {
-    let mut polled = [libc::pollfd {
-        fd: descriptor,
-        events: libc::POLLOUT,
-        revents: 0,
-    }];
-    // SAFETY: the array and its length match, and the descriptor is owned by
-    // the caller for the duration of the call.
-    let ready = unsafe { libc::poll(polled.as_mut_ptr(), 1, SOCKET_PROBE_TIMEOUT_MS) };
-    if ready <= 0 {
-        return if ready == 0 { "timeout" } else { "unavailable" };
+fn wait_for_connect(socket: &OwnedFd) -> &'static str {
+    match sys::wait(socket, PollFlags::OUT, SOCKET_PROBE_TIMEOUT) {
+        Ok(ready) if ready.is_empty() => return "timeout",
+        Ok(_) => {}
+        Err(_) => return "unavailable",
     }
-    let mut pending: libc::c_int = 0;
-    let mut pending_length = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-    // SAFETY: the option value and its length describe `pending`.
-    let result = unsafe {
-        libc::getsockopt(
-            descriptor,
-            libc::SOL_SOCKET,
-            libc::SO_ERROR,
-            (&raw mut pending).cast::<libc::c_void>(),
-            &mut pending_length,
-        )
-    };
-    if result != 0 {
-        return "unavailable";
+    match rustix::net::sockopt::socket_error(socket) {
+        Ok(Ok(())) => "connected",
+        Ok(Err(_)) => "refused",
+        Err(_) => "unavailable",
     }
-    if pending == 0 { "connected" } else { "refused" }
-}
-
-/// The kernel's `sockaddr_un` for one path.
-///
-/// `UnixStream::connect` builds this internally; the self-check needs the raw
-/// form because it connects on a non-blocking socket.
-fn unix_socket_address(path: &Path) -> io::Result<(libc::sockaddr_un, libc::socklen_t)> {
-    // SAFETY: `sockaddr_un` is plain old data and a zeroed value is the empty
-    // address, which the family and the path below fill in.
-    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-    let bytes = path.as_os_str().as_bytes();
-    if bytes.len() >= address.sun_path.len() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "socket path does not fit in a sockaddr_un",
-        ));
-    }
-    address.sun_family = libc::AF_UNIX as libc::sa_family_t;
-    for (slot, byte) in address.sun_path.iter_mut().zip(bytes) {
-        *slot = *byte as libc::c_char;
-    }
-    // The trailing zero from `zeroed` terminates the path, and the kernel reads
-    // `sun_path` as a C string, so the full struct size is a valid length.
-    let length = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
-    Ok((address, length))
 }
 
 // ----------------------------------------------------------------------- tests
@@ -3303,7 +3105,7 @@ mod tests {
         let pid = std::process::id();
         let start_ticks = crate::linux::read_proc_start_ticks(pid).expect("own start ticks");
         let entries = collect_process_telemetry(
-            unsafe { libc::getuid() },
+            rustix::process::getuid().as_raw(),
             &[
                 TelemetryTarget {
                     pid,
@@ -3414,9 +3216,7 @@ mod tests {
 
     /// Root-owned expectations cannot be produced by an unprivileged test run.
     fn running_as_root() -> bool {
-        // SAFETY: geteuid has no preconditions and cannot fail.
-        let uid = unsafe { libc::geteuid() };
-        uid == 0
+        rustix::process::geteuid().is_root()
     }
 
     /// Skip a test this run cannot express, and SAY so.
@@ -3511,10 +3311,8 @@ mod tests {
         let credentials = peer_credentials(&server).expect("peer credentials");
         // Both ends belong to this process, so the kernel reports this process.
         assert_eq!(credentials.pid, std::process::id());
-        // SAFETY: getuid/getgid have no preconditions and cannot fail.
-        let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
-        assert_eq!(credentials.uid, uid);
-        assert_eq!(credentials.gid, gid);
+        assert_eq!(credentials.uid, rustix::process::getuid().as_raw());
+        assert_eq!(credentials.gid, rustix::process::getgid().as_raw());
     }
 
     /// A refused client must receive an answer and a clean close, not a reset
@@ -3684,31 +3482,8 @@ mod tests {
         )
         .expect("encode frame");
 
-        let mut iov = libc::iovec {
-            iov_base: frame.as_ptr().cast::<libc::c_void>().cast_mut(),
-            iov_len: frame.len(),
-        };
-        let fd_raw = file.as_fd().as_raw_fd();
-        let cmsg_space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) } as usize;
-        let mut cmsg_buf = vec![0u64; cmsg_space.div_ceil(std::mem::size_of::<u64>())];
-        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-        msg.msg_iov = &raw mut iov;
-        msg.msg_iovlen = 1;
-        msg.msg_control = cmsg_buf.as_mut_ptr().cast::<libc::c_void>();
-        msg.msg_controllen = cmsg_space as _;
-        unsafe {
-            let cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
-            (*cmsg).cmsg_level = libc::SOL_SOCKET;
-            (*cmsg).cmsg_type = libc::SCM_RIGHTS;
-            (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<RawFd>() as u32) as _;
-            std::ptr::copy_nonoverlapping(
-                (&raw const fd_raw).cast::<u8>(),
-                libc::CMSG_DATA(cmsg),
-                std::mem::size_of::<RawFd>(),
-            );
-        }
-        let sent = unsafe { libc::sendmsg(tx.as_raw_fd(), &raw const msg, 0) };
-        assert_eq!(sent as usize, frame.len());
+        let sent = sys::send_with_fd(&tx, &frame, file.as_fd()).expect("send frame");
+        assert_eq!(sent, frame.len());
         drop(tx);
 
         let (body, received_fd) = read_frame_with_fd(&rx, MAX_REQUEST_BYTES)

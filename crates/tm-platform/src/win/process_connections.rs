@@ -12,6 +12,15 @@ use windows::Win32::NetworkManagement::IpHelper::{
 };
 use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 
+use super::win32::buffer::{AlignedBuf, Pod, pod};
+
+pod! {
+    MIB_TCP6ROW_OWNER_PID,
+    MIB_TCPROW_OWNER_PID,
+    MIB_UDP6ROW_OWNER_PID,
+    MIB_UDPROW_OWNER_PID,
+}
+
 /// Upper bound for one table. A host with this many sockets has bigger
 /// problems than an incomplete inspector; refusing beats unbounded growth.
 const MAX_TABLE_BYTES: usize = 64 * 1024 * 1024;
@@ -107,7 +116,8 @@ enum Kind {
 /// Fetch one owner-PID table as typed rows. The table layout is
 /// `{ DWORD dwNumEntries; ROW table[]; }`, with the rows aligned to their own
 /// alignment after the count.
-fn table<Row: Copy>(kind: Kind) -> Result<Vec<Row>> {
+fn table<Row: Pod>(kind: Kind) -> Result<Vec<Row>> {
+    // SAFETY: `buf` is absent or points to `size` writable bytes.
     let call = |buf: Option<*mut core::ffi::c_void>, size: &mut u32| unsafe {
         match kind {
             Kind::Tcp4 => GetExtendedTcpTable(
@@ -134,8 +144,7 @@ fn table<Row: Copy>(kind: Kind) -> Result<Vec<Row>> {
             }
         }
     };
-    // u64 storage keeps the buffer 8-byte aligned for every row type.
-    let mut storage: Vec<u64> = Vec::new();
+    let mut storage = AlignedBuf::zeroed(0);
     let mut size = 0u32;
     loop {
         let status = call(
@@ -153,34 +162,23 @@ fn table<Row: Copy>(kind: Kind) -> Result<Vec<Row>> {
         }
         // The table can grow between the size probe and the fetch; the
         // headroom keeps that race from looping.
-        let words = (size as usize + 1024).div_ceil(8);
-        storage.resize(words, 0);
-        size = (words * 8) as u32;
+        storage.resize(size as usize + 1024);
+        size = storage.len() as u32;
     }
-    let bytes = (size as usize).min(storage.len() * 8);
-    if bytes < 4 {
+    storage.resize((size as usize).min(storage.len()));
+    let Some(&count) = storage.record::<u32>(0) else {
         return Ok(Vec::new());
-    }
-    let base = storage.as_ptr().cast::<u8>();
-    let count = unsafe { base.cast::<u32>().read_unaligned() } as usize;
-    let first = 4usize.next_multiple_of(std::mem::align_of::<Row>());
-    let fits = count
-        .checked_mul(std::mem::size_of::<Row>())
-        .and_then(|rows| rows.checked_add(first))
-        .is_some_and(|end| end <= bytes);
-    if !fits {
-        return Err(TmError::platform(
-            "GetExtendedTcpTable/GetExtendedUdpTable",
-            "table larger than its buffer",
-        ));
-    }
-    Ok((0..count)
-        .map(|index| unsafe {
-            base.add(first + index * std::mem::size_of::<Row>())
-                .cast::<Row>()
-                .read_unaligned()
+    };
+    let first = size_of::<u32>().next_multiple_of(align_of::<Row>());
+    storage
+        .records(first, count as usize)
+        .map(<[Row]>::to_vec)
+        .ok_or_else(|| {
+            TmError::platform(
+                "GetExtendedTcpTable/GetExtendedUdpTable",
+                "table larger than its buffer",
+            )
         })
-        .collect())
 }
 
 #[cfg(test)]

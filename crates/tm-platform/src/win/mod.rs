@@ -1,6 +1,5 @@
 //! Windows backend.
 
-mod aligned;
 mod autostart;
 pub mod core_service;
 mod cpu_info;
@@ -64,10 +63,7 @@ pub type FileIoSampleForTest = file_etw::FileIoSample;
 /// it: a sample bound to 0 could not name a handle from the handle table.
 #[doc(hidden)]
 pub fn own_start_epoch_for_test() -> i64 {
-    process_ops::creation_epoch_from_handle(unsafe {
-        windows::Win32::System::Threading::GetCurrentProcess()
-    })
-    .unwrap_or(0)
+    process_ops::creation_epoch_from_handle(win32::api::GetCurrentProcess()).unwrap_or(0)
 }
 
 /// Another process's creation identity, as a broker request would carry it,
@@ -81,11 +77,7 @@ pub fn process_start_epoch_for_test(pid: u32) -> i64 {
     ) else {
         return 0;
     };
-    let epoch = process_ops::creation_epoch_from_handle(handle).unwrap_or(0);
-    unsafe {
-        let _ = windows::Win32::Foundation::CloseHandle(handle);
-    }
-    epoch
+    process_ops::creation_epoch_from_handle(win32::RawWin32::raw(&handle)).unwrap_or(0)
 }
 
 /// The handle-table naming the per-file trace uses, for a live diagnostic.
@@ -136,6 +128,8 @@ mod threads_map;
 pub mod titlebar;
 pub(crate) mod users;
 mod version;
+/// The reviewed boundary to Win32: safe wrappers and owned handles.
+pub mod win32;
 /// Native caption appearance (DWM attributes) — see `window_chrome`.
 pub mod window_chrome;
 mod windows_enum;
@@ -153,46 +147,18 @@ pub fn replacement_target_missing(value: &str) -> bool {
 }
 
 pub fn last_bios_time_ms() -> Option<u64> {
-    use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW};
-    let sub: Vec<u16> = "SYSTEM\x5cCurrentControlSet\x5cControl\x5cSession Manager\x5cPower"
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    let value: Vec<u16> = "FwPOSTTime"
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    let mut data: u32 = 0;
-    let mut size = std::mem::size_of::<u32>() as u32;
-    let rc = unsafe {
-        RegGetValueW(
-            HKEY_LOCAL_MACHINE,
-            windows::core::PCWSTR(sub.as_ptr()),
-            windows::core::PCWSTR(value.as_ptr()),
-            RRF_RT_REG_DWORD,
-            None,
-            Some(&mut data as *mut u32 as _),
-            Some(&mut size),
-        )
-    };
-    if rc.is_err() || data == 0 {
-        None
-    } else {
-        Some(data as u64)
-    }
+    win32::registry::dword(
+        win32::registry::LOCAL_MACHINE,
+        r"SYSTEM\CurrentControlSet\Control\Session Manager\Power",
+        "FwPOSTTime",
+    )
+    .filter(|milliseconds| *milliseconds != 0)
+    .map(u64::from)
 }
 
 pub fn display_refresh_hz() -> Option<f32> {
-    use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
-    let mut dm = DEVMODEW {
-        dmSize: std::mem::size_of::<DEVMODEW>() as u16,
-        ..Default::default()
-    };
-    let ok = unsafe { EnumDisplaySettingsW(None, ENUM_CURRENT_SETTINGS, &mut dm) }.as_bool();
-    if !ok || dm.dmDisplayFrequency < 20 {
-        return None;
-    }
-    Some(dm.dmDisplayFrequency as f32)
+    let frequency = win32::api::current_display_settings(None)?.dmDisplayFrequency;
+    (frequency >= 20).then_some(frequency as f32)
 }
 
 /// The argument the IFEO registration puts on the command line, so a launch
@@ -285,13 +251,10 @@ pub fn restart_explorer(pid: u32, expected_start_epoch_s: Option<i64>) -> Result
 /// `MEMORY_PRIORITY_VERY_LOW`, which causes Windows to aggressively evict the
 /// sampler's pages under RAM testers and traps an in-flight tick on restore.
 pub fn prioritize_control_plane() {
-    use windows::Win32::System::Threading::{
-        ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, SetPriorityClass,
-    };
-    unsafe {
-        if let Err(error) = SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS) {
-            tracing::debug!(%error, "could not raise TaskMan process priority");
-        }
+    use crate::win::win32::api::{GetCurrentProcess, SetPriorityClass};
+    use windows::Win32::System::Threading::ABOVE_NORMAL_PRIORITY_CLASS;
+    if let Err(error) = SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS) {
+        tracing::debug!(%error, "could not raise TaskMan process priority");
     }
     opt_out_of_process_power_throttling();
     prioritize_current_thread();
@@ -301,25 +264,19 @@ pub fn prioritize_control_plane() {
 /// current process so background/tray hosting never pins TaskMan to E-cores or
 /// throttled clock states under heavy system load.
 fn opt_out_of_process_power_throttling() {
+    use crate::win::win32::api::GetCurrentProcess;
     use windows::Win32::System::Threading::{
-        GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
-        ProcessPowerThrottling, SetProcessInformation,
+        PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling,
     };
     let state = PROCESS_POWER_THROTTLING_STATE {
         Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
         ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
         StateMask: 0,
     };
-    // SAFETY: `state` is a valid `PROCESS_POWER_THROTTLING_STATE` with exact size.
-    if let Err(error) = unsafe {
-        SetProcessInformation(
-            GetCurrentProcess(),
-            ProcessPowerThrottling,
-            (&state as *const PROCESS_POWER_THROTTLING_STATE).cast(),
-            std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
-        )
-    } {
+    if let Err(error) =
+        win32::info::set_process_information(GetCurrentProcess(), ProcessPowerThrottling, &state)
+    {
         tracing::debug!(%error, "could not disable process power throttling");
     }
 }
@@ -328,9 +285,8 @@ fn opt_out_of_process_power_throttling() {
 /// `thread`. `enable == false` explicitly opts the thread out of EcoQoS.
 fn set_thread_power_throttling(thread: windows::Win32::Foundation::HANDLE, enable: bool) {
     use windows::Win32::System::Threading::{
-        SetThreadInformation, THREAD_POWER_THROTTLING_CURRENT_VERSION,
-        THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE,
-        ThreadPowerThrottling,
+        THREAD_POWER_THROTTLING_CURRENT_VERSION, THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+        THREAD_POWER_THROTTLING_STATE, ThreadPowerThrottling,
     };
     let state = THREAD_POWER_THROTTLING_STATE {
         Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
@@ -341,26 +297,17 @@ fn set_thread_power_throttling(thread: windows::Win32::Foundation::HANDLE, enabl
             0
         },
     };
-    // SAFETY: `state` is a valid `THREAD_POWER_THROTTLING_STATE` with exact size.
-    let _ = unsafe {
-        SetThreadInformation(
-            thread,
-            ThreadPowerThrottling,
-            (&state as *const THREAD_POWER_THROTTLING_STATE).cast(),
-            std::mem::size_of::<THREAD_POWER_THROTTLING_STATE>() as u32,
-        )
-    };
+    let _ = win32::info::set_thread_information(thread, ThreadPowerThrottling, &state);
 }
 
 /// Raise the calling thread to `THREAD_PRIORITY_ABOVE_NORMAL` and opt it out
 /// of Windows 11 EcoQoS. Used for the UI thread, sampling engine thread,
 /// taskbar monitor thread, and core-service broker workers.
 pub(crate) fn prioritize_current_thread() {
-    use windows::Win32::System::Threading::{
-        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
-    };
-    let thread = unsafe { GetCurrentThread() };
-    if let Err(error) = unsafe { SetThreadPriority(thread, THREAD_PRIORITY_ABOVE_NORMAL) } {
+    use crate::win::win32::api::{GetCurrentThread, SetThreadPriority};
+    use windows::Win32::System::Threading::THREAD_PRIORITY_ABOVE_NORMAL;
+    let thread = GetCurrentThread();
+    if let Err(error) = SetThreadPriority(thread, THREAD_PRIORITY_ABOVE_NORMAL) {
         tracing::debug!(%error, "could not raise TaskMan control-thread priority");
     }
     set_thread_power_throttling(thread, false);
@@ -376,11 +323,10 @@ pub(crate) fn prioritize_current_thread() {
 /// base priority 8 simply ensures background telemetry never preempts normal
 /// boot, update, or desktop threads on low-core-count CPUs.
 pub(crate) fn set_background_telemetry_thread_priority() {
-    use windows::Win32::System::Threading::{
-        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_LOWEST,
-    };
-    let thread = unsafe { GetCurrentThread() };
-    if let Err(error) = unsafe { SetThreadPriority(thread, THREAD_PRIORITY_LOWEST) } {
+    use crate::win::win32::api::{GetCurrentThread, SetThreadPriority};
+    use windows::Win32::System::Threading::THREAD_PRIORITY_LOWEST;
+    let thread = GetCurrentThread();
+    if let Err(error) = SetThreadPriority(thread, THREAD_PRIORITY_LOWEST) {
         tracing::debug!(%error, "could not lower background telemetry thread priority");
     }
 }
@@ -493,53 +439,30 @@ static SAMPLER_IN_BACKGROUND: std::sync::atomic::AtomicBool =
 /// Duplicated `THREAD_SET_LIMITED_INFORMATION` handle of the live sampling
 /// engine thread, allowing the UI thread to restore the engine's priority
 /// immediately on window/taskbar reveal even while a sampling tick is in flight.
-static SAMPLER_THREAD_HANDLE: std::sync::Mutex<Option<isize>> = std::sync::Mutex::new(None);
+static SAMPLER_THREAD_HANDLE: std::sync::Mutex<Option<win32::OwnedHandle>> =
+    std::sync::Mutex::new(None);
 
 fn register_sampler_thread_handle() {
-    use windows::Win32::Foundation::{CloseHandle, DuplicateHandle, HANDLE};
-    use windows::Win32::System::Threading::{
-        GetCurrentProcess, GetCurrentThread, THREAD_SET_LIMITED_INFORMATION,
-    };
+    use crate::win::win32::api::{GetCurrentProcess, GetCurrentThread};
+    use windows::Win32::System::Threading::THREAD_SET_LIMITED_INFORMATION;
 
-    let mut dup = HANDLE::default();
-    let ok = unsafe {
-        let proc = GetCurrentProcess();
-        DuplicateHandle(
-            proc,
-            GetCurrentThread(),
-            proc,
-            &mut dup,
-            THREAD_SET_LIMITED_INFORMATION.0,
-            false,
-            Default::default(),
-        )
-        .is_ok()
-    };
-    if !ok || dup.0.is_null() {
-        return;
-    }
-    let mut slot = tm_core::sync::lock(&SAMPLER_THREAD_HANDLE);
-    if let Some(old) = slot.replace(dup.0 as isize) {
-        unsafe {
-            let _ = CloseHandle(HANDLE(old as *mut std::ffi::c_void));
-        }
+    if let Ok(thread) = win32::handle::duplicate_here(
+        GetCurrentProcess(),
+        GetCurrentThread(),
+        THREAD_SET_LIMITED_INFORMATION.0,
+        Default::default(),
+    ) {
+        *tm_core::sync::lock(&SAMPLER_THREAD_HANDLE) = Some(thread);
     }
 }
 
 fn clear_sampler_thread_handle() {
-    use windows::Win32::Foundation::{CloseHandle, HANDLE};
-    let old = tm_core::sync::lock(&SAMPLER_THREAD_HANDLE).take();
-    if let Some(raw) = old {
-        unsafe {
-            let _ = CloseHandle(HANDLE(raw as *mut std::ffi::c_void));
-        }
-    }
+    *tm_core::sync::lock(&SAMPLER_THREAD_HANDLE) = None;
 }
 
 fn apply_sampler_priority(thread: windows::Win32::Foundation::HANDLE, background: bool) {
-    use windows::Win32::System::Threading::{
-        SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_LOWEST,
-    };
+    use crate::win::win32::api::SetThreadPriority;
+    use windows::Win32::System::Threading::{THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_LOWEST};
     // Avoid `THREAD_MODE_BACKGROUND_BEGIN`: it drops the thread to
     // `MEMORY_PRIORITY_VERY_LOW` and `IoPriorityVeryLow`, which causes Windows
     // to evict the sampler's pages under heavy RAM testing and can trap an
@@ -551,7 +474,7 @@ fn apply_sampler_priority(thread: windows::Win32::Foundation::HANDLE, background
     } else {
         THREAD_PRIORITY_ABOVE_NORMAL
     };
-    if let Err(error) = unsafe { SetThreadPriority(thread, priority) } {
+    if let Err(error) = SetThreadPriority(thread, priority) {
         tracing::debug!(%error, background, "sampler thread priority change refused");
     }
     set_thread_power_throttling(thread, background);
@@ -561,22 +484,20 @@ fn apply_sampler_priority(thread: windows::Win32::Foundation::HANDLE, background
 /// thread without waiting for an in-flight `sample()` tick to return.
 pub fn wake_sampler_priority() {
     use std::sync::atomic::Ordering;
-    use windows::Win32::Foundation::HANDLE;
 
     SAMPLER_IN_BACKGROUND.store(false, Ordering::Release);
-    let slot = tm_core::sync::lock(&SAMPLER_THREAD_HANDLE);
-    if let Some(raw) = *slot {
-        apply_sampler_priority(HANDLE(raw as *mut std::ffi::c_void), false);
+    if let Some(thread) = &*tm_core::sync::lock(&SAMPLER_THREAD_HANDLE) {
+        apply_sampler_priority(win32::RawWin32::raw(thread), false);
     }
 }
 
 /// Lower or raise the sampling thread's scheduling priority on the engine thread.
 fn set_sampler_background(background: bool) {
+    use crate::win::win32::api::GetCurrentThread;
     use std::sync::atomic::Ordering;
-    use windows::Win32::System::Threading::GetCurrentThread;
 
     let prev = SAMPLER_IN_BACKGROUND.swap(background, Ordering::AcqRel);
-    apply_sampler_priority(unsafe { GetCurrentThread() }, background);
+    apply_sampler_priority(GetCurrentThread(), background);
     if prev != background {
         tracing::debug!(background, "sampler thread background mode");
     }
@@ -991,16 +912,17 @@ mod tests {
         use windows::core::PCWSTR;
         let wide: Vec<u16> = line.encode_utf16().chain([0]).collect();
         let mut argc = 0i32;
-        let argv = unsafe {
-            windows::Win32::UI::Shell::CommandLineToArgvW(
-                PCWSTR::from_raw(wide.as_ptr()),
-                &mut argc,
-            )
-        };
-        assert!(!argv.is_null(), "CommandLineToArgvW failed");
-        (0..argc as usize)
-            .map(|i| unsafe { (*argv.add(i)).to_string().unwrap_or_default() })
-            .collect()
+        // SAFETY: the line is NUL-terminated. On success `argv` points to
+        // `argc` NUL-terminated strings.
+        unsafe {
+            let argv =
+                windows::Win32::UI::Shell::CommandLineToArgvW(PCWSTR(wide.as_ptr()), &mut argc);
+            assert!(!argv.is_null(), "CommandLineToArgvW failed");
+            std::slice::from_raw_parts(argv, argc as usize)
+                .iter()
+                .map(|argument| argument.to_string().unwrap_or_default())
+                .collect()
+        }
     }
 
     /// The quoting must survive the OS parser exactly: embedded quotes may

@@ -25,11 +25,12 @@
 //!   the window a lower bound, so its loss count is `None`, not `Some(0)`.
 
 use std::collections::HashMap;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::mem::offset_of;
+use std::os::fd::{AsFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::Mutex;
-use std::sync::atomic::{Ordering, fence};
 use std::time::{Duration, Instant};
 
+use super::sys::SharedMemory;
 use crate::actions::{ProcessModule, ProcessModuleCodeSamples, ProcessModuleCodeWindow};
 use tm_core::error::{Result, TmError};
 
@@ -102,8 +103,11 @@ struct PerfEventAttr {
 }
 
 /// The metadata page `perf_event_open` maps before the data pages. Only the
-/// ring cursors are read; everything else is the kernel's bookkeeping.
+/// ring cursors are read; everything else is the kernel's bookkeeping. It
+/// changes at any time, so this only says where the fields are: there is never
+/// a value or a reference of this type.
 #[repr(C)]
+#[allow(dead_code)]
 struct PerfMmapPage {
     version: u32,
     compat_version: u32,
@@ -131,138 +135,72 @@ struct PerfMmapPage {
 
 /// The shared ring buffer of one event.
 struct RingBuffer {
-    base: *mut u8,
-    len: usize,
+    memory: SharedMemory,
     data_offset: usize,
     data_size: usize,
 }
 
-// The pointer is owned by this struct alone and only dereferenced inside the
-// session mutex; `Send` lets that mutex carry it between service threads.
-unsafe impl Send for RingBuffer {}
-
 impl RingBuffer {
-    fn map(fd: RawFd) -> Result<Self> {
-        // SAFETY: `sysconf` has no preconditions.
-        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        let page = if page > 0 { page as usize } else { 4096 };
-        let data_size = page * RING_DATA_PAGES;
-        let len = page + data_size;
-        // SAFETY: a fresh anonymous shared mapping of a page-aligned length;
-        // the address is checked against MAP_FAILED below.
-        let base = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                fd,
-                0,
-            )
-        };
-        if base == libc::MAP_FAILED {
-            return Err(TmError::platform(
-                "perf mmap",
-                format!(
-                    "ring buffer of {len} bytes: {}",
-                    std::io::Error::last_os_error()
-                ),
-            ));
-        }
-        let mut ring = Self {
-            base: base.cast::<u8>(),
-            len,
-            data_offset: page,
-            data_size,
-        };
-        // Kernels before 3.12 do not publish `data_offset`; the classic layout
-        // is one metadata page followed by the data pages.
-        let published = ring.page().data_offset as usize;
-        if published > 0 && published + ring.page().data_size as usize <= len {
-            ring.data_offset = published;
-            ring.data_size = ring.page().data_size as usize;
-        }
-        Ok(ring)
+    fn map(event: impl AsFd) -> Result<Self> {
+        let page = rustix::param::page_size();
+        let len = page + page * RING_DATA_PAGES;
+        let memory = SharedMemory::map(event, 0, len, true).map_err(|error| {
+            TmError::platform("perf mmap", format!("ring buffer of {len} bytes: {error}"))
+        })?;
+        Ok(Self::over(memory, page))
     }
 
-    /// Ring over caller-owned memory. Tests build one to decode real records
-    /// without any kernel privilege.
+    /// The ring in `memory`, whose first page is the metadata page.
+    fn over(memory: SharedMemory, page: usize) -> Self {
+        let field = |offset| usize::try_from(memory.load(offset)).ok();
+        // Kernels before 4.1 do not publish the layout. It is the classic one:
+        // one metadata page followed by the data pages.
+        let (data_offset, data_size) = field(offset_of!(PerfMmapPage, data_offset))
+            .zip(field(offset_of!(PerfMmapPage, data_size)))
+            .filter(|&(offset, size)| {
+                offset > 0
+                    && size > 0
+                    && offset
+                        .checked_add(size)
+                        .is_some_and(|end| end <= memory.len())
+            })
+            .unwrap_or((page, memory.len() - page));
+        Self {
+            memory,
+            data_offset,
+            data_size,
+        }
+    }
+
+    /// Ring over this process's own memory. Tests build one to decode real
+    /// records without any kernel privilege.
     #[cfg(test)]
     fn over_anonymous(page: usize, data_pages: usize) -> Self {
-        let data_size = page * data_pages;
-        let len = page + data_size;
-        // SAFETY: a private anonymous mapping of a page-aligned length.
-        let base = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                -1,
-                0,
-            )
-        };
-        assert_ne!(base, libc::MAP_FAILED, "anonymous ring mapping failed");
-        Self {
-            base: base.cast::<u8>(),
-            len,
-            data_offset: page,
-            data_size,
-        }
+        Self::over(SharedMemory::private(page + page * data_pages), page)
     }
 
-    fn page(&self) -> &PerfMmapPage {
-        // SAFETY: the mapping starts with one zeroed metadata page.
-        unsafe { &*self.base.cast::<PerfMmapPage>() }
-    }
-
+    /// How far the kernel has written. The records before it are complete.
     fn head(&self) -> u64 {
-        // SAFETY: `data_head` is written by the kernel inside the mapping.
-        unsafe { std::ptr::read_volatile(std::ptr::addr_of!(self.page().data_head)) }
+        self.memory.load(offset_of!(PerfMmapPage, data_head))
     }
 
+    /// How far this side has read.
     fn tail(&self) -> u64 {
-        // SAFETY: `data_tail` is this side's cursor.
-        unsafe { std::ptr::read_volatile(std::ptr::addr_of!(self.page().data_tail)) }
+        self.memory.load(offset_of!(PerfMmapPage, data_tail))
     }
 
+    /// Hand everything before `value` back to the kernel for new records.
     fn store_tail(&self, value: u64) {
-        // SAFETY: publishing the consumed cursor is this side's only write.
-        unsafe {
-            std::ptr::write_volatile(
-                std::ptr::addr_of_mut!((*self.base.cast::<PerfMmapPage>()).data_tail),
-                value,
-            );
-        }
+        self.memory
+            .store(offset_of!(PerfMmapPage, data_tail), value);
     }
 
-    /// Copy `len` bytes starting at ring offset `offset`, wrapping at the end.
-    fn copy_out(&self, offset: usize, len: usize, out: &mut [u8]) {
-        let start = self.data_offset + offset;
-        let first = len.min(self.data_size - offset);
-        // SAFETY: `start + first` stays inside the data area by construction,
-        // and the destination is a caller slice of `len >= first` bytes.
-        unsafe {
-            std::ptr::copy_nonoverlapping(self.base.add(start), out.as_mut_ptr(), first);
-            if first < len {
-                // SAFETY: the wrapped remainder is the next `len - first`
-                // bytes of the same data area.
-                std::ptr::copy_nonoverlapping(
-                    self.base.add(self.data_offset),
-                    out.as_mut_ptr().add(first),
-                    len - first,
-                );
-            }
-        }
-    }
-}
-
-impl Drop for RingBuffer {
-    fn drop(&mut self) {
-        // SAFETY: the mapping was created by `mmap` in this module.
-        unsafe {
-            libc::munmap(self.base.cast(), self.len);
-        }
+    /// Copy the bytes at ring `position`, wrapping at the end.
+    fn copy_out(&self, position: u64, out: &mut [u8]) {
+        let offset = (position % self.data_size as u64) as usize;
+        let (first, wrapped) = out.split_at_mut(out.len().min(self.data_size - offset));
+        self.memory.read(self.data_offset + offset, first);
+        self.memory.read(self.data_offset, wrapped);
     }
 }
 
@@ -363,7 +301,6 @@ fn drain_records(
     let mut body = vec![0u8; 4096];
     loop {
         let head = ring.head();
-        fence(Ordering::Acquire);
         if head <= tail {
             break;
         }
@@ -372,11 +309,7 @@ fn drain_records(
             break;
         }
         let mut header = [0u8; PERF_EVENT_HEADER_BYTES];
-        ring.copy_out(
-            (tail % ring.data_size as u64) as usize,
-            header.len(),
-            &mut header,
-        );
+        ring.copy_out(tail, &mut header);
         let kind = read_u32(&header);
         let size = read_u16(&header[6..]) as usize;
         // A record the kernel is still writing cannot be consumed yet; a
@@ -390,11 +323,7 @@ fn drain_records(
             body.resize(payload, 0);
         }
         if payload > 0 {
-            ring.copy_out(
-                ((tail + PERF_EVENT_HEADER_BYTES as u64) % ring.data_size as u64) as usize,
-                payload,
-                &mut body[..payload],
-            );
+            ring.copy_out(tail + PERF_EVENT_HEADER_BYTES as u64, &mut body[..payload]);
         }
         counts.seen += 1;
         match decode_record(kind, &body[..payload]) {
@@ -461,7 +390,7 @@ impl ThreadEvent {
         }
         // SAFETY: `perf_event_open` returned a new descriptor this struct owns.
         let fd = unsafe { OwnedFd::from_raw_fd(fd as RawFd) };
-        let ring = RingBuffer::map(fd.as_raw_fd())?;
+        let ring = RingBuffer::map(&fd)?;
         Ok(Self { _event: fd, ring })
     }
 }
@@ -801,19 +730,13 @@ mod tests {
         let tail = (page * 2 - 16) as u64;
         for (index, byte) in record.iter().enumerate() {
             let offset = ((tail + index as u64) % (page * 2) as u64) as usize;
-            // SAFETY: every byte lands inside the mapped data area.
-            unsafe {
-                std::ptr::write(ring.base.add(page + offset), *byte);
-            }
+            ring.memory.write(page + offset, &[*byte]);
         }
         ring.store_tail(tail);
-        // SAFETY: `data_head` is this test's own cursor here.
-        unsafe {
-            std::ptr::write_volatile(
-                std::ptr::addr_of_mut!((*ring.base.cast::<PerfMmapPage>()).data_head),
-                tail + record.len() as u64,
-            );
-        }
+        ring.memory.store(
+            offset_of!(PerfMmapPage, data_head),
+            tail + record.len() as u64,
+        );
         let mut counts = WindowCounts::default();
         drain_records(&ring, 1, &modules, &mut counts);
         assert_eq!(counts.seen, 1);
@@ -843,19 +766,34 @@ mod tests {
         bytes.extend_from_slice(&77u32.to_ne_bytes());
         bytes.extend_from_slice(&78u32.to_ne_bytes());
         bytes.extend_from_slice(&0u64.to_ne_bytes());
-        unsafe {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ring.base.add(page), bytes.len());
-            std::ptr::write_volatile(
-                std::ptr::addr_of_mut!((*ring.base.cast::<PerfMmapPage>()).data_head),
-                bytes.len() as u64,
-            );
-        }
+        ring.memory.write(page, &bytes);
+        ring.memory
+            .store(offset_of!(PerfMmapPage, data_head), bytes.len() as u64);
         let mut counts = WindowCounts::default();
         drain_records(&ring, 1, &modules, &mut counts);
         assert_eq!(counts.seen, 1);
         assert_eq!(counts.decoded, 0);
         assert_eq!(counts.target, 0);
         assert_eq!(counts.attributed, 0);
+    }
+
+    /// A layout that does not fit the mapping must not be followed.
+    #[test]
+    fn a_published_layout_is_used_only_when_it_fits_the_mapping() {
+        let page = 4096;
+        let layout = |offset: u64, size: u64| {
+            let memory = SharedMemory::private(page * 3);
+            memory.store(offset_of!(PerfMmapPage, data_offset), offset);
+            memory.store(offset_of!(PerfMmapPage, data_size), size);
+            let ring = RingBuffer::over(memory, page);
+            (ring.data_offset, ring.data_size)
+        };
+        let classic = (page, page * 2);
+        assert_eq!(layout(0, 0), classic);
+        assert_eq!(layout(page as u64 * 2, page as u64), (page * 2, page));
+        assert_eq!(layout(page as u64, page as u64 * 3), classic);
+        assert_eq!(layout(u64::MAX, 2), classic);
+        assert_eq!(layout(page as u64, 0), classic);
     }
 
     /// The mapping page layout is kernel ABI, and reading the wrong offset

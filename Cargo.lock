@@ -869,7 +869,7 @@ checksum = "edf234dd1594d6dd434a8fb8cada51ddbbc593e40e4a01556a0b31c62da2775b"
 [[package]]
 name = "ecolor"
 version = "0.38.1"
-source = "git+https://github.com/aufkrawall/egui-clearcpu?tag=0.38.1-clearcpu.8#8bb2f4e5ff9ce67132ee862fc8c82dc1ba5cb06b"
+source = "git+https://github.com/aufkrawall/egui-clearcpu?tag=0.38.1-clearcpu.9#a2a6532d2963d2ee9584fe2e8734d0a5439b3ede"
 dependencies = [
  "bytemuck",
  "emath",
@@ -878,7 +878,7 @@ dependencies = [
 [[package]]
 name = "eframe"
 version = "0.38.1"
-source = "git+https://github.com/aufkrawall/egui-clearcpu?tag=0.38.1-clearcpu.8#8bb2f4e5ff9ce67132ee862fc8c82dc1ba5cb06b"
+source = "git+https://github.com/aufkrawall/egui-clearcpu?tag=0.38.1-clearcpu.9#a2a6532d2963d2ee9584fe2e8734d0a5439b3ede"
 dependencies = [
  "ahash",
  "bytemuck",
@@ -916,7 +916,7 @@ dependencies = [
 [[package]]
 name = "egui"
 version = "0.38.1"
-source = "git+https://github.com/aufkrawall/egui-clearcpu?tag=0.38.1-clearcpu.8#8bb2f4e5ff9ce67132ee862fc8c82dc1ba5cb06b"
+source = "git+https://github.com/aufkrawall/egui-clearcpu?tag=0.38.1-clearcpu.9#a2a6532d2963d2ee9584fe2e8734d0a5439b3ede"
 dependencies = [
  "accesskit",
  "ahash",
@@ -935,7 +935,7 @@ dependencies = [
 [[package]]
 name = "egui-wgpu"
 version = "0.38.1"
-source = "git+https://github.com/aufkrawall/egui-clearcpu?tag=0.38.1-clearcpu.8#8bb2f4e5ff9ce67132ee862fc8c82dc1ba5cb06b"
+source = "git+https://github.com/aufkrawall/egui-clearcpu?tag=0.38.1-clearcpu.9#a2a6532d2963d2ee9584fe2e8734d0a5439b3ede"
 dependencies = [
  "ahash",
  "bytemuck",
@@ -954,7 +954,7 @@ dependencies = [
 [[package]]
 name = "egui-winit"
 version = "0.38.1"
-source = "git+https://github.com/aufkrawall/egui-clearcpu?tag=0.38.1-clearcpu.8#8bb2f4e5ff9ce67132ee862fc8c82dc1ba5cb06b"
+source = "git+https://github.com/aufkrawall/egui-clearcpu?tag=0.38.1-clearcpu.9#a2a6532d2963d2ee9584fe2e8734d0a5439b3ede"
 dependencies = [
  "accesskit_winit",
  "arboard",
@@ -977,7 +977,7 @@ dependencies = [
 [[package]]
 name = "egui_glow"
 version = "0.38.1"
-source = "git+https://github.com/aufkrawall/egui-clearcpu?tag=0.38.1-clearcpu.8#8bb2f4e5ff9ce67132ee862fc8c82dc1ba5cb06b"
+source = "git+https://github.com/aufkrawall/egui-clearcpu?tag=0.38.1-clearcpu.9#a2a6532d2963d2ee9584fe2e8734d0a5439b3ede"
 dependencies = [
  "bytemuck",
  "egui",
@@ -990,7 +990,7 @@ dependencies = [
 [[package]]
 name = "egui_software"
 version = "0.38.1"
-source = "git+https://github.com/aufkrawall/egui-clearcpu?tag=0.38.1-clearcpu.8#8bb2f4e5ff9ce67132ee862fc8c82dc1ba5cb06b"
+source = "git+https://github.com/aufkrawall/egui-clearcpu?tag=0.38.1-clearcpu.9#a2a6532d2963d2ee9584fe2e8734d0a5439b3ede"
 dependencies = [
  "ecolor",
  "emath",
@@ -1006,7 +1006,7 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 [[package]]
 name = "emath"
 version = "0.38.1"
-source = "git+https://github.com/aufkrawall/egui-clearcpu?tag=0.38.1-clearcpu.8#8bb2f4e5ff9ce67132ee862fc8c82dc1ba5cb06b"
+source = "git+https://github.com/aufkrawall/egui-clearcpu?tag=0.38.1-clearcpu.9#a2a6532d2963d2ee9584fe2e8734d0a5439b3ede"
 dependencies = [
  "bytemuck",
 ]
@@ -1041,7 +1041,7 @@ dependencies = [
 [[package]]
 name = "epaint"
 version = "0.38.1"
-source = "git+https://github.com/aufkrawall/egui-clearcpu?tag=0.38.1-clearcpu.8#8bb2f4e5ff9ce67132ee862fc8c82dc1ba5cb06b"
+source = "git+https://github.com/aufkrawall/egui-clearcpu?tag=0.38.1-clearcpu.9#a2a6532d2963d2ee9584fe2e8734d0a5439b3ede"
 dependencies = [
  "ahash",
  "bytemuck",
@@ -1066,7 +1066,7 @@ dependencies = [
 [[package]]
 name = "epaint_default_fonts"
 version = "0.38.1"
-source = "git+https://github.com/aufkrawall/egui-clearcpu?tag=0.38.1-clearcpu.8#8bb2f4e5ff9ce67132ee862fc8c82dc1ba5cb06b"
+source = "git+https://github.com/aufkrawall/egui-clearcpu?tag=0.38.1-clearcpu.9#a2a6532d2963d2ee9584fe2e8734d0a5439b3ede"
 
 [[package]]
 name = "equivalent"
@@ -3498,7 +3498,7 @@ dependencies = [
  "windows 0.101.0",
  "windows-numerics 0.101.0",
  "winit",
- "zbus 6.8.0",
+ "zbus 6.9.0",
 ]
 
 [[package]]
@@ -3542,6 +3542,7 @@ dependencies = [
  "raw-cpuid",
  "resvg",
  "roxmltree",
+ "rustix 1.1.7",
  "serde",
  "serde_json",
  "sha2",
@@ -3550,10 +3551,11 @@ dependencies = [
  "tracing",
  "windows 0.101.0",
  "windows-numerics 0.101.0",
+ "windows-registry",
  "windows-service",
  "x11rb 0.14.0",
  "x11rb-protocol 0.14.0",
- "zbus 6.8.0",
+ "zbus 6.9.0",
 ]
 
 [[package]]
@@ -4453,6 +4455,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "windows-registry"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "12fbe4d85e19fcacc2735a3585205c4fb144b6a434db14d4c17919f2caca2ae7"
+dependencies = [
+ "windows-link 0.101.0",
+ "windows-result 0.101.0",
+ "windows-strings 0.101.0",
+]
+
+[[package]]
 name = "windows-result"
 version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4842,9 +4855,9 @@ dependencies = [
 
 [[package]]
 name = "zbus"
-version = "6.8.0"
+version = "6.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9aefdaeb64fd23280fd64bb0a13426ee68489806517c05b2702156b0c7199882"
+checksum = "e4adc72f1c326825fe21d3f56b348c70f0c300910f33154204b9b661f0803142"
 dependencies = [
  "async-trait",
  "bitflags 2.13.2",
@@ -4859,7 +4872,7 @@ dependencies = [
  "uuid",
  "windows-sys 0.101.0",
  "winnow",
- "zbus_macros 6.8.0",
+ "zbus_macros 6.9.0",
  "zbus_utils",
  "zcheapstr",
  "zocket",
@@ -4907,9 +4920,9 @@ dependencies = [
 
 [[package]]
 name = "zbus_macros"
-version = "6.8.0"
+version = "6.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1dfa059ddc1df07102fa4990cce0fa04b784ed11da0633e4ef77b0fdf088b9e8"
+checksum = "20a1d9475002d1c9c4384c132dc115c530a26780472885d271202e1c7366e375"
 dependencies = [
  "proc-macro2",
  "quote",

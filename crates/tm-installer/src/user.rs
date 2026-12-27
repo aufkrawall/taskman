@@ -3,44 +3,25 @@
 use std::path::{Path, PathBuf};
 
 use tm_core::error::{Result, TmError};
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use tm_platform::win::win32::api::{GetCurrentProcess, GetShellWindow, GetWindowThreadProcessId};
+use tm_platform::win::win32::security::token_information;
+use tm_platform::win::win32::{OwnedHandle, RawWin32, handle, wide};
+use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Security::{
-    DuplicateTokenEx, GetTokenInformation, SecurityImpersonation, TOKEN_ADJUST_DEFAULT,
-    TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_ELEVATION,
-    TOKEN_ELEVATION_TYPE, TOKEN_IMPERSONATE, TOKEN_QUERY, TokenElevation, TokenElevationType,
-    TokenElevationTypeDefault, TokenPrimary,
+    DuplicateTokenEx, SecurityImpersonation, TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID,
+    TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_IMPERSONATE, TOKEN_QUERY, TokenElevation,
+    TokenElevationType, TokenElevationTypeDefault, TokenPrimary,
 };
 use windows::Win32::System::Threading::{
-    CREATE_UNICODE_ENVIRONMENT, CreateProcessWithTokenW, GetCurrentProcess, LOGON_WITH_PROFILE,
-    OpenProcess, OpenProcessToken, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
-    STARTUPINFOW,
+    CREATE_UNICODE_ENVIRONMENT, CreateProcessWithTokenW, LOGON_WITH_PROFILE, PROCESS_INFORMATION,
+    PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOW,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId};
 use windows::core::{PCWSTR, PWSTR};
-
-struct Token(HANDLE);
-
-struct Process(PROCESS_INFORMATION);
-
-impl Drop for Process {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = CloseHandle(self.0.hThread);
-            let _ = CloseHandle(self.0.hProcess);
-        }
-    }
-}
-
-impl Drop for Token {
-    fn drop(&mut self) {
-        let _ = unsafe { CloseHandle(self.0) };
-    }
-}
 
 /// Interactive setup targets the shell's user, including over-the-shoulder
 /// UAC. Without a desktop (deployment), the calling account owns the install.
 pub struct InstallUser {
-    token: Token,
+    token: OwnedHandle,
     /// Whether `token` came from the shell window (the desktop session) rather
     /// than from setup's own process (deployment, session 0).
     from_shell: bool,
@@ -52,51 +33,41 @@ fn error(context: &'static str, error: impl std::fmt::Display) -> TmError {
 
 impl InstallUser {
     pub fn resolve() -> Result<Self> {
-        unsafe {
-            let shell = GetShellWindow();
-            let mut token = HANDLE::default();
-            let from_shell = !shell.0.is_null();
-            if !from_shell {
-                OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)
-                    .map_err(|e| error("setup user token", e))?;
-            } else {
-                // Credential-based UAC can put setup and the shell under
-                // different accounts. Scoped to this lookup only.
-                let _debug_priv = tm_platform::win::acquire_debug_privilege();
-                let mut pid = 0;
-                GetWindowThreadProcessId(shell, Some(&mut pid));
-                let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
-                    .map_err(|e| error("desktop user process", e))?;
-                let result = OpenProcessToken(
-                    process,
-                    TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_IMPERSONATE,
-                    &mut token,
-                );
-                let _ = CloseHandle(process);
-                result.map_err(|e| error("desktop user token", e))?;
-            }
-            Ok(Self {
-                token: Token(token),
-                from_shell,
-            })
-        }
+        let shell = GetShellWindow();
+        let from_shell = !shell.0.is_null();
+        let token = if !from_shell {
+            handle::open_process_token(GetCurrentProcess(), TOKEN_QUERY)
+                .map_err(|e| error("setup user token", e))?
+        } else {
+            // Credential-based UAC can put setup and the shell under
+            // different accounts. Scoped to this lookup only.
+            let _debug_priv = tm_platform::win::acquire_debug_privilege();
+            let mut pid = 0;
+            GetWindowThreadProcessId(shell, Some(&mut pid));
+            let process = handle::open_process(PROCESS_QUERY_LIMITED_INFORMATION, pid)
+                .map_err(|e| error("desktop user process", e))?;
+            let access = TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_IMPERSONATE;
+            handle::open_process_token(process.raw(), access)
+                .map_err(|e| error("desktop user token", e))?
+        };
+        Ok(Self { token, from_shell })
     }
 
     pub fn sid(&self) -> Result<String> {
-        crate::win::sid_for_token(self.token.0)
+        crate::win::sid_for_token(self.token.raw())
     }
 
     pub fn start_menu_dir(&self) -> Result<PathBuf> {
         crate::win::known_folder_for_user(
             &windows::Win32::UI::Shell::FOLDERID_Programs,
-            Some(self.token.0),
+            Some(self.token.raw()),
         )
     }
 
     pub fn desktop_dir(&self) -> Result<PathBuf> {
         crate::win::known_folder_for_user(
             &windows::Win32::UI::Shell::FOLDERID_Desktop,
-            Some(self.token.0),
+            Some(self.token.raw()),
         )
     }
 
@@ -105,19 +76,9 @@ impl InstallUser {
     }
 
     fn elevation(&self) -> Result<Elevation> {
-        let mut elevation = TOKEN_ELEVATION::default();
-        let mut size = 0;
-        unsafe {
-            GetTokenInformation(
-                self.token.0,
-                TokenElevation,
-                Some((&mut elevation as *mut TOKEN_ELEVATION).cast()),
-                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
-                &mut size,
-            )
+        let elevated: u32 = token_information(self.token.raw(), TokenElevation)
             .map_err(|e| error("desktop token elevation", e))?;
-        }
-        if elevation.TokenIsElevated == 0 {
+        if elevated == 0 {
             return Ok(Elevation::Unelevated);
         }
         // `TokenElevationTypeDefault` is the only value that describes a token
@@ -125,19 +86,9 @@ impl InstallUser {
         // or the process was started by a logon that never splits tokens. A
         // `Full` token is what a consent/credential prompt produces, and a
         // `Limited` one is the filtered everyday token (never elevated).
-        let mut kind = TOKEN_ELEVATION_TYPE::default();
-        let mut size = 0;
-        unsafe {
-            GetTokenInformation(
-                self.token.0,
-                TokenElevationType,
-                Some((&mut kind as *mut TOKEN_ELEVATION_TYPE).cast()),
-                std::mem::size_of::<TOKEN_ELEVATION_TYPE>() as u32,
-                &mut size,
-            )
+        let kind: i32 = token_information(self.token.raw(), TokenElevationType)
             .map_err(|e| error("desktop token elevation type", e))?;
-        }
-        Ok(if kind == TokenElevationTypeDefault {
+        Ok(if kind == TokenElevationTypeDefault.0 {
             Elevation::Native
         } else {
             Elevation::Split
@@ -158,28 +109,21 @@ impl InstallUser {
         exe: &Path,
         flags: windows::Win32::System::Threading::PROCESS_CREATION_FLAGS,
     ) -> Result<Process> {
-        use std::os::windows::ffi::OsStrExt;
         use windows::Win32::System::Environment::{
             CreateEnvironmentBlock, DestroyEnvironmentBlock,
         };
 
         self.ensure_launchable()?;
-        let path: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
-        let work: Vec<u16> = exe
-            .parent()
-            .unwrap_or(exe)
-            .as_os_str()
-            .encode_wide()
-            .chain(Some(0))
-            .collect();
-        let mut command: Vec<u16> = format!("\"{}\"", exe.display())
-            .encode_utf16()
-            .chain(Some(0))
-            .collect();
+        let path = wide(exe);
+        let work = wide(exe.parent().unwrap_or(exe));
+        let mut command = wide(format!("\"{}\"", exe.display()));
+        // SAFETY: every string is NUL-terminated and outlives the calls, and the
+        // command line is writable as required. The environment block is freed
+        // once, after its last use, and the new handles have no other owner.
         unsafe {
             let mut primary = HANDLE::default();
             DuplicateTokenEx(
-                self.token.0,
+                self.token.raw(),
                 // Secondary Logon also adjusts the duplicated token's defaults
                 // and session. Omitting either right causes access denied on
                 // desktop launch even when the process-creation rights exist.
@@ -194,9 +138,9 @@ impl InstallUser {
                 &mut primary,
             )
             .map_err(|e| error("duplicate desktop token", e))?;
-            let primary = Token(primary);
+            let primary = handle::own(primary);
             let mut environment = std::ptr::null_mut();
-            CreateEnvironmentBlock(&mut environment, Some(primary.0), false)
+            CreateEnvironmentBlock(&mut environment, Some(primary.raw()), false)
                 .map_err(|e| error("desktop environment", e))?;
             let startup = STARTUPINFOW {
                 cb: std::mem::size_of::<STARTUPINFOW>() as u32,
@@ -205,7 +149,7 @@ impl InstallUser {
             };
             let mut process = PROCESS_INFORMATION::default();
             let result = CreateProcessWithTokenW(
-                primary.0,
+                primary.raw(),
                 LOGON_WITH_PROFILE,
                 PCWSTR(path.as_ptr()),
                 Some(PWSTR(command.as_mut_ptr())),
@@ -217,9 +161,19 @@ impl InstallUser {
             );
             let _ = DestroyEnvironmentBlock(environment);
             result.map_err(|e| error("launch TRusty Task Man as desktop user", e))?;
-            Ok(Process(process))
+            Ok(Process {
+                process: handle::own(process.hProcess),
+                _thread: handle::own(process.hThread),
+            })
         }
     }
+}
+
+/// A started process and its first thread.
+struct Process {
+    #[cfg_attr(not(test), allow(dead_code))]
+    process: OwnedHandle,
+    _thread: OwnedHandle,
 }
 
 /// How the captured desktop token relates to UAC.
@@ -281,13 +235,12 @@ mod tests {
     #[test]
     #[ignore = "requires elevated setup privileges and an interactive desktop"]
     fn desktop_launch_creates_an_unelevated_process_for_the_shell_user() {
+        use tm_platform::win::win32::api::{TerminateProcess, WaitForSingleObject};
         use windows::Win32::Foundation::WAIT_OBJECT_0;
-        use windows::Win32::System::Threading::{
-            CREATE_SUSPENDED, TerminateProcess, WaitForSingleObject,
-        };
+        use windows::Win32::System::Threading::CREATE_SUSPENDED;
 
         assert!(crate::win::is_elevated(), "run this test elevated");
-        assert!(!unsafe { GetShellWindow() }.0.is_null());
+        assert!(!GetShellWindow().0.is_null());
         let user = InstallUser::resolve().unwrap();
         let exe = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32\\cmd.exe");
         let process = user
@@ -295,15 +248,13 @@ mod tests {
             .unwrap();
         // Never execute cmd: inspect the child token, then stop the suspended
         // process before asserting so a failed assertion cannot orphan it.
-        let mut token = HANDLE::default();
-        let opened = unsafe { OpenProcessToken(process.0.hProcess, TOKEN_QUERY, &mut token) };
-        let terminated = unsafe { TerminateProcess(process.0.hProcess, 0) };
-        let waited = unsafe { WaitForSingleObject(process.0.hProcess, 5000) };
+        let token = handle::open_process_token(process.process.raw(), TOKEN_QUERY);
+        let terminated = TerminateProcess(process.process.raw(), 0);
+        let waited = WaitForSingleObject(process.process.raw(), 5000);
         terminated.unwrap();
         assert_eq!(waited, WAIT_OBJECT_0);
-        opened.unwrap();
         let child = InstallUser {
-            token: Token(token),
+            token: token.unwrap(),
             from_shell: true,
         };
         child.ensure_launchable().unwrap();
@@ -348,7 +299,7 @@ mod tests {
 
     #[test]
     fn desktop_identity_resolves_user_folders_without_machine_writes() {
-        let shell = unsafe { GetShellWindow() };
+        let shell = GetShellWindow();
         if shell.0.is_null() {
             return; // headless CI has no desktop user
         }

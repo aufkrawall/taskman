@@ -19,11 +19,11 @@ use std::time::{Duration, Instant};
 
 use tm_core::error::{Result, TmError};
 use windows::Win32::System::Diagnostics::Etw::{
-    EVENT_RECORD, ImageLoadGuid, SYSTEM_PROCESS_KW_LOADER, SystemProcessProviderGuid,
+    ImageLoadGuid, SYSTEM_PROCESS_KW_LOADER, SystemProcessProviderGuid,
 };
 
 use super::etw::{
-    self, LoggerKind, Provider, Session, TraceContext, TraceRole, plausible_client_id,
+    self, Event, LoggerKind, Provider, Session, TraceContext, TraceRole, plausible_client_id,
 };
 use crate::actions::ProcessModule;
 
@@ -275,6 +275,33 @@ struct Shared {
 }
 
 impl TraceContext for Shared {
+    fn on_event(&self, event: Event<'_>) {
+        let header = event.header;
+        if header.ProviderId != ImageLoadGuid {
+            return;
+        }
+        let load = match header.EventDescriptor.Opcode {
+            OPCODE_IMAGE_LOAD | OPCODE_IMAGE_DC_START => true,
+            OPCODE_IMAGE_UNLOAD | OPCODE_IMAGE_DC_STOP => false,
+            _ => return,
+        };
+        let version = header.EventDescriptor.Version;
+        let (pid, image) = event.payload.map_or((None, None), |payload| {
+            let pointer_bytes = etw::pointer_bytes(header);
+            let pid = image_event_pid(payload, pointer_bytes, version, header.ProcessId, load);
+            // The rundown covers every image on the machine. Decode paths only for
+            // the one target process; decoding all ~20k paths made the consumer
+            // itself a bottleneck and delayed the target's initial DCStart batch.
+            let image = if pid == Some(self.target_pid) {
+                parse_image_event(payload, pointer_bytes, version, header.ProcessId, load)
+            } else {
+                None
+            };
+            (pid, image)
+        });
+        self.record(image, pid, event.payload_len(), version, load);
+    }
+
     fn stop(&self) {
         self.live.store(false, Ordering::Relaxed);
     }
@@ -318,7 +345,6 @@ impl ModuleTrace {
                 match_any_keyword: SYSTEM_PROCESS_KW_LOADER,
             }],
             shared,
-            on_event,
             "tm-module-etw",
         )?;
         tracing::info!(pid, "protected-process module rundown started");
@@ -347,59 +373,6 @@ impl ModuleTrace {
         let events_lost = self.session.events_lost();
         state.snapshot(events_lost)
     }
-}
-
-fn pointer_bytes(record: &EVENT_RECORD) -> usize {
-    const EVENT_HEADER_FLAG_32_BIT_HEADER: u16 = 0x0020;
-    if record.EventHeader.Flags & EVENT_HEADER_FLAG_32_BIT_HEADER != 0 {
-        4
-    } else {
-        8
-    }
-}
-
-unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
-    let Some(record) = (unsafe { record.as_ref() }) else {
-        return;
-    };
-    let Some(shared) = (unsafe { etw::context_of::<Shared>(record) }) else {
-        return;
-    };
-    if record.EventHeader.ProviderId != ImageLoadGuid {
-        return;
-    }
-    let load = match record.EventHeader.EventDescriptor.Opcode {
-        OPCODE_IMAGE_LOAD | OPCODE_IMAGE_DC_START => true,
-        OPCODE_IMAGE_UNLOAD | OPCODE_IMAGE_DC_STOP => false,
-        _ => return,
-    };
-    let version = record.EventHeader.EventDescriptor.Version;
-    let (pid, event) = unsafe { etw::payload_of(record) }.map_or((None, None), |payload| {
-        let pointer_bytes = pointer_bytes(record);
-        let pid = image_event_pid(
-            payload,
-            pointer_bytes,
-            version,
-            record.EventHeader.ProcessId,
-            load,
-        );
-        // The rundown covers every image on the machine. Decode paths only for
-        // the one target process; decoding all ~20k paths made the consumer
-        // itself a bottleneck and delayed the target's initial DCStart batch.
-        let event = if pid == Some(shared.target_pid) {
-            parse_image_event(
-                payload,
-                pointer_bytes,
-                version,
-                record.EventHeader.ProcessId,
-                load,
-            )
-        } else {
-            None
-        };
-        (pid, event)
-    });
-    shared.record(event, pid, record.UserDataLength, version, load);
 }
 
 struct ActiveTrace {

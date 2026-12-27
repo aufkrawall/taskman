@@ -6,6 +6,20 @@
 
 - **Disk temperature, identity, and NVMe S.M.A.R.T. health on Windows:** `Performance → Disk` now queries drives without kernel drivers or administrator privileges (`IOCTL_STORAGE_QUERY_PROPERTY`, `dwDesiredAccess = 0` with `GENERIC_READ` fallback) only while the Performance page is visible (`TelemetryDemand::DISK_HEALTH`). Shows disk temperature on the sidebar card and detail view, preserves drive model names even when temperature/health are unavailable, displays essential health/power-on hours/total writes above the fold, and provides a keyboard-accessible expandable section with drive details (including serial number) and all 15 NVMe SMART/Health log attributes.
 
+### Improved
+
+- **Memory safety:** The parts of the app, service, setup and Linux backend that bypass Rust's memory checks are down by almost two thirds. Calls to Windows and Linux now go through a small reviewed layer that checks its inputs, and every remaining exception states why it is sound, which the build enforces.
+
+### Fixed
+
+- **Data read from Windows and Linux:** Process, CPU, token, version and tracing data is read with checked sizes and alignment. In several places an unusual answer could have led to reading past it, among them setup's check of who started it, CPU topology and file version details. Copying a program's icon and closing the app during a second launch could also touch objects that were already in use or closed.
+- **CPU renderer, Windows (`egui-clearcpu` `0.38.1-clearcpu.9`):** Painting waits until Windows has finished presenting the previous frame, so a queued present can no longer show parts of the next one.
+
+### Security
+
+- **System DLLs:** The title bar, taskbar monitor and tray menu theme load their Windows DLLs from the system folder only.
+- **D-Bus library (Linux):** TaskMan's own D-Bus connections use `zbus` 6.9.0, which fixes RUSTSEC-2026-0724. The screen-reader bridge still depends on an older version without a fix.
+
 ## 0.1.47 - 2026-12-25
 
 ### Improved

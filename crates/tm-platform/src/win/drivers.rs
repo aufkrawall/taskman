@@ -7,19 +7,24 @@ use crate::win::version;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
-use std::mem::{size_of, zeroed};
+use std::mem::size_of;
 use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
 use tm_core::error::{Result, TmError};
 use tm_core::i18n::{self, K};
 use tm_core::model::ServiceStatus;
-use windows::Wdk::System::SystemInformation::{NtQuerySystemInformation, SYSTEM_INFORMATION_CLASS};
-use windows::Win32::Foundation::{self, ERROR_SUCCESS, HANDLE, HWND, STATUS_INFO_LENGTH_MISMATCH};
+use windows::Wdk::System::SystemInformation::SYSTEM_INFORMATION_CLASS;
+use windows::Win32::Foundation::{self, ERROR_SUCCESS, HANDLE, HWND};
 use windows::Win32::Security::WinTrust;
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Services as scm;
-use windows::Win32::System::SystemInformation::GetWindowsDirectoryW;
-use windows::core::{GUID, PCWSTR, s, w};
+use windows::core::{GUID, PCWSTR, w};
+
+use super::win32::api::GetWindowsDirectoryW;
+use super::win32::buffer::{AlignedBuf, pod, zeroed};
+use super::win32::info::nt_system_buffer;
+use super::win32::module::Library;
+use super::win32::scm::Manager;
+use super::win32::wide;
 
 const SYSTEM_MODULE_INFORMATION: SYSTEM_INFORMATION_CLASS = SYSTEM_INFORMATION_CLASS(11);
 const MAX_BUFFER_BYTES: usize = 16 * 1024 * 1024;
@@ -39,13 +44,13 @@ struct RtlProcessModuleInformation {
     full_path_name: [u8; 256],
 }
 
-#[repr(C)]
-struct RtlProcessModules {
-    number_of_modules: u32,
-    modules: [RtlProcessModuleInformation; 1],
-}
+/// Offset of the entries in `RTL_PROCESS_MODULES`: behind the count, aligned
+/// for the pointers in an entry.
+const PROCESS_MODULES_OFFSET: usize =
+    size_of::<u32>().next_multiple_of(align_of::<RtlProcessModuleInformation>());
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct WintrustFileInfo {
     cb_struct: u32,
     pcwsz_file_path: *const u16,
@@ -54,6 +59,7 @@ struct WintrustFileInfo {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct WintrustData {
     cb_struct: u32,
     p_policy_callback_data: *mut c_void,
@@ -69,6 +75,8 @@ struct WintrustData {
     dw_ui_context: u32,
     p_signature_settings: *mut c_void,
 }
+
+pod! { CatalogInfo, RtlProcessModuleInformation, WintrustData }
 
 type WinVerifyTrustFn = unsafe extern "system" fn(HWND, *const GUID, *mut c_void) -> i32;
 
@@ -91,19 +99,67 @@ const TRUST_E_EXPLICIT_DISTRUST: i32 = Foundation::TRUST_E_EXPLICIT_DISTRUST.0;
 
 fn win_verify_trust_fn() -> Option<WinVerifyTrustFn> {
     static FN: OnceLock<Option<WinVerifyTrustFn>> = OnceLock::new();
-    *FN.get_or_init(|| unsafe {
-        let lib = LoadLibraryW(w!("wintrust.dll")).ok()?;
-        let proc = GetProcAddress(lib, s!("WinVerifyTrust"))?;
-        Some(std::mem::transmute::<
-            unsafe extern "system" fn() -> isize,
-            WinVerifyTrustFn,
-        >(proc))
+    *FN.get_or_init(|| {
+        let wintrust = Library::load_system("wintrust.dll").ok()?;
+        // SAFETY: the type is the documented signature.
+        unsafe { wintrust.export(c"WinVerifyTrust") }
     })
+}
+
+/// `WinVerifyTrust` with a state: the first call verifies, and dropping the
+/// value makes the second one, which frees what the first allocated.
+struct TrustCheck {
+    verify: WinVerifyTrustFn,
+    data: WintrustData,
+}
+
+impl TrustCheck {
+    /// Verify the file or the catalog entry that `union_choice` says `subject`
+    /// is, without any window and without going online.
+    ///
+    /// # Safety
+    /// `subject` must point to the matching structure, and that structure with
+    /// everything it points to has to outlive the returned value.
+    unsafe fn run(
+        verify: WinVerifyTrustFn,
+        union_choice: u32,
+        subject: *mut WintrustFileInfo,
+    ) -> (Self, i32) {
+        let mut check = Self {
+            verify,
+            data: WintrustData {
+                cb_struct: size_of::<WintrustData>() as u32,
+                dw_ui_choice: WTD_UI_NONE,
+                fdw_revocation_checks: WTD_REVOKE_NONE,
+                dw_union_choice: union_choice,
+                p_file: subject,
+                dw_state_action: WTD_STATEACTION_VERIFY,
+                dw_prov_flags: WTD_CACHE_ONLY_URL_RETRIEVAL,
+                ..zeroed()
+            },
+        };
+        let status = check.call();
+        (check, status)
+    }
+
+    fn call(&mut self) -> i32 {
+        let action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+        // SAFETY: `data` is complete, carries its own size, and the caller of
+        // `run` guarantees the subject it points to.
+        unsafe { (self.verify)(HWND::default(), &action, (&raw mut self.data).cast()) }
+    }
+}
+
+impl Drop for TrustCheck {
+    fn drop(&mut self) {
+        self.data.dw_state_action = WTD_STATEACTION_CLOSE;
+        let _ = self.call();
+    }
 }
 
 fn windows_dir() -> String {
     let mut buf = [0u16; 260];
-    let len = unsafe { GetWindowsDirectoryW(Some(&mut buf)) } as usize;
+    let len = GetWindowsDirectoryW(Some(&mut buf)) as usize;
     if len > 0 && len <= buf.len() {
         String::from_utf16_lossy(&buf[..len])
     } else {
@@ -152,6 +208,7 @@ fn normalize_driver_path(raw: &str, win_dir: &str) -> String {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct CatalogInfo {
     cb_struct: u32,
     wsz_catalog_file: [u16; 260],
@@ -196,68 +253,129 @@ struct CatApis {
     cat_info: CryptCATCatalogInfoFromContextFn,
 }
 
-unsafe impl Send for CatApis {}
-unsafe impl Sync for CatApis {}
-
 fn cat_apis() -> Option<&'static CatApis> {
     static APIS: OnceLock<Option<CatApis>> = OnceLock::new();
-    APIS.get_or_init(|| unsafe {
-        let lib = LoadLibraryW(w!("wintrust.dll")).ok()?;
-        let acquire = std::mem::transmute::<
-            unsafe extern "system" fn() -> isize,
-            CryptCATAdminAcquireContextFn,
-        >(GetProcAddress(lib, s!("CryptCATAdminAcquireContext"))?);
-        let acquire2 = GetProcAddress(lib, s!("CryptCATAdminAcquireContext2")).map(|proc| {
-            std::mem::transmute::<
-                unsafe extern "system" fn() -> isize,
-                CryptCATAdminAcquireContext2Fn,
-            >(proc)
-        });
-        let release = std::mem::transmute::<
-            unsafe extern "system" fn() -> isize,
-            CryptCATAdminReleaseContextFn,
-        >(GetProcAddress(lib, s!("CryptCATAdminReleaseContext"))?);
-        let calc_hash = std::mem::transmute::<
-            unsafe extern "system" fn() -> isize,
-            CryptCATAdminCalcHashFromFileHandleFn,
-        >(GetProcAddress(
-            lib,
-            s!("CryptCATAdminCalcHashFromFileHandle"),
-        )?);
-        let calc_hash2 =
-            GetProcAddress(lib, s!("CryptCATAdminCalcHashFromFileHandle2")).map(|proc| {
-                std::mem::transmute::<
-                    unsafe extern "system" fn() -> isize,
-                    CryptCATAdminCalcHashFromFileHandle2Fn,
-                >(proc)
-            });
-        let enum_cat = std::mem::transmute::<
-            unsafe extern "system" fn() -> isize,
-            CryptCATAdminEnumCatalogFromHashFn,
-        >(GetProcAddress(lib, s!("CryptCATAdminEnumCatalogFromHash"))?);
-        let release_cat = std::mem::transmute::<
-            unsafe extern "system" fn() -> isize,
-            CryptCATAdminReleaseCatalogContextFn,
-        >(GetProcAddress(
-            lib,
-            s!("CryptCATAdminReleaseCatalogContext"),
-        )?);
-        let cat_info = std::mem::transmute::<
-            unsafe extern "system" fn() -> isize,
-            CryptCATCatalogInfoFromContextFn,
-        >(GetProcAddress(lib, s!("CryptCATCatalogInfoFromContext"))?);
-        Some(CatApis {
-            acquire,
-            acquire2,
-            release,
-            calc_hash,
-            calc_hash2,
-            enum_cat,
-            release_cat,
-            cat_info,
-        })
+    APIS.get_or_init(|| {
+        let wintrust = Library::load_system("wintrust.dll").ok()?;
+        // SAFETY: each field's type is the documented signature of the export
+        // it is loaded from.
+        unsafe {
+            Some(CatApis {
+                acquire: wintrust.export(c"CryptCATAdminAcquireContext")?,
+                acquire2: wintrust.export(c"CryptCATAdminAcquireContext2"),
+                release: wintrust.export(c"CryptCATAdminReleaseContext")?,
+                calc_hash: wintrust.export(c"CryptCATAdminCalcHashFromFileHandle")?,
+                calc_hash2: wintrust.export(c"CryptCATAdminCalcHashFromFileHandle2"),
+                enum_cat: wintrust.export(c"CryptCATAdminEnumCatalogFromHash")?,
+                release_cat: wintrust.export(c"CryptCATAdminReleaseCatalogContext")?,
+                cat_info: wintrust.export(c"CryptCATCatalogInfoFromContext")?,
+            })
+        }
     })
     .as_ref()
+}
+
+/// A catalog administrator context and, during an enumeration, the catalog it
+/// currently stands on. Both are released when this is dropped.
+struct CatalogAdmin {
+    apis: &'static CatApis,
+    context: isize,
+    current: isize,
+    sha256: bool,
+}
+
+impl CatalogAdmin {
+    /// `Err` names the probe result: no such algorithm on this Windows, or a
+    /// context that could not be had.
+    fn acquire(apis: &'static CatApis, sha256: bool) -> std::result::Result<Self, CatalogProbe> {
+        let mut context = 0isize;
+        let acquired = if sha256 {
+            let (Some(acquire2), Some(_)) = (apis.acquire2, apis.calc_hash2) else {
+                return Err(CatalogProbe::NotFound);
+            };
+            // SAFETY: `context` is a live output, the algorithm a literal, and
+            // the optional pointers are null.
+            unsafe {
+                acquire2(
+                    &mut context,
+                    std::ptr::null(),
+                    w!("SHA256"),
+                    std::ptr::null(),
+                    0,
+                )
+            }
+        } else {
+            // SAFETY: as above.
+            unsafe { (apis.acquire)(&mut context, std::ptr::null(), 0) }
+        };
+        if acquired == 0 {
+            return Err(CatalogProbe::Failed);
+        }
+        Ok(Self {
+            apis,
+            context,
+            current: 0,
+            sha256,
+        })
+    }
+
+    fn file_hash(&self, file: HANDLE) -> Option<Vec<u8>> {
+        // The longest hash is far below this, so there is no size probe.
+        let mut hash = vec![0u8; 256];
+        let mut length = hash.len() as u32;
+        // SAFETY: the context is open, and `length` is the capacity of `hash`.
+        let hashed = unsafe {
+            match (self.sha256, self.apis.calc_hash2) {
+                (true, Some(calc_hash2)) => {
+                    calc_hash2(self.context, file, &mut length, hash.as_mut_ptr(), 0)
+                }
+                _ => (self.apis.calc_hash)(file, &mut length, hash.as_mut_ptr(), 0),
+            }
+        };
+        hash.truncate(length as usize);
+        (hashed != 0 && !hash.is_empty()).then_some(hash)
+    }
+
+    /// Step to the next catalog that contains `hash`. `None` at the end.
+    fn next(&mut self, hash: &mut [u8]) -> Option<()> {
+        // SAFETY: the context is open, the pointer and the length describe
+        // `hash`, and `current` is 0 or the catalog of the previous step. The
+        // call takes that one over and frees it.
+        self.current = unsafe {
+            (self.apis.enum_cat)(
+                self.context,
+                hash.as_mut_ptr(),
+                hash.len() as u32,
+                0,
+                &mut self.current,
+            )
+        };
+        (self.current != 0).then_some(())
+    }
+
+    /// The file of the current catalog.
+    fn info(&self) -> Option<CatalogInfo> {
+        let mut info = CatalogInfo {
+            cb_struct: size_of::<CatalogInfo>() as u32,
+            ..zeroed()
+        };
+        // SAFETY: `current` is an open catalog, and `info` a live output that
+        // carries its own size.
+        (unsafe { (self.apis.cat_info)(self.current, &mut info, 0) } != 0).then_some(info)
+    }
+}
+
+impl Drop for CatalogAdmin {
+    fn drop(&mut self) {
+        // SAFETY: both contexts are open and are released exactly once, the
+        // catalog before the administrator context it belongs to.
+        unsafe {
+            if self.current != 0 {
+                (self.apis.release_cat)(self.context, self.current, 0);
+            }
+            (self.apis.release)(self.context, 0);
+        }
+    }
 }
 
 type WTHelperProvDataFromStateDataFn = unsafe extern "system" fn(HANDLE) -> *mut c_void;
@@ -283,54 +401,34 @@ struct CertApis {
     cert_name: CertGetNameStringWFn,
 }
 
-unsafe impl Send for CertApis {}
-unsafe impl Sync for CertApis {}
-
 fn cert_apis() -> Option<&'static CertApis> {
     static APIS: OnceLock<Option<CertApis>> = OnceLock::new();
-    APIS.get_or_init(|| unsafe {
-        let wintrust = LoadLibraryW(w!("wintrust.dll")).ok()?;
-        let crypt32 = LoadLibraryW(w!("crypt32.dll")).ok()?;
-        let prov_data = std::mem::transmute::<
-            unsafe extern "system" fn() -> isize,
-            WTHelperProvDataFromStateDataFn,
-        >(GetProcAddress(
-            wintrust,
-            s!("WTHelperProvDataFromStateData"),
-        )?);
-        let prov_signer = std::mem::transmute::<
-            unsafe extern "system" fn() -> isize,
-            WTHelperGetProvSignerFromChainFn,
-        >(GetProcAddress(
-            wintrust,
-            s!("WTHelperGetProvSignerFromChain"),
-        )?);
-        let prov_cert = std::mem::transmute::<
-            unsafe extern "system" fn() -> isize,
-            WTHelperGetProvCertFromChainFn,
-        >(GetProcAddress(
-            wintrust,
-            s!("WTHelperGetProvCertFromChain"),
-        )?);
-        let cert_name = std::mem::transmute::<
-            unsafe extern "system" fn() -> isize,
-            CertGetNameStringWFn,
-        >(GetProcAddress(crypt32, s!("CertGetNameStringW"))?);
-        Some(CertApis {
-            prov_data,
-            prov_signer,
-            prov_cert,
-            cert_name,
-        })
+    APIS.get_or_init(|| {
+        let wintrust = Library::load_system("wintrust.dll").ok()?;
+        let crypt32 = Library::load_system("crypt32.dll").ok()?;
+        // SAFETY: each field's type is the documented signature of the export
+        // it is loaded from.
+        unsafe {
+            Some(CertApis {
+                prov_data: wintrust.export(c"WTHelperProvDataFromStateData")?,
+                prov_signer: wintrust.export(c"WTHelperGetProvSignerFromChain")?,
+                prov_cert: wintrust.export(c"WTHelperGetProvCertFromChain")?,
+                cert_name: crypt32.export(c"CertGetNameStringW")?,
+            })
+        }
     })
     .as_ref()
 }
 
-fn extract_verified_signer(state_data: HANDLE) -> Option<String> {
+fn extract_verified_signer(check: &TrustCheck) -> Option<String> {
+    let state_data = check.data.h_wvt_state_data;
     if state_data.is_invalid() || state_data.0.is_null() {
         return None;
     }
     let apis = cert_apis()?;
+    // SAFETY: `check` keeps the verification state open, and with it the
+    // provider data, the signer and the certificate reached from it. Every
+    // step is checked for null, and `len` is the capacity of `buf`.
     unsafe {
         let prov_data = (apis.prov_data)(state_data);
         if prov_data.is_null() {
@@ -481,137 +579,56 @@ enum CatalogProbe {
 /// Probe all catalogs matching `h_file` under one hash algorithm (`sha256` or
 /// legacy SHA-1).
 fn probe_catalog_algorithm(
-    apis: &CatApis,
+    apis: &'static CatApis,
     verify: WinVerifyTrustFn,
     h_file: HANDLE,
     wide_path: &[u16],
     sha256: bool,
 ) -> CatalogProbe {
-    let mut cat_admin: isize = 0;
-    let acquired = if sha256 {
-        let Some(acquire2) = apis.acquire2 else {
-            return CatalogProbe::NotFound;
-        };
-        unsafe {
-            acquire2(
-                &mut cat_admin,
-                std::ptr::null(),
-                w!("SHA256"),
-                std::ptr::null(),
-                0,
-            )
-        }
-    } else {
-        unsafe { (apis.acquire)(&mut cat_admin, std::ptr::null(), 0) }
+    let mut admin = match CatalogAdmin::acquire(apis, sha256) {
+        Ok(admin) => admin,
+        Err(probe) => return probe,
     };
-    if acquired == 0 {
+    let Some(mut hash) = admin.file_hash(h_file) else {
         return CatalogProbe::Failed;
-    }
-
-    let mut hash_len: u32 = 0;
-    if sha256 {
-        let Some(calc_hash2) = apis.calc_hash2 else {
-            unsafe {
-                (apis.release)(cat_admin, 0);
-            }
-            return CatalogProbe::NotFound;
-        };
-        let _ = unsafe { calc_hash2(cat_admin, h_file, &mut hash_len, std::ptr::null_mut(), 0) };
-    } else {
-        let _ = unsafe { (apis.calc_hash)(h_file, &mut hash_len, std::ptr::null_mut(), 0) };
-    }
-    if hash_len == 0 || hash_len > 256 {
-        unsafe {
-            (apis.release)(cat_admin, 0);
-        }
-        return CatalogProbe::Failed;
-    }
-
-    let mut hash = vec![0u8; hash_len as usize];
-    let hashed = if sha256 {
-        let calc_hash2 = apis.calc_hash2.expect("checked above");
-        unsafe { calc_hash2(cat_admin, h_file, &mut hash_len, hash.as_mut_ptr(), 0) }
-    } else {
-        unsafe { (apis.calc_hash)(h_file, &mut hash_len, hash.as_mut_ptr(), 0) }
     };
-    if hashed == 0 {
-        unsafe {
-            (apis.release)(cat_admin, 0);
-        }
-        return CatalogProbe::Failed;
-    }
-    hash.truncate(hash_len as usize);
     let member_tag = hash_member_tag_wide(&hash);
 
-    let mut prev_cat: isize = 0;
     let mut saw_catalog = false;
     let mut last_status: i32 = 0;
     let mut probe_result = CatalogProbe::NotFound;
 
-    loop {
-        // Passing a non-zero `prev_cat` frees that previous handle inside
-        // `CryptCATAdminEnumCatalogFromHash`; only an early break needs an
-        // explicit `CryptCATAdminReleaseCatalogContext`.
-        let cat_ctx =
-            unsafe { (apis.enum_cat)(cat_admin, hash.as_mut_ptr(), hash_len, 0, &mut prev_cat) };
-        if cat_ctx == 0 {
+    while admin.next(&mut hash).is_some() {
+        saw_catalog = true;
+        let Some(ci) = admin.info() else {
+            continue;
+        };
+        let mut cat_info = WintrustCatalogInfo {
+            cb_struct: size_of::<WintrustCatalogInfo>() as u32,
+            dw_catalog_version: 0,
+            pcwsz_catalog_file_path: ci.wsz_catalog_file.as_ptr(),
+            pcwsz_member_tag: member_tag.as_ptr(),
+            pcwsz_member_file_path: wide_path.as_ptr(),
+            h_member_file: h_file,
+            pb_calculated_file_hash: hash.as_mut_ptr(),
+            cb_calculated_file_hash: hash.len() as u32,
+            pc_catalog_context: std::ptr::null_mut(),
+            h_cat_admin: admin.context,
+        };
+        // SAFETY: `WTD_CHOICE_CATALOG` goes with this structure. It and the
+        // strings, the hash and the contexts it refers to live until the end
+        // of this iteration, and `check` is dropped before them.
+        let (check, status) =
+            unsafe { TrustCheck::run(verify, WTD_CHOICE_CATALOG, (&raw mut cat_info).cast()) };
+        if status == ERROR_SUCCESS.0 as i32 {
+            probe_result = CatalogProbe::Verified(extract_verified_signer(&check));
             break;
         }
-        saw_catalog = true;
-        let mut ci: CatalogInfo = unsafe { zeroed() };
-        ci.cb_struct = size_of::<CatalogInfo>() as u32;
-        if unsafe { (apis.cat_info)(cat_ctx, &mut ci, 0) } != 0 {
-            let mut cat_info = WintrustCatalogInfo {
-                cb_struct: size_of::<WintrustCatalogInfo>() as u32,
-                dw_catalog_version: 0,
-                pcwsz_catalog_file_path: ci.wsz_catalog_file.as_ptr(),
-                pcwsz_member_tag: member_tag.as_ptr(),
-                pcwsz_member_file_path: wide_path.as_ptr(),
-                h_member_file: h_file,
-                pb_calculated_file_hash: hash.as_mut_ptr(),
-                cb_calculated_file_hash: hash_len,
-                pc_catalog_context: std::ptr::null_mut(),
-                h_cat_admin: cat_admin,
-            };
-            let mut data: WintrustData = unsafe { zeroed() };
-            data.cb_struct = size_of::<WintrustData>() as u32;
-            data.dw_ui_choice = WTD_UI_NONE;
-            data.fdw_revocation_checks = WTD_REVOKE_NONE;
-            data.dw_union_choice = WTD_CHOICE_CATALOG;
-            data.p_file = (&raw mut cat_info).cast();
-            data.dw_state_action = WTD_STATEACTION_VERIFY;
-            data.dw_prov_flags = WTD_CACHE_ONLY_URL_RETRIEVAL;
-
-            let action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
-            let status = unsafe { verify(HWND::default(), &action, (&raw mut data).cast()) };
-            if status == ERROR_SUCCESS.0 as i32 {
-                let signer = extract_verified_signer(data.h_wvt_state_data);
-                data.dw_state_action = WTD_STATEACTION_CLOSE;
-                unsafe {
-                    let _ = verify(HWND::default(), &action, (&raw mut data).cast());
-                    (apis.release_cat)(cat_admin, cat_ctx, 0);
-                }
-                probe_result = CatalogProbe::Verified(signer);
-                break;
-            }
-            data.dw_state_action = WTD_STATEACTION_CLOSE;
-            unsafe {
-                let _ = verify(HWND::default(), &action, (&raw mut data).cast());
-            }
-            last_status = status;
-            if is_hard_trust_failure(status) {
-                unsafe {
-                    (apis.release_cat)(cat_admin, cat_ctx, 0);
-                }
-                probe_result = CatalogProbe::HardInvalid;
-                break;
-            }
+        last_status = status;
+        if is_hard_trust_failure(status) {
+            probe_result = CatalogProbe::HardInvalid;
+            break;
         }
-        prev_cat = cat_ctx;
-    }
-
-    unsafe {
-        (apis.release)(cat_admin, 0);
     }
 
     match probe_result {
@@ -625,11 +642,11 @@ fn verify_catalog_signature_offline(
     wide_path: &[u16],
     embedded_status: i32,
 ) -> Option<VerifyOutcome> {
-    use std::os::windows::io::AsRawHandle;
+    use super::win32::RawWin32;
     let apis = cat_apis()?;
     let verify = win_verify_trust_fn()?;
     let file = std::fs::File::open(path).ok()?;
-    let h_file = HANDLE(file.as_raw_handle());
+    let h_file = file.raw();
 
     // Modern Windows 10/11 and WHQL driver catalogs store SHA-256 hashes only;
     // try SHA-256 first and fall back to legacy SHA-1 only if no SHA-256
@@ -703,36 +720,21 @@ fn verify_authenticode_offline(path: &str) -> Option<VerifyOutcome> {
         return None;
     }
     let verify = win_verify_trust_fn()?;
-    let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    let wide = wide(path);
     let mut file_info = WintrustFileInfo {
         cb_struct: size_of::<WintrustFileInfo>() as u32,
         pcwsz_file_path: wide.as_ptr(),
         h_file: HANDLE::default(),
         pg_known_subject: std::ptr::null(),
     };
-    let mut data: WintrustData = unsafe { zeroed() };
-    data.cb_struct = size_of::<WintrustData>() as u32;
-    data.dw_ui_choice = WTD_UI_NONE;
-    data.fdw_revocation_checks = WTD_REVOKE_NONE;
-    data.dw_union_choice = WTD_CHOICE_FILE;
-    data.p_file = &mut file_info;
-    data.dw_state_action = WTD_STATEACTION_VERIFY;
-    data.dw_prov_flags = WTD_CACHE_ONLY_URL_RETRIEVAL;
-
-    let action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
-    let status = unsafe { verify(HWND::default(), &action, (&raw mut data).cast()) };
+    // SAFETY: `WTD_CHOICE_FILE` goes with this structure. It and the path it
+    // points to outlive `check`.
+    let (check, status) = unsafe { TrustCheck::run(verify, WTD_CHOICE_FILE, &mut file_info) };
     if status == ERROR_SUCCESS.0 as i32 {
-        let signer = extract_verified_signer(data.h_wvt_state_data);
-        data.dw_state_action = WTD_STATEACTION_CLOSE;
-        unsafe {
-            let _ = verify(HWND::default(), &action, (&raw mut data).cast());
-        }
+        let signer = extract_verified_signer(&check);
         return Some(VerifyOutcome::Verified { signer });
     }
-    data.dw_state_action = WTD_STATEACTION_CLOSE;
-    unsafe {
-        let _ = verify(HWND::default(), &action, (&raw mut data).cast());
-    }
+    drop(check);
     if is_hard_trust_failure(status) {
         // Explicit distrust, a tampered digest or revocation must never be
         // laundered into "Verified" by consulting a second store.
@@ -911,40 +913,25 @@ pub struct LoadedKernelModule {
 }
 
 fn query_system_modules(win_dir: &str) -> Vec<LoadedKernelModule> {
-    let mut modules: Vec<LoadedKernelModule> = Vec::new();
-    let mut size: u32 = 64 * 1024;
-    let mut buf: Vec<u64> = Vec::new();
-    loop {
-        buf.resize((size as usize).div_ceil(8), 0);
-        let mut needed = 0u32;
-        let status = unsafe {
-            NtQuerySystemInformation(
-                SYSTEM_MODULE_INFORMATION,
-                buf.as_mut_ptr().cast(),
-                (buf.len() * 8) as u32,
-                &mut needed,
-            )
-        };
-        if status.is_ok() {
-            break;
-        }
-        if status == STATUS_INFO_LENGTH_MISMATCH && (needed as usize) <= MAX_BUFFER_BYTES {
-            size = needed.saturating_add(4096);
-            continue;
-        }
-        return modules;
-    }
+    let Some(table) = nt_system_buffer(SYSTEM_MODULE_INFORMATION, 64 * 1024, MAX_BUFFER_BYTES)
+    else {
+        return Vec::new();
+    };
+    parse_system_modules(&table, win_dir)
+}
 
-    let base = buf.as_ptr().cast::<u8>();
-    let header = unsafe { &*base.cast::<RtlProcessModules>() };
-    let count = header.number_of_modules as usize;
-    let modules_ptr = std::ptr::addr_of!(header.modules).cast::<RtlProcessModuleInformation>();
-    let max_fit = (buf.len() * 8).saturating_sub(std::mem::offset_of!(RtlProcessModules, modules))
-        / size_of::<RtlProcessModuleInformation>();
-    let count = count.min(max_fit);
+/// Decode a `SystemModuleInformation` answer. The count is a claim about the
+/// buffer, so only entries that are really there are read.
+fn parse_system_modules(table: &AlignedBuf, win_dir: &str) -> Vec<LoadedKernelModule> {
+    let claimed = table.record::<u32>(0).copied().unwrap_or(0) as usize;
+    let count =
+        claimed.min(table.capacity_for::<RtlProcessModuleInformation>(PROCESS_MODULES_OFFSET));
+    let entries: &[RtlProcessModuleInformation] = table
+        .records(PROCESS_MODULES_OFFSET, count)
+        .unwrap_or_default();
 
-    for i in 0..count {
-        let m = unsafe { *modules_ptr.add(i) };
+    let mut modules = Vec::with_capacity(count);
+    for m in entries {
         let nul = m
             .full_path_name
             .iter()
@@ -997,43 +984,18 @@ pub fn loaded_kernel_modules() -> Vec<LoadedKernelModule> {
     modules
 }
 
-fn query_service_config(mgr: scm::SC_HANDLE, svc_name: PCWSTR) -> (String, String) {
-    let Ok(svc) = (unsafe { scm::OpenServiceW(mgr, svc_name, scm::SERVICE_QUERY_CONFIG) }) else {
-        return ("—".to_string(), String::new());
-    };
-    let mut needed = 0u32;
-    let _ = unsafe { scm::QueryServiceConfigW(svc, None, 0, &mut needed) };
-    if needed == 0 {
-        unsafe {
-            let _ = scm::CloseServiceHandle(svc);
-        }
-        return ("—".to_string(), String::new());
+fn query_service_config(manager: &Manager, service: &str) -> (String, String) {
+    let config = manager
+        .open(service, scm::SERVICE_QUERY_CONFIG)
+        .ok()
+        .and_then(|service| service.config());
+    match config {
+        Some(config) => (
+            startup_type_label(config.get().dwStartType).to_string(),
+            config.text(config.get().lpBinaryPathName),
+        ),
+        None => ("—".to_string(), String::new()),
     }
-    let mut buf = vec![0u64; (needed as usize).div_ceil(8)];
-    let ok = unsafe {
-        scm::QueryServiceConfigW(
-            svc,
-            Some(buf.as_mut_ptr().cast()),
-            (buf.len() * 8) as u32,
-            &mut needed,
-        )
-    };
-    let result = if ok.is_ok() {
-        let cfg = unsafe { &*buf.as_ptr().cast::<scm::QUERY_SERVICE_CONFIGW>() };
-        let startup = startup_type_label(cfg.dwStartType).to_string();
-        let bin_path = if cfg.lpBinaryPathName.is_null() {
-            String::new()
-        } else {
-            unsafe { cfg.lpBinaryPathName.to_string().unwrap_or_default() }
-        };
-        (startup, bin_path)
-    } else {
-        ("—".to_string(), String::new())
-    };
-    unsafe {
-        let _ = scm::CloseServiceHandle(svc);
-    }
-    result
 }
 
 /// The module names an SCM driver row can match, in order: the file name of its
@@ -1067,8 +1029,6 @@ pub fn list_kernel_drivers() -> Result<KernelDriverList> {
 pub fn list_kernel_drivers_with_bases(
     loaded: Option<&[LoadedKernelModule]>,
 ) -> Result<KernelDriverList> {
-    use windows::Win32::Foundation::ERROR_MORE_DATA;
-
     // The module map is the authority on whether addresses are real: a running
     // kernel is never mapped at 0, so an all-zero map is Windows withholding
     // them. Deriving it from the data keeps elevation, the service and unusual
@@ -1094,96 +1054,20 @@ pub fn list_kernel_drivers_with_bases(
     // file (`wudfrd.sys`, `vmswitch.sys`), so a match does not use a module up.
     let mut registered: HashSet<String> = HashSet::new();
 
-    let mgr = unsafe {
-        scm::OpenSCManagerW(
-            PCWSTR::null(),
-            PCWSTR::null(),
-            scm::SC_MANAGER_ENUMERATE_SERVICE,
-        )
-    }
-    .map_err(|e| TmError::platform("OpenSCManagerW", e.to_string()))?;
+    let manager = Manager::connect(scm::SC_MANAGER_ENUMERATE_SERVICE)
+        .map_err(|e| TmError::platform("OpenSCManagerW", e.to_string()))?;
+    let entries = manager
+        .services(scm::SERVICE_DRIVER, scm::SERVICE_STATE_ALL)
+        .map_err(|e| TmError::platform("EnumServicesStatusExW", e.to_string()))?;
 
-    let mut needed = 0u32;
-    let mut returned = 0u32;
-    let _ = unsafe {
-        scm::EnumServicesStatusExW(
-            mgr,
-            scm::SC_ENUM_PROCESS_INFO,
-            scm::SERVICE_DRIVER,
-            scm::SERVICE_STATE_ALL,
-            None,
-            &mut needed,
-            &mut returned,
-            None,
-            PCWSTR::null(),
-        )
-    };
-
-    let mut buf = super::aligned::AlignedBuf::zeroed(0);
-    let mut ok = false;
-    for _ in 0..4 {
-        if needed == 0 {
-            ok = true;
-            break;
-        }
-        buf = super::aligned::AlignedBuf::zeroed(needed as usize + 8192);
-        returned = 0;
-        let res = unsafe {
-            scm::EnumServicesStatusExW(
-                mgr,
-                scm::SC_ENUM_PROCESS_INFO,
-                scm::SERVICE_DRIVER,
-                scm::SERVICE_STATE_ALL,
-                Some(buf.as_mut_slice()),
-                &mut needed,
-                &mut returned,
-                None,
-                PCWSTR::null(),
-            )
-        };
-        match res {
-            Ok(()) => {
-                ok = true;
-                break;
-            }
-            Err(e) if e.code() == ERROR_MORE_DATA.to_hresult() => continue,
-            Err(e) => {
-                unsafe {
-                    let _ = scm::CloseServiceHandle(mgr);
-                }
-                return Err(TmError::platform("EnumServicesStatusExW", e.to_string()));
-            }
-        }
-    }
-
-    if !ok {
-        // The list outgrew the buffer every time. Going on without it would
-        // show registered drivers as missing.
-        unsafe {
-            let _ = scm::CloseServiceHandle(mgr);
-        }
-        return Err(TmError::platform(
-            "EnumServicesStatusExW",
-            "the driver list kept changing while it was read",
-        ));
-    }
-
-    let mut out = Vec::with_capacity(returned as usize + loaded_mods.len());
-    if returned > 0 {
-        let entries = unsafe {
-            std::slice::from_raw_parts(
-                buf.as_ptr().cast::<scm::ENUM_SERVICE_STATUS_PROCESSW>(),
-                returned as usize,
-            )
-        };
-        for entry in entries {
-            let service_name = unsafe { entry.lpServiceName.to_string().unwrap_or_default() };
-            let display_name = unsafe { entry.lpDisplayName.to_string().unwrap_or_default() };
-            let status = map_status(entry.ServiceStatusProcess.dwCurrentState.0);
-            let can_stop =
-                (entry.ServiceStatusProcess.dwControlsAccepted & scm::SERVICE_ACCEPT_STOP) != 0;
-            let (startup_type, raw_bin_path) =
-                query_service_config(mgr, PCWSTR(entry.lpServiceName.0));
+    let mut out = Vec::with_capacity(entries.len() + loaded_mods.len());
+    {
+        for entry in entries.iter() {
+            let service_name = entry.name;
+            let display_name = entry.display_name;
+            let status = map_status(entry.status.dwCurrentState.0);
+            let can_stop = (entry.status.dwControlsAccepted & scm::SERVICE_ACCEPT_STOP) != 0;
+            let (startup_type, raw_bin_path) = query_service_config(&manager, &service_name);
             let mut path = clean_service_binary_path(&raw_bin_path, &win_dir);
 
             let mut base_address = 0u64;
@@ -1229,10 +1113,6 @@ pub fn list_kernel_drivers_with_bases(
                 is_core,
             });
         }
-    }
-
-    unsafe {
-        let _ = scm::CloseServiceHandle(mgr);
     }
 
     // Append loaded kernel modules not registered as SCM drivers (e.g. ntoskrnl.exe, hal.dll).
@@ -1610,10 +1490,21 @@ mod tests {
     }
 
     #[test]
-    fn rtl_process_modules_offset_accounts_for_alignment_padding() {
+    fn kernel_module_entries_never_reach_past_the_buffer() {
+        // The entries follow the count, aligned for the pointers in them.
         assert_eq!(
-            std::mem::offset_of!(RtlProcessModules, modules),
-            std::mem::align_of::<RtlProcessModuleInformation>()
+            PROCESS_MODULES_OFFSET,
+            align_of::<RtlProcessModuleInformation>()
         );
+        let entry = size_of::<RtlProcessModuleInformation>();
+        let name = r"\SystemRoot\system32\drivers\a.sys";
+        let mut table = AlignedBuf::zeroed(PROCESS_MODULES_OFFSET + entry + entry / 2);
+        let name_at = PROCESS_MODULES_OFFSET
+            + std::mem::offset_of!(RtlProcessModuleInformation, full_path_name);
+        table.as_mut_slice()[name_at..name_at + name.len()].copy_from_slice(name.as_bytes());
+        // The table claims more entries than the one and a half that are there.
+        table.as_mut_slice()[..4].copy_from_slice(&1000u32.to_ne_bytes());
+        assert_eq!(parse_system_modules(&table, r"C:\Windows").len(), 1);
+        assert!(parse_system_modules(&AlignedBuf::zeroed(2), r"C:\Windows").is_empty());
     }
 }

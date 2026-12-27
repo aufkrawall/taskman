@@ -25,16 +25,17 @@
 
 use std::sync::Arc;
 
-use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_SUCCESS, GetLastError, WIN32_ERROR};
+use crate::win::win32::api::GetLastError;
+use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_SUCCESS, WIN32_ERROR};
 use windows::Win32::System::Diagnostics::Etw::{
     CONTROLTRACE_HANDLE, CloseTrace, ControlTraceW, EVENT_CONTROL_CODE_ENABLE_PROVIDER,
-    EVENT_RECORD, EVENT_TRACE_CONTROL_QUERY, EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_FLAG,
-    EVENT_TRACE_FLAG_FILE_IO, EVENT_TRACE_FLAG_FILE_IO_INIT, EVENT_TRACE_FLAG_IMAGE_LOAD,
-    EVENT_TRACE_FLAG_PROCESS, EVENT_TRACE_FLAG_PROFILE, EVENT_TRACE_FLAG_THREAD,
-    EVENT_TRACE_LOGFILEW, EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE,
-    EVENT_TRACE_SYSTEM_LOGGER_MODE, EnableTraceEx2, OpenTraceW, PROCESS_TRACE_MODE_EVENT_RECORD,
-    PROCESS_TRACE_MODE_REAL_TIME, PROCESSTRACE_HANDLE, ProcessTrace, StartTraceW,
-    SystemTraceControlGuid, WNODE_FLAG_TRACED_GUID,
+    EVENT_HEADER, EVENT_RECORD, EVENT_TRACE_CONTROL, EVENT_TRACE_CONTROL_QUERY,
+    EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_FLAG, EVENT_TRACE_FLAG_FILE_IO,
+    EVENT_TRACE_FLAG_FILE_IO_INIT, EVENT_TRACE_FLAG_IMAGE_LOAD, EVENT_TRACE_FLAG_PROCESS,
+    EVENT_TRACE_FLAG_PROFILE, EVENT_TRACE_FLAG_THREAD, EVENT_TRACE_LOGFILEW,
+    EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE, EVENT_TRACE_SYSTEM_LOGGER_MODE,
+    EnableTraceEx2, OpenTraceW, PROCESS_TRACE_MODE_EVENT_RECORD, PROCESS_TRACE_MODE_REAL_TIME,
+    PROCESSTRACE_HANDLE, ProcessTrace, StartTraceW, SystemTraceControlGuid, WNODE_FLAG_TRACED_GUID,
 };
 use windows::core::{GUID, PCWSTR, PWSTR};
 
@@ -89,13 +90,12 @@ pub(crate) const KERNEL_LOGGER: &str = "NT Kernel Logger";
 static LIVE_SESSIONS: [std::sync::atomic::AtomicUsize; SESSION_NAMES.len()] =
     [const { std::sync::atomic::AtomicUsize::new(0) }; SESSION_NAMES.len()];
 
-fn session_index(name: &[u16]) -> Option<usize> {
-    let name = String::from_utf16_lossy(name);
-    let name = name.trim_end_matches('\0');
+fn session_index(name: &SessionName) -> Option<usize> {
+    let name = super::win32::from_wide(&name.0);
     SESSION_NAMES.iter().position(|known| *known == name)
 }
 
-fn mark_session(name: &[u16], live: bool) {
+fn mark_session(name: &SessionName, live: bool) {
     let Some(index) = session_index(name) else {
         return;
     };
@@ -135,26 +135,31 @@ fn mark_session(name: &[u16], live: bool) {
 /// session and leave a kernel trace running after a crash.
 const SESSION_NAME_UNITS: usize = 32;
 
-/// Encode `name` into `out` as a NUL-terminated wide string, returning its
-/// length in `u16` units, or `None` when it does not fit.
+/// A session name as Windows takes it: UTF-16, always NUL-terminated.
 ///
-/// A caller-provided buffer instead of a `Vec` because [`stop_live_sessions`]
-/// runs inside the panic hook, where `tm_core::logging::set_panic_cleanup`
-/// requires the callback to avoid allocating. Refusing an oversized name is
-/// deliberate: a truncated one would name a DIFFERENT session, and stopping
-/// that would end somebody else's trace.
-fn encode_session_name(name: &str, out: &mut [u16]) -> Option<usize> {
-    let last = out.len().checked_sub(1)?;
-    let mut units = 0usize;
-    for unit in name.encode_utf16() {
-        if units >= last {
-            return None;
+/// A fixed array instead of a `Vec` because [`stop_live_sessions`] runs inside
+/// the panic hook, where `tm_core::logging::set_panic_cleanup` requires the
+/// callback to avoid allocating.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SessionName([u16; SESSION_NAME_UNITS]);
+
+impl SessionName {
+    /// `None` when the name does not fit. A truncated one would name a
+    /// DIFFERENT session, and stopping that would end somebody else's trace.
+    fn new(name: &str) -> Option<Self> {
+        let mut units = [0u16; SESSION_NAME_UNITS];
+        // The last unit stays zero.
+        let (_, room) = units.split_last_mut()?;
+        let mut name = name.encode_utf16();
+        for (unit, value) in room.iter_mut().zip(&mut name) {
+            *unit = value;
         }
-        out[units] = unit;
-        units += 1;
+        name.next().is_none().then_some(Self(units))
     }
-    out[units] = 0;
-    Some(units + 1)
+
+    fn as_pcwstr(&self) -> PCWSTR {
+        PCWSTR(self.0.as_ptr())
+    }
 }
 
 /// Stop every session this process still owns, by name.
@@ -176,39 +181,21 @@ fn encode_session_name(name: &str, out: &mut [u16]) -> Option<usize> {
 /// Panic-hook safe: no locks, no allocation at all, no `unwrap`. A session that
 /// is already gone just reports an error nobody reads.
 pub(crate) fn stop_live_sessions() {
-    // `EVENT_TRACE_PROPERTIES` plus the longest name; see `properties_buffer`
-    // for why this is `u64`-aligned.
-    const WORDS: usize = 64;
     for (index, name) in SESSION_NAMES.iter().enumerate() {
         // Zeroed before the stop: a session name has one owner per running
         // session, and this runs once for the whole process.
         if LIVE_SESSIONS[index].swap(0, std::sync::atomic::Ordering::AcqRel) == 0 {
             continue;
         }
-        // A stack buffer, not a `Vec`: this runs inside the panic hook, which
-        // `tm_core::logging::set_panic_cleanup` requires to avoid allocating.
-        let mut wide = [0u16; SESSION_NAME_UNITS];
-        let Some(units) = encode_session_name(name, &mut wide) else {
+        let Some(name) = SessionName::new(name) else {
             continue;
         };
-        let header = std::mem::size_of::<EVENT_TRACE_PROPERTIES>();
-        let total = header + units * 2;
-        if total > WORDS * std::mem::size_of::<u64>() {
-            continue;
-        }
-        let mut buffer = [0u64; WORDS];
-        let properties = buffer.as_mut_ptr().cast::<EVENT_TRACE_PROPERTIES>();
-        unsafe {
-            (*properties).Wnode.BufferSize = total as u32;
-            (*properties).Wnode.Flags = WNODE_FLAG_TRACED_GUID;
-            (*properties).LoggerNameOffset = header as u32;
-            let _ = ControlTraceW(
-                CONTROLTRACE_HANDLE::default(),
-                PCWSTR(wide.as_ptr()),
-                properties.cast(),
-                EVENT_TRACE_CONTROL_STOP,
-            );
-        }
+        let _ = control_session(
+            CONTROLTRACE_HANDLE::default(),
+            &name,
+            &mut SessionProperties::empty(),
+            EVENT_TRACE_CONTROL_STOP,
+        );
     }
 }
 
@@ -350,8 +337,26 @@ fn start_error(status: WIN32_ERROR) -> StartError {
     StartError::Failed(format!("StartTrace failed (Win32 {})", status.0))
 }
 
+/// One delivered record: its header, and its payload if it has one.
+#[derive(Clone, Copy)]
+pub(crate) struct Event<'a> {
+    pub header: &'a EVENT_HEADER,
+    pub payload: Option<&'a [u8]>,
+}
+
+impl Event<'_> {
+    pub(crate) fn payload_len(&self) -> u16 {
+        // The length ETW reported, which is a `u16` itself.
+        self.payload.map_or(0, |payload| payload.len() as u16)
+    }
+}
+
 /// State shared between an ETW callback thread and the sampler.
 pub(crate) trait TraceContext: Send + Sync + 'static {
+    /// Called on the consumer thread for every record. Keep it short, and
+    /// allocation-free where records arrive at a high rate.
+    fn on_event(&self, event: Event<'_>);
+
     /// Called before the session is torn down so a late callback cannot touch
     /// state the owner has already stopped reading.
     fn stop(&self);
@@ -362,11 +367,9 @@ pub(crate) trait TraceContext: Send + Sync + 'static {
 pub(crate) struct Session<T: TraceContext> {
     shared: Arc<T>,
     kind: LoggerKind,
-    /// Raw pointer handed to the ETW callback; reclaimed on teardown.
-    context: *const T,
     session: CONTROLTRACE_HANDLE,
     trace: PROCESSTRACE_HANDLE,
-    name: Vec<u16>,
+    name: SessionName,
     worker: Option<std::thread::JoinHandle<()>>,
     /// Set by the consumer thread when `ProcessTrace` returns. Before `Drop`
     /// that means the session was stopped underneath us — by `logman`, or by
@@ -375,9 +378,39 @@ pub(crate) struct Session<T: TraceContext> {
     ended: Arc<std::sync::atomic::AtomicBool>,
 }
 
-// The raw context pointer is only dereferenced by the ETW callback, which is
-// alive exactly between `start` and `Drop`; nothing else touches it.
-unsafe impl<T: TraceContext> Send for Session<T> {}
+/// The callback of every [`Session<T>`].
+///
+/// Generic, so that the type it reads the context as cannot differ from the
+/// type the session registered.
+///
+/// # Safety
+/// ETW must call this with a record of a trace that [`Session::try_start`]
+/// opened for the same `T`.
+unsafe extern "system" fn deliver<T: TraceContext>(record: *mut EVENT_RECORD) {
+    // SAFETY: ETW passes a record that is valid for the duration of the call.
+    let Some(record) = (unsafe { record.as_ref() }) else {
+        return;
+    };
+    // SAFETY: the context is the `T` that `Session<T>` holds a reference to.
+    // The session gives it up only after joining the thread that runs this.
+    let Some(context) = (unsafe { record.UserContext.cast::<T>().as_ref() }) else {
+        return;
+    };
+    let payload = (!record.UserData.is_null() && record.UserDataLength != 0).then(|| {
+        // SAFETY: ETW guarantees `UserDataLength` readable bytes for the
+        // duration of the call.
+        unsafe {
+            std::slice::from_raw_parts(
+                record.UserData.cast::<u8>().cast_const(),
+                usize::from(record.UserDataLength),
+            )
+        }
+    });
+    context.on_event(Event {
+        header: &record.EventHeader,
+        payload,
+    });
+}
 
 impl<T: TraceContext> Session<T> {
     /// Start a real-time session called `name` with every provider enabled.
@@ -390,10 +423,9 @@ impl<T: TraceContext> Session<T> {
         kind: LoggerKind,
         providers: &[Provider],
         shared: Arc<T>,
-        callback: unsafe extern "system" fn(*mut EVENT_RECORD),
         thread_name: &str,
     ) -> Option<Self> {
-        match Self::try_start(name, kind, providers, shared, callback, thread_name) {
+        match Self::try_start(name, kind, providers, shared, thread_name) {
             Ok(session) => Some(session),
             Err(error) => {
                 tracing::debug!(%error, thread_name, "real-time ETW session unavailable");
@@ -410,15 +442,17 @@ impl<T: TraceContext> Session<T> {
         kind: LoggerKind,
         providers: &[Provider],
         shared: Arc<T>,
-        callback: unsafe extern "system" fn(*mut EVENT_RECORD),
         thread_name: &str,
     ) -> std::result::Result<Self, StartError> {
-        let name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let name = SessionName::new(name)
+            .ok_or_else(|| StartError::Failed("session name too long".to_owned()))?;
         let _profile_priv = (kind == LoggerKind::SystemProfile)
             .then(super::process_ops::acquire_system_profile_privilege);
         let (session, mut properties) = start_session(&name, kind).map_err(start_error)?;
 
         for provider in providers {
+            // SAFETY: the provider is a live reference and there are no
+            // optional parameters.
             let enable = unsafe {
                 EnableTraceEx2(
                     session,
@@ -440,25 +474,25 @@ impl<T: TraceContext> Session<T> {
             }
         }
 
-        // The callback owns a strong reference for as long as the trace runs.
-        let context = Arc::into_raw(Arc::clone(&shared));
+        // The callback borrows `shared`, which the session keeps until the
+        // consumer thread has ended.
         let mut logfile = EVENT_TRACE_LOGFILEW {
-            LoggerName: PWSTR(name.as_ptr() as *mut u16),
+            LoggerName: PWSTR(name.0.as_ptr().cast_mut()),
             Anonymous1: windows::Win32::System::Diagnostics::Etw::EVENT_TRACE_LOGFILEW_0 {
                 ProcessTraceMode: PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD,
             },
             Anonymous2: windows::Win32::System::Diagnostics::Etw::EVENT_TRACE_LOGFILEW_1 {
-                EventRecordCallback: Some(callback),
+                EventRecordCallback: Some(deliver::<T>),
             },
-            Context: context as *mut core::ffi::c_void,
+            Context: Arc::as_ptr(&shared).cast_mut().cast(),
             ..Default::default()
         };
+        // SAFETY: the name is NUL-terminated and outlives the call, and the
+        // context has the type the callback reads it as.
         let trace = unsafe { OpenTraceW(&mut logfile) };
         if trace.Value == INVALID_PROCESSTRACE_HANDLE {
-            let error = unsafe { GetLastError() };
+            let error = GetLastError();
             stop_session(session, &name, &mut properties);
-            // Reclaim the reference the callback would have owned.
-            drop(unsafe { Arc::from_raw(context) });
             return Err(StartError::Failed(format!(
                 "OpenTraceW failed (Win32 {})",
                 error.0
@@ -476,14 +510,16 @@ impl<T: TraceContext> Session<T> {
                 super::set_background_telemetry_thread_priority();
                 // Blocks until the session is stopped; the return code is not
                 // actionable (a stopped session reports "cancelled").
+                // SAFETY: `trace` stays open until this thread has been joined
+                // or `CloseTrace` has ended the call.
                 let _ = unsafe { ProcessTrace(&[trace], None, None) };
                 ended_by_consumer.store(true, std::sync::atomic::Ordering::Release);
             }) {
             Ok(worker) => worker,
             Err(error) => {
                 stop_session(session, &name, &mut properties);
+                // SAFETY: the open trace of this function, closed once.
                 let _ = unsafe { CloseTrace(trace) };
-                drop(unsafe { Arc::from_raw(context) });
                 return Err(StartError::Failed(format!(
                     "ProcessTrace worker spawn failed: {error}"
                 )));
@@ -497,7 +533,6 @@ impl<T: TraceContext> Session<T> {
         Ok(Self {
             shared,
             kind,
-            context,
             session,
             trace,
             name,
@@ -519,27 +554,22 @@ impl<T: TraceContext> Session<T> {
     /// Cumulative events ETW reported lost for this session, or `None` when
     /// the live logger properties could not be queried.
     pub(crate) fn events_lost(&self) -> Option<u64> {
-        let mut properties = properties_buffer(&self.name, self.kind);
-        let status = unsafe {
-            ControlTraceW(
-                self.session,
-                PCWSTR(self.name.as_ptr()),
-                properties.as_mut_ptr().cast(),
-                EVENT_TRACE_CONTROL_QUERY,
-            )
-        };
-        if status != ERROR_SUCCESS {
-            return None;
-        }
-        let properties = properties.as_ptr().cast::<EVENT_TRACE_PROPERTIES>();
-        Some(unsafe { (*properties).EventsLost.into() })
+        let mut properties = SessionProperties::new(self.kind);
+        let status = control_session(
+            self.session,
+            &self.name,
+            &mut properties,
+            EVENT_TRACE_CONTROL_QUERY,
+        );
+        (status == ERROR_SUCCESS).then(|| properties.header.EventsLost.into())
     }
 }
 
 impl<T: TraceContext> Drop for Session<T> {
     fn drop(&mut self) {
         // Order matters: stop the session so `ProcessTrace` returns, then
-        // close the consumer and join before the context is reclaimed.
+        // close the consumer and join before `shared` can be released: the
+        // callback borrows it.
         // A consumer that already ended means the session was stopped by
         // someone else, and the fixed name (possibly even the logger handle)
         // may by now belong to a session another process started; stopping
@@ -549,63 +579,51 @@ impl<T: TraceContext> Drop for Session<T> {
         self.shared.stop();
         mark_session(&self.name, false);
         if !ended_underneath {
-            let mut properties = properties_buffer(&self.name, self.kind);
+            let mut properties = SessionProperties::new(self.kind);
             stop_session(self.session, &self.name, &mut properties);
         }
+        // SAFETY: the trace this session opened, closed once.
         let _ = unsafe { CloseTrace(self.trace) };
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
-        drop(unsafe { Arc::from_raw(self.context) });
     }
 }
 
-/// The context pointer an ETW record carries, as `&T`.
-///
-/// # Safety
-/// Only valid inside a record callback of a [`Session<T>`] that is still
-/// running; the pointer is the `Arc<T>` that session leaked into ETW.
-pub(crate) unsafe fn context_of<T: TraceContext>(record: &EVENT_RECORD) -> Option<&T> {
-    let shared = record.UserContext as *const T;
-    (!shared.is_null()).then(|| unsafe { &*shared })
+/// `EVENT_TRACE_PROPERTIES` plus room for the session name, which the API
+/// copies in behind it.
+#[repr(C)]
+struct SessionProperties {
+    header: EVENT_TRACE_PROPERTIES,
+    name: [u16; SESSION_NAME_UNITS],
 }
 
-/// The record's payload as a byte slice, or `None` when there is none.
-pub(crate) unsafe fn payload_of(record: &EVENT_RECORD) -> Option<&[u8]> {
-    if record.UserData.is_null() || record.UserDataLength == 0 {
-        return None;
+impl SessionProperties {
+    /// Properties that only identify a session, for a stop by name. Does not
+    /// allocate.
+    fn empty() -> Self {
+        let mut header = EVENT_TRACE_PROPERTIES::default();
+        header.Wnode.BufferSize = size_of::<Self>() as u32;
+        header.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
+        header.LoggerNameOffset = std::mem::offset_of!(Self, name) as u32;
+        Self {
+            header,
+            name: [0; SESSION_NAME_UNITS],
+        }
     }
-    Some(unsafe {
-        std::slice::from_raw_parts(record.UserData as *const u8, record.UserDataLength as usize)
-    })
-}
 
-/// `EVENT_TRACE_PROPERTIES` plus room for the trailing session name, which
-/// the API copies in at `LoggerNameOffset`.
-///
-/// Allocated as `u64` words, not `u8`: the struct embeds 64-bit
-/// `LARGE_INTEGER` fields and requires 8-byte alignment, which `Vec<u8>` does
-/// not guarantee. `Wnode.BufferSize` carries the byte length; the allocation
-/// is rounded up to a whole word.
-fn properties_buffer(name: &[u16], kind: LoggerKind) -> Vec<u64> {
-    let header = std::mem::size_of::<EVENT_TRACE_PROPERTIES>();
-    let total = header + name.len() * 2;
-    let mut buffer = vec![0u64; total.div_ceil(std::mem::size_of::<u64>())];
-    // SAFETY: `buffer` is `u64`-aligned and at least `header` bytes long, so
-    // the cast is aligned and in bounds. All writes are inside the struct.
-    let properties = buffer.as_mut_ptr().cast::<EVENT_TRACE_PROPERTIES>();
-    unsafe {
-        (*properties).Wnode.BufferSize = total as u32;
-        (*properties).Wnode.Flags = WNODE_FLAG_TRACED_GUID;
+    fn new(kind: LoggerKind) -> Self {
+        let mut this = Self::empty();
+        let properties = &mut this.header;
         // QPC timestamps: cheapest clock, and we only need ordering.
-        (*properties).Wnode.ClientContext = 1;
+        properties.Wnode.ClientContext = 1;
         // The kernel logger is identified by the system trace control GUID, the
         // way the SDK's own kernel-logger example sets it; every other kind is
         // a named private session and is identified by its name alone.
         if kind == LoggerKind::KernelFile {
-            (*properties).Wnode.Guid = SystemTraceControlGuid;
+            properties.Wnode.Guid = SystemTraceControlGuid;
         }
-        (*properties).LogFileMode = EVENT_TRACE_REAL_TIME_MODE
+        properties.LogFileMode = EVENT_TRACE_REAL_TIME_MODE
             | match kind {
                 LoggerKind::Manifest => 0,
                 // The only way to subscribe to the kernel's own providers
@@ -631,13 +649,12 @@ fn properties_buffer(name: &[u16], kind: LoggerKind) -> Vec<u64> {
         // process start/exit (`PROCESS`, one record per process) so a long
         // session drops an exited process's accounting at once; see
         // [`LoggerKind::SystemFile`].
-        (*properties).EnableFlags = match kind {
+        properties.EnableFlags = match kind {
             LoggerKind::Manifest | LoggerKind::System => EVENT_TRACE_FLAG::default(),
             LoggerKind::SystemLoader => EVENT_TRACE_FLAG_IMAGE_LOAD,
             LoggerKind::SystemProfile => EVENT_TRACE_FLAG_PROFILE | EVENT_TRACE_FLAG_THREAD,
             LoggerKind::SystemFile | LoggerKind::KernelFile => FILE_SESSION_FLAGS,
         };
-        (*properties).LoggerNameOffset = header as u32;
         // A small buffer set with a 1 s flush keeps latency at roughly one
         // sampling tick without reserving much non-paged memory. The profile
         // stream, the initial loader rundown and the file I/O stream have much
@@ -651,12 +668,12 @@ fn properties_buffer(name: &[u16], kind: LoggerKind) -> Vec<u64> {
             | LoggerKind::SystemFile
             | LoggerKind::KernelFile => (256, 8, 32),
         };
-        (*properties).BufferSize = buffer_kb;
-        (*properties).MinimumBuffers = minimum;
-        (*properties).MaximumBuffers = maximum;
-        (*properties).FlushTimer = 1;
+        properties.BufferSize = buffer_kb;
+        properties.MinimumBuffers = minimum;
+        properties.MaximumBuffers = maximum;
+        properties.FlushTimer = 1;
+        this
     }
-    buffer
 }
 
 /// What both per-file session kinds subscribe to; see [`LoggerKind::SystemFile`].
@@ -673,36 +690,28 @@ pub(crate) const FILE_SESSION_FLAGS: EVENT_TRACE_FLAG = EVENT_TRACE_FLAG(
 /// reclaimed: stopping a session we did not start would end another
 /// application's trace.
 fn start_session(
-    name: &[u16],
+    name: &SessionName,
     kind: LoggerKind,
-) -> std::result::Result<(CONTROLTRACE_HANDLE, Vec<u64>), WIN32_ERROR> {
-    let mut properties = properties_buffer(name, kind);
-    let mut handle = CONTROLTRACE_HANDLE::default();
-    let mut status = unsafe {
-        StartTraceW(
-            &mut handle,
-            PCWSTR(name.as_ptr()),
-            properties.as_mut_ptr().cast(),
-        )
+) -> std::result::Result<(CONTROLTRACE_HANDLE, SessionProperties), WIN32_ERROR> {
+    let start = || {
+        let mut properties = SessionProperties::new(kind);
+        let mut handle = CONTROLTRACE_HANDLE::default();
+        // SAFETY: the name is NUL-terminated. The properties carry the size of
+        // the whole structure and the offset of its name field, both of which
+        // the API stays within.
+        let status =
+            unsafe { StartTraceW(&mut handle, name.as_pcwstr(), (&raw mut properties).cast()) };
+        (status, handle, properties)
     };
+    let (mut status, mut handle, mut properties) = start();
     if status == ERROR_ALREADY_EXISTS && kind.reclaims_a_stale_session() {
-        let mut stale = properties_buffer(name, kind);
-        let _ = unsafe {
-            ControlTraceW(
-                CONTROLTRACE_HANDLE::default(),
-                PCWSTR(name.as_ptr()),
-                stale.as_mut_ptr().cast(),
-                EVENT_TRACE_CONTROL_STOP,
-            )
-        };
-        properties = properties_buffer(name, kind);
-        status = unsafe {
-            StartTraceW(
-                &mut handle,
-                PCWSTR(name.as_ptr()),
-                properties.as_mut_ptr().cast(),
-            )
-        };
+        let _ = control_session(
+            CONTROLTRACE_HANDLE::default(),
+            name,
+            &mut SessionProperties::new(kind),
+            EVENT_TRACE_CONTROL_STOP,
+        );
+        (status, handle, properties) = start();
     }
     if status != ERROR_SUCCESS {
         return Err(status);
@@ -710,15 +719,31 @@ fn start_session(
     Ok((handle, properties))
 }
 
-fn stop_session(handle: CONTROLTRACE_HANDLE, name: &[u16], properties: &mut [u64]) {
-    let status: WIN32_ERROR = unsafe {
+/// `ControlTraceW` for the session `handle`, or for the one called `name` when
+/// the handle is zero.
+fn control_session(
+    handle: CONTROLTRACE_HANDLE,
+    name: &SessionName,
+    properties: &mut SessionProperties,
+    code: EVENT_TRACE_CONTROL,
+) -> WIN32_ERROR {
+    // SAFETY: as for `StartTraceW` in `start_session`.
+    unsafe {
         ControlTraceW(
             handle,
-            PCWSTR(name.as_ptr()),
-            properties.as_mut_ptr().cast(),
-            EVENT_TRACE_CONTROL_STOP,
+            name.as_pcwstr(),
+            std::ptr::from_mut(properties).cast(),
+            code,
         )
-    };
+    }
+}
+
+fn stop_session(
+    handle: CONTROLTRACE_HANDLE,
+    name: &SessionName,
+    properties: &mut SessionProperties,
+) {
+    let status = control_session(handle, name, properties, EVENT_TRACE_CONTROL_STOP);
     if status != ERROR_SUCCESS {
         tracing::debug!(error = status.0, "stopping a real-time trace failed");
     }
@@ -735,9 +760,9 @@ fn stop_session(handle: CONTROLTRACE_HANDLE, name: &[u16], properties: &mut [u64
 /// This answers for a payload a USER-MODE process wrote. A provider whose
 /// payload is written by the kernel must pin native width instead, whatever
 /// the calling process's flag says — see [`super::file_etw`].
-pub(crate) fn pointer_bytes(record: &EVENT_RECORD) -> usize {
+pub(crate) fn pointer_bytes(header: &EVENT_HEADER) -> usize {
     const EVENT_HEADER_FLAG_32_BIT_HEADER: u16 = 0x0020;
-    if record.EventHeader.Flags & EVENT_HEADER_FLAG_32_BIT_HEADER != 0 {
+    if header.Flags & EVENT_HEADER_FLAG_32_BIT_HEADER != 0 {
         4
     } else {
         8
@@ -770,80 +795,95 @@ mod tests {
     /// session, or none at all, and leave ours running.
     #[test]
     fn every_session_name_fits_the_allocation_free_teardown() {
-        let mut wide = [0u16; SESSION_NAME_UNITS];
         for name in SESSION_NAMES {
-            let units = encode_session_name(name, &mut wide).expect("a session name fits");
-            assert_eq!(wide[units - 1], 0, "NUL-terminated: {name}");
+            let encoded = SessionName::new(name).expect("a session name fits");
+            assert_eq!(encoded.0.last(), Some(&0), "NUL-terminated: {name}");
             assert_eq!(
-                String::from_utf16_lossy(&wide[..units - 1]),
+                super::super::win32::from_wide(&encoded.0),
                 name,
                 "the whole name, never a prefix"
             );
         }
-        let long = "TaskMan-".repeat(8);
+        let longest = "x".repeat(SESSION_NAME_UNITS - 1);
+        assert!(SessionName::new(&longest).is_some());
         assert_eq!(
-            encode_session_name(&long, &mut wide),
+            SessionName::new(&format!("{longest}x")),
             None,
             "an oversized name is refused, not truncated"
         );
-        assert_eq!(encode_session_name("", &mut wide), Some(1));
-        assert_eq!(encode_session_name("Ab", &mut [0u16; 2]), None);
     }
 
     #[test]
-    fn properties_buffer_reserves_room_for_the_session_name() {
-        let name: Vec<u16> = "TaskMan-Test\0".encode_utf16().collect();
-        let total = std::mem::size_of::<EVENT_TRACE_PROPERTIES>() + name.len() * 2;
-        let buffer = properties_buffer(&name, LoggerKind::Manifest);
-        // The allocation is word-rounded, but must cover the requested bytes.
-        assert!(buffer.len() * std::mem::size_of::<u64>() >= total);
-        assert_eq!(buffer.as_ptr().align_offset(8), 0, "8-byte aligned");
-        let properties = buffer.as_ptr().cast::<EVENT_TRACE_PROPERTIES>();
-        unsafe {
-            assert_eq!((*properties).Wnode.BufferSize as usize, total);
-            assert_eq!(
-                (*properties).LoggerNameOffset as usize,
-                std::mem::size_of::<EVENT_TRACE_PROPERTIES>()
-            );
-            assert_eq!((*properties).LogFileMode, EVENT_TRACE_REAL_TIME_MODE);
+    fn the_properties_reserve_room_for_the_session_name() {
+        let properties = SessionProperties::new(LoggerKind::Manifest);
+        let size = properties.header.Wnode.BufferSize as usize;
+        let name = properties.header.LoggerNameOffset as usize;
+        assert_eq!(size, size_of::<SessionProperties>());
+        assert!(name >= size_of::<EVENT_TRACE_PROPERTIES>());
+        assert!(name + SESSION_NAME_UNITS * 2 <= size);
+        assert_eq!(properties.header.LogFileMode, EVENT_TRACE_REAL_TIME_MODE);
+    }
+
+    /// The record reaches the context with its own type, header and payload,
+    /// and one without a context or a payload is not dereferenced.
+    #[test]
+    fn a_record_is_delivered_to_its_context() {
+        struct Seen(std::sync::Mutex<Vec<(u32, Option<Vec<u8>>)>>);
+        impl TraceContext for Seen {
+            fn on_event(&self, event: Event<'_>) {
+                let payload = event.payload.map(<[u8]>::to_vec);
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((event.header.ProcessId, payload));
+            }
+            fn stop(&self) {}
         }
+        let seen = Arc::new(Seen(std::sync::Mutex::new(Vec::new())));
+        let mut payload = [1u8, 2, 3];
+        let mut record = EVENT_RECORD::default();
+        record.EventHeader.ProcessId = 8;
+        // SAFETY: a null record is refused, and the live record's context and
+        // payload are null or outlive the calls.
+        unsafe {
+            deliver::<Seen>(std::ptr::null_mut());
+            deliver::<Seen>(&mut record);
+            record.UserContext = Arc::as_ptr(&seen).cast_mut().cast();
+            deliver::<Seen>(&mut record);
+            record.UserData = payload.as_mut_ptr().cast();
+            record.UserDataLength = 2;
+            deliver::<Seen>(&mut record);
+        }
+        assert_eq!(*seen.0.lock().unwrap(), [(8, None), (8, Some(vec![1, 2]))]);
     }
 
     /// A kernel provider is only reachable from a system logger; without the
     /// mode flag `EnableTraceEx2` accepts the call and then delivers nothing.
     #[test]
     fn a_system_logger_asks_for_the_system_logger_mode() {
-        let name: Vec<u16> = "TaskMan-Test\0".encode_utf16().collect();
-        let buffer = properties_buffer(&name, LoggerKind::System);
-        let properties = buffer.as_ptr().cast::<EVENT_TRACE_PROPERTIES>();
-        unsafe {
-            assert_eq!(
-                (*properties).LogFileMode,
-                EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_SYSTEM_LOGGER_MODE
-            );
-        }
+        let properties = SessionProperties::new(LoggerKind::System).header;
+        assert_eq!(
+            properties.LogFileMode,
+            EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_SYSTEM_LOGGER_MODE
+        );
     }
 
     #[test]
     fn profile_logger_has_the_system_mode_and_a_larger_buffer_set() {
         for kind in [LoggerKind::SystemLoader, LoggerKind::SystemProfile] {
-            let name: Vec<u16> = "TaskMan-Test\0".encode_utf16().collect();
-            let buffer = properties_buffer(&name, kind);
-            let properties = buffer.as_ptr().cast::<EVENT_TRACE_PROPERTIES>();
-            unsafe {
-                assert_eq!(
-                    (*properties).LogFileMode,
-                    EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_SYSTEM_LOGGER_MODE
-                );
-                assert_eq!((*properties).BufferSize, 256);
-                assert!((*properties).MaximumBuffers >= 32);
-                let expected_flags = match kind {
-                    LoggerKind::SystemLoader => EVENT_TRACE_FLAG_IMAGE_LOAD,
-                    LoggerKind::SystemProfile => EVENT_TRACE_FLAG_PROFILE | EVENT_TRACE_FLAG_THREAD,
-                    _ => unreachable!(),
-                };
-                assert_eq!((*properties).EnableFlags, expected_flags);
-            }
+            let properties = SessionProperties::new(kind).header;
+            assert_eq!(
+                properties.LogFileMode,
+                EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_SYSTEM_LOGGER_MODE
+            );
+            assert_eq!(properties.BufferSize, 256);
+            assert!(properties.MaximumBuffers >= 32);
+            let expected_flags = match kind {
+                LoggerKind::SystemLoader => EVENT_TRACE_FLAG_IMAGE_LOAD,
+                LoggerKind::SystemProfile => EVENT_TRACE_FLAG_PROFILE | EVENT_TRACE_FLAG_THREAD,
+                _ => unreachable!(),
+            };
+            assert_eq!(properties.EnableFlags, expected_flags);
         }
     }
 
@@ -858,29 +898,25 @@ mod tests {
     /// carries the requests.
     #[test]
     fn the_file_logger_asks_for_requests_and_their_completions() {
-        let name: Vec<u16> = "TaskMan-Test\0".encode_utf16().collect();
-        let buffer = properties_buffer(&name, LoggerKind::SystemFile);
-        let properties = buffer.as_ptr().cast::<EVENT_TRACE_PROPERTIES>();
-        unsafe {
-            assert_eq!(
-                (*properties).LogFileMode,
-                EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_SYSTEM_LOGGER_MODE
-            );
-            assert_eq!((*properties).EnableFlags, FILE_SESSION_FLAGS);
-            assert!(
-                (*properties)
-                    .EnableFlags
-                    .contains(EVENT_TRACE_FLAG_FILE_IO_INIT | EVENT_TRACE_FLAG_FILE_IO),
-                "requests and their completions"
-            );
-            assert!(
-                (*properties).EnableFlags.contains(EVENT_TRACE_FLAG_PROCESS),
-                "process exits end a process's accounting"
-            );
-            // Every request and completion on the machine.
-            assert_eq!((*properties).BufferSize, 256);
-            assert!((*properties).MaximumBuffers >= 32);
-        }
+        let properties = SessionProperties::new(LoggerKind::SystemFile).header;
+        assert_eq!(
+            properties.LogFileMode,
+            EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_SYSTEM_LOGGER_MODE
+        );
+        assert_eq!(properties.EnableFlags, FILE_SESSION_FLAGS);
+        assert!(
+            properties
+                .EnableFlags
+                .contains(EVENT_TRACE_FLAG_FILE_IO_INIT | EVENT_TRACE_FLAG_FILE_IO),
+            "requests and their completions"
+        );
+        assert!(
+            properties.EnableFlags.contains(EVENT_TRACE_FLAG_PROCESS),
+            "process exits end a process's accounting"
+        );
+        // Every request and completion on the machine.
+        assert_eq!(properties.BufferSize, 256);
+        assert!(properties.MaximumBuffers >= 32);
     }
 
     /// The disk, loader and profile sessions must keep exactly the flags they
@@ -894,21 +930,17 @@ mod tests {
             LoggerKind::SystemLoader,
             LoggerKind::SystemProfile,
         ] {
-            let name: Vec<u16> = "TaskMan-Test\0".encode_utf16().collect();
-            let buffer = properties_buffer(&name, kind);
-            let properties = buffer.as_ptr().cast::<EVENT_TRACE_PROPERTIES>();
-            unsafe {
-                assert!(
-                    !(*properties).EnableFlags.contains(EVENT_TRACE_FLAG_FILE_IO),
-                    "{kind:?} must not subscribe to file completions"
-                );
-                assert!(
-                    !(*properties)
-                        .EnableFlags
-                        .contains(EVENT_TRACE_FLAG_FILE_IO_INIT),
-                    "{kind:?} must not subscribe to file requests"
-                );
-            }
+            let properties = SessionProperties::new(kind).header;
+            assert!(
+                !properties.EnableFlags.contains(EVENT_TRACE_FLAG_FILE_IO),
+                "{kind:?} must not subscribe to file completions"
+            );
+            assert!(
+                !properties
+                    .EnableFlags
+                    .contains(EVENT_TRACE_FLAG_FILE_IO_INIT),
+                "{kind:?} must not subscribe to file requests"
+            );
         }
     }
 
@@ -916,45 +948,34 @@ mod tests {
     /// session, on the system trace control GUID, real-time only.
     #[test]
     fn the_kernel_logger_carries_the_file_flags_on_the_system_trace_control_guid() {
-        let name: Vec<u16> = KERNEL_LOGGER
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        let buffer = properties_buffer(&name, LoggerKind::KernelFile);
-        let properties = buffer.as_ptr().cast::<EVENT_TRACE_PROPERTIES>();
-        unsafe {
-            assert_eq!((*properties).Wnode.Guid, SystemTraceControlGuid);
-            // Only the file class: the kernel logger is shared, so asking for
-            // more would multiply the rate for every other consumer's session
-            // as well as ours.
-            assert_eq!((*properties).EnableFlags, FILE_SESSION_FLAGS);
-            assert!(
-                (*properties)
-                    .EnableFlags
-                    .contains(EVENT_TRACE_FLAG_FILE_IO_INIT | EVENT_TRACE_FLAG_FILE_IO),
-                "requests and their completions"
-            );
-            assert!(
-                (*properties).EnableFlags.contains(EVENT_TRACE_FLAG_PROCESS),
-                "process exits end a process's accounting"
-            );
-            assert_eq!(
-                (*properties).LogFileMode,
-                EVENT_TRACE_REAL_TIME_MODE,
-                "the kernel logger IS the system logger; the mode bit marks a PRIVATE one"
-            );
-            assert_eq!((*properties).Wnode.Flags, WNODE_FLAG_TRACED_GUID);
-            assert_eq!((*properties).BufferSize, 256);
-            assert_eq!((*properties).FlushTimer, 1);
-        }
+        let properties = SessionProperties::new(LoggerKind::KernelFile).header;
+        assert_eq!(properties.Wnode.Guid, SystemTraceControlGuid);
+        // Only the file class: the kernel logger is shared, so asking for
+        // more would multiply the rate for every other consumer's session
+        // as well as ours.
+        assert_eq!(properties.EnableFlags, FILE_SESSION_FLAGS);
+        assert!(
+            properties
+                .EnableFlags
+                .contains(EVENT_TRACE_FLAG_FILE_IO_INIT | EVENT_TRACE_FLAG_FILE_IO),
+            "requests and their completions"
+        );
+        assert!(
+            properties.EnableFlags.contains(EVENT_TRACE_FLAG_PROCESS),
+            "process exits end a process's accounting"
+        );
+        assert_eq!(
+            properties.LogFileMode, EVENT_TRACE_REAL_TIME_MODE,
+            "the kernel logger IS the system logger; the mode bit marks a PRIVATE one"
+        );
+        assert_eq!(properties.Wnode.Flags, WNODE_FLAG_TRACED_GUID);
+        assert_eq!(properties.BufferSize, 256);
+        assert_eq!(properties.FlushTimer, 1);
         // A private session does NOT get the system trace control GUID: it is
         // identified by its name, and the GUID would make `StartTraceW` try to
         // start the global session instead.
-        let buffer = properties_buffer(&name, LoggerKind::SystemFile);
-        let properties = buffer.as_ptr().cast::<EVENT_TRACE_PROPERTIES>();
-        unsafe {
-            assert_ne!((*properties).Wnode.Guid, SystemTraceControlGuid);
-        }
+        let properties = SessionProperties::new(LoggerKind::SystemFile).header;
+        assert_ne!(properties.Wnode.Guid, SystemTraceControlGuid);
     }
 
     /// The literal has to be the string the API expects, or the session never
@@ -1012,7 +1033,7 @@ mod tests {
 
         // A name no other test of this module marks.
         let name = SESSION_NAMES[8];
-        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let wide = SessionName::new(name).expect("a session name fits");
         let owners =
             || session_index(&wide).map(|index| LIVE_SESSIONS[index].load(Ordering::Acquire));
         assert_eq!(owners(), Some(0), "nothing owns it yet");

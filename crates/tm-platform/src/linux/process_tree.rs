@@ -15,6 +15,7 @@
 //! caller may retry the same kill through another identity: see
 //! [`kill_process_with_delivery`].
 
+use rustix::process::Signal;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
@@ -61,10 +62,10 @@ pub(super) enum KillMode {
 }
 
 impl KillMode {
-    fn first_signal(self) -> libc::c_int {
+    fn first_signal(self) -> Signal {
         match self {
-            Self::Graceful => libc::SIGTERM,
-            Self::Force => libc::SIGKILL,
+            Self::Graceful => Signal::TERM,
+            Self::Force => Signal::KILL,
         }
     }
 
@@ -213,7 +214,7 @@ fn termination_targets(
 }
 
 /// Deliver `signal` to every target, child-first, and compose the result.
-fn deliver(targets: &TerminationTargets, signal: libc::c_int, delivered: &mut bool) -> Result<()> {
+fn deliver(targets: &TerminationTargets, signal: Signal, delivered: &mut bool) -> Result<()> {
     let mut child_error = None;
     for child in &targets.descendants {
         match child_identity_is_current(child) {
@@ -283,7 +284,7 @@ fn force(targets: &TerminationTargets, survivors: &[Target], delivered: &mut boo
         if survivor.pid == std::process::id() {
             continue;
         }
-        match super::send_signal_checked(survivor.pid, Some(survivor.start_ticks), libc::SIGKILL) {
+        match super::send_signal_checked(survivor.pid, Some(survivor.start_ticks), Signal::KILL) {
             Ok(()) => *delivered = true,
             // Gone between the wait and the signal, or the pid now belongs to a
             // different generation: both are the outcome this phase wanted.
@@ -610,8 +611,8 @@ mod tests {
         // Which signal opens an attempt is the whole difference between the two
         // modes, and a swap here would either kill a process without a grace
         // period or promise a force that never forces.
-        assert_eq!(KillMode::Graceful.first_signal(), libc::SIGTERM);
-        assert_eq!(KillMode::Force.first_signal(), libc::SIGKILL);
+        assert_eq!(KillMode::Graceful.first_signal(), Signal::TERM);
+        assert_eq!(KillMode::Force.first_signal(), Signal::KILL);
         assert!(!KillMode::Graceful.is_force());
         assert!(KillMode::Force.is_force());
     }

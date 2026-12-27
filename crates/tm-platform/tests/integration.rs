@@ -5,6 +5,7 @@
 
 use tm_core::model::*;
 use tm_platform::actions::PlatformActions;
+use tm_platform::win::win32::{self, RawWin32};
 
 /// Poll `probe` until it answers or the deadline passes.
 ///
@@ -575,15 +576,12 @@ fn terminated_process_is_immediately_omitted_and_evicted_from_collector() {
 
     // Hold an open handle to the child process with PROCESS_VM_READ | PROCESS_QUERY_INFORMATION
     // (simulating handle retention that keeps the process object alive in kernel)
-    let held_handle = unsafe {
-        windows::Win32::System::Threading::OpenProcess(
-            windows::Win32::System::Threading::PROCESS_QUERY_INFORMATION
-                | windows::Win32::System::Threading::PROCESS_VM_READ,
-            false,
-            pid,
-        )
-        .ok()
-    };
+    let held_handle = win32::handle::open_process(
+        windows::Win32::System::Threading::PROCESS_QUERY_INFORMATION
+            | windows::Win32::System::Threading::PROCESS_VM_READ,
+        pid,
+    )
+    .ok();
 
     // Kill the child
     let _ = child.kill();
@@ -604,9 +602,7 @@ fn terminated_process_is_immediately_omitted_and_evicted_from_collector() {
         std::time::Duration::from_secs(5),
     );
 
-    if let Some(h) = held_handle {
-        let _ = unsafe { windows::Win32::Foundation::CloseHandle(h) };
-    }
+    drop(held_handle);
 
     assert!(
         omitted.is_some(),
@@ -993,21 +989,10 @@ fn module_unload_releases_one_reference_per_explicit_request() {
     let child_modules = actions
         .list_process_modules(pid, epoch)
         .expect("child modules");
-    let load_library_w = unsafe {
-        windows::Win32::System::LibraryLoader::GetProcAddress(
-            windows::Win32::System::LibraryLoader::GetModuleHandleW(
-                windows::core::PCWSTR::from_raw(
-                    "kernel32.dll\0"
-                        .encode_utf16()
-                        .collect::<Vec<u16>>()
-                        .as_ptr(),
-                ),
-            )
-            .expect("kernel32 handle"),
-            windows::core::s!("LoadLibraryW"),
-        )
-        .expect("LoadLibraryW address")
-    } as usize;
+    let load_library_w = win32::module::Library::loaded("kernel32.dll")
+        .expect("kernel32 handle")
+        .address_of(c"LoadLibraryW")
+        .expect("LoadLibraryW address");
     let local_owner = local_modules
         .iter()
         .find(|m| {
@@ -1024,22 +1009,21 @@ fn module_unload_releases_one_reference_per_explicit_request() {
     let remote_proc =
         remote_owner.base_address as usize + (load_library_w - local_owner.base_address as usize);
 
-    let child_handle = unsafe {
-        windows::Win32::System::Threading::OpenProcess(
-            windows::Win32::System::Threading::PROCESS_CREATE_THREAD
-                | windows::Win32::System::Threading::PROCESS_QUERY_INFORMATION
-                | windows::Win32::System::Threading::PROCESS_VM_OPERATION
-                | windows::Win32::System::Threading::PROCESS_VM_WRITE
-                | windows::Win32::System::Threading::PROCESS_VM_READ,
-            false,
-            pid,
-        )
-        .expect("open child")
-    };
+    let child_process = win32::handle::open_process(
+        windows::Win32::System::Threading::PROCESS_CREATE_THREAD
+            | windows::Win32::System::Threading::PROCESS_QUERY_INFORMATION
+            | windows::Win32::System::Threading::PROCESS_VM_OPERATION
+            | windows::Win32::System::Threading::PROCESS_VM_WRITE
+            | windows::Win32::System::Threading::PROCESS_VM_READ,
+        pid,
+    )
+    .expect("open child");
+    let child_handle = child_process.raw();
 
     // Write the UTF-16 DLL path into the child.
     let path_utf16: Vec<u16> = DLL.encode_utf16().chain([0]).collect();
     let bytes_len = path_utf16.len() * 2;
+    // SAFETY: allocates in the child, not in this process.
     let remote_string = unsafe {
         windows::Win32::System::Memory::VirtualAllocEx(
             child_handle,
@@ -1051,6 +1035,7 @@ fn module_unload_releases_one_reference_per_explicit_request() {
         )
     };
     assert!(!remote_string.is_null(), "could not allocate in the child");
+    // SAFETY: reads `bytes_len` bytes of `path_utf16` and writes to the child.
     unsafe {
         windows::Win32::System::Diagnostics::Debug::WriteProcessMemory(
             child_handle,
@@ -1062,12 +1047,16 @@ fn module_unload_releases_one_reference_per_explicit_request() {
         .expect("write path into child");
     }
 
+    // SAFETY: the address of the child's `LoadLibraryW`, whose signature fits a
+    // thread routine. It is never called in this process.
     let start: windows::Win32::System::Threading::LPTHREAD_START_ROUTINE = Some(unsafe {
         std::mem::transmute::<usize, unsafe extern "system" fn(*mut core::ffi::c_void) -> u32>(
             remote_proc,
         )
     });
     for _ in 0..LOADS {
+        // SAFETY: runs in the child, with an argument that is mapped there. The
+        // new handle has no other owner.
         let thread = unsafe {
             windows::Win32::System::Threading::CreateRemoteThread(
                 child_handle,
@@ -1078,26 +1067,26 @@ fn module_unload_releases_one_reference_per_explicit_request() {
                 0,
                 None,
             )
+            .map(|handle| win32::handle::own(handle))
             .expect("remote LoadLibraryW")
         };
-        let waited =
-            unsafe { windows::Win32::System::Threading::WaitForSingleObject(thread, 15_000) };
+        let waited = win32::api::WaitForSingleObject(thread.raw(), 15_000);
         assert_eq!(
             waited,
             windows::Win32::Foundation::WAIT_OBJECT_0,
             "remote load did not finish"
         );
         let mut exit_code = 0u32;
+        // SAFETY: writes one number.
         unsafe {
-            windows::Win32::System::Threading::GetExitCodeThread(thread, &mut exit_code)
+            windows::Win32::System::Threading::GetExitCodeThread(thread.raw(), &mut exit_code)
                 .expect("load exit code");
         }
-        let _ = unsafe { windows::Win32::Foundation::CloseHandle(thread) };
         assert_ne!(exit_code, 0, "LoadLibraryW in the child failed");
     }
     // The remote string is child memory, not a handle: it is reclaimed when
     // the child exits.
-    let _ = unsafe { windows::Win32::Foundation::CloseHandle(child_handle) };
+    drop(child_process);
 
     let mapped = actions
         .list_process_modules(pid, epoch)
@@ -1641,18 +1630,17 @@ fn the_file_trace_covers_a_process_from_its_start() {
 #[ignore = "starts a machine-wide ETW session; needs elevation; a measurement"]
 fn the_file_trace_costs_little() {
     use std::io::{Read, Write};
-    use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread};
-    use windows::Win32::System::WindowsProgramming::{QueryProcessCycleTime, QueryThreadCycleTime};
+    use win32::api::{GetCurrentProcess, GetCurrentThread, QueryThreadCycleTime};
+    use windows::Win32::System::WindowsProgramming::QueryProcessCycleTime;
 
     /// CPU cycles of this process and of the calling thread: exact, unlike
     /// the 15.6 ms ticks `GetThreadTimes` reports, and blind to every other
     /// process's load.
     fn cycles() -> (u64, u64) {
         let (mut process, mut thread) = (0u64, 0u64);
-        unsafe {
-            let _ = QueryProcessCycleTime(GetCurrentProcess(), &mut process);
-            let _ = QueryThreadCycleTime(GetCurrentThread(), &mut thread);
-        }
+        // SAFETY: writes one number.
+        let _ = unsafe { QueryProcessCycleTime(GetCurrentProcess(), &mut process) };
+        let _ = QueryThreadCycleTime(GetCurrentThread(), &mut thread);
         (process, thread)
     }
     /// The storm; returns (thread cycles, rest-of-process cycles during it).
@@ -2107,6 +2095,7 @@ unsafe extern "system" fn present_gate_test_proc(
     wparam: windows::Win32::Foundation::WPARAM,
     lparam: windows::Win32::Foundation::LPARAM,
 ) -> windows::Win32::Foundation::LRESULT {
+    // SAFETY: the message goes on exactly as Windows delivered it.
     unsafe {
         windows::Win32::UI::WindowsAndMessaging::DefWindowProcW(hwnd, message, wparam, lparam)
     }
@@ -2115,15 +2104,8 @@ unsafe extern "system" fn present_gate_test_proc(
 /// Drain this thread's queue, which is what actually runs the gate's subclass.
 /// `ShowWindowAsync` only posts, so nothing happens until somebody pumps.
 fn pump_window_messages() {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
-    };
-    let mut message = MSG::default();
-    while unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
-        unsafe {
-            let _ = TranslateMessage(&message);
-            DispatchMessageW(&message);
-        }
+    while let Some(message) = win32::window::Message::take() {
+        message.dispatch();
     }
 }
 
@@ -2140,15 +2122,14 @@ fn pump_window_messages() {
 fn the_presentation_gate_keeps_a_shown_window_cloaked_until_release() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use windows::Win32::Foundation::HINSTANCE;
-    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use win32::api::{IsIconic, IsWindowVisible, ShowWindowAsync};
     use windows::Win32::UI::WindowsAndMessaging::{
         CW_USEDEFAULT, CreateWindowExW, DestroyWindow, GCLP_HBRBACKGROUND, GetClassLongPtrW,
-        IsIconic, IsWindowVisible, RegisterClassW, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
-        ShowWindowAsync, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+        RegisterClassW, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WNDCLASSW, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_POPUP,
     };
 
-    let hinstance = HINSTANCE(unsafe { GetModuleHandleW(None) }.expect("own module").0);
+    let hinstance = win32::module::own_instance();
     let class_name = windows::core::w!("TaskManPresentGateIntegrationTest");
     let class = WNDCLASSW {
         lpfnWndProc: Some(present_gate_test_proc),
@@ -2156,11 +2137,10 @@ fn the_presentation_gate_keeps_a_shown_window_cloaked_until_release() {
         lpszClassName: class_name,
         ..Default::default()
     };
-    assert_ne!(
-        unsafe { RegisterClassW(&class) },
-        0,
-        "throwaway window class must register"
-    );
+    // SAFETY: the name is static, and the procedure lives as long as the process.
+    let atom = unsafe { RegisterClassW(&class) };
+    assert_ne!(atom, 0, "throwaway window class must register");
+    // SAFETY: both strings are static, and there is no creation parameter.
     let hwnd = unsafe {
         CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
@@ -2190,8 +2170,10 @@ fn the_presentation_gate_keeps_a_shown_window_cloaked_until_release() {
         !tm_platform::is_window_cloaked(raw),
         "the fixture window starts uncloaked"
     );
+    // SAFETY: only reads the number of the class background.
+    let class_background = || unsafe { GetClassLongPtrW(hwnd, GCLP_HBRBACKGROUND) };
     assert_eq!(
-        unsafe { GetClassLongPtrW(hwnd, GCLP_HBRBACKGROUND) },
+        class_background(),
         0,
         "the fixture class starts with no background brush"
     );
@@ -2203,7 +2185,7 @@ fn the_presentation_gate_keeps_a_shown_window_cloaked_until_release() {
         "install must cloak before the window can ever be composed"
     );
     assert_ne!(
-        unsafe { GetClassLongPtrW(hwnd, GCLP_HBRBACKGROUND) },
+        class_background(),
         0,
         "the class must get the app's brush, so no erase can be the system white"
     );
@@ -2223,13 +2205,11 @@ fn the_presentation_gate_keeps_a_shown_window_cloaked_until_release() {
     );
 
     // A show request is not allowed to reach the compositor.
-    unsafe {
-        let _ = ShowWindowAsync(hwnd, SW_SHOW);
-    }
+    let _ = ShowWindowAsync(hwnd, SW_SHOW);
     let shown = poll_for(
         || {
             pump_window_messages();
-            unsafe { IsWindowVisible(hwnd) }.as_bool().then_some(())
+            IsWindowVisible(hwnd).as_bool().then_some(())
         },
         std::time::Duration::from_secs(5),
     );
@@ -2268,26 +2248,22 @@ fn the_presentation_gate_keeps_a_shown_window_cloaked_until_release() {
     );
 
     // The taskbar path: minimize, then restore while the gate holds.
-    unsafe {
-        let _ = ShowWindowAsync(hwnd, SW_MINIMIZE);
-    }
+    let _ = ShowWindowAsync(hwnd, SW_MINIMIZE);
     let minimized = poll_for(
         || {
             pump_window_messages();
-            unsafe { IsIconic(hwnd) }.as_bool().then_some(())
+            IsIconic(hwnd).as_bool().then_some(())
         },
         std::time::Duration::from_secs(5),
     );
     assert!(minimized.is_some(), "the window never minimized");
     tm_platform::present_gate_hold(raw);
     assert!(tm_platform::present_gate_held());
-    unsafe {
-        let _ = ShowWindowAsync(hwnd, SW_RESTORE);
-    }
+    let _ = ShowWindowAsync(hwnd, SW_RESTORE);
     let restored = poll_for(
         || {
             pump_window_messages();
-            let iconic = unsafe { IsIconic(hwnd) }.as_bool();
+            let iconic = IsIconic(hwnd).as_bool();
             (!iconic).then_some(())
         },
         std::time::Duration::from_secs(5),
@@ -2307,16 +2283,15 @@ fn the_presentation_gate_keeps_a_shown_window_cloaked_until_release() {
     tm_platform::remove_present_gate();
     assert!(!tm_platform::present_gate_held());
     assert_eq!(
-        unsafe { GetClassLongPtrW(hwnd, GCLP_HBRBACKGROUND) },
+        class_background(),
         0,
         "removal must hand the class its old background back"
     );
     tm_platform::remove_present_gate();
     assert!(!tm_platform::present_gate_held(), "removal is idempotent");
 
-    unsafe {
-        let _ = DestroyWindow(hwnd);
-    }
+    // SAFETY: created above on this thread, and not used again.
+    let _ = unsafe { DestroyWindow(hwnd) };
 }
 
 /// The default, unelevated configuration must get the kernel module map through

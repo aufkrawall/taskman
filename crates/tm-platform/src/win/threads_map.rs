@@ -1,9 +1,6 @@
 //! One-shot thread snapshot: thread id -> owning process id.
 
 use std::collections::HashMap;
-use windows::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
-};
 
 /// Thread id -> owning process id for every thread in the system.
 ///
@@ -11,25 +8,14 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 /// trace starts predates its ThreadStart event, and the threads that do the
 /// most disk I/O on a machine are exactly the long-lived ones.
 pub fn thread_owners() -> HashMap<u32, u32> {
-    let mut map: HashMap<u32, u32> = HashMap::new();
-    unsafe {
-        let Ok(handle) = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) else {
-            tracing::debug!("CreateToolhelp32Snapshot(thread owners) failed");
-            return map;
-        };
-        let mut entry = THREADENTRY32 {
-            dwSize: std::mem::size_of::<THREADENTRY32>() as u32,
-            ..Default::default()
-        };
-        if Thread32First(handle, &mut entry).is_ok() {
-            loop {
-                map.insert(entry.th32ThreadID, entry.th32OwnerProcessID);
-                if Thread32Next(handle, &mut entry).is_err() {
-                    break;
-                }
-            }
+    match super::win32::handle::threads() {
+        Ok(threads) => threads
+            .iter()
+            .map(|entry| (entry.th32ThreadID, entry.th32OwnerProcessID))
+            .collect(),
+        Err(error) => {
+            tracing::debug!(%error, "CreateToolhelp32Snapshot(thread owners) failed");
+            HashMap::new()
         }
-        let _ = windows::Win32::Foundation::CloseHandle(handle);
     }
-    map
 }

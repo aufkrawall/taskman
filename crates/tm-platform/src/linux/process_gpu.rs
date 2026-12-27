@@ -21,6 +21,7 @@
 
 use super::nvml;
 use crate::linux_gpu_clients::{self as clients, DrmClient, EngineAccountant};
+use rustix::fs::{Mode, OFlags, RawDir};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 use tm_core::model::{GpuEngine, GpuEngineShare, GpuInfo, ProcessEntry};
@@ -418,54 +419,29 @@ fn any_reports_clients(probes: &[Option<bool>]) -> bool {
 /// Descriptor numbers of `pid` that refer to a DRM device node.
 ///
 /// Runs over every descriptor of every readable process each [`FD_RESCAN`],
-/// so it allocates nothing per descriptor: the directory is walked with
-/// `readdir` and each link read with `readlinkat` into a stack buffer just
+/// so it allocates nothing per descriptor: the directory is walked in a
+/// stack buffer and each link read with `readlinkat` into another one just
 /// long enough to hold the `/dev/dri/` prefix (a longer target is truncated,
 /// which is all the comparison needs).
 fn scan_drm_fds(pid: u32) -> Option<Vec<u32>> {
     const PREFIX: &[u8] = b"/dev/dri/";
-    let path = std::ffi::CString::new(format!("/proc/{pid}/fd")).ok()?;
-    // SAFETY: `path` is a valid NUL-terminated string.
-    let dir = unsafe { libc::opendir(path.as_ptr()) };
-    if dir.is_null() {
-        return None;
-    }
-    struct Dir(*mut libc::DIR);
-    impl Drop for Dir {
-        fn drop(&mut self) {
-            // SAFETY: the stream came from `opendir` and is closed once.
-            unsafe { libc::closedir(self.0) };
-        }
-    }
-    let dir = Dir(dir);
-    // SAFETY: `dir.0` is an open directory stream.
-    let dir_fd = unsafe { libc::dirfd(dir.0) };
+    let dir = rustix::fs::open(
+        format!("/proc/{pid}/fd"),
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    let mut entries = [std::mem::MaybeUninit::uninit(); 8 * 1024];
+    let mut entries = RawDir::new(&dir, &mut entries);
     let mut fds = Vec::new();
     let mut target = [0u8; PREFIX.len()];
-    loop {
-        // SAFETY: `dir.0` is open; the entry stays valid until the next call.
-        let entry = unsafe { libc::readdir(dir.0) };
-        if entry.is_null() {
-            break;
-        }
-        // SAFETY: `d_name` is NUL-terminated within the entry.
-        let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) };
-        let Some(fd) = std::str::from_utf8(name.to_bytes())
-            .ok()
-            .and_then(|n| n.parse::<u32>().ok())
-        else {
+    while let Some(Ok(entry)) = entries.next() {
+        let name = entry.file_name();
+        let Some(fd) = name.to_str().ok().and_then(|n| n.parse::<u32>().ok()) else {
             continue; // `.` and `..`
         };
-        // SAFETY: `name` is NUL-terminated and `target` is writable for its length.
-        let len = unsafe {
-            libc::readlinkat(
-                dir_fd,
-                name.as_ptr(),
-                target.as_mut_ptr().cast(),
-                target.len(),
-            )
-        };
-        if usize::try_from(len).is_ok_and(|len| len == PREFIX.len()) && target == *PREFIX {
+        let read = rustix::fs::readlinkat_raw(&dir, name, &mut target[..]);
+        if read == Ok(PREFIX.len()) && target == *PREFIX {
             fds.push(fd);
         }
     }

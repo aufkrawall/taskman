@@ -172,16 +172,7 @@ impl PtraceGuard {
             let Ok(tid_t) = libc::pid_t::try_from(tid) else {
                 continue;
             };
-            let rc = unsafe {
-                libc::ptrace(
-                    libc::PTRACE_SEIZE,
-                    tid_t,
-                    std::ptr::null_mut::<libc::c_void>(),
-                    std::ptr::null_mut::<libc::c_void>(),
-                )
-            };
-            if rc != 0 {
-                let err = std::io::Error::last_os_error();
+            if let Err(err) = trace_control(TraceControl::Seize, tid_t) {
                 if err.raw_os_error() == Some(libc::ESRCH) {
                     continue;
                 }
@@ -195,32 +186,14 @@ impl PtraceGuard {
             }
             self.seized_tids.push(tid_t);
 
-            let rc = unsafe {
-                libc::ptrace(
-                    libc::PTRACE_INTERRUPT,
-                    tid_t,
-                    std::ptr::null_mut::<libc::c_void>(),
-                    std::ptr::null_mut::<libc::c_void>(),
-                )
-            };
-            if rc != 0 {
-                let err = std::io::Error::last_os_error();
-                if err.raw_os_error() != Some(libc::ESRCH) {
-                    return Err(TmError::platform("ptrace_interrupt", err.to_string()));
-                }
+            if let Err(err) = trace_control(TraceControl::Interrupt, tid_t)
+                && err.raw_os_error() != Some(libc::ESRCH)
+            {
+                return Err(TmError::platform("ptrace_interrupt", err.to_string()));
             }
-            let mut status: libc::c_int = 0;
-            loop {
-                let waited = unsafe { libc::waitpid(tid_t, &mut status, libc::__WALL) };
-                if waited < 0 {
-                    let err = std::io::Error::last_os_error();
-                    if err.kind() == std::io::ErrorKind::Interrupted {
-                        continue;
-                    }
-                    break;
-                }
-                break;
-            }
+            while wait_for_tracee(tid_t, libc::__WALL)
+                .is_err_and(|err| err.kind() == std::io::ErrorKind::Interrupted)
+            {}
         }
         Ok(())
     }
@@ -229,33 +202,10 @@ impl PtraceGuard {
 impl Drop for PtraceGuard {
     fn drop(&mut self) {
         for &tid in &self.seized_tids {
-            let rc = unsafe {
-                libc::ptrace(
-                    libc::PTRACE_DETACH,
-                    tid,
-                    std::ptr::null_mut::<libc::c_void>(),
-                    std::ptr::null_mut::<libc::c_void>(),
-                )
-            };
-            if rc != 0 {
-                let _ = unsafe {
-                    libc::ptrace(
-                        libc::PTRACE_INTERRUPT,
-                        tid,
-                        std::ptr::null_mut::<libc::c_void>(),
-                        std::ptr::null_mut::<libc::c_void>(),
-                    )
-                };
-                let mut status: libc::c_int = 0;
-                let _ = unsafe { libc::waitpid(tid, &mut status, libc::__WALL | libc::WNOHANG) };
-                let _ = unsafe {
-                    libc::ptrace(
-                        libc::PTRACE_DETACH,
-                        tid,
-                        std::ptr::null_mut::<libc::c_void>(),
-                        std::ptr::null_mut::<libc::c_void>(),
-                    )
-                };
+            if trace_control(TraceControl::Detach, tid).is_err() {
+                let _ = trace_control(TraceControl::Interrupt, tid);
+                let _ = wait_for_tracee(tid, libc::__WALL | libc::WNOHANG);
+                let _ = trace_control(TraceControl::Detach, tid);
             }
         }
     }
@@ -411,12 +361,47 @@ pub(super) fn write_core_dump(
     Ok(())
 }
 
+/// The `ptrace` requests that only change whether a thread runs.
+#[derive(Clone, Copy)]
+enum TraceControl {
+    Seize,
+    Interrupt,
+    Detach,
+}
+
+fn trace_control(request: TraceControl, tid: libc::pid_t) -> std::io::Result<()> {
+    let request = match request {
+        TraceControl::Seize => libc::PTRACE_SEIZE,
+        TraceControl::Interrupt => libc::PTRACE_INTERRUPT,
+        TraceControl::Detach => libc::PTRACE_DETACH,
+    };
+    let none = std::ptr::null_mut::<libc::c_void>();
+    // SAFETY: these requests touch no memory, here or in the other process, and
+    // take no address and no data.
+    match unsafe { libc::ptrace(request, tid, none, none) } {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()),
+    }
+}
+
+/// `waitpid` for a traced thread, whose state is of no interest.
+fn wait_for_tracee(tid: libc::pid_t, options: libc::c_int) -> std::io::Result<()> {
+    let mut status: libc::c_int = 0;
+    // SAFETY: writes one number.
+    match unsafe { libc::waitpid(tid, &mut status, options) } {
+        -1 => Err(std::io::Error::last_os_error()),
+        _ => Ok(()),
+    }
+}
+
 fn read_regset(tid: libc::pid_t, note_type: u32, expected_len: usize) -> Result<Vec<u8>> {
     let mut buf = vec![0u8; expected_len];
     let mut iov = libc::iovec {
         iov_base: buf.as_mut_ptr().cast::<libc::c_void>(),
         iov_len: expected_len,
     };
+    // SAFETY: the kernel writes at most `iov_len` bytes to `buf`, and the length
+    // it wrote to `iov`. Both outlive the call.
     let rc = unsafe {
         libc::ptrace(
             libc::PTRACE_GETREGSET,
@@ -465,6 +450,8 @@ fn read_target_memory(pid: u32, mem_file: Option<&File>, addr: u64, out: &mut [u
         iov_base: addr as usize as *mut libc::c_void,
         iov_len: out.len(),
     };
+    // SAFETY: writes at most `out.len()` bytes to `out`. The remote address is
+    // only looked up in the other process.
     let n = unsafe {
         libc::process_vm_readv(
             pid as libc::pid_t,

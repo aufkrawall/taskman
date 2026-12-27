@@ -3,12 +3,12 @@
 
 use super::hooks::post_refresh;
 use super::{PixelRect, UIA_SETTLE_DELAY_MS};
+use crate::win::win32::api::SetThreadDpiAwarenessContext;
+use crate::win::win32::com::{self, Apartment};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, RECT};
-use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
-};
+use windows::Win32::System::Com::COINIT_MULTITHREADED;
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
     AutomationElementMode_None, CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2,
@@ -18,9 +18,7 @@ use windows::Win32::UI::Accessibility::{
     UIA_IsOffscreenPropertyId, UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId,
     UIA_SplitButtonControlTypeId,
 };
-use windows::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
-};
+use windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2;
 use windows::core::Interface;
 
 pub(super) const UIA_MIN_SCAN_INTERVAL: Duration = Duration::from_millis(80);
@@ -44,27 +42,6 @@ pub(super) const UIA_FAILURE_BACKOFF_STEPS: [Duration; 4] = [
     Duration::from_secs(5),
 ];
 
-pub(super) struct ComMtaGuard {
-    pub(super) initialized: bool,
-}
-
-impl ComMtaGuard {
-    pub(super) fn enter() -> Self {
-        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        Self {
-            initialized: hr.is_ok(),
-        }
-    }
-}
-
-impl Drop for ComMtaGuard {
-    fn drop(&mut self) {
-        if self.initialized {
-            unsafe { CoUninitialize() };
-        }
-    }
-}
-
 pub(super) struct UiaSession {
     pub(super) uia: IUIAutomation,
     pub(super) condition: IUIAutomationCondition,
@@ -73,23 +50,17 @@ pub(super) struct UiaSession {
 
 impl UiaSession {
     pub(super) fn new() -> windows::core::Result<Self> {
-        let uia: IUIAutomation = unsafe {
-            if let Ok(uia2) =
-                CoCreateInstance::<_, IUIAutomation2>(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
-            {
+        let uia: IUIAutomation = if let Ok(uia2) = com::create::<IUIAutomation2>(&CUIAutomation8) {
+            // SAFETY: a live interface; the arguments are numbers.
+            unsafe {
                 let _ = uia2.SetConnectionTimeout(150);
                 let _ = uia2.SetTransactionTimeout(250);
-                uia2.cast()?
-            } else {
-                CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?
             }
+            uia2.cast()?
+        } else {
+            com::create(&CUIAutomation)?
         };
 
-        let control_view = unsafe { uia.ControlViewCondition()? };
-        let not_offscreen = unsafe {
-            let v = VARIANT::from(false);
-            uia.CreatePropertyCondition(UIA_IsOffscreenPropertyId, &v)?
-        };
         let control_types = [
             UIA_ButtonControlTypeId,
             UIA_SplitButtonControlTypeId,
@@ -99,22 +70,30 @@ impl UiaSession {
             UIA_ComboBoxControlTypeId,
             UIA_ListItemControlTypeId,
         ];
-        let mut type_conds = Vec::with_capacity(control_types.len());
-        for ct in control_types {
-            let v = VARIANT::from(ct.0);
-            let c = unsafe { uia.CreatePropertyCondition(UIA_ControlTypePropertyId, &v)? };
-            type_conds.push(Some(c));
-        }
-        let or_types = unsafe { uia.CreateOrConditionFromNativeArray(&type_conds)? };
-        let visible_controls = unsafe { uia.CreateAndCondition(&control_view, &not_offscreen)? };
-        let condition = unsafe { uia.CreateAndCondition(&visible_controls, &or_types)? };
+        // SAFETY: live interfaces that UI Automation just returned. The
+        // property values match the types their properties are documented with,
+        // and every argument outlives its call.
+        let (condition, cache_request) = unsafe {
+            let control_view = uia.ControlViewCondition()?;
+            let not_offscreen =
+                uia.CreatePropertyCondition(UIA_IsOffscreenPropertyId, &VARIANT::from(false))?;
+            let mut type_conds = Vec::with_capacity(control_types.len());
+            for ct in control_types {
+                let v = VARIANT::from(ct.0);
+                type_conds.push(Some(
+                    uia.CreatePropertyCondition(UIA_ControlTypePropertyId, &v)?,
+                ));
+            }
+            let or_types = uia.CreateOrConditionFromNativeArray(&type_conds)?;
+            let visible_controls = uia.CreateAndCondition(&control_view, &not_offscreen)?;
+            let condition = uia.CreateAndCondition(&visible_controls, &or_types)?;
 
-        let cache_request = unsafe { uia.CreateCacheRequest()? };
-        unsafe {
+            let cache_request = uia.CreateCacheRequest()?;
             cache_request.AddProperty(UIA_BoundingRectanglePropertyId)?;
             cache_request.SetTreeScope(TreeScope_Element)?;
             cache_request.SetAutomationElementMode(AutomationElementMode_None)?;
-        }
+            (condition, cache_request)
+        };
 
         Ok(Self {
             uia,
@@ -125,21 +104,24 @@ impl UiaSession {
 
     pub(super) fn scan_tray(&self, tray_raw: isize) -> windows::core::Result<Vec<PixelRect>> {
         let tray_hwnd = HWND(tray_raw as *mut std::ffi::c_void);
-        if tray_raw == 0
-            || !unsafe {
-                windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(tray_hwnd)).as_bool()
-            }
-        {
+        if tray_raw == 0 || !crate::win::win32::api::IsWindow(Some(tray_hwnd)).as_bool() {
             return Ok(Vec::new());
         }
-        let root = unsafe { self.uia.ElementFromHandle(tray_hwnd)? };
-        let found = unsafe {
-            root.FindAllBuildCache(TreeScope_Descendants, &self.condition, &self.cache_request)?
+        // SAFETY: live interfaces, and `tray_hwnd` is only a number to them.
+        let (found, len) = unsafe {
+            let root = self.uia.ElementFromHandle(tray_hwnd)?;
+            let found = root.FindAllBuildCache(
+                TreeScope_Descendants,
+                &self.condition,
+                &self.cache_request,
+            )?;
+            let len = found.Length()?;
+            (found, len)
         };
-        let len = unsafe { found.Length()? };
-        collect_cached_rects(len, |i| unsafe {
-            let elem = found.GetElement(i)?;
-            elem.CachedBoundingRectangle()
+        collect_cached_rects(len, |i| {
+            // SAFETY: a live interface; an index out of range is an error. The
+            // rectangle is in the cache, which the request above asked for.
+            unsafe { found.GetElement(i)?.CachedBoundingRectangle() }
         })
     }
 }
@@ -460,10 +442,10 @@ impl Drop for UiaScanner {
 }
 
 pub(super) fn uia_worker_main(state: Arc<(Mutex<UiaShared>, Condvar)>) {
-    unsafe {
-        let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    }
-    let _com = ComMtaGuard::enter();
+    let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    // SAFETY: `session` holds the only interfaces of this thread. It is declared
+    // after the guard and therefore dropped before it.
+    let _com = unsafe { Apartment::enter(COINIT_MULTITHREADED) };
     let mut session: Option<UiaSession> = None;
     let mut last_scan: Option<Instant> = None;
     let mut last_failure_report: Option<Instant> = None;

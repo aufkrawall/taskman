@@ -27,10 +27,9 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use windows::Win32::System::Diagnostics::Etw::EVENT_RECORD;
 use windows::core::GUID;
 
-use super::etw::{self, LoggerKind, Provider, Session, TraceContext};
+use super::etw::{Event, LoggerKind, Provider, Session, TraceContext};
 
 pub use super::etw::TraceRole;
 
@@ -106,6 +105,23 @@ struct Shared {
 }
 
 impl TraceContext for Shared {
+    fn on_event(&self, event: Event<'_>) {
+        let header = event.header;
+        let Some(dir) = direction_of(header.EventDescriptor.Id) else {
+            return;
+        };
+        let Some(payload) = event.payload else {
+            return;
+        };
+        let Some((pid, size)) = parse_pid_and_size(payload) else {
+            return;
+        };
+        if is_loopback(header.EventDescriptor.Id, payload) {
+            return;
+        }
+        self.record(pid, size, dir);
+    }
+
     fn stop(&self) {
         self.live.store(false, Ordering::Relaxed);
     }
@@ -151,7 +167,6 @@ impl NetworkUsage {
                 match_any_keyword: 0,
             }],
             shared,
-            on_event,
             "tm-net-etw",
         )?;
         tracing::info!("per-process network trace started");
@@ -192,30 +207,6 @@ impl NetworkUsage {
         totals.clone()
     }
 }
-
-/// ETW record callback. Kept minimal and allocation-free on the hot path.
-unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
-    let Some(record) = (unsafe { record.as_ref() }) else {
-        return;
-    };
-    let Some(dir) = direction_of(record.EventHeader.EventDescriptor.Id) else {
-        return;
-    };
-    let Some(shared) = (unsafe { etw::context_of::<Shared>(record) }) else {
-        return;
-    };
-    let Some(payload) = (unsafe { etw::payload_of(record) }) else {
-        return;
-    };
-    let Some((pid, size)) = parse_pid_and_size(payload) else {
-        return;
-    };
-    if is_loopback(record.EventHeader.EventDescriptor.Id, payload) {
-        return;
-    }
-    shared.record(pid, size, dir);
-}
-
 /// Fixed session name per role. See [`super::etw`]: this MUST NOT include the
 /// pid, or an orphaned session can never be reclaimed.
 fn session_name(role: TraceRole) -> &'static str {

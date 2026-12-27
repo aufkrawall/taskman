@@ -37,7 +37,11 @@ pub(crate) mod services;
 mod sessions;
 mod shell;
 mod startup;
+pub(crate) mod sys;
 mod x11_windows;
+
+use rustix::io::Errno;
+use rustix::process::{PidfdFlags, Signal};
 
 use self::core_service::client::{self, ClientError};
 use crate::actions::*;
@@ -71,11 +75,8 @@ use tm_core::model::*;
 /// Deliberately never lowers priority (raises nice) when hidden, because an
 /// unprivileged Linux process cannot lower its nice value back on restore.
 pub fn prioritize_control_plane() {
-    // SAFETY: `setpriority` for the current process (`who = 0`) has no memory
-    // safety preconditions; EACCES/EPERM are expected for unprivileged sessions.
-    let rc = unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, -5) };
-    if rc != 0 {
-        let error = std::io::Error::last_os_error();
+    // Refused to an unprivileged session, which is fine.
+    if let Err(error) = rustix::process::setpriority_process(None, -5) {
         tracing::debug!(%error, "could not adjust Linux control-plane nice value");
     }
 }
@@ -318,7 +319,7 @@ fn staggered_ttl(base_secs: u64, pid: u32, spread: u64) -> std::time::Duration {
 }
 
 /// Stack-allocated `/proc/<pid>/<suffix>` buffer that avoids per-PID heap
-/// allocations while serving both `Path` and NUL-terminated `CStr` callers.
+/// allocations.
 struct ProcPath {
     buf: [u8; 64],
     len: usize,
@@ -328,22 +329,15 @@ impl ProcPath {
     fn for_pid(pid: u32, suffix: &str) -> Option<Self> {
         use std::io::Write as _;
         let mut buf = [0u8; 64];
-        let mut cursor = std::io::Cursor::new(&mut buf[..63]);
+        let mut cursor = std::io::Cursor::new(&mut buf[..]);
         write!(cursor, "/proc/{pid}/{suffix}").ok()?;
         let len = cursor.position() as usize;
-        buf[len] = 0;
         Some(Self { buf, len })
     }
 
     fn as_path(&self) -> &Path {
         use std::os::unix::ffi::OsStrExt as _;
         Path::new(std::ffi::OsStr::from_bytes(&self.buf[..self.len]))
-    }
-
-    fn as_cstr(&self) -> &std::ffi::CStr {
-        // SAFETY: `for_pid` writes ASCII `/proc/<digits>/<suffix>` with no
-        // interior NUL and terminates with NUL at `buf[len]`.
-        unsafe { std::ffi::CStr::from_bytes_with_nul_unchecked(&self.buf[..=self.len]) }
     }
 }
 
@@ -491,8 +485,7 @@ impl SystemCollector for LinuxCollector {
         let mut need_broker_private_ws: HashSet<u32> = HashSet::new();
         // One logind record read per user per tick, not per process.
         let mut display_sessions: HashMap<u32, Option<u32>> = HashMap::new();
-        // SAFETY: getuid has no preconditions and cannot fail.
-        let current_uid = unsafe { libc::getuid() };
+        let current_uid = rustix::process::getuid().as_raw();
         let mut thread_total = 0usize;
         let mut smaps_budget_used = std::time::Duration::ZERO;
         for pid_u in pids {
@@ -1723,9 +1716,7 @@ fn read_proc_exe(pid: u32) -> Option<std::path::PathBuf> {
 }
 
 fn linux_page_size() -> u64 {
-    // SAFETY: `sysconf(_SC_PAGESIZE)` has no memory-safety preconditions.
-    let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    u64::try_from(size).ok().filter(|&v| v > 0).unwrap_or(4096)
+    rustix::param::page_size() as u64
 }
 
 fn merge_child_app_groups(processes: &mut [ProcessEntry]) {
@@ -2180,8 +2171,8 @@ pub(super) fn descriptors_listable(pid: u32) -> bool {
     let Some(path) = ProcPath::for_pid(pid, "fd") else {
         return false;
     };
-    // SAFETY: `path.as_cstr()` is a valid NUL-terminated string.
-    unsafe { libc::access(path.as_cstr().as_ptr(), libc::R_OK | libc::X_OK) == 0 }
+    use rustix::fs::{Access, access};
+    access(path.as_path(), Access::READ_OK | Access::EXEC_OK).is_ok()
 }
 
 fn is_same_uid_non_dumpable_owner(proc_uid: Option<u32>, fd_uid: u32, current_uid: u32) -> bool {
@@ -2555,19 +2546,7 @@ fn hostname() -> String {
 }
 
 fn boot_clock_ms() -> Option<u64> {
-    let mut ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: `ts` is a valid out-pointer for `clock_gettime(CLOCK_BOOTTIME)`.
-    let rc = unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) };
-    if rc == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0 {
-        let secs = u64::try_from(ts.tv_sec).ok()?;
-        let nsec = u64::try_from(ts.tv_nsec).ok()?;
-        Some(secs.saturating_mul(1_000).saturating_add(nsec / 1_000_000))
-    } else {
-        None
-    }
+    u64::try_from(sys::time_since_boot().as_millis()).ok()
 }
 
 fn now_ms() -> u64 {
@@ -2771,11 +2750,7 @@ impl PlatformActions for LinuxActions {
         suspend: bool,
     ) -> Result<()> {
         validate_mutation_target(pid)?;
-        let signal = if suspend {
-            libc::SIGSTOP
-        } else {
-            libc::SIGCONT
-        };
+        let signal = if suspend { Signal::STOP } else { Signal::CONT };
         let direct = send_signal_checked(pid, expected_start_epoch_s, signal);
         if let Some(result) = brokered_action(&direct, expected_start_epoch_s, |start_ticks| {
             if suspend {
@@ -2831,24 +2806,12 @@ impl PlatformActions for LinuxActions {
         expected_start_epoch_s: Option<i64>,
     ) -> Result<u64> {
         verify_process_identity(pid, expected_start_epoch_s)?;
-        unsafe {
-            let mut set: libc::cpu_set_t = std::mem::zeroed();
-            if libc::sched_getaffinity(pid as i32, std::mem::size_of::<libc::cpu_set_t>(), &mut set)
-                != 0
-            {
-                return Err(action_io_error(
-                    "sched_getaffinity",
-                    std::io::Error::last_os_error(),
-                ));
-            }
-            let mut mask = 0u64;
-            for cpu in 0usize..64 {
-                if libc::CPU_ISSET(cpu, &set) {
-                    mask |= 1 << cpu;
-                }
-            }
-            Ok(mask)
-        }
+        let set = sys::pid(pid)
+            .and_then(|pid| Ok(rustix::thread::sched_getaffinity(Some(pid))?))
+            .map_err(|error| action_io_error("sched_getaffinity", error))?;
+        Ok((0..64)
+            .filter(|&cpu| set.is_set(cpu))
+            .fold(0, |mask, cpu| mask | 1 << cpu))
     }
     fn system_affinity_mask(&self) -> Result<u64> {
         self.get_affinity_mask(std::process::id())
@@ -3454,42 +3417,26 @@ fn set_priority_direct(
     let tids = process_tids(pid);
     verify_process_identity(pid, expected_start_epoch_s)?;
     apply_to_threads("setpriority", &tids, |tid| {
-        let rc = unsafe { libc::setpriority(libc::PRIO_PROCESS, tid, nice) };
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(std::io::Error::last_os_error())
-        }
+        Ok(rustix::process::setpriority_process(
+            Some(sys::pid(tid)?),
+            nice,
+        )?)
     })
 }
 
 fn set_affinity_direct(pid: u32, expected_start_epoch_s: Option<i64>, mask: u64) -> Result<()> {
     verify_process_identity(pid, expected_start_epoch_s)?;
-    let set = unsafe {
-        let mut set: libc::cpu_set_t = std::mem::zeroed();
-        libc::CPU_ZERO(&mut set);
-        for cpu in 0usize..64 {
-            if mask & (1u64 << cpu) != 0 {
-                libc::CPU_SET(cpu, &mut set);
-            }
-        }
-        set
-    };
+    let mut set = rustix::thread::CpuSet::new();
+    for cpu in (0..64).filter(|cpu| mask & (1 << cpu) != 0) {
+        set.set(cpu);
+    }
     let tids = process_tids(pid);
     verify_process_identity(pid, expected_start_epoch_s)?;
     apply_to_threads("sched_setaffinity", &tids, |tid| {
-        let rc = unsafe {
-            libc::sched_setaffinity(
-                tid as libc::pid_t,
-                std::mem::size_of::<libc::cpu_set_t>(),
-                &set,
-            )
-        };
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(std::io::Error::last_os_error())
-        }
+        Ok(rustix::thread::sched_setaffinity(
+            Some(sys::pid(tid)?),
+            &set,
+        )?)
     })
 }
 
@@ -3504,56 +3451,25 @@ pub(super) fn set_efficiency_mode_direct(
     } else {
         libc::SCHED_OTHER
     };
-    // The kernel's own `struct sched_param`: the priority and nothing else.
-    let sched_priority: libc::c_int = 0;
-    // `IOPRIO_WHO_PROCESS = 1`, `IOPRIO_CLASS_IDLE = 3` (encoded as `3 << 13`),
+    // `IOPRIO_CLASS_IDLE = 3` (encoded as `3 << 13`),
     // `0` resets to `IOPRIO_CLASS_NONE`.
     let ioprio: libc::c_long = if enabled { 3 << 13 } else { 0 };
     let tids = process_tids(pid);
     verify_process_identity(pid, expected_start_epoch_s)?;
     apply_to_threads("sched_setscheduler", &tids, |tid| {
-        // The system call itself: musl's `sched_setscheduler` only ever returns
-        // ENOSYS, which left the static build without efficiency mode.
-        let rc = unsafe {
-            libc::syscall(
-                libc::SYS_sched_setscheduler,
-                tid as libc::c_long,
-                policy as libc::c_long,
-                &raw const sched_priority,
-            )
-        };
-        if rc == 0 {
-            // I/O priority is best-effort alongside the CPU scheduling policy.
-            let _ = unsafe {
-                libc::syscall(
-                    libc::SYS_ioprio_set,
-                    1 as libc::c_long,
-                    tid as libc::c_long,
-                    ioprio,
-                )
-            };
-            Ok(())
-        } else {
-            Err(std::io::Error::last_os_error())
-        }
+        sys::set_scheduler(tid, policy)?;
+        // I/O priority is best-effort alongside the CPU scheduling policy.
+        let _ = sys::set_io_priority(tid, ioprio);
+        Ok(())
     })
 }
 
-fn send_signal(pid: u32, sig: i32) -> Result<()> {
-    let Ok(pid_t) = libc::pid_t::try_from(pid) else {
-        return Err(tm_core::TmError::ProcessNotFound { pid });
-    };
-    let rc = unsafe { libc::kill(pid_t, sig) };
-    if rc == 0 {
-        Ok(())
-    } else {
-        let error = std::io::Error::last_os_error();
-        if error.raw_os_error() == Some(libc::ESRCH) {
-            Err(tm_core::TmError::ProcessNotFound { pid })
-        } else {
-            Err(action_io_error("kill", error))
-        }
-    }
+fn send_signal(pid: u32, signal: Signal) -> Result<()> {
+    let result = sys::pid(pid).and_then(|pid| Ok(rustix::process::kill_process(pid, signal)?));
+    result.map_err(|error| match error.raw_os_error() {
+        Some(libc::ESRCH) => tm_core::TmError::ProcessNotFound { pid },
+        _ => action_io_error("kill", error),
+    })
 }
 
 fn validate_mutation_target(pid: u32) -> Result<()> {
@@ -3569,7 +3485,7 @@ fn validate_mutation_target(pid: u32) -> Result<()> {
 pub(super) fn send_signal_checked(
     pid: u32,
     expected_start_epoch_s: Option<i64>,
-    sig: i32,
+    signal: Signal,
 ) -> Result<()> {
     if pid == 0 {
         return Err(tm_core::TmError::platform("kill", "system process"));
@@ -3577,59 +3493,38 @@ pub(super) fn send_signal_checked(
     let expected = expected_start_epoch_s.ok_or_else(|| {
         tm_core::TmError::platform("kill", "process creation identity unavailable")
     })?;
-    let Ok(pid_t) = libc::pid_t::try_from(pid) else {
+    let Ok(target) = sys::pid(pid) else {
         return Err(tm_core::TmError::ProcessNotFound { pid });
     };
 
-    struct OwnedFd(libc::c_int);
-    impl Drop for OwnedFd {
-        fn drop(&mut self) {
-            unsafe {
-                libc::close(self.0);
-            }
-        }
-    }
-
     // Acquire a pidfd first so the kernel object identity is pinned across the
     // /proc/<pid>/stat verification and the signal delivery itself.
-    let raw_fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid_t, 0 as libc::c_uint) };
-    if raw_fd >= 0 {
-        let fd = OwnedFd(raw_fd as libc::c_int);
-        verify_process_identity(pid, Some(expected))?;
-        let rc = unsafe {
-            libc::syscall(
-                libc::SYS_pidfd_send_signal,
-                fd.0,
-                sig as libc::c_int,
-                std::ptr::null::<libc::c_void>(),
-                0 as libc::c_uint,
-            )
-        };
-        if rc == 0 {
-            return Ok(());
+    let refused = match rustix::process::pidfd_open(target, PidfdFlags::empty()) {
+        Ok(fd) => {
+            verify_process_identity(pid, Some(expected))?;
+            return rustix::process::pidfd_send_signal(&fd, signal).map_err(|error| match error {
+                Errno::SRCH => tm_core::TmError::ProcessNotFound { pid },
+                Errno::PERM | Errno::ACCESS => action_io_error("pidfd_send_signal", error.into()),
+                _ => tm_core::TmError::platform(
+                    "pidfd_send_signal",
+                    format!("signal {} failed", signal.as_raw()),
+                ),
+            });
         }
-        let error = std::io::Error::last_os_error();
-        return match error.raw_os_error() {
-            Some(libc::ESRCH) => Err(tm_core::TmError::ProcessNotFound { pid }),
-            Some(libc::EPERM | libc::EACCES) => Err(action_io_error("pidfd_send_signal", error)),
-            _ => Err(tm_core::TmError::platform(
-                "pidfd_send_signal",
-                format!("signal {sig} failed"),
-            )),
-        };
-    }
+        Err(error) => error,
+    };
 
-    match std::io::Error::last_os_error().raw_os_error() {
-        Some(libc::ESRCH) => Err(tm_core::TmError::ProcessNotFound { pid }),
+    match refused {
+        Errno::SRCH => Err(tm_core::TmError::ProcessNotFound { pid }),
         // Old kernels (< 5.1) or restrictive seccomp profiles may block pidfd_open:
         // verify start time against /proc before falling back to kill(2).
-        Some(libc::ENOSYS | libc::EPERM | libc::EACCES) => {
+        Errno::NOSYS | Errno::PERM | Errno::ACCESS => {
             verify_process_identity(pid, Some(expected))?;
-            send_signal(pid, sig)
+            send_signal(pid, signal)
         }
         other => Err(tm_core::TmError::platform(
             "pidfd_open",
-            format!("pidfd_open failed: {other:?}"),
+            format!("pidfd_open failed: {other}"),
         )),
     }
 }
@@ -3720,8 +3615,7 @@ fn read_proc_start_ticks(pid: u32) -> Result<i64> {
 }
 
 fn linux_clk_tck() -> Option<u64> {
-    let raw = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-    u64::try_from(raw).ok().filter(|&hz| hz > 0)
+    Some(rustix::param::clock_ticks_per_second()).filter(|&hz| hz > 0)
 }
 
 fn window_evidence(
@@ -4222,8 +4116,7 @@ mod tests {
         assert!(descriptors_listable(child.id()));
         drop(child.stdin.take());
         child.wait().expect("cat exits");
-        // SAFETY: plain getter.
-        if unsafe { libc::geteuid() } != 0 {
+        if !rustix::process::geteuid().is_root() {
             assert!(!descriptors_listable(1));
             assert!(std::fs::read_dir("/proc/1/fd").is_err());
         }
@@ -4845,10 +4738,6 @@ mod tests {
     fn proc_path_formats_pid_paths_without_truncation() {
         let path = ProcPath::for_pid(u32::MAX, "smaps_rollup").expect("fits in buffer");
         assert_eq!(path.as_path(), Path::new("/proc/4294967295/smaps_rollup"));
-        assert_eq!(
-            path.as_cstr().to_str().unwrap(),
-            "/proc/4294967295/smaps_rollup"
-        );
     }
 
     #[test]
