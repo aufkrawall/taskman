@@ -18,6 +18,7 @@
 ### Fixed
 
 - **Resizable dialogs:** The resize grip in the lower right corner no longer lies on top of the button there. Dialogs still resize at every edge and corner.
+- **Graphs:** A line at the very top or bottom, for example at 100 %, is as thick as everywhere else. Its outer half was cut off before.
 - **Data read from Windows and Linux:** Process, CPU, token, version and tracing data is read with checked sizes and alignment. In several places an unusual answer could have led to reading past it, among them setup's check of who started it, CPU topology and file version details. Copying a program's icon and closing the app during a second launch could also touch objects that were already in use or closed.
 - **CPU renderer, Windows (`egui-clearcpu` `0.38.1-clearcpu.10`):** Painting waits until Windows has finished presenting the previous frame, so a queued present can no longer show parts of the next one.
 

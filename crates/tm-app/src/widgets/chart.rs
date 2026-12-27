@@ -406,7 +406,9 @@ fn paint_marker(
         Stroke::new(hairline(ppp).max(1.0), pal.text_dim),
     );
     for (y, color) in dots {
-        painter.circle_filled(Pos2::new(x, *y), 2.6, *color);
+        const RADIUS: f32 = 2.6;
+        let y = keep_inside(*y, rect, RADIUS + hairline(ppp) * 0.5);
+        painter.circle_filled(Pos2::new(x, y), RADIUS, *color);
     }
 }
 
@@ -932,21 +934,47 @@ fn paint_runs_fill(painter: &egui::Painter, runs: &[Vec<Pos2>], baseline_y: f32,
     }
 }
 
-/// The polyline of every run of one series, at `width`.
+/// Move `y` so that something reaching `reach` above and below it stays inside
+/// `rect`. The painter clips there, which cut a line at 100 % or 0 % in half.
+///
+/// Only for what marks a value, by a pixel or so. [`ChartGeometry::y`] and the
+/// fills stay exact, or a kernel time of zero would get a visible band.
+fn keep_inside(y: f32, rect: Rect, reach: f32) -> f32 {
+    let reach = reach.min(rect.height() * 0.5);
+    // Not `clamp`: it panics if rounding swaps the limits in a tiny chart.
+    y.max(rect.top() + reach).min(rect.bottom() - reach)
+}
+
+/// The polyline of every run of one series, at `width`, whole even along the
+/// edges of `rect`.
 ///
 /// A run with a single sample is painted as the dot it always was, never as a
 /// line to nowhere: `Shape::line` through one point draws nothing at all, which
 /// would silently drop the only measurement there is. Its radius follows the
 /// stroke width so a tile's dot matches its own 1.4 px line instead of looking
 /// like a bead glued onto it.
-fn paint_runs_line(painter: &egui::Painter, runs: &[Vec<Pos2>], width: f32, color: Color32) {
+fn paint_runs_line(
+    painter: &egui::Painter,
+    runs: &[Vec<Pos2>],
+    rect: Rect,
+    width: f32,
+    color: Color32,
+) {
+    // Anti-aliasing adds half a pixel on each side.
+    let soft_edge = hairline(painter.pixels_per_point()) * 0.5;
+    let inside = |point: &Pos2, reach: f32| Pos2::new(point.x, keep_inside(point.y, rect, reach));
     for run in runs {
         match run.as_slice() {
             [dot] => {
-                painter.circle_filled(*dot, width.max(1.25), color);
+                let radius = width.max(1.25);
+                painter.circle_filled(inside(dot, radius + soft_edge), radius, color);
             }
             points => {
-                painter.add(Shape::line(points.to_vec(), Stroke::new(width, color)));
+                let points = points
+                    .iter()
+                    .map(|point| inside(point, width * 0.5 + soft_edge))
+                    .collect();
+                painter.add(Shape::line(points, Stroke::new(width, color)));
             }
         }
     }
@@ -1227,7 +1255,7 @@ pub fn paint_sparkline_with_gaps(
     // the line here exactly as it does there.
     let runs = ChartGeometry::new(rect, y_max, None, n).runs(samples);
     paint_runs_fill(&painter, &runs, rect.bottom(), area_fill(color));
-    paint_runs_line(&painter, &runs, 1.25, color);
+    paint_runs_line(&painter, &runs, rect, 1.25, color);
 }
 
 /// Per-logical-processor tile: bordered, faint horizontal grid, filled area.
@@ -1318,7 +1346,7 @@ fn core_chart_impl(
         let band = kernel_runs(samples, kernel_values, &geometry);
         paint_runs_fill(&painter, &band, rect.bottom(), kernel_fill(kernel_color));
     }
-    paint_runs_line(&painter, &runs, 1.4, color);
+    paint_runs_line(&painter, &runs, rect, 1.4, color);
 
     let hover = if keyboard.is_some() {
         None
@@ -1581,7 +1609,7 @@ pub fn chart_multi_with_bg(
     // Lines in a second pass, over the SAME geometry. A run of one sample is the
     // dot it always was (see [`paint_runs_line`]).
     for (s, runs) in series.iter().zip(&plots) {
-        paint_runs_line(&painter, runs, 1.25, s.color);
+        paint_runs_line(&painter, runs, rect, 1.25, s.color);
     }
 
     // Hover: every series' value at the pointer, in a box AT the pointer.
@@ -2222,6 +2250,49 @@ mod tests {
     /// Hovering a chart must paint the readout AT THE POINTER, on every chart
     /// shape — the complaint that started this was "only the CPU core tiles
     /// show a field, and where it appears is unreliable".
+    /// A line along the top or bottom edge used to lose half its width to the
+    /// clip rect. The fill still reaches the edge itself.
+    #[test]
+    fn a_line_at_the_limits_keeps_its_whole_width() {
+        for ppp in [1.0, 1.25, 1.5, 2.0] {
+            for value in [0.0, 100.0] {
+                let ctx = egui::Context::default();
+                ctx.set_pixels_per_point(ppp);
+                let samples = vec![value; 4];
+                let series = [MultiSeries::new("CPU", samples.clone(), Color32::RED)];
+                let paint = |ui: &mut egui::Ui| {
+                    let size = egui::vec2(120.0, 60.0);
+                    core_chart(ui, size, &samples, None, Color32::RED, "CPU 0", None);
+                    chart_multi(ui, size, &series, 100.0, None, fmt_percent);
+                    let rect = Rect::from_min_size(Pos2::new(10.0, 200.0), size);
+                    paint_sparkline(ui, rect, &samples, Color32::RED, Color32::BLACK);
+                };
+                let mut output = ctx.run_ui(egui::RawInput::default(), paint);
+                output.textures_delta.clear();
+                let mut lines = 0;
+                for clipped in &output.shapes {
+                    let Shape::Path(path) = &clipped.shape else {
+                        continue;
+                    };
+                    lines += 1;
+                    let reach = (path.stroke.width + 1.0 / ppp) * 0.5 - 0.001;
+                    for point in &path.points {
+                        assert!(
+                            point.y - reach >= clipped.clip_rect.top()
+                                && point.y + reach <= clipped.clip_rect.bottom(),
+                            "{value} % at {ppp}: {point:?} in {:?}",
+                            clipped.clip_rect
+                        );
+                    }
+                }
+                assert_eq!(lines, 3, "{value} % at {ppp}");
+            }
+        }
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(100.0, 50.0));
+        let geometry = ChartGeometry::new(rect, 100.0, None, 2);
+        assert_eq!((geometry.y(100.0), geometry.y(0.0)), (0.0, 50.0));
+    }
+
     #[test]
     fn hovering_paints_a_readout_next_to_the_cursor() {
         let screen = egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(600.0, 400.0));
@@ -2684,7 +2755,8 @@ mod tests {
                 if i % 11 == 7 {
                     f64::NAN
                 } else {
-                    f64::from(i % 9) * 11.0
+                    // Off the limits, where each line keeps its own width inside.
+                    f64::from(i % 9) * 11.0 + 6.0
                 }
             })
             .collect();

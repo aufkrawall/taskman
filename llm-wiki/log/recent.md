@@ -1,3 +1,12 @@
+## 2026-12-27 - `zbus` 5 patched for RUSTSEC-2026-0724, graph lines at the limits
+
+- AccessKit and `atspi` have no release for `zbus` 6 (AccessKit #881, atspi #391 in review), and the
+  `zbus-5` branch upstream has no fix. `vendor/zbus` adds it to 5.19.0.
+- Decoding an unknown header field and dropping it is not enough: 32 nested structures or a missing
+  file descriptor, which a bus passes on, still end the connection. The fields are skipped by bytes.
+- Chart lines and marker dots are moved inside the clip rect by half their width
+  (`chart::keep_inside`). `ChartGeometry::y` stays exact because fills use it.
+
 ## 2026-12-27 - Compact rows and the Details tree by default
 
 - `Settings::row_density(table)` covers all seven list pages; `app_ui::row_spacing_menu` is the
@@ -49,7 +58,7 @@
 - `rustix`'s `SO_PEERCRED` is not usable: it stores the pid as a non-zero type, and the kernel reports
   0 for a peer in a PID namespace it cannot see. `sys::peer` keeps libc for that.
 - RUSTSEC-2026-0724 is fixed for the direct `zbus` 6 dependency (6.9.0). The `zbus` 5.19.0 that
-  AccessKit brings in for Linux has no fixed 5.x release.
+  AccessKit brings in for Linux has no fixed 5.x release. (Patched later that day.)
 - `a_live_trace_counts_and_names_every_closed_file` (ignored, needs root) runs the real eBPF tracer.
   It works in WSL, where process snapshots do not: the kernel counts under PIDs of the outer
   namespace. As root, `elevated_run_is_rejected...` and `failed_first_write_does_not...` fail; both
