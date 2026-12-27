@@ -1258,7 +1258,9 @@ fork's [FORK.md](https://github.com/aufkrawall/egui-clearcpu/blob/clearcpu/FORK.
   first match; a single letter (or one repeated) still cycles and wraps.
 - **Dense list pages.** `TmTable::row_h` / `ROW_H_DENSE` (22 px) pack Details,
   Services and Modules like native TM's Details tab; Processes, Users,
-  Startup and App History keep the 32 px app-list spacing.
+  Startup and App History keep the 32 px app-list spacing. (Since 2026-12-27
+  every list page is 20 px by default and has a switch: `Settings::row_density`
+  by table id, stored in `[row_spacing]` only where it differs.)
 - **Details tree is fully hierarchical by default.** `details::State.collapsed`
   replaces `expanded`, so the tree shows the complete hierarchy at all times
   instead of leaving subtrees that appeared after page load collapsed. Parent

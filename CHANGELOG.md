@@ -10,6 +10,11 @@
 
 - **Memory safety:** The parts of the app, service, setup and Linux backend that bypass Rust's memory checks are down by almost two thirds. Calls to Windows and Linux now go through a small reviewed layer that checks its inputs, and every remaining exception states why it is sound, which the build enforces.
 
+### Changed
+
+- **Row spacing:** All list pages are now compact by default, and **App history**, **Startup**, **Users**, **Services** and **Drivers** have the **Row spacing** option in their "…" menu too. On **Processes**, choose **Normal** again if you prefer it: that was the old default, so the setting is not carried over.
+- **Details:** The page now opens as a process tree. If you have sorted it by a column before, it keeps that order. The tree is in the "…" menu, or click the **Name** column until its arrow disappears.
+
 ### Fixed
 
 - **Resizable dialogs:** The resize grip in the lower right corner no longer lies on top of the button there. Dialogs still resize at every edge and corner.
@@ -20,7 +25,6 @@
 
 - **System DLLs:** The title bar, taskbar monitor and tray menu theme load their Windows DLLs from the system folder only.
 - **D-Bus library (Linux):** TaskMan's own D-Bus connections use `zbus` 6.9.0, which fixes RUSTSEC-2026-0724. The screen-reader bridge still depends on an older version without a fix.
-
 - **Linux service, approval through polkit:** Starting, stopping or restarting a systemd service, and changing processes that are not your own, now needs polkit's approval, usually your administrator password once every few minutes. Before, any program running as an authorized user could do this through the core service without being asked, including starting services that open a root shell. Your own processes work as before. The packages now depend on `polkit`.
 - **Linux process dumps:** Where the kernel keeps your programs from reading each other's memory (`kernel.yama.ptrace_scope`), a dump through the service asks for your password. The service also refuses dumps that do not fit on the disk and ends one that takes longer than two minutes.
 - **Windows service, data folder:** The service only trusts `%ProgramData%\TaskMan` if an administrator created it. Before, a user who created that folder ahead of the first installation could later authorize another account. Setup moves such a folder out of the way.

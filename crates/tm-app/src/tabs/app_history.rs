@@ -169,15 +169,13 @@ fn keyboard_selection(
     rows: &[Row],
     selected: Option<&str>,
     dialog_open: bool,
+    row_h: f32,
 ) -> Option<String> {
     if !search::nav_gate(ctx, dialog_open) {
         return None;
     }
-    let page_rows = tablekit::page_rows(ctx, "apphistory", tablekit::ROW_H).unwrap_or_else(|| {
-        (ctx.content_rect().height() / tablekit::ROW_H)
-            .floor()
-            .max(1.0) as usize
-    });
+    let page_rows = tablekit::page_rows(ctx, "apphistory", row_h)
+        .unwrap_or_else(|| (ctx.content_rect().height() / row_h).floor().max(1.0) as usize);
     let current = selected.and_then(|key| rows.iter().position(|r| r.key == key));
     if let Some(nav) = search::list_nav(ctx, dialog_open)
         .filter(|_| !tablekit::header_has_focus(ctx, "apphistory"))
@@ -205,6 +203,7 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
                 app.refresh_all();
                 ui.close();
             }
+            crate::app_ui::row_spacing_menu(app, ui, "apphistory");
         },
     );
 
@@ -303,7 +302,11 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
         app.prefetch_icons(keys);
     }
 
-    let mut table = app.make_table("apphistory", columns()).with_heat_from(1);
+    let row_h = app.row_height("apphistory");
+    let mut table = app
+        .make_table("apphistory", columns())
+        .with_row_height(row_h)
+        .with_heat_from(1);
     if tablekit::auto_fit_wanted(ui) {
         let mut fit = [
             tablekit::text_width(ui, table.cols[0].label, tablekit::FONT_HDR_LABEL) + 28.0,
@@ -361,6 +364,7 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
         rows,
         selected_name(ui.ctx()).as_deref(),
         app.modal_open(),
+        row_h,
     ) {
         set_selected_name(ui.ctx(), Some(key));
     }
@@ -682,12 +686,15 @@ mod tests {
         let ctx = egui::Context::default();
         let rows = nav_rows();
         // No key: no movement, and the existing selection is left alone.
-        assert_eq!(keyboard_selection(&ctx, &rows, None, false), None);
+        assert_eq!(
+            keyboard_selection(&ctx, &rows, None, false, tablekit::ROW_H),
+            None
+        );
 
         // From nothing, ArrowDown starts at the first row.
         key_ctx(&ctx, egui::Key::ArrowDown);
         assert_eq!(
-            keyboard_selection(&ctx, &rows, None, false).as_deref(),
+            keyboard_selection(&ctx, &rows, None, false, tablekit::ROW_H).as_deref(),
             Some("a")
         );
         set_selected_name(&ctx, Some("a".to_owned()));
@@ -695,7 +702,7 @@ mod tests {
         // From "a", ArrowDown moves to "b" and parks the scroll under it.
         key_ctx(&ctx, egui::Key::ArrowDown);
         assert_eq!(
-            keyboard_selection(&ctx, &rows, Some("a"), false).as_deref(),
+            keyboard_selection(&ctx, &rows, Some("a"), false, tablekit::ROW_H).as_deref(),
             Some("b")
         );
         assert_eq!(
@@ -709,18 +716,18 @@ mod tests {
         // The first row stays put on ArrowUp; End jumps to the last.
         blank_ctx(&ctx);
         assert_eq!(
-            keyboard_selection(&ctx, &rows, Some("a"), false).as_deref(),
+            keyboard_selection(&ctx, &rows, Some("a"), false, tablekit::ROW_H).as_deref(),
             None,
             "no keypress this frame means no movement"
         );
         key_ctx(&ctx, egui::Key::End);
         assert_eq!(
-            keyboard_selection(&ctx, &rows, Some("a"), false).as_deref(),
+            keyboard_selection(&ctx, &rows, Some("a"), false, tablekit::ROW_H).as_deref(),
             Some("c")
         );
         key_ctx(&ctx, egui::Key::ArrowUp);
         assert_eq!(
-            keyboard_selection(&ctx, &rows, Some("c"), false).as_deref(),
+            keyboard_selection(&ctx, &rows, Some("c"), false, tablekit::ROW_H).as_deref(),
             Some("b")
         );
     }

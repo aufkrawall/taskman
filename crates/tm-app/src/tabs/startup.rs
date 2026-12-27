@@ -230,6 +230,7 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
                 app.refresh_all();
                 ui.close();
             }
+            crate::app_ui::row_spacing_menu(app, ui, "startup");
         },
     );
 
@@ -268,7 +269,8 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
     let fetched_at = *fetched_at;
 
     let q = crate::search::Query::new(&app.search);
-    let mut table = app.make_table("startup", columns());
+    let row_h = app.row_height("startup");
+    let mut table = app.make_table("startup", columns()).with_row_height(row_h);
     let sort = app.startup_sort;
     let lang = app.lang();
     let enabled_fp = enabled_fingerprint(items);
@@ -346,12 +348,9 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
         }
     }
     if search::nav_gate(&frame_ctx, dialog_open) {
-        let page_rows =
-            tablekit::page_rows(&frame_ctx, "startup", tablekit::ROW_H).unwrap_or_else(|| {
-                (frame_ctx.content_rect().height() / tablekit::ROW_H)
-                    .floor()
-                    .max(1.0) as usize
-            });
+        let page_rows = tablekit::page_rows(&frame_ctx, "startup", row_h).unwrap_or_else(|| {
+            (frame_ctx.content_rect().height() / row_h).floor().max(1.0) as usize
+        });
         let current = app
             .selected_startup_id
             .as_ref()

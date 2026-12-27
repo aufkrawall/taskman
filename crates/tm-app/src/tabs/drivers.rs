@@ -309,6 +309,7 @@ fn keyboard_target(
     rows: &[&KernelDriver],
     selected: Option<&str>,
     dialog_open: bool,
+    row_h: f32,
 ) -> Option<String> {
     if let Some(typed) = search::list_type_ahead(ctx, TABLE_ID, dialog_open) {
         let candidates = rows
@@ -323,12 +324,8 @@ fn keyboard_target(
     let nav = search::list_nav(ctx, dialog_open)
         .filter(|_| !tablekit::header_has_focus(ctx, TABLE_ID))?;
     let current = selected.and_then(|key| rows.iter().position(|d| driver_key(d) == key));
-    let page_rows =
-        tablekit::page_rows(ctx, TABLE_ID, tablekit::ROW_H_DENSE).unwrap_or_else(|| {
-            (ctx.content_rect().height() / tablekit::ROW_H_DENSE)
-                .floor()
-                .max(1.0) as usize
-        });
+    let page_rows = tablekit::page_rows(ctx, TABLE_ID, row_h)
+        .unwrap_or_else(|| (ctx.content_rect().height() / row_h).floor().max(1.0) as usize);
     search::moved_index(rows.len(), current, nav, page_rows).map(|i| driver_key(rows[i]))
 }
 
@@ -434,6 +431,7 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
                 app.drivers.request_refresh();
                 ui.close();
             }
+            crate::app_ui::row_spacing_menu(app, ui, TABLE_ID);
         },
     );
 
@@ -592,7 +590,8 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
 
     let dialog_open = app.modal_open();
     let selected = app.drivers.selected.as_deref();
-    if let Some(key) = keyboard_target(&ctx, &rows, selected, dialog_open) {
+    let row_h = app.row_height(TABLE_ID);
+    if let Some(key) = keyboard_target(&ctx, &rows, selected, dialog_open, row_h) {
         tablekit::request_row_scroll(&ctx, TABLE_ID, tablekit::stable_key(&key));
         app.drivers.selected = Some(key);
     }
@@ -603,9 +602,7 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
 
     // Use `app.make_table` + `app.persist_table` so column resizing, reordering,
     // double-click auto-fit and persisted widths work identically to Services.
-    let mut table = app
-        .make_table(TABLE_ID, columns())
-        .with_row_height(tablekit::ROW_H_DENSE);
+    let mut table = app.make_table(TABLE_ID, columns()).with_row_height(row_h);
     if tablekit::auto_fit_wanted(ui) {
         let mut fit: Vec<f32> = table
             .cols
@@ -979,7 +976,7 @@ mod tests {
         let ctx = egui::Context::default();
         let typed = |time: f64, c: &str, selected: Option<&str>| {
             feed(&ctx, time, egui::Event::Text(c.into()));
-            keyboard_target(&ctx, &rows, selected, false)
+            keyboard_target(&ctx, &rows, selected, false, tablekit::ROW_H_DENSE)
         };
 
         assert_eq!(typed(0.0, "w", None).as_deref(), Some("svc:WireGuard"));
@@ -1001,7 +998,7 @@ mod tests {
 
         feed(&ctx, 30.0, egui::Event::Text("u".into()));
         assert_eq!(
-            keyboard_target(&ctx, &rows, None, true),
+            keyboard_target(&ctx, &rows, None, true, tablekit::ROW_H_DENSE),
             None,
             "a dialog owns the keyboard"
         );
@@ -1024,7 +1021,7 @@ mod tests {
             },
         );
         assert_eq!(
-            keyboard_target(&ctx, &rows, Some("svc:acpi"), false).as_deref(),
+            keyboard_target(&ctx, &rows, Some("svc:acpi"), false, tablekit::ROW_H_DENSE).as_deref(),
             Some("svc:usb")
         );
     }

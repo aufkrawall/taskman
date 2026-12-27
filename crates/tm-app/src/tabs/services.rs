@@ -220,6 +220,7 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
                 ensure_fresh(_app, &ui.ctx().clone());
                 ui.close();
             }
+            crate::app_ui::row_spacing_menu(_app, ui, "services");
         },
     );
 
@@ -289,13 +290,11 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
             app.services_selected_name = Some(name);
         }
     }
+    let row_h = app.row_height("services");
     if search::nav_gate(&frame_ctx, dialog_open) {
-        let page_rows = tablekit::page_rows(&frame_ctx, "services", tablekit::ROW_H_DENSE)
-            .unwrap_or_else(|| {
-                (frame_ctx.content_rect().height() / tablekit::ROW_H_DENSE)
-                    .floor()
-                    .max(1.0) as usize
-            });
+        let page_rows = tablekit::page_rows(&frame_ctx, "services", row_h).unwrap_or_else(|| {
+            (frame_ctx.content_rect().height() / row_h).floor().max(1.0) as usize
+        });
         if let Some(nav) = search::list_nav(&frame_ctx, dialog_open)
             .filter(|_| !tablekit::header_has_focus(&frame_ctx, "services"))
             && let Some(next) =
@@ -310,9 +309,7 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
             .position(|s| tablekit::stable_key(s.name.as_str()) == key)
     });
 
-    let mut table = app
-        .make_table("services", columns())
-        .with_row_height(tablekit::ROW_H_DENSE);
+    let mut table = app.make_table("services", columns()).with_row_height(row_h);
     if tablekit::auto_fit_wanted(ui) {
         let mut fit: Vec<f32> = table
             .cols

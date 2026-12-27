@@ -1236,11 +1236,7 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
                 app.details_state.select_columns_open = true;
                 ui.close();
             }
-            menu::separator(ui);
-            if crate::app_ui::row_density_submenu(ui, &mut app.shared.settings.details_row_density)
-            {
-                app.save_settings();
-            }
+            crate::app_ui::row_spacing_menu(app, ui, "details");
         },
     );
 
@@ -1278,9 +1274,7 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
 
     let visible_cols = app.details_state.ordered_visible();
     let cols_rendered: Vec<TmColumn> = visible_cols.iter().map(|c| (c.col)()).collect();
-    let row_h = tablekit::row_height(app.shared.settings.details_row_density);
-    // Native TM packs the Details list by default; the user can switch to
-    // Normal (32 px) from the tab's overflow menu.
+    let row_h = app.row_height("details");
     // Every visible column can be dragged, as in native Task Manager's
     // Details list; the Select-columns dialog's arrows are the keyboard route.
     let visible_count = visible_cols.len();
@@ -1723,7 +1717,7 @@ fn handle_keyboard_navigation(
     // Page movement must count the rows this page actually renders. The
     // table's own viewport measurement is one frame stale but stable; the
     // content-rect fallback covers the very first frame.
-    let row_h = tablekit::row_height(app.shared.settings.details_row_density);
+    let row_h = app.row_height("details");
     let page_rows = tablekit::page_rows(ctx, "details", row_h)
         .unwrap_or_else(|| (ctx.content_rect().height() / row_h).floor().max(1.0) as usize);
     let select_all = std::mem::take(&mut app.select_all_requested)

@@ -133,13 +133,13 @@ pub enum RenderMode {
     OpenGl,
 }
 
-/// Row spacing density for table pages that let the user switch between
-/// airy Win11 spacing (`Normal`) and dense packing (`Compact`).
+/// Row spacing of a list page: airy Win11 spacing (`Normal`) or dense packing
+/// (`Compact`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RowDensity {
-    #[default]
     Normal,
+    #[default]
     Compact,
 }
 
@@ -291,7 +291,8 @@ pub struct Settings {
     /// column's third sort state (no column ordering at all). There is no
     /// separate tree switch — this IS the sort state, kept here because
     /// `[sort]` stores only a column plus an ascending flag and has no room
-    /// for a third value. Superseded `details_tree_view`.
+    /// for a third value. Superseded `details_tree_view`. This is the default:
+    /// while `[sort]` has no entry for the table, nobody has chosen another.
     #[serde(alias = "details_tree_view", alias = "process_tree_view")]
     pub details_tree_hierarchical: bool,
     /// Hide the main window instead of exiting when its close button is used.
@@ -308,10 +309,9 @@ pub struct Settings {
     /// Rendering path. Read once during startup — the renderer and adapter are
     /// chosen before the window exists — so changing it needs a restart.
     pub render_mode: RenderMode,
-    /// Row spacing on the Processes page (`normal` by default).
-    pub processes_row_density: RowDensity,
-    /// Row spacing on the Details page (`compact` by default).
-    pub details_row_density: RowDensity,
+    /// Row spacing by table id, only where it is not the default: see
+    /// [`Settings::row_density`].
+    pub row_spacing: BTreeMap<String, RowDensity>,
     /// Show CPU, RAM, and network usage in the Windows taskbar.
     pub taskbar_monitor_enabled: bool,
     /// Include CPU utilization in the taskbar monitor.
@@ -374,14 +374,13 @@ impl Default for Settings {
             show_kernel_times: false,
             wifi_details: false,
             perf_selected_key: "cpu".into(),
-            details_tree_hierarchical: false,
+            details_tree_hierarchical: true,
             close_to_tray: false,
             start_with_windows: false,
             start_elevated: false,
             text_smoothing: TextSmoothing::default(),
             render_mode: RenderMode::default(),
-            processes_row_density: RowDensity::Normal,
-            details_row_density: RowDensity::Compact,
+            row_spacing: BTreeMap::new(),
             taskbar_monitor_enabled: false,
             taskbar_show_cpu: true,
             taskbar_show_ram: true,
@@ -462,6 +461,7 @@ fn render_ini(
     visible: &BTreeMap<String, BTreeMap<String, bool>>,
     order: &BTreeMap<String, Vec<String>>,
     sort: &BTreeMap<String, SortPreference>,
+    row_spacing: &BTreeMap<String, RowDensity>,
     process_rules: &BTreeMap<String, ProcessRule>,
 ) -> String {
     let mut out = String::with_capacity(512);
@@ -506,6 +506,12 @@ fn render_ini(
                 escape_ini(&preference.column),
                 preference.ascending
             ));
+        }
+    }
+    if !row_spacing.is_empty() {
+        out.push_str("\n[row_spacing]\n# table = normal | compact (default)\n");
+        for (table, density) in row_spacing {
+            out.push_str(&format!("{}={}\n", escape_ini(table), density.as_cfg()));
         }
     }
     let rules = process_rules
@@ -728,6 +734,21 @@ impl UpdateSpeed {
             "low" => Some(Self::Low),
             "paused" => Some(Self::Paused),
             _ => None,
+        }
+    }
+}
+
+impl Settings {
+    /// Row spacing of the list page with this table id.
+    pub fn row_density(&self, table: &str) -> RowDensity {
+        self.row_spacing.get(table).copied().unwrap_or_default()
+    }
+
+    pub fn set_row_density(&mut self, table: &str, density: RowDensity) {
+        if density == RowDensity::default() {
+            self.row_spacing.remove(table);
+        } else {
+            self.row_spacing.insert(table.to_string(), density);
         }
     }
 }
@@ -994,11 +1015,16 @@ impl Settings {
         // separate flat/tree switch. The tree is now the Name column's third
         // sort state, so an old file's "tree" preference restores as exactly
         // that rather than being silently dropped.
-        s.details_tree_hierarchical = get("general", "details_tree_hierarchical")
-            .and_then(|v| parse_bool(v))
-            .or_else(|| get("general", "details_tree_view").and_then(|v| parse_bool(v)))
-            .or_else(|| get("general", "process_tree_view").and_then(|v| parse_bool(v)))
-            .unwrap_or(s.details_tree_hierarchical);
+        //
+        // The tree is the default, but "off" used to be, and was written for
+        // everybody. Every choice also leaves a `[sort]` entry, so without one
+        // the value is no choice.
+        s.details_tree_hierarchical = get("sort", "details").is_none()
+            || get("general", "details_tree_hierarchical")
+                .and_then(|v| parse_bool(v))
+                .or_else(|| get("general", "details_tree_view").and_then(|v| parse_bool(v)))
+                .or_else(|| get("general", "process_tree_view").and_then(|v| parse_bool(v)))
+                .unwrap_or(false);
         s.close_to_tray = b("general", "close_to_tray", s.close_to_tray);
         s.start_with_windows = b("general", "start_with_windows", s.start_with_windows);
         if let Some(v) = get("general", "text_smoothing").and_then(|v| TextSmoothing::from_cfg(v)) {
@@ -1012,14 +1038,12 @@ impl Settings {
         {
             s.render_mode = v;
         }
-        if let Some(v) =
-            get("general", "processes_row_density").and_then(|v| RowDensity::from_cfg(v))
-        {
-            s.processes_row_density = v;
-        }
+        // Until 0.1.47 the spacing had a key per page here. `normal` was a
+        // choice on Details, but on Processes it was the default, which was
+        // written for everybody: that page follows the new default.
         if let Some(v) = get("general", "details_row_density").and_then(|v| RowDensity::from_cfg(v))
         {
-            s.details_row_density = v;
+            s.set_row_density("details", v);
         }
         s.taskbar_monitor_enabled = b(
             "general",
@@ -1087,6 +1111,10 @@ impl Settings {
         for ((section, key), value) in kv {
             if section == "columns" {
                 saw_legacy = true;
+            } else if section == "row_spacing" {
+                if let Some(density) = RowDensity::from_cfg(value) {
+                    s.set_row_density(key, density);
+                }
             } else if section == "sort" {
                 let Some((column, ascending)) = value.rsplit_once(',') else {
                     continue;
@@ -1222,7 +1250,7 @@ impl Settings {
     // --------------------------------------------------------------- saving
 
     /// The whole `config.ini` text for these settings: the `[general]` block,
-    /// then the column, sort and rule sections rendered by [`render_ini`].
+    /// then the column, sort, row spacing and rule sections rendered by [`render_ini`].
     fn to_ini_text(&self) -> String {
         let g = &[
             ("save_config", self.save_config.to_string()),
@@ -1257,14 +1285,6 @@ impl Settings {
             ("start_elevated", self.start_elevated.to_string()),
             ("text_smoothing", self.text_smoothing.as_cfg().to_string()),
             ("render_mode", self.render_mode.as_cfg().to_string()),
-            (
-                "processes_row_density",
-                self.processes_row_density.as_cfg().to_string(),
-            ),
-            (
-                "details_row_density",
-                self.details_row_density.as_cfg().to_string(),
-            ),
             (
                 "taskbar_monitor_enabled",
                 self.taskbar_monitor_enabled.to_string(),
@@ -1306,6 +1326,7 @@ impl Settings {
             &self.col_visible,
             &self.col_order,
             &self.table_sort,
+            &self.row_spacing,
             &self.process_rules,
         )
     }
@@ -1696,8 +1717,8 @@ text_smoothing=banana
         s.close_to_tray = true;
         s.start_with_windows = true;
         s.start_elevated = true;
-        s.processes_row_density = RowDensity::Compact;
-        s.details_row_density = RowDensity::Normal;
+        s.set_row_density("users", RowDensity::Normal);
+        s.set_row_density("details", RowDensity::Normal);
         s.col_widths.insert(
             "processes".into(),
             BTreeMap::from([("name".into(), 340.0), ("cpu".into(), 110.5)]),
@@ -2069,6 +2090,8 @@ whatever=yes
         let oldest = Settings::from_ini_text(
             "[general]
 process_tree_view=true
+[sort]
+details=name,true
 ",
         );
         assert!(oldest.details_tree_hierarchical);
@@ -2076,6 +2099,8 @@ process_tree_view=true
             "[general]
 process_tree_view=true
 details_tree_view=false
+[sort]
+details=name,true
 ",
         );
         assert!(
@@ -2086,9 +2111,27 @@ details_tree_view=false
             "[general]
 details_tree_view=false
 details_tree_hierarchical=true
+[sort]
+details=name,true
 ",
         );
         assert!(newest.details_tree_hierarchical, "current key wins");
+    }
+
+    /// Older builds wrote their default, the flat list, into every file.
+    #[test]
+    fn details_shows_the_tree_unless_the_user_chose_a_sort() {
+        let tree = |text: &str| Settings::from_ini_text(text).details_tree_hierarchical;
+        assert!(Settings::default().details_tree_hierarchical);
+        assert!(tree(""));
+        assert!(tree("[general]\ndetails_tree_hierarchical=false\n"));
+        assert!(!tree(
+            "[general]\ndetails_tree_hierarchical=false\n[sort]\ndetails=name,true\n"
+        ));
+        assert!(!tree("[sort]\ndetails=name,true\n"));
+        assert!(tree(
+            "[general]\ndetails_tree_hierarchical=true\n[sort]\ndetails=name,true\n"
+        ));
     }
 
     #[test]
@@ -2360,22 +2403,30 @@ update_speed=2s
     }
 
     #[test]
-    fn row_density_defaults_and_unknown_values() {
-        let def = Settings::default();
-        assert_eq!(def.processes_row_density, RowDensity::Normal);
-        assert_eq!(def.details_row_density, RowDensity::Compact);
+    fn every_page_is_compact_until_the_user_says_otherwise() {
+        let mut s = Settings::default();
+        assert_eq!(s.row_density("processes"), RowDensity::Compact);
+        s.set_row_density("processes", RowDensity::Normal);
+        assert_eq!(s.row_density("processes"), RowDensity::Normal);
+        assert_eq!(s.row_density("details"), RowDensity::Compact);
 
-        let parsed = Settings::from_ini_text(
-            "[general]\nprocesses_row_density=compact\ndetails_row_density=NORMAL\n",
-        );
-        assert_eq!(parsed.processes_row_density, RowDensity::Compact);
-        assert_eq!(parsed.details_row_density, RowDensity::Normal);
+        let mut reloaded = Settings::from_ini_text(&s.to_ini_text());
+        assert_eq!(reloaded.row_density("processes"), RowDensity::Normal);
+        reloaded.set_row_density("processes", RowDensity::Compact);
+        assert!(!reloaded.to_ini_text().contains("[row_spacing]"));
 
-        let unknown = Settings::from_ini_text(
-            "[general]\nprocesses_row_density=bogus\ndetails_row_density=bogus\n",
+        let bogus = Settings::from_ini_text("[row_spacing]\nusers=bogus\nstartup=NORMAL\n");
+        assert_eq!(bogus.row_density("users"), RowDensity::Compact);
+        assert_eq!(bogus.row_density("startup"), RowDensity::Normal);
+    }
+
+    #[test]
+    fn old_row_spacing_keys_keep_choices_but_not_the_old_default() {
+        let old = Settings::from_ini_text(
+            "[general]\nprocesses_row_density=normal\ndetails_row_density=normal\n",
         );
-        assert_eq!(unknown.processes_row_density, RowDensity::Normal);
-        assert_eq!(unknown.details_row_density, RowDensity::Compact);
+        assert_eq!(old.row_density("processes"), RowDensity::Compact);
+        assert_eq!(old.row_density("details"), RowDensity::Normal);
     }
 
     #[test]

@@ -661,20 +661,14 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
                 app.select_all_requested = true;
                 ui.close();
             }
-            menu::separator(ui);
-            if crate::app_ui::row_density_submenu(
-                ui,
-                &mut app.shared.settings.processes_row_density,
-            ) {
-                app.save_settings();
-            }
+            crate::app_ui::row_spacing_menu(app, ui, "processes");
         },
     );
 
     let value_order = app.processes_state.value_order.clone();
     let info_cols = app.processes_state.info_cols.clone();
     let value_lead = app.processes_state.value_lead();
-    let row_h = tablekit::row_height(app.shared.settings.processes_row_density);
+    let row_h = app.row_height("processes");
     // Only the numeric block is draggable: `heat_cells` paints the blue band
     // as one contiguous span, and the Name cell owns the tree chevron.
     let mut table = app
@@ -985,7 +979,7 @@ fn handle_keyboard_navigation(
     // Page movement spans the rows the table actually shows — not the whole
     // window content height, which counts the header and toolbar and used to
     // overshoot by half a page.
-    let row_h = tablekit::row_height(app.shared.settings.processes_row_density);
+    let row_h = app.row_height("processes");
     let page_rows = tablekit::page_rows(ctx, "processes", row_h)
         .unwrap_or_else(|| (ctx.content_rect().height() / row_h).floor().max(1.0) as usize);
     // While a header cell or resize handle owns the arrows, egui's spatial

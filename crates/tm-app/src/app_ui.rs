@@ -371,9 +371,19 @@ pub fn tab_header(
     ui.add_space(2.0);
 }
 
-/// Submenu for switching a table's row spacing between `Normal` and `Compact`.
-/// Returns `true` when the setting changed so the caller can persist it.
-pub fn row_density_submenu(ui: &mut egui::Ui, density: &mut tm_core::settings::RowDensity) -> bool {
+/// The row spacing entry at the end of a list page's overflow menu.
+pub fn row_spacing_menu(app: &mut TaskManApp, ui: &mut egui::Ui, table: &str) {
+    crate::widgets::menu::separator(ui);
+    let mut density = app.shared.settings.row_density(table);
+    if row_density_submenu(ui, &mut density) {
+        app.shared.settings.set_row_density(table, density);
+        app.save_settings();
+    }
+}
+
+/// Submenu for switching between `Normal` and `Compact`. Returns `true` when
+/// the user changed it.
+fn row_density_submenu(ui: &mut egui::Ui, density: &mut tm_core::settings::RowDensity) -> bool {
     use tm_core::settings::RowDensity;
     let mut changed = false;
     crate::widgets::menu::submenu(ui, i18n::tr(K::RowSpacing), |ui| {

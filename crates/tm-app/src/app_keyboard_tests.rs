@@ -632,6 +632,48 @@ fn process_groups_collapse_from_the_overflow_menu() {
     assert!(harness.app.processes_state.group_collapsed[1]);
 }
 
+/// Every list page starts compact and has the switch in its own menu.
+#[test]
+fn row_spacing_switches_on_every_list_page() {
+    fn row_heights(output: &egui::FullOutput) -> Vec<f64> {
+        nodes(output)
+            .filter(|node| node.role() == egui::accesskit::Role::Row)
+            .filter_map(|node| node.bounds())
+            .map(|bounds| bounds.height().round())
+            .collect()
+    }
+    for tab in Tab::ALL {
+        if tab == Tab::Performance {
+            continue;
+        }
+        let name = tab.key();
+        let mut harness = Harness::new(tab);
+        let compact = row_heights(&harness.settle());
+        assert!(compact.contains(&20.0), "{name}: {compact:?}");
+        assert!(!compact.contains(&32.0), "{name}: {compact:?}");
+
+        assert!(harness.tab_to("\u{2026}"), "{name}: no menu");
+        harness.press(Key::Enter);
+        for _ in 0..20 {
+            if harness.label() == i18n::tr(i18n::K::RowSpacing) {
+                break;
+            }
+            harness.press(Key::ArrowDown);
+        }
+        harness.press(Key::ArrowRight);
+        assert_eq!(harness.label(), i18n::tr(i18n::K::RowDensityNormal));
+        harness.press(Key::Enter);
+        let normal = row_heights(&harness.settle());
+        assert!(normal.contains(&32.0), "{name}: {normal:?}");
+        assert!(!normal.contains(&20.0), "{name}: {normal:?}");
+    }
+}
+
+#[test]
+fn details_opens_as_a_tree() {
+    assert!(Harness::new(Tab::Details).app.details_state.is_tree());
+}
+
 /// Regression: the dialog took Escape before the popup on top of it saw it, and
 /// Shift+Tab inside the popup was pulled back into the dialog.
 #[cfg(target_os = "windows")]

@@ -36,15 +36,15 @@ use tm_core::format;
 use crate::icons;
 use crate::theme::Palette;
 
-/// Row height used by the icon-carrying TM tables (also the virtualization
-/// unit). Processes/Users/Startup/App history use this airy Win11 spacing.
+/// Row height of [`tm_core::settings::RowDensity::Normal`], the airy Win11
+/// spacing.
 pub const ROW_H: f32 = 32.0;
-/// Compact row height for the dense list pages (Details, Services, Modules).
-/// Native Task Manager's Details tab packs its rows with no visible gap; the
-/// 32 px app-list spacing there reads as broken whitespace between entries.
+/// Compact row height: the default of every list page, and what the lists in
+/// dialogs always use. Native Task Manager's Details tab packs its rows with no
+/// visible gap.
 ///
 /// 20 px is the floor: [`FONT_ROW`] at 13 px needs a ~17 px line box, and
-/// [`TmTable::icon_cell`] derives its glyph side from `row_h - 6`, so going
+/// [`TmTable::icon_side`] derives the icon size from `row_h - 6`, so going
 /// lower starts shrinking the icons rather than the gap.
 pub const ROW_H_DENSE: f32 = 20.0;
 
@@ -1852,6 +1852,11 @@ impl TmTable {
         self.text_measures.get()
     }
 
+    /// Side of a row's icon. The gap around it stays when rows are compact.
+    pub fn icon_side(&self) -> f32 {
+        18.0f32.min(self.row_h - 6.0)
+    }
+
     /// Paint a row's icon from `tex`.
     ///
     /// `tex` always comes from the platform's icon layer
@@ -1860,7 +1865,7 @@ impl TmTable {
     /// here on purpose: an icon placeholder of our own would fight the OS icon
     /// theme, so an unavailable icon leaves the cell empty.
     pub fn icon_cell(&self, ui: &egui::Ui, row: Rect, tex: Option<&egui::TextureHandle>) {
-        let side = 18.0f32.min(self.row_h - 6.0);
+        let side = self.icon_side();
         let r = Rect::from_center_size(
             Pos2::new(row.left() + 38.0, row.center().y),
             egui::vec2(side, side),

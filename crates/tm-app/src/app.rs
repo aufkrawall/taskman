@@ -3232,6 +3232,11 @@ impl TaskManApp {
         TmTable::new(id, cols, saved)
     }
 
+    /// Row height the user chose for the list page with this table id.
+    pub fn row_height(&self, table: &str) -> f32 {
+        crate::widgets::tablekit::row_height(self.shared.settings.row_density(table))
+    }
+
     /// Persist resized column widths through the debounced settings writer.
     ///
     /// Every logical width change marks the snapshot dirty; coalescing in

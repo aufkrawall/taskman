@@ -1,3 +1,11 @@
+## 2026-12-27 - Compact rows and the Details tree by default
+
+- `Settings::row_density(table)` covers all seven list pages; `app_ui::row_spacing_menu` is the
+  menu entry. Lists in dialogs stay at 20 px (the file list at 24 px) without a switch.
+- Defaults were written into every `config.ini`, so a changed default has to tell them from
+  choices. Old `processes_row_density=normal` is ignored, `details_row_density=normal` was a choice
+  and is kept. The tree is on unless `[sort]` has a `details` entry, which every choice leaves.
+
 ## 2026-12-27 - Core service: privilege-escalation audit and fixes
 
 - Read-only audit of the GUI/service split on both systems. No request ran a caller's own

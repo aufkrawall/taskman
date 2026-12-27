@@ -610,6 +610,7 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
                 app.refresh_all();
                 ui.close();
             }
+            crate::app_ui::row_spacing_menu(app, ui, "users");
         },
     );
 
@@ -774,13 +775,11 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
     // menu of their own, so they are skipped exactly like the synthetic
     // accounting rows on the Processes page. The session id is the row-owner
     // key: the one-shot scroll request parks under that identity.
+    let row_h = app.row_height("users");
     if search::nav_gate(ui.ctx(), dialog_open) {
-        let page_rows =
-            tablekit::page_rows(ui.ctx(), "users", tablekit::ROW_H).unwrap_or_else(|| {
-                (ui.ctx().content_rect().height() / tablekit::ROW_H)
-                    .floor()
-                    .max(1.0) as usize
-            });
+        let page_rows = tablekit::page_rows(ui.ctx(), "users", row_h).unwrap_or_else(|| {
+            (ui.ctx().content_rect().height() / row_h).floor().max(1.0) as usize
+        });
         let user_positions: Vec<usize> = rows
             .iter()
             .enumerate()
@@ -842,6 +841,7 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
 
     let mut table = app
         .make_table("users", columns(&order))
+        .with_row_height(row_h)
         // Only the numeric block is draggable: `heat_cells` paints the blue
         // band as one contiguous span, and the first cell owns the chevron.
         .reorderable(FIXED_COLS..FIXED_COLS + VALUE_COLS)
@@ -1102,7 +1102,7 @@ fn user_row_ui(
     }
     let icon_rect = egui::Rect::from_center_size(
         egui::Pos2::new(rect.left() + 38.0, rect.center().y),
-        egui::vec2(18.0, 18.0),
+        egui::Vec2::splat(table.icon_side()),
     );
     crate::icons::draw_at(ui, icon_rect, Icon::Person, pal.accent);
     let name_rect = table.col_rect(0, rect);
