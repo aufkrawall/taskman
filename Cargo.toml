@@ -6,7 +6,7 @@ members = ["crates/tm-core", "crates/tm-platform", "crates/tm-ui", "crates/tm-ap
 exclude = ["vendor/winit", "vendor/zbus"]
 
 [workspace.package]
-version = "0.1.47"
+version = "0.1.48"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
