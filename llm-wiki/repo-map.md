@@ -724,6 +724,7 @@ The fork's `FORK.md` is the divergence inventory and rebase runbook;
 in its own repository, on Windows and Linux. `build.py`'s target cross-check compiles its
 Linux-only present surface as part of TaskMan.
 
+`vendor/zbus/` is zbus 5.19.0 with a security fix, for AccessKit on Linux only.
 `vendor/winit/` is a patch of winit 0.30.13: `TASKMAN_WINDOW_BAND` makes window
 creation use `CreateWindowInBand` so an always-on-top TaskMan window can be
 created in native Task Manager's band 16, above the Start menu; other patches

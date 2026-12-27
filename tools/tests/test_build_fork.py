@@ -1,4 +1,4 @@
-"""The gate for the vendored winit fork, and the pin of the egui fork."""
+"""The gate for the vendored winit and zbus forks, and the pin of the egui fork."""
 
 import importlib.util
 from pathlib import Path
@@ -14,11 +14,20 @@ EGUI_FORK = "https://github.com/aufkrawall/egui-clearcpu"
 
 
 class ForkTests(unittest.TestCase):
-    def test_the_gate_lints_and_tests_the_winit_fork(self):
+    def test_the_gate_covers_the_vendored_forks(self):
         steps = build.fork_gate_commands()
         self.assertTrue(all((cwd / "Cargo.toml").exists() for cwd, _ in steps))
         commands = [" ".join(cmd[1:]) for _, cmd in steps]
-        self.assertEqual(commands, ["clippy --all-targets -- -D warnings", "test"])
+        self.assertEqual(
+            commands,
+            ["clippy --all-targets -- -D warnings", "test", "test --features p2p message"],
+        )
+
+    def test_the_old_zbus_is_the_patched_one(self):
+        """RUSTSEC-2026-0724: a zbus 5 from crates.io would bring the flaw back."""
+        lock = tomllib.loads((ROOT / "Cargo.lock").read_text(encoding="utf-8"))
+        old = [p for p in lock["package"] if p["name"] == "zbus" and p["version"] < "6"]
+        self.assertTrue(all("source" not in p for p in old), old)
 
     def test_every_egui_crate_comes_from_the_same_fork_tag(self):
         """Mixing sources puts two incompatible copies of egui into the build."""
@@ -26,7 +35,7 @@ class ForkTests(unittest.TestCase):
         app = tomllib.loads((ROOT / "crates/tm-app/Cargo.toml").read_text(encoding="utf-8"))
         lock = tomllib.loads((ROOT / "Cargo.lock").read_text(encoding="utf-8"))
 
-        patches = {k: v for k, v in root["patch"]["crates-io"].items() if k != "winit"}
+        patches = {k: v for k, v in root["patch"]["crates-io"].items() if k not in {"winit", "zbus"}}
         pins = {(v["git"], v["tag"]) for v in patches.values()}
         software = app["dev-dependencies"]["egui_software"]
         pins.add((software["git"], software["tag"]))

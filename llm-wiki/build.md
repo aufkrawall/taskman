@@ -392,6 +392,8 @@ not vendor egui here again.
   examples must build too, including their image assets. The repo-wide `*.png` ignore is scoped
   with `!vendor/**/*.png` for exactly that reason; an untracked vendored asset is invisible
   locally and only fails on a fresh CI checkout. The egui fork has its own gate, see above.
+- the tests of `vendor/zbus`, a `zbus` 5.19.0 with the fix for RUSTSEC-2026-0724 that only AccessKit
+  uses (`vendor/zbus/TASKMAN-FORK.md`; when to remove it, too). The socket test runs on Linux only.
 
 Nested inside a release artifact build when run as
 `python build.py --host-only --check`.
@@ -443,7 +445,8 @@ still unproven on live events.
 `cargo audit` (RustSec advisories over `Cargo.lock`) and `gitleaks detect`
 (working tree + Git history, redacted). A finding fails the command; a missing
 scanner is printed as an incomplete-coverage warning rather than silently
-passing. It is deliberately **not** part of `--check`: that gate must stay
+passing. `cargo audit` skips crates without a registry source, so the patched copies in
+`vendor/` and the egui fork need a look by hand. It is deliberately **not** part of `--check`: that gate must stay
 offline-capable and tool-independent. Run `--audit` before a release, and see
 `debug-tools-security-audit.md` for the tool inventory and fallbacks.
 

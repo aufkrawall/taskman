@@ -56,6 +56,8 @@ jobs:
       - name: Tests (Linux-only modules included)
         # --no-fail-fast so one crate's failure still reports the others.
         run: cargo test --workspace --all-features --no-fail-fast
+      - name: zbus fork on a real socket
+        run: cargo test --manifest-path vendor/zbus/Cargo.toml --features p2p message
       - name: Tray icon on a session bus
         run: dbus-run-session -- cargo test -p tm-app -- --ignored the_icon_answers
       - name: Packaging scripts

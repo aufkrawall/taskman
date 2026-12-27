@@ -24,7 +24,7 @@
 ### Security
 
 - **System DLLs:** The title bar, taskbar monitor and tray menu theme load their Windows DLLs from the system folder only.
-- **D-Bus library (Linux):** TaskMan's own D-Bus connections use `zbus` 6.9.0, which fixes RUSTSEC-2026-0724. The screen-reader bridge still depends on an older version without a fix.
+- **D-Bus library (Linux):** Another program could cut TaskMan off from D-Bus, and so from screen readers, with a single unusual message (RUSTSEC-2026-0724). TaskMan's own connections use `zbus` 6.9.0 with the fix. The screen-reader bridge still needs version 5.19.0, which has no fixed release, so TaskMan includes a copy with the fix added.
 - **Linux service, approval through polkit:** Starting, stopping or restarting a systemd service, and changing processes that are not your own, now needs polkit's approval, usually your administrator password once every few minutes. Before, any program running as an authorized user could do this through the core service without being asked, including starting services that open a root shell. Your own processes work as before. The packages now depend on `polkit`.
 - **Linux process dumps:** Where the kernel keeps your programs from reading each other's memory (`kernel.yama.ptrace_scope`), a dump through the service asks for your password. The service also refuses dumps that do not fit on the disk and ends one that takes longer than two minutes.
 - **Windows service, data folder:** The service only trusts `%ProgramData%\TaskMan` if an administrator created it. Before, a user who created that folder ahead of the first installation could later authorize another account. Setup moves such a folder out of the way.

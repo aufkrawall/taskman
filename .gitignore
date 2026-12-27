@@ -11,6 +11,7 @@ __pycache__/
 !docs/**/*.png
 CLAUDE.md
 vendor/winit/target
+vendor/zbus/target
 
 # makepkg scratch space: the Arch PKGBUILD builds from this checkout, so its
 # src/ and pkg/ directories and the package it writes appear next to it (see

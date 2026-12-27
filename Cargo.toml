@@ -1,9 +1,9 @@
 [workspace]
 resolver = "2"
 members = ["crates/tm-core", "crates/tm-platform", "crates/tm-ui", "crates/tm-app", "crates/tm-service", "crates/tm-installer"]
-# `vendor/winit` is a single-crate patch (window band 16 for always-on-top, see
-# llm-wiki/render-pipeline.md), reached only through [patch.crates-io] below.
-exclude = ["vendor/winit"]
+# Single-crate patches, reached only through [patch.crates-io] below: winit (window
+# band 16 for always-on-top, see llm-wiki/render-pipeline.md) and zbus (a security fix).
+exclude = ["vendor/winit", "vendor/zbus"]
 
 [workspace.package]
 version = "0.1.47"
@@ -110,3 +110,7 @@ eframe = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.38.1-cl
 # which `SetWindowBand` cannot do after creation. See
 # vendor/winit/TASKMAN-FORK.md and llm-wiki/render-pipeline.md.
 winit = { path = "vendor/winit" }
+# zbus 5.19.0 with the fix for RUSTSEC-2026-0724, which upstream only made in 6.9.0. AccessKit
+# (screen readers on Linux) still needs zbus 5; TaskMan's own code uses zbus 6 from crates.io.
+# Remove it when `cargo tree -i zbus@5` finds nothing. See vendor/zbus/TASKMAN-FORK.md.
+zbus = { path = "vendor/zbus" }

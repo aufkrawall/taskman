@@ -1812,11 +1812,11 @@ def audit_scan() -> bool:
 
 
 def check_fork() -> bool:
-    """Lint and test the vendored winit fork at vendor/winit.
+    """Test the vendored winit and zbus forks below vendor/, and lint winit.
 
-    The workspace gate above cannot cover it: `cargo clippy --workspace` only passes
-    `-D warnings` to the packages it selected, and vendor/winit is reached through
-    [patch.crates-io] as an excluded package. No `cargo fmt`: upstream's tree is not
+    The workspace gate above cannot cover them: `cargo clippy --workspace` only passes
+    `-D warnings` to the packages it selected, and these are reached through
+    [patch.crates-io] as excluded packages. No `cargo fmt`: winit's tree is not
     formatted with this nightly rustfmt, and reformatting it would turn every rebase into
     a churn exercise.
 
@@ -1828,10 +1828,14 @@ def check_fork() -> bool:
 
 def fork_gate_commands() -> list[tuple[Path, list[str]]]:
     winit = ROOT / "vendor" / "winit"
+    zbus = ROOT / "vendor" / "zbus"
     c = cargo()
     return [
         (winit, [c, "clippy", "--all-targets", "--", "-D", "warnings"]),
         (winit, [c, "test"]),
+        # `message` selects the tests of the fork's change and what it touches; others need a bus.
+        # No clippy: it only objects to upstream code that the fork leaves alone.
+        (zbus, [c, "test", "--features", "p2p", "message"]),
     ]
 
 
