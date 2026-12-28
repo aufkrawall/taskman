@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Improved
+
+- **Smoother motion with the CPU renderer, Windows (`egui-clearcpu` `0.38.1-clearcpu.13`):** Scrolling, dragging and animations draw exactly one frame per refresh of the monitor the window is on. Before, they could stutter, mostly on fast displays, and animations could keep a CPU core busy.
+- **Mouse wheel:** Scrolling glides evenly while the wheel turns instead of jumping ahead with every notch, and looks the same at every refresh rate.
+- **CPU renderer, large windows:** Up to four threads paint a frame in which much has changed, for example a scrolled list. In a window that fills a 4K display, painting takes about half as long.
+
+### Fixed
+
+- **CPU renderer, tearing on Windows:** Scrolling no longer shows parts of the old and the new picture together. A window that fills a 4K display takes about 65 MB more memory for this.
+
 ## 0.1.48 - 2026-12-27
 
 ### Added

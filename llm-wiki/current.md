@@ -47,8 +47,8 @@ An external audit of Linux CPU spikes was checked claim by claim; the rules it l
   occupancy, or 10 s after the last prune if anything was inserted. If live processes
   alone crowd it, the least recently used entries are evicted into a per-process sum
   that stays in the totals and in the omitted remainder.
-- Frame pacing per backend: Wayland by frame callback, Windows by `WM_PAINT`, GPU by
-  vsync, and the CPU renderer on X11 by `next_frame_due`
+- Frame pacing per backend: Wayland by frame callback, GPU by vsync, and the CPU renderer
+  on Windows by the monitor's refresh (`display_clock.rs`) and on X11 by `next_frame_due`
   ([egui fork](https://github.com/aufkrawall/egui-clearcpu/blob/clearcpu/FORK.md) #22).
 
 ## Processes findability round (2026-12-03)

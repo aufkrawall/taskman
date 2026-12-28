@@ -43,7 +43,8 @@ tm-app/theme.rs                     the ONLY place that decides the sub-pixel mo
         |-- pixel-aligned Rect -> span::fast_rect fill (flat + Shape::Vec containers)
         \-- everything else    -> epaint::Tessellator -> triangle rasterizer
 [FORK] eframe Renderer::Software
-        |-- Windows: own Win32 DIB surface -> BitBlt (checked) + ValidateRect per blitted rect
+        |-- Windows: own Win32 DIB surface -> one checked BitBlt of all changes + ValidateRect,
+        |            or a WARP flip-model swap chain from 1.5 million pixels on
         \-- X11/Wayland/macOS: softbuffer -> SHM / wl_shm / CoreGraphics
 ```
 
@@ -119,7 +120,7 @@ fresh DirectWrite query for every monitor intersecting the window rectangle.
 
 **On Windows the presentation path is ours, not softbuffer's.** `platform_surface` in
 `software_integration.rs` owns a `CreateCompatibleDC` + top-down 32-bpp `CreateDIBSection`
-surface and presents with `BitBlt`, for four reasons that are all failure behaviour:
+surface and presents with `BitBlt` (large windows: a swap chain, see below), for four reasons that are all failure behaviour:
 
 - softbuffer 0.4.8 ignores `BitBlt`'s return value, `ValidateRect`s the **whole** window and
   still marks the buffer presented; a failed blit therefore froze garbage in place with no
@@ -133,6 +134,17 @@ surface and presents with `BitBlt`, for four reasons that are all failure behavi
 - The buffer is a memory DIB under our control, so the "presented while visible" flag
   (`should_force_full_paint`) can force a full repaint after a reveal or a display change
   instead of trusting a frame counter.
+
+**Large windows present through a swap chain** (since `0.38.1-clearcpu.13`, FORK.md #27). Windows
+starts to read a window about 1 ms after a `BitBlt` starts, so a 4K copy tore. From 1.5 million
+pixels on, `eframe`'s `swap_chain.rs` hands finished pictures to a flip-model swap chain of WARP;
+the graphics driver is not loaded, and `d3d11.dll` comes from System32 only. It costs about 65 MB at
+4K. Without WARP the window keeps `BitBlt`; a window that once had a swap chain cannot go back.
+
+**Frames follow the display refresh on Windows** (`display_clock.rs`, `frame_pacer.rs`, since
+`.12`): one frame per refresh of the window's monitor while something moves; key presses and
+clicks are shown at once. Frames with at least 800,000 changed pixels are painted by up to four
+threads (FORK.md #26).
 
 Paint and present failures are **never fatal**: they warn, mark the surface unpainted and
 schedule a 50 ms retry. `EventResult::Wait` (not `RepaintNow`) is returned from inside
@@ -601,7 +613,7 @@ on this host.
   - Uniform untextured triangle fast paths (opaque and translucent) with single-branch edge testing.
   - Text blitting with hoisted `linear_u16` LUTs, clamped row slices, and solid-glyph interior bypass.
   - Full-target memset clear path.
-  - 64×64 tile damage tracking (`egui_software::damage`, `Painter::paint_shapes_damaged`, the `age() == 1` present-in-damage path — `BitBlt` + `ValidateRect` per dirty rect on Windows, `softbuffer::Buffer::present_with_damage` elsewhere — and not restored from hidden), skipping unchanged frames completely and repainting/presenting only dirty tiles on partial updates. The buffer's age is the SURFACE's to report: the tracker compares shapes, not pixels, so an incremental paint is sound only when the buffer it is handed really holds the previous frame. Windows answers with its DIB's presented flag; the softbuffer surface must answer with `softbuffer::Buffer::age()`. A local "we presented something" flag is not equivalent and was the Linux corruption: nothing in it changes when the backend hands back a *different* buffer. Softbuffer's Wayland backend keeps two `wl_shm` buffers and swaps them per present, so a leased buffer is 0 or 2 frames old and never 1 — Wayland therefore full-paints every frame, while X11 (one SHM segment per surface, age reset when it is reallocated) keeps the incremental path and a resize forces a full paint instead of painting into a reallocated segment. Restoring tile skipping behind a ring needs a damage cache per buffer slot; see `known-debt.md`. The painter's soundness is pinned end-to-end by `app::damage_tests` (real app frames, damaged vs full repaint bit-for-bit, ppp 1.0 and 1.5) — added 2026-12-22 when a blank-region field report initially suspected this tracker; the loss turned out to be screen-side (see the presentation-gate section).
+  - 64×64 tile damage tracking (`egui_software::damage`, `Painter::paint_shapes_damaged`, the `age() == 1` present-in-damage path — one `BitBlt` of all changes or the swap chain on Windows, `softbuffer::Buffer::present_with_damage` elsewhere — and not restored from hidden), skipping unchanged frames completely and repainting/presenting only dirty tiles on partial updates. The buffer's age is the SURFACE's to report: the tracker compares shapes, not pixels, so an incremental paint is sound only when the buffer it is handed really holds the previous frame. Windows answers with its DIB's presented flag; the softbuffer surface must answer with `softbuffer::Buffer::age()`. A local "we presented something" flag is not equivalent and was the Linux corruption: nothing in it changes when the backend hands back a *different* buffer. Softbuffer's Wayland backend keeps two `wl_shm` buffers and swaps them per present, so a leased buffer is 0 or 2 frames old and never 1 — Wayland therefore full-paints every frame, while X11 (one SHM segment per surface, age reset when it is reallocated) keeps the incremental path and a resize forces a full paint instead of painting into a reallocated segment. Restoring tile skipping behind a ring needs a damage cache per buffer slot; see `known-debt.md`. The painter's soundness is pinned end-to-end by `app::damage_tests` (real app frames, damaged vs full repaint bit-for-bit, ppp 1.0 and 1.5) — added 2026-12-22 when a blank-region field report initially suspected this tracker; the loss turned out to be screen-side (see the presentation-gate section).
   - Taskman process table caching by reference, avoiding per-frame vector cloning.
   - IconCache O(1) lazy expiration and direct unmultiplied upload.
   Remaining potential work: SIMD for span fills.

@@ -1,3 +1,9 @@
+## 2026-12-28 - Bumped `egui-clearcpu` to `0.38.1-clearcpu.13`
+
+- From `.10` to `.13` (`65c52b1f`); no API change, only pins and lockfile here. Brings display-paced frames,
+  even wheel scrolling, threaded painting of large changes, and tear-free presentation through a
+  WARP swap chain for large windows. See `render-pipeline.md`.
+
 ## 2026-12-27 - `zbus` 5 patched for RUSTSEC-2026-0724, graph lines at the limits
 
 - AccessKit and `atspi` have no release for `zbus` 6 (AccessKit #881, atspi #391 in review), and the
