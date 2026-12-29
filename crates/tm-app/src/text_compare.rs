@@ -631,6 +631,79 @@ mod tests {
         );
     }
 
+    /// Letters are spaced like DirectWrite spaces them, kerning included, in every text style.
+    ///
+    /// `standard_text_matches_direct2d` cannot see this: it hands our advances to the reference.
+    /// The fonts are the app's own definitions, so a wrong optical size or weight fails too.
+    #[cfg(windows)]
+    #[test]
+    fn letter_spacing_matches_directwrite() {
+        if !std::path::Path::new(r"C:\Windows\Fonts\SegUIVar.ttf").exists() {
+            return;
+        }
+        let ctx = egui::Context::default();
+        crate::fonts::reapply(&ctx);
+        let mut failures = Vec::new();
+        for ppp in [1.0_f32, 1.25, 1.5, 2.0] {
+            ctx.set_pixels_per_point(ppp);
+            for (font, family, weight) in [
+                (FontId::proportional(13.0), "Segoe UI Variable Text", 400),
+                (
+                    crate::theme::font_semibold(13.0),
+                    "Segoe UI Variable Text",
+                    600,
+                ),
+                (
+                    crate::theme::font_small(11.0),
+                    "Segoe UI Variable Small",
+                    400,
+                ),
+                (
+                    crate::theme::font_display(28.0),
+                    "Segoe UI Variable Display",
+                    400,
+                ),
+            ] {
+                // Plain words, kerning pairs, digits and narrow letters.
+                for text in [SAMPLE, "AVAST Type To", "1,234.5 MB 11.7%", "illumination"] {
+                    let mut ours = Vec::new();
+                    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                        let galley = ui.painter().layout_no_wrap(
+                            text.to_owned(),
+                            font.clone(),
+                            Color32::WHITE,
+                        );
+                        ours = galley.rows[0]
+                            .glyphs
+                            .iter()
+                            .map(|glyph| glyph.advance_width * ppp)
+                            .collect();
+                    });
+                    out.textures_delta.clear();
+                    let native = crate::dwrite_reference::natural_advances(
+                        text,
+                        family,
+                        weight,
+                        font.size * ppp,
+                    )
+                    .expect("DirectWrite layout failed");
+                    let same = ours.len() == native.len()
+                        && ours.iter().zip(&native).all(|(a, b)| (a - b).abs() < 0.01);
+                    if !same {
+                        failures.push(format!(
+                            "{ppp} {family} {weight} {text:?}:\n  ours   {ours:.2?}\n  native {native:.2?}"
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "letter spacing differs from DirectWrite:\n{}",
+            failures.join("\n")
+        );
+    }
+
     /// Linux: TaskMan's text weight against FreeType + cairo (`pango-view`), the GTK/cairo
     /// text stack, on the Fontconfig-selected `sans-serif` face with the desktop's own
     /// Fontconfig settings (hint style, LCD filter).

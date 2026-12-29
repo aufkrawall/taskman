@@ -17,17 +17,17 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1Factory,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_GLYPH_RUN, DWRITE_MEASURING_MODE_NATURAL,
-    DWRITE_PIXEL_GEOMETRY_RGB, DWRITE_RENDERING_MODE_DEFAULT, DWriteCreateFactory, IDWriteFactory1,
-    IDWriteFontCollection, IDWriteFontFace,
+    DWRITE_CLUSTER_METRICS, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL,
+    DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_GLYPH_RUN,
+    DWRITE_MEASURING_MODE_NATURAL, DWRITE_PIXEL_GEOMETRY_RGB, DWRITE_RENDERING_MODE_DEFAULT,
+    DWriteCreateFactory, IDWriteFactory1, IDWriteFontCollection, IDWriteFontFace,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
     BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC,
     DeleteObject, HGDIOBJ, SelectObject,
 };
-use windows::core::{BOOL, PCWSTR, w};
+use windows::core::{BOOL, HSTRING, PCWSTR, w};
 
 /// How the reference antialiases.
 #[derive(Clone, Copy, Debug)]
@@ -151,6 +151,44 @@ pub fn render(
     Ok(bitmap.pixels())
 }
 
+/// The advances DirectWrite's own layout gives `text` (pixels, one per cluster, kerning
+/// included), at natural widths: how current Windows apps space text.
+///
+/// Fails if `family` is not installed, because DirectWrite would silently lay out another one.
+pub fn natural_advances(
+    text: &str,
+    family: &str,
+    weight: i32,
+    em_px: f32,
+) -> windows::core::Result<Vec<f32>> {
+    // SAFETY: no arguments that could be wrong.
+    let factory: IDWriteFactory1 = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }?;
+    let family = HSTRING::from(family);
+    face_in(&system_collection(&factory)?, PCWSTR(family.as_ptr()))?;
+    // SAFETY: the strings outlive the call.
+    let format = unsafe {
+        factory.CreateTextFormat(
+            &family,
+            None,
+            DWRITE_FONT_WEIGHT(weight),
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            em_px,
+            w!("en-us"),
+        )
+    }?;
+    let utf16: Vec<u16> = text.encode_utf16().collect();
+    // SAFETY: the layout copies the text. The box is wide enough for one line.
+    let layout = unsafe { factory.CreateTextLayout(&utf16, &format, 1.0e5, 1.0e3) }?;
+    // There are at most as many clusters as UTF-16 units.
+    let mut clusters = vec![DWRITE_CLUSTER_METRICS::default(); utf16.len()];
+    let mut count = 0;
+    // SAFETY: the slice carries its length, and the count is live.
+    unsafe { layout.GetClusterMetrics(Some(&mut clusters), &mut count) }?;
+    clusters.truncate(count as usize);
+    Ok(clusters.iter().map(|cluster| cluster.width).collect())
+}
+
 /// A 32-bit top-down bitmap selected into a memory DC of its own.
 struct Bitmap {
     dc: windows::Win32::Graphics::Gdi::HDC,
@@ -221,12 +259,16 @@ impl Drop for Bitmap {
 /// Segoe UI Variable Text (the `wght 400`, `opsz 10.5` instance TaskMan renders), else
 /// Segoe UI.
 fn system_face(factory: &IDWriteFactory1) -> windows::core::Result<IDWriteFontFace> {
+    let collection = system_collection(factory)?;
+    face_in(&collection, w!("Segoe UI Variable Text"))
+        .or_else(|_| face_in(&collection, w!("Segoe UI")))
+}
+
+fn system_collection(factory: &IDWriteFactory1) -> windows::core::Result<IDWriteFontCollection> {
     let mut collection: Option<IDWriteFontCollection> = None;
     // SAFETY: writes one interface.
     unsafe { factory.GetSystemFontCollection(&mut collection, false) }?;
-    let collection = collection.ok_or_else(windows::core::Error::empty)?;
-    face_in(&collection, w!("Segoe UI Variable Text"))
-        .or_else(|_| face_in(&collection, w!("Segoe UI")))
+    collection.ok_or_else(windows::core::Error::empty)
 }
 
 fn face_in(
@@ -235,7 +277,7 @@ fn face_in(
 ) -> windows::core::Result<IDWriteFontFace> {
     let mut index = 0u32;
     let mut exists = BOOL(0);
-    // SAFETY: the name is a literal, and the outputs are live.
+    // SAFETY: the callers' names are null-terminated and live, and the outputs are live.
     unsafe { collection.FindFamilyName(family, &mut index, &mut exists) }?;
     if !exists.as_bool() {
         return Err(windows::core::Error::empty());

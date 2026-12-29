@@ -443,6 +443,11 @@ summed contrast relative to native.
 light text. At 13 px and common scales, `Standard` is at 8-15. DirectWrite samples coverage in coarser steps, which
 explains part of the rest.
 
+That comparison cannot see wrong spacing, because the reference gets our advances.
+`text_compare::letter_spacing_matches_directwrite` checks them against DirectWrite's own layout, in all
+four text styles at 100-200 %: they are identical, kerning included. GDI text (Segoe UI on whole
+pixels) is spaced differently; its numbers are about 8 % wider.
+
 **Windows' own text comes in two weights.** XAML apps have the weight of Direct2D, and so of `Standard`.
 GDI programs draw thinner text, above all light text on dark. Windows 11's Task Manager has both: its
 sidebar is XAML in grayscale, its process list is GDI ClearType in Segoe UI at 12 pt x scale (a
