@@ -43,8 +43,8 @@ tm-app/theme.rs                     the ONLY place that decides the sub-pixel mo
         |-- pixel-aligned Rect -> span::fast_rect fill (flat + Shape::Vec containers)
         \-- everything else    -> epaint::Tessellator -> triangle rasterizer
 [FORK] eframe Renderer::Software
-        |-- Windows: own Win32 DIB surface -> one checked BitBlt of all changes + ValidateRect,
-        |            or a WARP flip-model swap chain from 1.5 million pixels on
+        |-- Windows: own Win32 DIB surface -> WARP flip-model swap chain + ValidateRect,
+        |            or one checked BitBlt of all changes if there is no WARP
         \-- X11/Wayland/macOS: softbuffer -> SHM / wl_shm / CoreGraphics
 ```
 
@@ -120,7 +120,7 @@ fresh DirectWrite query for every monitor intersecting the window rectangle.
 
 **On Windows the presentation path is ours, not softbuffer's.** `platform_surface` in
 `software_integration.rs` owns a `CreateCompatibleDC` + top-down 32-bpp `CreateDIBSection`
-surface and presents with `BitBlt` (large windows: a swap chain, see below), for four reasons that are all failure behaviour:
+surface and presents through a swap chain, see below (`BitBlt` if there is no WARP), for four reasons that are all failure behaviour:
 
 - softbuffer 0.4.8 ignores `BitBlt`'s return value, `ValidateRect`s the **whole** window and
   still marks the buffer presented; a failed blit therefore froze garbage in place with no
@@ -135,11 +135,20 @@ surface and presents with `BitBlt` (large windows: a swap chain, see below), for
   (`should_force_full_paint`) can force a full repaint after a reveal or a display change
   instead of trusting a frame counter.
 
-**Large windows present through a swap chain** (since `0.38.1-clearcpu.13`, FORK.md #27). Windows
-starts to read a window about 1 ms after a `BitBlt` starts, so a 4K copy tore. From 1.5 million
-pixels on, `eframe`'s `swap_chain.rs` hands finished pictures to a flip-model swap chain of WARP;
-the graphics driver is not loaded, and `d3d11.dll` comes from System32 only. It costs about 65 MB at
-4K. Without WARP the window keeps `BitBlt`; a window that once had a swap chain cannot go back.
+**All windows present through a swap chain** (since `0.38.1-clearcpu.14`; `.13` only large ones,
+FORK.md #27). Windows can read a window while a `BitBlt` still writes to it, so that tears at every
+size. `eframe`'s `swap_chain.rs` hands finished pictures to a flip-model swap chain of WARP. It uses no
+graphics card, and `d3d11.dll` comes from System32 only. It costs about 65 MB at 4K and 1 MB for a small
+window. Without WARP the window keeps `BitBlt`; a window that once had a swap chain cannot go back.
+
+- **WARP does not wait for Windows.** `SwapChain::show` writes to a buffer only after the last picture was
+  reported as shown (frame latency object, sync interval 1). `.13` did not, and a large window tore
+  when it was shown again after it had been hidden or covered.
+- **GPU counters:** Windows lists the process for the "Microsoft Basic Render Driver", which is WARP on the
+  CPU, and not for the graphics card. `nvppex.dll` and `d3d12.dll` in the process are not from the
+  swap chain; they are there with `BitBlt`, too.
+- **Measured** with the desktop duplication API and numbered pictures (RTX 5070, 4K, 143 Hz): 0 of about
+  18,000 torn. Not measured: several monitors, remote sessions, a display that is asleep.
 
 **Frames follow the display refresh on Windows** (`display_clock.rs`, `frame_pacer.rs`, since
 `.12`): one frame per refresh of the window's monitor while something moves; key presses and

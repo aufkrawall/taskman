@@ -1,3 +1,12 @@
+## 2026-12-29 - Bumped `egui-clearcpu` to `0.38.1-clearcpu.14`, tearing measured
+
+- `.13` still tore in two cases: windows below 1.5 million pixels (`BitBlt`, 0.3 to 0.9 % of scrolled
+  pictures), and large ones once nearly each time they were shown again after being hidden or covered.
+  `.14` (`26f34587`) fixes both. See `render-pipeline.md`.
+- To measure next to a running TaskMan: `--instance-unresponsive` with `TASKMAN_CONFIG_DIR` and
+  `TASKMAN_DATA_DIR` starts a second one that leaves the first alone. `TASKMAN_FPS_PROBE=1` and
+  `TASKMAN_SCROLL_PROBE=2` scroll it.
+
 ## 2026-12-28 - Bumped `egui-clearcpu` to `0.38.1-clearcpu.13`
 
 - From `.10` to `.13` (`65c52b1f`); no API change, only pins and lockfile here. Brings display-paced frames,
