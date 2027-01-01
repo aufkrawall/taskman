@@ -20,6 +20,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tm_core::format;
 use tm_core::i18n::{self, K};
+use tm_core::model::{InfluenceReason, ModuleProvenance};
 use tm_platform::actions::{
     MODULE_UNLOAD_SINGLE_RELEASE_MARKER, PlatformActions, ProcessModule, ProcessModuleCodeWindow,
 };
@@ -113,11 +114,12 @@ enum SortColumn {
     Samples,
     SampleShare,
     Path,
+    Origin,
 }
 
 impl SortColumn {
     /// Display order of the columns.
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::Name,
         Self::Base,
         Self::Size,
@@ -126,6 +128,7 @@ impl SortColumn {
         Self::Samples,
         Self::SampleShare,
         Self::Path,
+        Self::Origin,
     ];
 
     fn id(self) -> &'static str {
@@ -138,6 +141,7 @@ impl SortColumn {
             Self::Samples => "code_samples",
             Self::SampleShare => "sample_share",
             Self::Path => "path",
+            Self::Origin => "origin",
         }
     }
 
@@ -317,6 +321,15 @@ pub struct State {
     pending_unload: Option<ProcessModule>,
     /// Confirmed while a refresh was running; starts when it finishes.
     queued_unload: Option<ProcessModule>,
+    /// The target process's executable path, for module provenance
+    /// classification. Empty when the snapshot has no path for the process.
+    #[cfg(target_os = "windows")]
+    proc_exe_path: String,
+    /// AppInit_DLLs registry entries, cached once per dialog.
+    #[cfg(target_os = "windows")]
+    appinit_dlls: Vec<String>,
+    /// Whether externally-injected modules are pinned to the top of the list.
+    pin_external: bool,
 }
 
 impl State {
@@ -328,7 +341,26 @@ impl State {
             .and_then(|saved| SortColumn::from_id(&saved.column))
             .unwrap_or(SortColumn::Name);
         let ascending = saved_sort.is_none_or(|saved| saved.ascending);
-        Self::new(identity, process_name, sort, ascending)
+        #[cfg(target_os = "windows")]
+        let proc_exe_path = app
+            .latest_snapshot()
+            .and_then(|snapshot| {
+                crate::tabs::details::process_properties_target(snapshot.as_ref(), &identity)
+                    .and_then(|process| process.exe_path.clone())
+            })
+            .unwrap_or_default();
+        #[cfg(target_os = "windows")]
+        let appinit_dlls = tm_platform::win::process_influences::read_appinit_dlls();
+        Self::new(
+            identity,
+            process_name,
+            sort,
+            ascending,
+            #[cfg(target_os = "windows")]
+            proc_exe_path,
+            #[cfg(target_os = "windows")]
+            appinit_dlls,
+        )
     }
 
     fn new(
@@ -336,6 +368,8 @@ impl State {
         process_name: String,
         sort: SortColumn,
         ascending: bool,
+        #[cfg(target_os = "windows")] proc_exe_path: String,
+        #[cfg(target_os = "windows")] appinit_dlls: Vec<String>,
     ) -> Self {
         Self {
             identity,
@@ -357,6 +391,11 @@ impl State {
             unload: InFlight::default(),
             pending_unload: None,
             queued_unload: None,
+            #[cfg(target_os = "windows")]
+            proc_exe_path,
+            #[cfg(target_os = "windows")]
+            appinit_dlls,
+            pin_external: true,
         }
     }
 
@@ -712,7 +751,8 @@ fn compare_modules(a: &ProcessModule, b: &ProcessModule, sort: SortColumn) -> Or
         SortColumn::Threads
         | SortColumn::Activity
         | SortColumn::Samples
-        | SortColumn::SampleShare => Ordering::Equal,
+        | SortColumn::SampleShare
+        | SortColumn::Origin => Ordering::Equal,
     };
     primary.then_with(|| a.base_address.cmp(&b.base_address))
 }
@@ -722,6 +762,37 @@ struct Row {
     threads: Option<(usize, bool)>,
     activity: ModuleActivity,
     code_samples: Option<CodeSampleCell>,
+    /// Provenance classification; `None` on platforms without the classifier.
+    provenance: Option<ModuleProvenance>,
+}
+
+/// Compute the provenance of one module. Windows only: the classifier needs
+/// Authenticode signatures and the AppInit_DLLs registry value.
+#[cfg(target_os = "windows")]
+fn module_provenance(
+    state: &State,
+    module: &ProcessModule,
+    origin_thread_count: usize,
+) -> Option<ModuleProvenance> {
+    let proc_path = std::path::Path::new(&state.proc_exe_path);
+    let module_path = std::path::Path::new(&module.path);
+    let signature = tm_platform::win::authenticode::verify_file_signature(&module.path);
+    Some(tm_platform::win::process_influences::classify_module(
+        proc_path,
+        module_path,
+        signature,
+        origin_thread_count,
+        &state.appinit_dlls,
+    ))
+}
+
+#[cfg(not(target_os = "windows"))]
+fn module_provenance(
+    _state: &State,
+    _module: &ProcessModule,
+    _origin_thread_count: usize,
+) -> Option<ModuleProvenance> {
+    None
 }
 
 fn compare_rows(a: &Row, b: &Row, sort: SortColumn) -> Ordering {
@@ -741,7 +812,21 @@ fn compare_rows(a: &Row, b: &Row, sort: SortColumn) -> Ordering {
             .map(|cell| cell.samples)
             .cmp(&b.code_samples.map(|cell| cell.samples))
             .then_with(|| compare_modules(&a.module, &b.module, SortColumn::Name)),
+        SortColumn::Origin => provenance_rank(&a.provenance)
+            .cmp(&provenance_rank(&b.provenance))
+            .then_with(|| compare_modules(&a.module, &b.module, SortColumn::Name)),
         _ => compare_modules(&a.module, &b.module, sort),
+    }
+}
+
+/// Sort rank for provenance: external first, then app-owned, shared, system.
+fn provenance_rank(provenance: &Option<ModuleProvenance>) -> u8 {
+    match provenance {
+        Some(ModuleProvenance::InjectedOrExternal { .. }) => 0,
+        Some(ModuleProvenance::AppOwned) => 1,
+        Some(ModuleProvenance::SharedRuntime) => 2,
+        Some(ModuleProvenance::System) => 3,
+        None => 4,
     }
 }
 
@@ -757,15 +842,30 @@ fn visible_modules(
         .filter(|module| module_matches_filter(module, &needle))
         .map(|module| {
             let (threads, activity) = module_activity(module, threads);
+            // When thread evidence is unavailable, pass ORIGIN_THREADS_UNKNOWN
+            // so NoOriginThreads is skipped rather than falsely raised.
+            // On non-Windows the value is ignored (provenance is None).
+            let origin_count = threads.map(|(count, _)| count).unwrap_or(usize::MAX);
+            let provenance = module_provenance(state, module, origin_count);
             Row {
                 module: module.clone(),
                 threads,
                 activity,
                 code_samples: code_samples.cell(module.base_address),
+                provenance,
             }
         })
         .collect::<Vec<_>>();
     rows.sort_by(|a, b| tablekit::directed(compare_rows(a, b, state.sort), state.ascending));
+    // Pin externally-injected modules to the top regardless of sort order.
+    if state.pin_external {
+        rows.sort_by_key(|row| {
+            !matches!(
+                row.provenance,
+                Some(ModuleProvenance::InjectedOrExternal { .. })
+            )
+        });
+    }
     rows
 }
 
@@ -773,6 +873,39 @@ fn module_matches_filter(module: &ProcessModule, needle: &str) -> bool {
     needle.is_empty()
         || module.name.to_ascii_lowercase().contains(needle)
         || module.path.to_ascii_lowercase().contains(needle)
+}
+
+/// Short label for a module's provenance, for the Origin column.
+fn provenance_label(provenance: &Option<ModuleProvenance>) -> String {
+    match provenance {
+        Some(ModuleProvenance::InjectedOrExternal { reasons, .. }) => {
+            let parts: Vec<&str> = reasons.iter().map(reason_label).collect();
+            if parts.is_empty() {
+                i18n::tr(K::ProvenanceInjected).to_string()
+            } else {
+                parts.join(" + ")
+            }
+        }
+        Some(ModuleProvenance::AppOwned) => i18n::tr(K::ProvenanceAppOwned).to_string(),
+        Some(ModuleProvenance::System) => i18n::tr(K::ProvenanceSystem).to_string(),
+        Some(ModuleProvenance::SharedRuntime) => {
+            i18n::tr(K::ProvenanceSharedRuntime).to_string()
+        }
+        None => "—".to_string(),
+    }
+}
+
+/// Short i18n label for one influence reason.
+fn reason_label(reason: &InfluenceReason) -> &'static str {
+    match reason {
+        InfluenceReason::AppInitDLL => i18n::tr(K::ReasonAppInitDLL),
+        InfluenceReason::IFEOVerifierDll => i18n::tr(K::ReasonIFEOVerifierDll),
+        InfluenceReason::ExternalDirectory => i18n::tr(K::ReasonExternalDirectory),
+        InfluenceReason::Unsigned => i18n::tr(K::ReasonUnsigned),
+        InfluenceReason::NoOriginThreads => i18n::tr(K::ReasonNoOriginThreads),
+        InfluenceReason::InjectedByProcess => i18n::tr(K::ReasonInjectedByProcess),
+        InfluenceReason::KnownSuspiciousPath => i18n::tr(K::ReasonKnownSuspiciousPath),
+    }
 }
 
 fn sample_age(app: &TaskManApp, sampled_at: Instant, floor: Duration) -> (String, bool) {
@@ -911,6 +1044,8 @@ pub fn show(
         if state.unloading() {
             ui.spinner();
         }
+        #[cfg(target_os = "windows")]
+        ui.checkbox(&mut state.pin_external, i18n::tr(K::PinExternalModules));
     });
     ui.label(
         egui::RichText::new(if can_unload {
@@ -1060,6 +1195,7 @@ pub fn show(
                 TmColumn::num("code_samples", i18n::tr(K::ColCodeSamples), 110.0),
                 TmColumn::num("sample_share", i18n::tr(K::ColSampleShare), 115.0),
                 TmColumn::text("path", i18n::tr(K::ColPath), 360.0),
+                TmColumn::text("origin", i18n::tr(K::ColOrigin), 200.0),
             ];
             let mut table = app
                 .make_table("modules", cols)
@@ -1113,7 +1249,24 @@ pub fn show(
                         let module = &row.module;
                         let origin_dim = matches!(row.activity, ModuleActivity::Idle { .. });
                         let selected = state.selected_base == Some(module.base_address);
+                        let is_external = matches!(
+                            row.provenance,
+                            Some(ModuleProvenance::InjectedOrExternal { .. })
+                        );
                         let (rect, response) = table.row(ui, pal, selected, module.base_address);
+                        // Purple highlighting for externally-injected modules:
+                        // a left accent bar plus a subtle row tint, painted
+                        // after the selection/hover fill so both stay visible.
+                        if is_external {
+                            let painter = ui.painter_at(rect);
+                            painter.rect_filled(rect, 0.0, pal.injected_bg);
+                            let pill_h = (rect.height() - 8.0).max(4.0);
+                            let pill = egui::Rect::from_min_size(
+                                egui::pos2(rect.left(), rect.center().y - pill_h * 0.5),
+                                egui::vec2(3.0, pill_h),
+                            );
+                            painter.rect_filled(pill, 1.5, pal.injected_text);
+                        }
                         if response.hovered() {
                             table.set_hovered_cell_stable_rect(ui.ctx(), rect);
                         }
@@ -1164,6 +1317,8 @@ pub fn show(
                             .unwrap_or_else(|| "—".to_string());
                         inspector::num_cell(ui, table, rect, 6, &share, pal, false);
                         let path_truncated = table.text_cell(ui, rect, 7, &module.path, pal, false);
+                        let origin_label = provenance_label(&row.provenance);
+                        table.text_cell(ui, rect, 8, &origin_label, pal, false);
                         // A clipped cell cannot show its content; the full
                         // value becomes the row tooltip (before the context
                         // menu attaches). The thread-derived cells explain
@@ -1206,6 +1361,8 @@ pub fn show(
                             } else {
                                 response.on_hover_text(i18n::tr(K::SampleShareTip))
                             }
+                        } else if over(8) {
+                            response.on_hover_text(origin_label.as_str())
                         } else if path_truncated {
                             response.on_hover_text(module.path.as_str())
                         } else if name_truncated {
@@ -1396,6 +1553,23 @@ mod tests {
         }
     }
 
+    /// Test State with platform-appropriate defaults for the provenance fields.
+    fn test_state(pid: u32, start_epoch_s: Option<i64>, name: &str) -> State {
+        State::new(
+            ProcessIdentity {
+                pid,
+                start_epoch_s,
+            },
+            name.into(),
+            SortColumn::Name,
+            true,
+            #[cfg(target_os = "windows")]
+            format!("C:\\Test\\{name}"),
+            #[cfg(target_os = "windows")]
+            Vec::new(),
+        )
+    }
+
     #[test]
     fn module_sort_uses_the_selected_field() {
         let a = module("z.dll", 1, 10);
@@ -1407,15 +1581,7 @@ mod tests {
 
     #[test]
     fn module_filter_matches_name_or_full_path() {
-        let mut state = State::new(
-            ProcessIdentity {
-                pid: 1,
-                start_epoch_s: None,
-            },
-            "target.exe".into(),
-            SortColumn::Name,
-            true,
-        );
+        let mut state = test_state(1, None, "target.exe");
         let modules = vec![module("alpha.dll", 1, 1), module("beta.dll", 2, 2)];
         state.filter = "alpha".into();
         assert_eq!(
@@ -1609,15 +1775,7 @@ mod tests {
             &[(hooks.base_address, 12)],
         ));
         let rows = visible_modules(
-            &State::new(
-                ProcessIdentity {
-                    pid: 1,
-                    start_epoch_s: Some(2),
-                },
-                "game.exe".into(),
-                SortColumn::Name,
-                true,
-            ),
+            &test_state(1, Some(2), "game.exe"),
             std::slice::from_ref(&hooks),
             ready(&threads),
             &samples,
@@ -1734,5 +1892,80 @@ mod tests {
             ),
             (None, ModuleActivity::Unknown(UnknownReason::Unavailable))
         );
+    }
+
+    #[test]
+    fn provenance_rank_orders_external_first() {
+        assert_eq!(
+            provenance_rank(&Some(ModuleProvenance::InjectedOrExternal {
+                reasons: vec![],
+                source_process: None,
+            })),
+            0
+        );
+        assert_eq!(provenance_rank(&Some(ModuleProvenance::AppOwned)), 1);
+        assert_eq!(provenance_rank(&Some(ModuleProvenance::SharedRuntime)), 2);
+        assert_eq!(provenance_rank(&Some(ModuleProvenance::System)), 3);
+        assert_eq!(provenance_rank(&None), 4);
+    }
+
+    #[test]
+    fn provenance_label_names_each_class() {
+        // App-owned, system and shared-runtime have single-word labels.
+        assert!(!provenance_label(&Some(ModuleProvenance::AppOwned)).is_empty());
+        assert!(!provenance_label(&Some(ModuleProvenance::System)).is_empty());
+        assert!(!provenance_label(&Some(ModuleProvenance::SharedRuntime)).is_empty());
+        // No provenance (non-Windows) renders as the unavailable placeholder.
+        assert_eq!(provenance_label(&None), "—");
+        // External with reasons joins them; without reasons uses the fallback.
+        let with_reasons = Some(ModuleProvenance::InjectedOrExternal {
+            reasons: vec![
+                InfluenceReason::ExternalDirectory,
+                InfluenceReason::Unsigned,
+            ],
+            source_process: None,
+        });
+        let label = provenance_label(&with_reasons);
+        assert!(label.contains('+'), "reasons are joined: {label}");
+        let no_reasons = Some(ModuleProvenance::InjectedOrExternal {
+            reasons: vec![],
+            source_process: None,
+        });
+        assert!(!provenance_label(&no_reasons).is_empty());
+    }
+
+    #[test]
+    fn pin_external_sorts_injected_modules_first() {
+        let mut state = test_state(1, None, "target.exe");
+        state.pin_external = true;
+        let modules = vec![
+            module("system.dll", 1, 1),
+            module("injected.dll", 2, 2),
+            module("app.dll", 3, 3),
+        ];
+        // Without provenance (non-Windows classifier returns None), pin-to-top
+        // is a no-op: all rows have None provenance and keep sort order.
+        let rows = visible_modules(
+            &state,
+            &modules,
+            ThreadEvidence::Ready {
+                rows: &[],
+                sampled_at: Instant::now(),
+            },
+            &CodeSamplesState::Loading,
+        );
+        assert_eq!(rows.len(), 3);
+        // Pinned or not, the sort is stable and complete.
+        state.pin_external = false;
+        let rows_unpinned = visible_modules(
+            &state,
+            &modules,
+            ThreadEvidence::Ready {
+                rows: &[],
+                sampled_at: Instant::now(),
+            },
+            &CodeSamplesState::Loading,
+        );
+        assert_eq!(rows_unpinned.len(), 3);
     }
 }

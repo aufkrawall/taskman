@@ -56,6 +56,7 @@ pub enum ProcessPropertiesTab {
     Services,
     Io,
     Security,
+    Influences,
 }
 
 pub struct ProcessPropertiesDialog {
@@ -68,6 +69,7 @@ pub struct ProcessPropertiesDialog {
     network: crate::tabs::connections::State,
     services: crate::tabs::hosted_services::State,
     io: crate::tabs::process_io::State,
+    influences: crate::tabs::influences::State,
     #[cfg(target_os = "windows")]
     security: Option<tm_platform::win::ProcessSecurityInfo>,
     #[cfg(target_os = "windows")]
@@ -104,6 +106,7 @@ pub fn open_process_properties(app: &mut TaskManApp, identity: crate::app::Proce
         network: Default::default(),
         services: Default::default(),
         io: Default::default(),
+        influences: Default::default(),
         #[cfg(target_os = "windows")]
         security: None,
         #[cfg(target_os = "windows")]
@@ -5328,6 +5331,7 @@ pub fn process_properties_dialog(app: &mut TaskManApp, ctx: &egui::Context) {
             ProcessPropertiesTab::Network => dialog.network.request_refresh(),
             ProcessPropertiesTab::Services => dialog.services.request_refresh(),
             ProcessPropertiesTab::Io => dialog.io.request_refresh(),
+            ProcessPropertiesTab::Influences => dialog.influences.request_refresh(),
             ProcessPropertiesTab::Security => {
                 #[cfg(target_os = "windows")]
                 {
@@ -5445,6 +5449,9 @@ pub fn process_properties_dialog(app: &mut TaskManApp, ctx: &egui::Context) {
         ProcessPropertiesTab::Services => {
             crate::tabs::hosted_services::tick(&mut dialog.services, app, ctx, &identity)
         }
+        ProcessPropertiesTab::Influences => {
+            crate::tabs::influences::tick(&mut dialog.influences, app, ctx, &identity)
+        }
         _ => {}
     }
     dialog
@@ -5545,6 +5552,11 @@ pub fn process_properties_dialog(app: &mut TaskManApp, ctx: &egui::Context) {
                     ProcessPropertiesTab::Security,
                     K::Security,
                     cfg!(any(target_os = "windows", target_os = "linux")),
+                ),
+                (
+                    ProcessPropertiesTab::Influences,
+                    K::TabInfluences,
+                    cfg!(target_os = "windows"),
                 ),
             ];
             ui.horizontal_wrapped(|ui| {
@@ -5698,6 +5710,14 @@ pub fn process_properties_dialog(app: &mut TaskManApp, ctx: &egui::Context) {
                                     );
                                     #[cfg(not(any(target_os = "windows", target_os = "linux")))]
                                     ui.label("—");
+                                }
+                                ProcessPropertiesTab::Influences => {
+                                    crate::tabs::influences::show(
+                                        app,
+                                        ui,
+                                        &mut dialog.influences,
+                                        &pal,
+                                    );
                                 }
                                 _ => process_properties_general(
                                     ui,

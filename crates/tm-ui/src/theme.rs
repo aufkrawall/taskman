@@ -215,6 +215,12 @@ pub struct Palette {
     pub ok_green: Color32,
     /// Suspended/paused status glyph.
     pub warn_orange: Color32,
+    /// Purple text for externally-injected / external modules.
+    pub injected_text: Color32,
+    /// Subtle purple row background for externally-injected modules.
+    pub injected_bg: Color32,
+    /// Badge background for influence reason chips.
+    pub injected_badge: Color32,
 }
 
 pub const DARK: Palette = Palette {
@@ -246,6 +252,11 @@ pub const DARK: Palette = Palette {
     heat_sep: Color32::from_rgb(0x29, 0x32, 0x3f),
     ok_green: Color32::from_rgb(0x6c, 0xcb, 0x6f),
     warn_orange: Color32::from_rgb(0xf2, 0xa2, 0x3c),
+    // Same purple family as memory_graph (0xa972e8), tuned for text and
+    // row-tint contrast against the dark content background.
+    injected_text: Color32::from_rgb(0xc9, 0x9a, 0xf0),
+    injected_bg: Color32::from_rgb(0x2a, 0x1e, 0x3d),
+    injected_badge: Color32::from_rgb(0x4a, 0x35, 0x6b),
 };
 
 pub const LIGHT: Palette = Palette {
@@ -276,6 +287,10 @@ pub const LIGHT: Palette = Palette {
     heat_sep: Color32::from_rgb(0xc8, 0xc8, 0xc8),
     ok_green: Color32::from_rgb(0x0f, 0x7b, 0x0f),
     warn_orange: Color32::from_rgb(0xb4, 0x6b, 0x00),
+    // Darker purple for readability on the light content background.
+    injected_text: Color32::from_rgb(0x6b, 0x3f, 0x9e),
+    injected_bg: Color32::from_rgb(0xf0, 0xe8, 0xf7),
+    injected_badge: Color32::from_rgb(0xd8, 0xc4, 0xea),
 };
 
 /// Inner margin of framed text fields. egui would derive it from the button
