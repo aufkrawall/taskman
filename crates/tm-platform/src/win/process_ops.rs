@@ -1913,9 +1913,13 @@ pub fn set_core_type_preference_checked(
     // E-cores-only would throttle the keyboard hook thread exactly like Idle
     // priority or a single-processor affinity mask does.
     refuse_self("SetProcessDefaultCpuSets", pid)?;
+    // SetProcessDefaultCpuSets needs PROCESS_SET_LIMITED_INFORMATION;
+    // the SetProcessAffinityMask fallback needs PROCESS_SET_INFORMATION.
+    // Which path runs depends on the machine's topology, known only at
+    // runtime, so request both.
     let process = open_destructive_process_verified(
         pid,
-        th::PROCESS_SET_LIMITED_INFORMATION,
+        th::PROCESS_SET_LIMITED_INFORMATION | th::PROCESS_SET_INFORMATION,
         expected_start_epoch_s,
     )?;
     match preference {
@@ -1923,6 +1927,15 @@ pub fn set_core_type_preference_checked(
             // An empty list clears the defaults: the scheduler chooses freely.
             info::set_process_default_cpu_sets(process.raw(), &[])
                 .map_err(|e| TmError::platform("SetProcessDefaultCpuSets", e.to_string()))?;
+            // If a previous application used the affinity-mask fallback,
+            // clearing the CPU sets does not undo it. Restore the full
+            // system mask as well so Both truly means "anywhere".
+            let system_mask = system_affinity()?;
+            let native = usize::try_from(system_mask).map_err(|_| {
+                TmError::platform("SetProcessAffinityMask", "system mask is out of range")
+            })?;
+            api::SetProcessAffinityMask(process.raw(), native)
+                .map_err(|e| TmError::platform("SetProcessAffinityMask", e.to_string()))?;
         }
         CoreTypePreference::Performance | CoreTypePreference::Efficiency => {
             let performance = preference == CoreTypePreference::Performance;

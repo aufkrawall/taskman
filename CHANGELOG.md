@@ -12,6 +12,15 @@
 - **Child process priority policy:** The process priority menu can now make future child processes inherit the parent's overridden priority, reset them to Normal, or assign a specific priority class. A child's own saved or manually selected priority still takes precedence.
 - **Sidebar section gap:** A subtle divider now separates the core tabs from the advanced Services and Drivers sections in the left navigation.
 
+### Fixed
+
+- **Phantom pagefile on systems without one:** The Memory page could show an empty pagefile entry on machines with no pagefile configured. Windows reports success with zero bytes written in that case; the parser now respects the reported length instead of reading the zeroed buffer as one record.
+- **Child process rules skipped when the path arrives late:** A child process whose executable path was not yet known when it first appeared could have a parent's child-priority policy applied permanently, hiding the child's own saved rules. Rule application now waits until the path is known, and a recycled parent PID no longer matches a child that started before it.
+- **Core-type reset left affinity restricted:** Switching a process back to "Both" core types cleared the CPU-set hints but did not restore a previously applied affinity mask. The full system affinity mask is now restored as well, and the process handle is opened with the access rights both mechanisms need.
+- **Mica backdrop applied to non-transparent surfaces:** The DWM Mica backdrop attribute was set even when the presentation path fell back to a non-transparent surface that cannot composite it. The backdrop request is now gated on the surface actually supporting per-pixel alpha.
+- **Core-type radio checkmark stale while paused:** The Processor cores submenu's radio button did not update while the update speed was paused, because query results were only drained on snapshot ticks. Results are now drained on every repaint.
+- **Signature cache grew without bound:** The Authenticode signature verification cache had no size limit; long-running sessions accumulated entries for every file ever seen. It is now capped at 4096 entries with simple eviction.
+
 ## 0.1.49 - 2026-12-29
 
 ### Improved

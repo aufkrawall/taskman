@@ -708,6 +708,13 @@ fn file_stamp(path: &str) -> Option<FileStamp> {
 
 type SignatureCache = HashMap<String, (Option<FileStamp>, SignatureStatus)>;
 
+/// Upper bound on cached signature results. A long-running session sees many
+/// distinct files (every process image, every module); without a cap the map
+/// grows without bound. When the cap is hit, half the entries — arbitrary
+/// victims, since HashMap iteration order is unspecified — are dropped; a
+/// cache miss only costs one re-verification.
+const SIGNATURE_CACHE_CAP: usize = 4096;
+
 static SIGNATURE_CACHE: Mutex<Option<SignatureCache>> = Mutex::new(None);
 
 fn cache_key(path: &str) -> String {
@@ -772,9 +779,14 @@ pub fn verify_file_signature(path: &str) -> SignatureStatus {
     // re-probed on the next cycle.
     if cacheable {
         let mut guard = tm_core::sync::lock(&SIGNATURE_CACHE);
-        guard
-            .get_or_insert_with(HashMap::new)
-            .insert(key, (stamp, status));
+        let map = guard.get_or_insert_with(HashMap::new);
+        if map.len() >= SIGNATURE_CACHE_CAP && !map.contains_key(&key) {
+            // Evict half the entries (arbitrary victims) to stay bounded.
+            let old = std::mem::take(map);
+            let skip = old.len() / 2;
+            *map = old.into_iter().skip(skip).collect();
+        }
+        map.insert(key, (stamp, status));
     }
     status
 }
