@@ -2260,6 +2260,9 @@ impl Sampler {
                     .cpu_static
                     .as_ref()
                     .map_or_else(String::new, |c| c.virtualization.clone()),
+                is_hybrid: self.cpu_static.as_ref().is_some_and(|c| c.is_hybrid),
+                p_core_count: self.cpu_static.as_ref().map_or(0, |c| c.p_core_count),
+                e_core_count: self.cpu_static.as_ref().map_or(0, |c| c.e_core_count),
             },
             memory: MemoryInfo {
                 total_bytes: mem_total,

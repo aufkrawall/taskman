@@ -211,6 +211,9 @@ impl SystemCollector for MacCollector {
                 l2_kb: 0,
                 l3_kb: 0,
                 virtualization: "Unknown".into(),
+                is_hybrid: false,
+                p_core_count: 0,
+                e_core_count: 0,
             },
             memory: MemoryInfo {
                 total_bytes: self.sys.total_memory(),
@@ -392,6 +395,7 @@ impl PlatformActions for MacActions {
             suspend_resume: true,
             set_priority: true,
             set_affinity: false,
+            set_core_type: false,
             efficiency_mode: false,
             run_new_task: true,
             run_elevated: false,

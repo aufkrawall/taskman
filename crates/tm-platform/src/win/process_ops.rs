@@ -4,6 +4,7 @@
 use crate::actions::{MODULE_UNLOAD_SINGLE_RELEASE_MARKER, ModuleUnloadOutcome, ProcessModule};
 use tm_core::error::{Result, TmError};
 use tm_core::model::PriorityClass;
+use tm_core::settings::CoreTypePreference;
 use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, FILETIME, HANDLE};
 use windows::Win32::System::Threading as th;
 use windows::Win32::UI::Shell::ShellExecuteExW;
@@ -1888,6 +1889,176 @@ fn power_throttling_enabled(control_mask: u32, state_mask: u32, flag: u32) -> bo
     control_mask & flag != 0 && state_mask & flag != 0
 }
 
+// ------------------------------------------------------------------ core type (hybrid P/E cores)
+
+/// Apply a core-type preference to `pid`: run its threads on the Performance
+/// cores, the Efficiency cores, or anywhere (the default).
+///
+/// Preferred mechanism: `SetProcessDefaultCpuSets` with the CPU Set IDs
+/// enumerated from the machine's EfficiencyClass topology — soft scheduler
+/// hints that cooperate with Windows 11 Thread Director and keep working past
+/// 64 logical processors. Fallback: a hard `SetProcessAffinityMask`, only
+/// when the tier's mask covers every one of its logical processors (group 0,
+/// at most 64). The mechanism is a per-machine constant (which enumeration
+/// succeeded), so one process never mixes the two.
+pub fn set_core_type_preference(pid: u32, preference: CoreTypePreference) -> Result<()> {
+    set_core_type_preference_checked(pid, None, preference)
+}
+
+pub fn set_core_type_preference_checked(
+    pid: u32,
+    expected_start_epoch_s: Option<i64>,
+    preference: CoreTypePreference,
+) -> Result<()> {
+    // E-cores-only would throttle the keyboard hook thread exactly like Idle
+    // priority or a single-processor affinity mask does.
+    refuse_self("SetProcessDefaultCpuSets", pid)?;
+    let process = open_destructive_process_verified(
+        pid,
+        th::PROCESS_SET_LIMITED_INFORMATION,
+        expected_start_epoch_s,
+    )?;
+    match preference {
+        CoreTypePreference::Both => {
+            // An empty list clears the defaults: the scheduler chooses freely.
+            info::set_process_default_cpu_sets(process.raw(), &[])
+                .map_err(|e| TmError::platform("SetProcessDefaultCpuSets", e.to_string()))?;
+        }
+        CoreTypePreference::Performance | CoreTypePreference::Efficiency => {
+            let performance = preference == CoreTypePreference::Performance;
+            let Some(groups) = super::cpu_info::hybrid_core_groups() else {
+                return Err(TmError::platform(
+                    "SetProcessDefaultCpuSets",
+                    "this CPU is not hybrid; it has no separate core types",
+                ));
+            };
+            let (sets, mask, count) = if performance {
+                (
+                    &groups.p_core_cpu_sets,
+                    groups.p_core_mask,
+                    groups.p_core_count,
+                )
+            } else {
+                (
+                    &groups.e_core_cpu_sets,
+                    groups.e_core_mask,
+                    groups.e_core_count,
+                )
+            };
+            if !sets.is_empty() {
+                info::set_process_default_cpu_sets(process.raw(), sets)
+                    .map_err(|e| TmError::platform("SetProcessDefaultCpuSets", e.to_string()))?;
+            } else if count > 0 && mask.count_ones() as usize == count {
+                // Fallback for a topology without CPU Set IDs: a hard
+                // affinity mask, only when it covers the whole tier.
+                let native = usize::try_from(mask).map_err(|_| {
+                    TmError::platform("SetProcessAffinityMask", "mask is out of range")
+                })?;
+                api::SetProcessAffinityMask(process.raw(), native)
+                    .map_err(|e| TmError::platform("SetProcessAffinityMask", e.to_string()))?;
+            } else {
+                return Err(TmError::platform(
+                    "core type",
+                    "this core type's processors fit neither the CPU sets nor a complete \
+                     affinity mask",
+                ));
+            }
+        }
+    }
+    note_attrs_changed(pid);
+    Ok(())
+}
+
+/// Query the core-type preference currently applied to `pid`.
+///
+/// `Ok(None)` means the question cannot be answered honestly: the process
+/// carries a custom restriction (own CPU set list or affinity mask) that
+/// matches neither core tier.
+pub fn get_core_type_preference(pid: u32) -> Result<Option<CoreTypePreference>> {
+    get_core_type_preference_checked(pid, None)
+}
+
+pub fn get_core_type_preference_checked(
+    pid: u32,
+    expected_start_epoch_s: Option<i64>,
+) -> Result<Option<CoreTypePreference>> {
+    let process = open_process_verified(
+        pid,
+        th::PROCESS_QUERY_LIMITED_INFORMATION,
+        expected_start_epoch_s,
+    )?;
+    let ids = info::process_default_cpu_sets(process.raw())
+        .map_err(|e| TmError::platform("GetProcessDefaultCpuSets", e.to_string()))?;
+    // The affinity mask matters only when no CPU set defaults exist: the
+    // fallback path restricts through it instead.
+    let (affinity_mask, system_mask) = if ids.is_empty() {
+        let mut process_mask: usize = 0;
+        let mut system_mask: usize = 0;
+        api::GetProcessAffinityMask(process.raw(), &mut process_mask, &mut system_mask)
+            .map_err(|e| TmError::platform("GetProcessAffinityMask", e.to_string()))?;
+        (process_mask as u64, system_mask as u64)
+    } else {
+        (0, 0)
+    };
+    Ok(classify_core_type(
+        &ids,
+        affinity_mask,
+        system_mask,
+        super::cpu_info::hybrid_core_groups(),
+    ))
+}
+
+/// Map a process's current restriction back to a core-type preference: its
+/// default CPU set IDs first, then its affinity mask (the fallback path).
+/// Pure so the mapping is unit-testable against simulated topologies.
+pub(crate) fn classify_core_type(
+    cpu_set_ids: &[u32],
+    affinity_mask: u64,
+    system_mask: u64,
+    groups: Option<&super::cpu_info::HybridCoreGroups>,
+) -> Option<CoreTypePreference> {
+    let Some(groups) = groups else {
+        // No hybrid topology known: only "no restriction at all" is
+        // classifiable; anything else might be a custom setting.
+        return (cpu_set_ids.is_empty() && affinity_mask == system_mask)
+            .then_some(CoreTypePreference::Both);
+    };
+    if !cpu_set_ids.is_empty() {
+        let mut sorted = cpu_set_ids.to_vec();
+        sorted.sort_unstable();
+        let mut p_sets = groups.p_core_cpu_sets.clone();
+        p_sets.sort_unstable();
+        let mut e_sets = groups.e_core_cpu_sets.clone();
+        e_sets.sort_unstable();
+        if sorted == p_sets {
+            return Some(CoreTypePreference::Performance);
+        }
+        if sorted == e_sets {
+            return Some(CoreTypePreference::Efficiency);
+        }
+        // A custom CPU set list matches no tier.
+        return None;
+    }
+    // No CPU set defaults: unrestricted, or restricted through the
+    // affinity-mask fallback.
+    if affinity_mask == system_mask {
+        return Some(CoreTypePreference::Both);
+    }
+    if groups.p_core_count > 0
+        && groups.p_core_mask.count_ones() as usize == groups.p_core_count
+        && affinity_mask == groups.p_core_mask
+    {
+        return Some(CoreTypePreference::Performance);
+    }
+    if groups.e_core_count > 0
+        && groups.e_core_mask.count_ones() as usize == groups.e_core_count
+        && affinity_mask == groups.e_core_mask
+    {
+        return Some(CoreTypePreference::Efficiency);
+    }
+    None
+}
+
 /// Per-process token security facts (implement.md §12.2/§12.3):
 /// real `TokenElevation` plus UAC virtualization state from
 /// `TokenVirtualizationAllowed`/`TokenVirtualizationEnabled`. Access-denied
@@ -3517,5 +3688,89 @@ mod tests {
         let state = TEST_PRIV_STATE.lock().unwrap();
         assert_eq!(state.active, 0);
         assert!(!state.enabled_by_us);
+    }
+
+    // ----------------------------------------------------- core type mapping
+
+    /// A simulated hybrid topology: 4 P-core LPs (CPU sets 10..14, mask
+    /// 0b1111) and 2 E-core LPs (CPU sets 20..22, mask 0b110000).
+    fn simulated_groups() -> super::super::cpu_info::HybridCoreGroups {
+        super::super::cpu_info::HybridCoreGroups {
+            is_hybrid: true,
+            p_core_count: 4,
+            e_core_count: 2,
+            p_core_mask: 0b1111,
+            e_core_mask: 0b11_0000,
+            p_core_cpu_sets: vec![10, 11, 12, 13],
+            e_core_cpu_sets: vec![20, 21],
+        }
+    }
+
+    #[test]
+    fn core_type_classification_maps_cpu_sets_to_tiers() {
+        let groups = simulated_groups();
+        let some = Some(&groups);
+        // No restriction at all: empty CPU sets plus the full affinity mask.
+        assert_eq!(
+            classify_core_type(&[], 0xFF, 0xFF, some),
+            Some(CoreTypePreference::Both)
+        );
+        // The exact tier lists classify, in any order.
+        assert_eq!(
+            classify_core_type(&[13, 10, 12, 11], 0xFF, 0xFF, some),
+            Some(CoreTypePreference::Performance)
+        );
+        assert_eq!(
+            classify_core_type(&[21, 20], 0xFF, 0xFF, some),
+            Some(CoreTypePreference::Efficiency)
+        );
+        // A custom CPU set list matches no tier and stays unclassifiable.
+        assert_eq!(classify_core_type(&[10, 20], 0xFF, 0xFF, some), None);
+        assert_eq!(classify_core_type(&[99], 0xFF, 0xFF, some), None);
+    }
+
+    #[test]
+    fn core_type_classification_maps_the_affinity_fallback() {
+        let groups = simulated_groups();
+        let some = Some(&groups);
+        // No CPU set defaults: the affinity mask decides.
+        assert_eq!(
+            classify_core_type(&[], 0b1111, 0xFF, some),
+            Some(CoreTypePreference::Performance)
+        );
+        assert_eq!(
+            classify_core_type(&[], 0b11_0000, 0xFF, some),
+            Some(CoreTypePreference::Efficiency)
+        );
+        // A custom affinity mask is not a core type.
+        assert_eq!(classify_core_type(&[], 0b101, 0xFF, some), None);
+    }
+
+    #[test]
+    fn core_type_classification_without_topology_is_honest() {
+        // No hybrid topology known: only a completely unrestricted process
+        // classifies as Both; anything else stays unknown.
+        assert_eq!(
+            classify_core_type(&[], 0xFF, 0xFF, None),
+            Some(CoreTypePreference::Both)
+        );
+        assert_eq!(classify_core_type(&[], 0b1, 0xFF, None), None);
+        assert_eq!(classify_core_type(&[1, 2], 0xFF, 0xFF, None), None);
+    }
+
+    /// An incomplete tier mask must never classify: a partial match would
+    /// claim a core type the process does not actually have.
+    #[test]
+    fn core_type_classification_refuses_incomplete_masks() {
+        let mut groups = simulated_groups();
+        // P-core LPs outside group 0: the mask no longer covers the tier.
+        groups.p_core_count = 6;
+        let some = Some(&groups);
+        assert_eq!(classify_core_type(&[], 0b1111, 0xFF, some), None);
+        // The E-core tier is still complete and classifies.
+        assert_eq!(
+            classify_core_type(&[], 0b11_0000, 0xFF, some),
+            Some(CoreTypePreference::Efficiency)
+        );
     }
 }

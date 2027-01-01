@@ -6,7 +6,9 @@
 
 use windows::Wdk::System::SystemInformation::{NtQuerySystemInformation, SYSTEM_INFORMATION_CLASS};
 use windows::Wdk::System::Threading::{NtQueryInformationProcess, PROCESSINFOCLASS};
-use windows::Win32::Foundation::{HANDLE, HWND, NTSTATUS, STATUS_INFO_LENGTH_MISMATCH};
+use windows::Win32::Foundation::{
+    ERROR_INSUFFICIENT_BUFFER, HANDLE, HWND, NTSTATUS, STATUS_INFO_LENGTH_MISMATCH,
+};
 use windows::Win32::Graphics::Dwm::{
     DWMWINDOWATTRIBUTE, DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
@@ -16,9 +18,10 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
 use windows::Win32::System::SystemInformation::{FIRMWARE_TABLE_PROVIDER, GetSystemFirmwareTable};
 use windows::Win32::System::Threading::{
-    GetProcessInformation, GetProcessMitigationPolicy, PROCESS_BASIC_INFORMATION,
-    PROCESS_INFORMATION_CLASS, PROCESS_MITIGATION_POLICY, PROCESS_POWER_THROTTLING_STATE,
-    PROCESS_PROTECTION_LEVEL_INFORMATION, SetProcessInformation, SetThreadInformation,
+    GetProcessDefaultCpuSets, GetProcessInformation, GetProcessMitigationPolicy,
+    PROCESS_BASIC_INFORMATION, PROCESS_INFORMATION_CLASS, PROCESS_MITIGATION_POLICY,
+    PROCESS_POWER_THROTTLING_STATE, PROCESS_PROTECTION_LEVEL_INFORMATION,
+    SetProcessDefaultCpuSets, SetProcessInformation, SetThreadInformation,
     THREAD_INFORMATION_CLASS, THREAD_POWER_THROTTLING_STATE,
 };
 use windows::core::Result;
@@ -246,6 +249,40 @@ pub fn firmware_table(provider: FIRMWARE_TABLE_PROVIDER, id: u32) -> Option<Vec<
     }
     table.truncate(written);
     Some(table)
+}
+
+/// `SetProcessDefaultCpuSets`: the CPU sets that new threads of `process`
+/// default to. An empty slice clears the defaults, restoring the scheduler's
+/// free choice. These are soft hints that cooperate with Thread Director —
+/// not a hard affinity — which is why they are preferred over
+/// `SetProcessAffinityMask` for core-type restrictions.
+pub fn set_process_default_cpu_sets(process: HANDLE, ids: &[u32]) -> Result<()> {
+    // SAFETY: the slice carries its own pointer and length, and Windows only
+    // reads it for the duration of the call.
+    unsafe { SetProcessDefaultCpuSets(process, Some(ids)) }.ok()
+}
+
+/// `GetProcessDefaultCpuSets`: the default CPU set IDs of `process`. Empty
+/// when the process has no defaults — the scheduler chooses freely.
+pub fn process_default_cpu_sets(process: HANDLE) -> Result<Vec<u32>> {
+    let mut required = 0u32;
+    // SAFETY: no ID buffer is passed, and `required` is a valid out pointer.
+    let first = unsafe { GetProcessDefaultCpuSets(process, None, &mut required) };
+    if first.as_bool() {
+        // A null buffer suffices only when there is nothing to write.
+        return Ok(Vec::new());
+    }
+    // Read the error immediately: nothing may run Win32 in between.
+    let error = windows::core::Error::from_win32();
+    if error.code() != ERROR_INSUFFICIENT_BUFFER.to_hresult() {
+        return Err(error);
+    }
+    let mut ids = vec![0u32; required as usize];
+    // SAFETY: the slice has `required` elements for Windows to write, and
+    // `required` is a valid out pointer.
+    unsafe { GetProcessDefaultCpuSets(process, Some(ids.as_mut_slice()), &mut required) }.ok()?;
+    ids.truncate(required as usize);
+    Ok(ids)
 }
 
 #[cfg(test)]

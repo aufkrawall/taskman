@@ -14,7 +14,7 @@ use tm_core::i18n::{self, K};
 use tm_core::model::{
     DumpType, PriorityClass, ProcStatus, ProcessEntry, UacVirtualization, is_plausible_parent,
 };
-use tm_core::settings::ChildPriorityPolicy;
+use tm_core::settings::{ChildPriorityPolicy, CoreTypePreference};
 
 use crate::app::TaskManApp;
 use crate::icons::Icon;
@@ -2406,6 +2406,20 @@ fn action_targets(
     }
 }
 
+/// The core-type preference every target is already known to share, for a
+/// batch menu: `None` when any target is unknown or differs, so no radio
+/// ticks rather than a guessed one.
+pub(crate) fn shared_core_type(
+    app: &TaskManApp,
+    targets: &[crate::app::ProcessIdentity],
+) -> Option<CoreTypePreference> {
+    let mut preferences = targets.iter().map(|target| app.core_type_of(target));
+    let first = preferences.next()??;
+    preferences
+        .all(|preference| preference == Some(first))
+        .then_some(first)
+}
+
 fn set_priority_for_targets(
     app: &mut TaskManApp,
     ctx: &egui::Context,
@@ -2534,6 +2548,123 @@ fn update_saved_affinity(app: &mut TaskManApp, key: &str, affinity_mask: Option<
         app.shared.settings.process_rules.remove(key);
     }
     app.save_settings();
+}
+
+fn update_saved_core_type(app: &mut TaskManApp, key: &str, core_type: Option<CoreTypePreference>) {
+    let empty = {
+        let rule = app
+            .shared
+            .settings
+            .process_rules
+            .entry(key.to_string())
+            .or_default();
+        rule.core_type = core_type;
+        rule.is_empty()
+    };
+    if empty {
+        app.shared.settings.process_rules.remove(key);
+    }
+    app.save_settings();
+}
+
+/// Apply a core-type choice to `targets`, recording it optimistically so the
+/// menu radios reflect it on the next frame (a failed action toasts, like
+/// priority does).
+fn set_core_type_for_targets(
+    app: &mut TaskManApp,
+    ctx: &egui::Context,
+    targets: Vec<crate::app::ProcessIdentity>,
+    preference: CoreTypePreference,
+    key: K,
+) {
+    let total = targets.len();
+    if total == 0 {
+        app.shared.toast(i18n::tr(K::ProcessExited));
+        return;
+    }
+    app.record_core_type_overrides(&targets, preference);
+    let actions = app.actions.clone();
+    let completed = Arc::new(AtomicUsize::new(0));
+    let completed_for_msg = completed.clone();
+    let completed_for_job = completed.clone();
+    let msg = move || {
+        let base = i18n::trf(K::CoreTypeSetMsg, &[i18n::tr(key)]);
+        if total > 1 {
+            format!(
+                "{base} ({}/{total})",
+                completed_for_msg.load(Ordering::Relaxed)
+            )
+        } else {
+            base
+        }
+    };
+    app.run_action_refreshing(ctx, msg, move || {
+        crate::action_executor::apply_batch(targets, &completed_for_job, |identity| {
+            actions.set_core_type_checked(identity.pid, identity.start_epoch_s, preference)
+        })
+    });
+}
+
+/// The Processor-cores submenu shared by the Details and Processes context
+/// menus, offered only on a hybrid CPU whose backend supports core types.
+///
+/// `current` ticks the preference every target shares (`None` when they
+/// differ or the on-open query has not answered yet — no radio ticks rather
+/// than a guessed one). `save_rule` is `None` for a batch, which offers no
+/// saved rule at all, and `Some(None)` for a single target whose program
+/// cannot be keyed (no path). Targets are resolved at click time, so a
+/// process that died while the menu was open is never acted on.
+pub(crate) fn core_type_submenu(
+    app: &mut TaskManApp,
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    label: &str,
+    current: Option<CoreTypePreference>,
+    save_rule: Option<Option<String>>,
+    targets: &dyn Fn(&TaskManApp) -> Vec<crate::app::ProcessIdentity>,
+) {
+    menu::submenu(ui, label, |ui| {
+        let rule_key = save_rule.clone().flatten();
+        let mut save_core_type = rule_key.as_ref().is_some_and(|key| {
+            app.shared
+                .settings
+                .process_rules
+                .get(key)
+                .is_some_and(|rule| rule.core_type.is_some())
+        });
+        for (preference, key) in [
+            (CoreTypePreference::Both, K::CoreTypeBoth),
+            (CoreTypePreference::Performance, K::CoreTypePerformance),
+            (CoreTypePreference::Efficiency, K::CoreTypeEfficiency),
+        ] {
+            if menu::check(ui, i18n::tr(key), current == Some(preference)).clicked() {
+                let targets = targets(app);
+                if targets.is_empty() {
+                    app.shared.toast(i18n::tr(K::ProcessExited));
+                    ui.close();
+                    return;
+                }
+                set_core_type_for_targets(app, ctx, targets, preference, key);
+                if save_core_type && let Some(rule_key) = rule_key.as_deref() {
+                    update_saved_core_type(app, rule_key, Some(preference));
+                }
+                ui.close();
+            }
+        }
+        if save_rule.is_some() {
+            menu::separator(ui);
+            let save = menu::toggle_enabled(
+                ui,
+                i18n::tr(K::SaveCoreTypeForProgram),
+                &mut save_core_type,
+                rule_key.is_some() && current.is_some(),
+            )
+            .on_disabled_hover_text(i18n::tr(K::SaveRuleNeedsPath));
+            if save.changed() && let Some(rule_key) = rule_key.as_deref() {
+                update_saved_core_type(app, rule_key, save_core_type.then_some(current).flatten());
+            }
+        }
+    });
 }
 
 fn child_priority_submenu(app: &mut TaskManApp, ui: &mut egui::Ui, rule_key: &str) {
@@ -2867,8 +2998,39 @@ pub fn context_menu(app: &mut TaskManApp, ui: &mut egui::Ui, p: &ProcessEntry, h
             pid: p.pid,
             start_epoch_s: p.creation_identity(),
         };
-        open_affinity_dialog(app, &ctx, identity, targets, rule_key);
+        open_affinity_dialog(app, &ctx, identity, targets, rule_key.clone());
         ui.close();
+    }
+    // Core-type restriction exists only on a hybrid CPU; on a uniform one
+    // there is nothing to choose between, so the entry stays hidden.
+    if app.actions.capabilities().set_core_type
+        && app
+            .latest_snapshot()
+            .is_some_and(|snapshot| snapshot.cpu.is_hybrid)
+    {
+        let identity = crate::app::ProcessIdentity {
+            pid: p.pid,
+            start_epoch_s: p.creation_identity(),
+        };
+        let current = if batch {
+            // No per-target queries for a batch: tick only a preference
+            // every target is already known to share.
+            shared_core_type(app, &targets(app))
+        } else {
+            // Read the process's CURRENT setting once per generation; the
+            // answer lands in core_type_state on a later frame.
+            app.query_core_type_once(&identity, &ctx);
+            app.core_type_of(&identity)
+        };
+        core_type_submenu(
+            app,
+            ui,
+            &ctx,
+            &batch_label(i18n::tr(K::ProcessorCores)),
+            current,
+            (!batch).then_some(rule_key.clone()),
+            &targets,
+        );
     }
 
     let suspended = p.status == ProcStatus::Suspended;

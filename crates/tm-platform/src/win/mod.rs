@@ -142,6 +142,7 @@ use crate::actions::*;
 use tm_core::engine::SystemCollector;
 use tm_core::error::Result;
 use tm_core::model::*;
+use tm_core::settings::CoreTypePreference;
 
 /// Whether an own registration names an executable that is no longer there.
 /// The hotkey then opens nothing at all, because Windows cannot launch the
@@ -581,6 +582,7 @@ impl PlatformActions for WinActions {
             suspend_resume: true,
             set_priority: true,
             set_affinity: true,
+            set_core_type: true,
             efficiency_mode: true,
             run_new_task: true,
             run_elevated: true,
@@ -684,6 +686,27 @@ impl PlatformActions for WinActions {
         mask: u64,
     ) -> Result<()> {
         process_ops::set_affinity_checked(pid, expected_start_epoch_s, mask)
+    }
+    fn set_core_type(&self, pid: u32, preference: CoreTypePreference) -> Result<()> {
+        process_ops::set_core_type_preference(pid, preference)
+    }
+    fn set_core_type_checked(
+        &self,
+        pid: u32,
+        expected_start_epoch_s: Option<i64>,
+        preference: CoreTypePreference,
+    ) -> Result<()> {
+        process_ops::set_core_type_preference_checked(pid, expected_start_epoch_s, preference)
+    }
+    fn get_core_type(&self, pid: u32) -> Result<Option<CoreTypePreference>> {
+        process_ops::get_core_type_preference(pid)
+    }
+    fn get_core_type_checked(
+        &self,
+        pid: u32,
+        expected_start_epoch_s: Option<i64>,
+    ) -> Result<Option<CoreTypePreference>> {
+        process_ops::get_core_type_preference_checked(pid, expected_start_epoch_s)
     }
     fn set_efficiency_mode(&self, pid: u32, on: bool) -> Result<()> {
         process_ops::set_efficiency_mode(pid, on)

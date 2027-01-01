@@ -1156,6 +1156,9 @@ impl SystemCollector for LinuxCollector {
                 l2_kb: self.cache_kb[1],
                 l3_kb: self.cache_kb[2],
                 virtualization: cpu_virtualization().into(),
+                is_hybrid: false,
+                p_core_count: 0,
+                e_core_count: 0,
             },
             memory: {
                 let ram = sensors::ram_static().unwrap_or_default();
@@ -2633,6 +2636,7 @@ impl PlatformActions for LinuxActions {
             suspend_resume: true,
             set_priority: true,
             set_affinity: true,
+            set_core_type: false,
             efficiency_mode: true,
             run_new_task: true,
             run_elevated: false,

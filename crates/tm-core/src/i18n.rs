@@ -847,6 +847,14 @@ keys! {
         "Nur für Prozesse mit bekanntem Abbildpfad verfügbar",
         "Available only when the process image path is known"
     ],
+    ProcessorCores => ["Prozessorkerne", "Processor cores"],
+    CoreTypeBoth => ["Beide (Standard)", "Both (default)"],
+    CoreTypePerformance => ["Nur Performance-Kerne", "Performance cores only"],
+    CoreTypeEfficiency => ["Nur Effizienz-Kerne", "Efficiency cores only"],
+    SaveCoreTypeForProgram => [
+        "Kerntyp für dieses Programm speichern",
+        "Save core type for this program"
+    ],
     SuspendProc => ["Anhalten", "Suspend"],
     ResumeProc => ["Fortsetzen", "Resume"],
     AffinityTitle => ["Prozessoraffinität — PID", "Processor affinity — PID"],
@@ -1306,6 +1314,7 @@ keys! {
     TerminatedTooltip => ["CPU von Prozessen, die sich seit der letzten Aktualisierung beendet haben: {}", "CPU of processes that exited since the last refresh: {}"],
     PropPath => ["Pfad:", "Path:"],
     PrioritySetMsg => ["Priorität: {}", "Priority: {}"],
+    CoreTypeSetMsg => ["Kerntyp: {}", "Core type: {}"],
     ProcessEnded => ["beendet", "ended"],
     TreeEndedFor => ["Struktur von", "Tree of"],
     TreeEnded => ["Struktur beendet", "Tree ended"],

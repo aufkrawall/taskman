@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tm_core::error::{Result, TmError};
 use tm_core::model::PriorityClass;
+use tm_core::settings::CoreTypePreference;
 use windows::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
 };
@@ -74,7 +75,7 @@ pub const SERVICE_LOG_FILE_PREFIX: &str = "taskman-service.log";
 // address) that Windows stops disclosing to an unelevated caller; without it
 // the Drivers tab's base-address column could only ever fill for an elevated
 // GUI.
-pub const PROTOCOL_VERSION: u16 = 16;
+pub const PROTOCOL_VERSION: u16 = 17;
 
 const PIPE_NAME: &str = r"\\.\pipe\Taskman.Core.v1";
 const FRAME_MAGIC: [u8; 4] = *b"TMB1";
@@ -177,6 +178,15 @@ enum BrokerRequest {
         pid: u32,
         expected_start_epoch_s: Option<i64>,
         mask: u64,
+    },
+    SetCoreType {
+        pid: u32,
+        expected_start_epoch_s: Option<i64>,
+        preference: CoreTypePreference,
+    },
+    GetCoreType {
+        pid: u32,
+        expected_start_epoch_s: Option<i64>,
     },
     SetEfficiencyMode {
         pid: u32,
@@ -377,6 +387,9 @@ enum BrokerValue {
     },
     Unit,
     AffinityMask(u64),
+    /// Answer to `GetCoreType`: the applied core-type preference, or `None`
+    /// when the process carries a custom restriction matching no tier.
+    CoreType(Option<CoreTypePreference>),
     TaskManagerReplacementState(TaskManagerReplacementState),
     ProcessNetwork(ProcessNetworkSample),
     ProcessDisk(ProcessDiskSample),
@@ -1270,6 +1283,66 @@ impl PlatformActions for BrokeredActions {
         )
     }
 
+    fn set_core_type(&self, pid: u32, preference: CoreTypePreference) -> Result<()> {
+        self.set_core_type_checked(pid, None, preference)
+    }
+
+    fn set_core_type_checked(
+        &self,
+        pid: u32,
+        expected_start_epoch_s: Option<i64>,
+        preference: CoreTypePreference,
+    ) -> Result<()> {
+        let Some(start_epoch_s) = expected_start_epoch_s else {
+            return self.local.set_core_type_checked(pid, None, preference);
+        };
+        noting_attrs(
+            pid,
+            self.unit_or_local(
+                BrokerRequest::SetCoreType {
+                    pid,
+                    expected_start_epoch_s: Some(start_epoch_s),
+                    preference,
+                },
+                || {
+                    self.local
+                        .set_core_type_checked(pid, Some(start_epoch_s), preference)
+                },
+            ),
+        )
+    }
+
+    fn get_core_type(&self, pid: u32) -> Result<Option<CoreTypePreference>> {
+        self.get_core_type_checked(pid, None)
+    }
+
+    fn get_core_type_checked(
+        &self,
+        pid: u32,
+        expected_start_epoch_s: Option<i64>,
+    ) -> Result<Option<CoreTypePreference>> {
+        let Some(start_epoch_s) = expected_start_epoch_s else {
+            return self.local.get_core_type_checked(pid, None);
+        };
+        self.value_or_local(
+            BrokerRequest::GetCoreType {
+                pid,
+                expected_start_epoch_s: Some(start_epoch_s),
+            },
+            // A read: the local arm reads the same state, so a lost answer
+            // may take it.
+            true,
+            |value| match value {
+                BrokerValue::CoreType(preference) => Some(preference),
+                _ => None,
+            },
+            || {
+                self.local
+                    .get_core_type_checked(pid, Some(start_epoch_s))
+            },
+        )
+    }
+
     fn set_efficiency_mode(&self, pid: u32, on: bool) -> Result<()> {
         self.set_efficiency_mode_checked(pid, None, on)
     }
@@ -2024,6 +2097,11 @@ fn reach_of(request: &BrokerRequest) -> Reach {
             expected_start_epoch_s: created,
             ..
         }
+        | R::SetCoreType {
+            pid,
+            expected_start_epoch_s: created,
+            ..
+        }
         | R::SetEfficiencyMode {
             pid,
             expected_start_epoch_s: created,
@@ -2058,6 +2136,7 @@ fn reach_of(request: &BrokerRequest) -> Reach {
         | R::ProcessThreadDetails { .. }
         | R::ProcessFileIo { .. }
         | R::GetAffinity { .. }
+        | R::GetCoreType { .. }
         | R::TaskManagerReplacementState
         | R::SyncFileIoTracking { .. } => Reach::Harmless,
     }
@@ -3653,6 +3732,24 @@ fn dispatch(
             }
             actions.set_affinity_mask_checked(pid, expected_start_epoch_s, mask)?;
             Ok(BrokerValue::Unit)
+        }
+        BrokerRequest::SetCoreType {
+            pid,
+            expected_start_epoch_s,
+            preference,
+        } => {
+            checked_target(pid, expected_start_epoch_s, requesting_gui_pid)?;
+            actions.set_core_type_checked(pid, expected_start_epoch_s, preference)?;
+            Ok(BrokerValue::Unit)
+        }
+        BrokerRequest::GetCoreType {
+            pid,
+            expected_start_epoch_s,
+        } => {
+            checked_target(pid, expected_start_epoch_s, requesting_gui_pid)?;
+            Ok(BrokerValue::CoreType(
+                actions.get_core_type_checked(pid, expected_start_epoch_s)?,
+            ))
         }
         BrokerRequest::SetEfficiencyMode {
             pid,
