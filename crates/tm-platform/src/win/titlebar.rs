@@ -182,6 +182,37 @@ pub fn is_active() -> bool {
     INSTALLED.load(Ordering::Relaxed)
 }
 
+/// Extend or shrink the DWM frame into the top of the client area.
+///
+/// With Mica off this is the 1 px the install path sets, which keeps the
+/// rounded corners, drop shadow and subtle border. With Mica on it is the
+/// full title bar height in physical pixels: DWM draws the material in the
+/// frame area, so extending the frame over the title bar strip is what puts
+/// Mica behind it. The app must then paint that strip with per-pixel alpha
+/// (DirectComposition) for the material to show through.
+///
+/// `top_px` is in physical pixels, not egui points — the caller converts
+/// with the window's current DPI scale. Call on DPI/zoom changes and when
+/// the Mica toggle flips.
+pub fn set_mica_frame_height(top_px: i32) {
+    let hwnd_raw = tm_core::sync::lock(&STATE).hwnd;
+    if hwnd_raw == 0 {
+        return;
+    }
+    let hwnd = HWND(hwnd_raw as *mut _);
+    if let Some(extend) = dwm_extend_frame_fn() {
+        let margins = Margins {
+            cx_left_width: 0,
+            cx_right_width: 0,
+            cy_top_height: top_px.max(0),
+            cy_bottom_height: 0,
+        };
+        // SAFETY: reads `margins`, which has the layout of `MARGINS`.
+        let _ = unsafe { extend(hwnd, &margins) };
+    }
+    recalculate_frame(hwnd);
+}
+
 /// Whether the window's frame is the active one, as a native caption would
 /// draw it: `false` while another window (or none) has the foreground.
 pub fn window_active() -> bool {

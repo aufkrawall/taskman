@@ -54,11 +54,11 @@ pub struct TitleBar {
     /// the rounded corners and the caption. And on the caption an explicit
     /// [`Self::caption`] colour wins over the material.
     ///
-    /// So this is a real request, not decoration, but a caption colour is the
-    /// stronger of the two and is what makes the caption and the strip the
-    /// app paints directly below it read as one surface. Making that strip
-    /// itself translucent would take a presentation path that carries
-    /// per-pixel alpha, which the CPU renderer does not have.
+    /// When Mica is active ([`apply`] returns `true`), the caption colours
+    /// are reset to `DWMWA_COLOR_DEFAULT` so DWM draws the material instead
+    /// of a solid color. The caller must then paint the title bar strip
+    /// transparent — but only if the presentation path carries per-pixel
+    /// alpha (DirectComposition), which the BitBlt fallback does not.
     pub backdrop: bool,
 }
 
@@ -66,6 +66,11 @@ pub struct TitleBar {
 const DWMSBT_MAINWINDOW: i32 = 2;
 /// ...and for "no backdrop", which is the pre-Windows-11 look.
 const DWMSBT_NONE: i32 = 1;
+
+/// `DWMWA_CAPTION_COLOR` / `DWMWA_TEXT_COLOR` / `DWMWA_BORDER_COLOR` value
+/// that hands the color back to DWM's own choice. Set when Mica is active:
+/// an explicit caption color would paint over the material.
+const DWMWA_COLOR_DEFAULT: u32 = 0xFFFF_FFFF;
 
 /// COLORREF is 0x00BBGGRR — the reverse of the RGB order everywhere else, and
 /// getting it wrong yields a plausible-looking wrong color rather than an
@@ -82,7 +87,13 @@ fn set_attr<T: Pod>(hwnd: HWND, attr: DWMWINDOWATTRIBUTE, value: &T) -> bool {
 /// Push `look` onto the window. Cheap enough to call whenever it changes;
 /// callers must not call it every frame (each attribute triggers a frame
 /// recomposition).
-pub fn apply(hwnd: isize, look: TitleBar) {
+///
+/// Returns whether the Mica backdrop actually took effect. `false` whenever
+/// `look.backdrop` is off, the user disabled Windows' "Transparency effects",
+/// or DWM rejected `DWMWA_SYSTEBACKDROP_TYPE` (Windows 10, or Windows 11
+/// before 22621) — in all those cases the caption color applies as before and
+/// the caller must paint the title bar strip opaque.
+pub fn apply(hwnd: isize, look: TitleBar) -> bool {
     let hwnd = HWND(hwnd as *mut std::ffi::c_void);
 
     // Dark mode first: it repaints the caption, so setting it after the
@@ -90,19 +101,67 @@ pub fn apply(hwnd: isize, look: TitleBar) {
     let dark = windows::core::BOOL::from(look.dark);
     set_attr(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark);
 
-    set_attr(
+    // Mica only when the user asked for it AND Windows' own "Transparency
+    // effects" switch is on — honoring that is an accessibility and battery
+    // setting, and Windows' own apps drop their material when it is off.
+    let want_mica = look.backdrop && transparency_effects_enabled();
+    let backdrop_set = set_attr(
         hwnd,
         DWMWA_SYSTEMBACKDROP_TYPE,
-        &if look.backdrop {
-            DWMSBT_MAINWINDOW
-        } else {
-            DWMSBT_NONE
-        },
+        &if want_mica { DWMSBT_MAINWINDOW } else { DWMSBT_NONE },
     );
+    let mica_active = want_mica && backdrop_set;
 
-    set_attr(hwnd, DWMWA_CAPTION_COLOR, &colorref(look.caption));
-    set_attr(hwnd, DWMWA_TEXT_COLOR, &colorref(look.text));
-    set_attr(hwnd, DWMWA_BORDER_COLOR, &colorref(look.border));
+    if mica_active {
+        // Hand the caption colors back to DWM: an explicit color paints over
+        // the material and defeats the whole effect. DWMWA_COLOR_DEFAULT is
+        // 0xFFFFFFFF, which no opaque COLORREF can collide with.
+        set_attr(hwnd, DWMWA_CAPTION_COLOR, &DWMWA_COLOR_DEFAULT);
+        set_attr(hwnd, DWMWA_TEXT_COLOR, &DWMWA_COLOR_DEFAULT);
+        set_attr(hwnd, DWMWA_BORDER_COLOR, &DWMWA_COLOR_DEFAULT);
+    } else {
+        set_attr(hwnd, DWMWA_CAPTION_COLOR, &colorref(look.caption));
+        set_attr(hwnd, DWMWA_TEXT_COLOR, &colorref(look.text));
+        set_attr(hwnd, DWMWA_BORDER_COLOR, &colorref(look.border));
+    }
+
+    mica_active
+}
+
+/// Whether this Windows can draw the Mica material at all.
+///
+/// This is a capability probe, not a guarantee: `DWMWA_SYSTEMBACKDROP_TYPE`
+/// needs Windows 11 22621 and is rejected with an HRESULT on anything older,
+/// which is exactly what [`apply`] observes per window. The probe exists so
+/// the UI can hide the Mica toggle on systems where it could never do
+/// anything. It does not check the user's "Transparency effects" setting —
+/// that is honored per-apply in [`apply`], not here.
+pub fn supports_mica() -> bool {
+    os_build_at_least(22621)
+}
+
+/// Whether the OS build is at least `min_build`, read from the kernel's own
+/// version record rather than the compatibility-shimmed `GetVersionEx`.
+/// Returns `false` when the version cannot be determined.
+fn os_build_at_least(min_build: u32) -> bool {
+    use crate::win::win32::module::Library;
+    use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
+
+    type RtlGetVersionFn = unsafe extern "system" fn(*mut OSVERSIONINFOW) -> i32;
+    let Ok(ntdll) = Library::loaded("ntdll.dll") else {
+        return false;
+    };
+    // SAFETY: the documented signature of RtlGetVersion.
+    let Some(rtl_get_version) = (unsafe { ntdll.export::<RtlGetVersionFn>(c"RtlGetVersion") })
+    else {
+        return false;
+    };
+    let mut info = OSVERSIONINFOW::default();
+    info.dwOSVersionInfoSize = std::mem::size_of::<OSVERSIONINFOW>() as u32;
+    // SAFETY: `info` is a valid, correctly sized OSVERSIONINFOW that
+    // RtlGetVersion writes to.
+    let status = unsafe { rtl_get_version(&mut info) };
+    status >= 0 && info.dwBuildNumber >= min_build
 }
 
 static STRICT_TOPMOST_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
@@ -925,6 +984,78 @@ mod tests {
     #[test]
     fn transparency_preference_is_readable() {
         let _ = transparency_effects_enabled();
+    }
+
+    /// The Mica capability probe must answer without panicking on any
+    /// Windows, and agree with the build number it reads.
+    #[test]
+    fn mica_capability_probe_is_consistent() {
+        let supported = supports_mica();
+        // On the Windows 11 dev host this is true; on Windows 10 or older
+        // Windows 11 it is false. Either way it must not panic, and the
+        // build check must agree with itself.
+        assert_eq!(supported, os_build_at_least(22621));
+        // A build check against a version older than any supported Windows
+        // must always pass; one against a far-future build must always fail.
+        assert!(os_build_at_least(1));
+        assert!(!os_build_at_least(u32::MAX));
+    }
+
+    /// DWMWA_COLOR_DEFAULT must be the documented 0xFFFFFFFF — the value that
+    /// hands caption colors back to DWM. A typo here would set an explicit
+    /// near-white caption instead of resetting it.
+    #[test]
+    fn dwm_color_default_is_the_documented_sentinel() {
+        assert_eq!(DWMWA_COLOR_DEFAULT, 0xFFFF_FFFF);
+        // It must not collide with any color colorref() can produce: those
+        // always have a zero high byte (COLORREF is 0x00BBGGRR).
+        assert_ne!(DWMWA_COLOR_DEFAULT, colorref([0xff, 0xff, 0xff]).0);
+        assert_eq!(colorref([0xff, 0xff, 0xff]).0, 0x00ff_ffff);
+    }
+
+    /// `apply` reports Mica active only when the backdrop attribute was
+    /// actually accepted. On a real window on Windows 11 22621+ with
+    /// transparency effects on, the backdrop call succeeds; the return value
+    /// must reflect that. On older Windows it must report false.
+    #[test]
+    fn apply_reports_mica_active_only_when_backdrop_lands() {
+        let window = OwnedWindow::create(&WindowSpec {
+            class: "STATIC",
+            style: windows::Win32::UI::WindowsAndMessaging::WS_POPUP,
+            place: [0, 0, 64, 64],
+            ..Default::default()
+        })
+        .expect("test window");
+        let hwnd = window.hwnd();
+
+        let look = TitleBar {
+            caption: [0x20, 0x20, 0x20],
+            text: [0xff, 0xff, 0xff],
+            border: [0x20, 0x20, 0x20],
+            dark: true,
+            backdrop: true,
+        };
+        let mica = apply(hwnd.0 as isize, look);
+        // The answer must match the capability probe AND the user's
+        // transparency preference: all three are required.
+        let expected = supports_mica() && transparency_effects_enabled();
+        assert_eq!(
+            mica, expected,
+            "mica={mica} but supports_mica={} and transparency={}",
+            supports_mica(),
+            transparency_effects_enabled()
+        );
+
+        // With backdrop off, apply must always report false regardless of
+        // capability.
+        let no_mica = apply(
+            hwnd.0 as isize,
+            TitleBar {
+                backdrop: false,
+                ..look
+            },
+        );
+        assert!(!no_mica, "backdrop=false must never report mica_active");
     }
 
     /// A minimized window must not be activated: Windows would hand it the
