@@ -282,6 +282,16 @@ fn resolve_command_target(command: &str) -> Option<String> {
 }
 
 fn expand_env_vars(s: &str) -> String {
+    expand_env_vars_impl(s)
+}
+
+/// Public wrapper for the autoruns scanner, which resolves `%VAR%` forms in
+/// the same way the Run-key scan does.
+pub(crate) fn expand_env_vars_pub(s: &str) -> String {
+    expand_env_vars_impl(s)
+}
+
+fn expand_env_vars_impl(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
     while let Some(start) = rest.find('%') {

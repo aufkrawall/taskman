@@ -1392,6 +1392,87 @@ pub struct StartupItem {
     pub impact: StartupImpact,
 }
 
+/// Autostart extensibility-point category for the advanced autoruns view.
+///
+/// Phase 1 covers the registry-based points; Services, Drivers, Scheduled
+/// Tasks, Codecs and Winsock follow in later phases.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AutorunCategory {
+    /// Run keys and Startup folders (the existing Startup tab list).
+    Logon,
+    /// Winlogon values: Userinit, Shell, Notify, GinaDLL, UIHost, System.
+    Winlogon,
+    /// Image File Execution Options (Debugger, GlobalFlag, VerifierDlls, …).
+    IFEO,
+    /// AppInit_DLLs loaded into every GUI process.
+    AppInitDLLs,
+    /// KnownDLLs mappings in the session manager.
+    KnownDLLs,
+    /// LSA authentication/security/notification packages.
+    Lsa,
+    /// Network provider order.
+    NetworkProviders,
+    /// Print monitors and print providers.
+    PrintMonitors,
+    /// Explorer shell extensions: ShellExecuteHooks, ShellServiceObjects, BHOs.
+    Explorer,
+    // Phase 2+: Services, Drivers, ScheduledTasks, Codecs, Winsock.
+}
+
+impl AutorunCategory {
+    /// Stable string key for settings/serialization and the UI category filter.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AutorunCategory::Logon => "logon",
+            AutorunCategory::Winlogon => "winlogon",
+            AutorunCategory::IFEO => "ifeo",
+            AutorunCategory::AppInitDLLs => "appinit_dlls",
+            AutorunCategory::KnownDLLs => "known_dlls",
+            AutorunCategory::Lsa => "lsa",
+            AutorunCategory::NetworkProviders => "network_providers",
+            AutorunCategory::PrintMonitors => "print_monitors",
+            AutorunCategory::Explorer => "explorer",
+        }
+    }
+
+    /// All Phase 1 categories in display order.
+    pub const PHASE1: [AutorunCategory; 9] = [
+        AutorunCategory::Logon,
+        AutorunCategory::Winlogon,
+        AutorunCategory::IFEO,
+        AutorunCategory::AppInitDLLs,
+        AutorunCategory::KnownDLLs,
+        AutorunCategory::Lsa,
+        AutorunCategory::NetworkProviders,
+        AutorunCategory::PrintMonitors,
+        AutorunCategory::Explorer,
+    ];
+}
+
+/// One autostart extensibility-point entry in the advanced autoruns view.
+///
+/// `signature` is the `SignatureStatus` discriminant as a string
+/// (`"Microsoft"`/`"Signed"`/`"Unsigned"`/`"Unknown"`); the platform layer
+/// resolves it through `authenticode::verify_file_signature`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AutorunEntry {
+    /// Stable id within its location, e.g. `ifeo:HKLM\...\IEFO\app.exe:Debugger`.
+    pub id: String,
+    pub category: AutorunCategory,
+    pub name: String,
+    /// Resolved file path behind the entry, when one could be determined.
+    pub path: Option<String>,
+    /// The raw command or value text as stored.
+    pub command: Option<String>,
+    pub publisher: Option<String>,
+    /// `SignatureStatus` as a string; `"Unknown"` while unverified.
+    pub signature: String,
+    pub enabled: bool,
+    /// Registry key or file path the entry was read from.
+    pub location: String,
+    pub description: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum UserSessionState {
     Active,

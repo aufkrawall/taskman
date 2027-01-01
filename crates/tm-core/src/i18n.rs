@@ -1049,6 +1049,28 @@ keys! {
     PropCommand => ["Befehl:", "Command:"],
     PropLocation => ["Speicherort:", "Location:"],
 
+    // ------------------------------------------------ advanced autoruns view
+    AutorunsAdvanced => ["Erweitert", "Advanced"],
+    AutorunsBasic => ["Standard", "Basic"],
+    AutorunsUnavailable => [
+        "Erweiterte Autostart-Ansicht nicht verfügbar: {}",
+        "Advanced autoruns view unavailable: {}"
+    ],
+    AutorunsHideMicrosoft => ["Microsoft-Einträge ausblenden", "Hide Microsoft entries"],
+    AutorunsHideWindows => ["Windows-Einträge ausblenden", "Hide Windows entries"],
+    AutorunsAllCategories => ["Alle Kategorien", "All categories"],
+    AutorunsCategoryLogon => ["Anmeldung (Run-Keys, Autostart-Ordner)", "Logon (Run keys, Startup folders)"],
+    AutorunsCategoryWinlogon => ["Winlogon", "Winlogon"],
+    AutorunsCategoryIFEO => ["IFEO (Image File Execution Options)", "IFEO (Image File Execution Options)"],
+    AutorunsCategoryAppInitDLLs => ["AppInit-DLLs", "AppInit DLLs"],
+    AutorunsCategoryKnownDLLs => ["KnownDLLs", "KnownDLLs"],
+    AutorunsCategoryLsa => ["LSA-Pakete", "LSA packages"],
+    AutorunsCategoryNetworkProviders => ["Netzwerkanbieter", "Network providers"],
+    AutorunsCategoryPrintMonitors => ["Druckmonitore und -anbieter", "Print monitors and providers"],
+    AutorunsCategoryExplorer => ["Explorer-Erweiterungen", "Explorer extensions"],
+    ColCategory => ["Kategorie", "Category"],
+    ColPath => ["Pfad", "Path"],
+
     // ------------------------------------------------ services tab
     ServicesUnavailable => ["Dienste nicht verfügbar: {}", "Services unavailable: {}"],
     ServiceDoneToast => ["ausgeführt", "action completed for"],

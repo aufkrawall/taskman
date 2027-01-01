@@ -1,6 +1,7 @@
 //! Tab implementations.
 
 pub mod app_history;
+pub mod autoruns;
 pub mod connections;
 pub mod details;
 pub mod drivers;

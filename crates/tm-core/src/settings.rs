@@ -356,6 +356,14 @@ pub struct Settings {
     /// Lifecycle of privileged per-file I/O tracing (`on_demand`,
     /// `while_running`, or `always`).
     pub file_io_tracking: FileIoTrackingMode,
+    /// Startup tab shows the advanced autoruns view (all autostart
+    /// extensibility points) instead of the basic Run-key/Startup-folder list.
+    pub startup_advanced_view: bool,
+    /// Advanced autoruns view: hide entries verified as Microsoft-signed.
+    pub autoruns_hide_microsoft: bool,
+    /// Advanced autoruns view: hide entries whose image lives under the
+    /// Windows directory.
+    pub autoruns_hide_windows: bool,
 }
 
 impl Default for Settings {
@@ -410,6 +418,9 @@ impl Default for Settings {
             taskbar_color_mode: TaskbarColorMode::Auto,
             taskbar_custom_color: [255, 255, 255],
             file_io_tracking: FileIoTrackingMode::default(),
+            startup_advanced_view: false,
+            autoruns_hide_microsoft: true,
+            autoruns_hide_windows: true,
         }
     }
 }
@@ -1043,6 +1054,9 @@ impl Settings {
                 .unwrap_or(false);
         s.close_to_tray = b("general", "close_to_tray", s.close_to_tray);
         s.start_with_windows = b("general", "start_with_windows", s.start_with_windows);
+        s.startup_advanced_view = b("general", "startup_advanced_view", s.startup_advanced_view);
+        s.autoruns_hide_microsoft = b("general", "autoruns_hide_microsoft", s.autoruns_hide_microsoft);
+        s.autoruns_hide_windows = b("general", "autoruns_hide_windows", s.autoruns_hide_windows);
         if let Some(v) = get("general", "text_smoothing").and_then(|v| TextSmoothing::from_cfg(v)) {
             s.text_smoothing = v;
         }
@@ -1299,6 +1313,18 @@ impl Settings {
             ("close_to_tray", self.close_to_tray.to_string()),
             ("start_with_windows", self.start_with_windows.to_string()),
             ("start_elevated", self.start_elevated.to_string()),
+            (
+                "startup_advanced_view",
+                self.startup_advanced_view.to_string(),
+            ),
+            (
+                "autoruns_hide_microsoft",
+                self.autoruns_hide_microsoft.to_string(),
+            ),
+            (
+                "autoruns_hide_windows",
+                self.autoruns_hide_windows.to_string(),
+            ),
             ("text_smoothing", self.text_smoothing.as_cfg().to_string()),
             ("render_mode", self.render_mode.as_cfg().to_string()),
             (

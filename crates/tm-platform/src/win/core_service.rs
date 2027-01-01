@@ -1101,6 +1101,10 @@ impl PlatformActions for BrokeredActions {
         self.local.list_startup()
     }
 
+    fn list_autoruns(&self) -> Result<Vec<tm_core::model::AutorunEntry>> {
+        self.local.list_autoruns()
+    }
+
     fn set_startup_enabled(&self, item_id: &str, location: &str, enabled: bool) -> Result<()> {
         self.local.set_startup_enabled(item_id, location, enabled)
     }
