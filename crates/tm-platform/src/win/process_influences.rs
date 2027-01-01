@@ -14,11 +14,15 @@ use tm_core::model::{InfluenceReason, ModuleProvenance};
 use super::authenticode::{SignatureStatus, verify_file_signature};
 use super::win32::registry::{self, LOCAL_MACHINE};
 
-/// The AppInit_DLLs registry value (REG_MULTI_SZ) under the Windows NT
-/// CurrentVersion key. DLLs listed here load into every GUI process that
-/// does not opt out.
+/// The AppInit_DLLs registry key under Windows NT CurrentVersion, in both
+/// the native and the 32-bit (WOW6432Node) view. DLLs listed here load into
+/// every GUI process that does not opt out — but only while the
+/// LoadAppInit_DLLs gate value is 1.
 const APPINIT_KEY: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Windows";
+const APPINIT_KEY_WOW64: &str =
+    r"SOFTWARE\WOW6432Node\Microsoft\Windows NT\CurrentVersion\Windows";
 const APPINIT_VALUE: &str = "AppInit_DLLs";
+const APPINIT_GATE_VALUE: &str = "LoadAppInit_DLLs";
 
 /// The Image File Execution Options root. Each subkey named after an
 /// executable can carry a Debugger, VerifierDlls, GlobalFlag, or
@@ -26,22 +30,55 @@ const APPINIT_VALUE: &str = "AppInit_DLLs";
 const IFEO_ROOT: &str =
     r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options";
 
-/// Read the AppInit_DLLs list. Returns an empty list when the value is
-/// absent, unreadable, or empty — an absent AppInit value means no DLL is
-/// injected through it, which is the common case.
+/// Read the AppInit_DLLs list: the DLLs that load into every GUI process
+/// that does not opt out. Returns an empty list when the mechanism is
+/// disabled (LoadAppInit_DLLs is not 1), the value is absent, unreadable,
+/// or empty — an absent or gated-off AppInit value means no DLL is injected
+/// through it, which is the common case. Both registry views are read:
+/// 32-bit processes load from the WOW6432Node key on 64-bit Windows.
+///
+/// The value is a single REG_SZ holding the DLL paths separated by commas
+/// and/or whitespace, not a REG_MULTI_SZ.
 pub fn read_appinit_dlls() -> Vec<String> {
-    let Ok(key) = LOCAL_MACHINE.open(APPINIT_KEY) else {
-        return Vec::new();
-    };
-    let Ok(value) = key.get_value(APPINIT_VALUE) else {
-        return Vec::new();
-    };
-    Vec::<String>::try_from(value).unwrap_or_default()
+    let mut dlls: Vec<String> = Vec::new();
+    for key_path in [APPINIT_KEY, APPINIT_KEY_WOW64] {
+        // The mechanism is inert unless its gate value is exactly 1.
+        if registry::dword(LOCAL_MACHINE, key_path, APPINIT_GATE_VALUE) != Some(1) {
+            continue;
+        }
+        let registry::Text::Text(value) = registry::text(LOCAL_MACHINE, key_path, APPINIT_VALUE)
+        else {
+            continue;
+        };
+        for dll in split_appinit_dlls(&value) {
+            // The same DLL can be listed in both registry views.
+            if !dlls.iter().any(|known| known.eq_ignore_ascii_case(&dll)) {
+                dlls.push(dll);
+            }
+        }
+    }
+    dlls
+}
+
+/// Split an AppInit_DLLs REG_SZ value into its DLL paths: entries are
+/// separated by commas and/or whitespace.
+fn split_appinit_dlls(value: &str) -> Vec<String> {
+    value
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|part| !part.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 /// Read the IFEO entry for one executable name (e.g. `"notepad.exe"`).
-/// Returns `None` when no IFEO subkey exists for that name.
+/// Returns `None` when the name is not a plain executable name, no IFEO
+/// subkey exists for it, or the subkey carries none of the tracked values.
 pub fn read_ifeo_entry(exe_name: &str) -> Option<tm_core::model::IfeoEntry> {
+    // The name is interpolated into a registry path: a path separator
+    // would escape the IFEO root and read a different key.
+    if exe_name.is_empty() || exe_name.contains(['\\', '/']) {
+        return None;
+    }
     let path = format!("{IFEO_ROOT}\\{exe_name}");
     // Open once to test existence; the value reads below re-open by path.
     LOCAL_MACHINE.open(&path).ok()?;
@@ -49,13 +86,44 @@ pub fn read_ifeo_entry(exe_name: &str) -> Option<tm_core::model::IfeoEntry> {
         registry::Text::Text(value) => Some(value),
         _ => None,
     };
-    Some(tm_core::model::IfeoEntry {
+    let entry = tm_core::model::IfeoEntry {
         exe_name: exe_name.to_string(),
         debugger: read_text("Debugger"),
         global_flag: registry::dword(LOCAL_MACHINE, &path, "GlobalFlag"),
         verifier_dlls: read_text("VerifierDlls"),
-        mitigation_options: read_text("MitigationOptions"),
-    })
+        // MitigationOptions is a REG_QWORD bitmask, not text; format it
+        // the way the GlobalFlag display does.
+        mitigation_options: registry::qword(LOCAL_MACHINE, &path, "MitigationOptions")
+            .map(|bits| format!("{bits:#x}")),
+    };
+    // A subkey with none of the tracked values is not an influence.
+    (entry.debugger.is_some()
+        || entry.global_flag.is_some()
+        || entry.verifier_dlls.is_some()
+        || entry.mitigation_options.is_some())
+    .then_some(entry)
+}
+
+/// Case-insensitive component-wise prefix check for Windows paths: `path`
+/// sits under `root` when every component of `root` equals the
+/// corresponding component of `path`, ignoring ASCII case.
+/// `Path::starts_with` compares component bytes and is case-SENSITIVE —
+/// with %SystemRoot% commonly `C:\WINDOWS` and module paths
+/// `C:\Windows\System32\...`, every Microsoft DLL was falsely flagged.
+fn path_starts_with_ignore_case(path: &Path, root: &Path) -> bool {
+    let mut components = path.components();
+    for root_component in root.components() {
+        let Some(component) = components.next() else {
+            return false;
+        };
+        if !component
+            .as_os_str()
+            .eq_ignore_ascii_case(root_component.as_os_str())
+        {
+            return false;
+        }
+    }
+    true
 }
 
 /// Whether `path` sits under the Windows directory (%SystemRoot%).
@@ -63,16 +131,16 @@ fn is_under_system_root(path: &Path) -> bool {
     let Ok(root) = std::env::var("SystemRoot") else {
         return false;
     };
-    let root = Path::new(&root);
-    path.starts_with(root)
+    path_starts_with_ignore_case(path, Path::new(&root))
 }
 
-/// Whether `path` sits under `dir` (case-insensitive, component-wise).
+/// Whether `path` sits under the directory containing `dir` (the target's
+/// executable path), case-insensitive and component-wise.
 fn is_under_directory(path: &Path, dir: &Path) -> bool {
     let Some(parent) = dir.parent() else {
         return false;
     };
-    path.starts_with(parent)
+    path_starts_with_ignore_case(path, parent)
 }
 
 /// Whether `path` is in a shared runtime location: Program Files\Common
@@ -149,7 +217,7 @@ pub const ORIGIN_THREADS_UNKNOWN: usize = usize::MAX;
 ///
 /// `origin_thread_count` is the number of threads whose start address lies
 /// inside this module. Zero is a classic injected-hook signal: the DLL
-executes on threads that were already running. [`ORIGIN_THREADS_UNKNOWN`]
+/// executes on threads that were already running. [`ORIGIN_THREADS_UNKNOWN`]
 /// skips the check entirely.
 pub fn classify_module(
     proc_path: &Path,
@@ -474,5 +542,87 @@ mod tests {
         assert!(!ModuleProvenance::AppOwned.is_external());
         assert!(!ModuleProvenance::System.is_external());
         assert!(!ModuleProvenance::SharedRuntime.is_external());
+    }
+
+    #[test]
+    fn path_prefix_match_ignores_case() {
+        // %SystemRoot% is commonly C:\WINDOWS while module paths use
+        // C:\Windows\System32 — the prefix check must not depend on case.
+        assert!(path_starts_with_ignore_case(
+            &p(r"C:\Windows\System32\kernel32.dll"),
+            &p(r"C:\WINDOWS")
+        ));
+        assert!(path_starts_with_ignore_case(
+            &p(r"c:\windows\system32\kernel32.dll"),
+            &p(r"C:\Windows")
+        ));
+        // Component-wise: a sibling directory sharing a string prefix is
+        // NOT under the root, and neither is a different drive.
+        assert!(!path_starts_with_ignore_case(
+            &p(r"C:\WindowsOld\kernel32.dll"),
+            &p(r"C:\Windows")
+        ));
+        assert!(!path_starts_with_ignore_case(
+            &p(r"D:\Windows\System32\kernel32.dll"),
+            &p(r"C:\Windows")
+        ));
+        // A root deeper than the path cannot match.
+        assert!(!path_starts_with_ignore_case(
+            &p(r"C:\Windows"),
+            &p(r"C:\Windows\System32")
+        ));
+    }
+
+    #[test]
+    fn app_directory_prefix_ignores_case() {
+        let proc = p(r"C:\Apps\MyApp\myapp.exe");
+        assert!(is_under_directory(&p(r"c:\apps\myapp\helper.dll"), &proc));
+        assert!(is_under_directory(
+            &p(r"C:\APPS\MYAPP\plugins\plugin.dll"),
+            &proc
+        ));
+        assert!(!is_under_directory(&p(r"C:\Apps\MyAppX\helper.dll"), &proc));
+        assert!(!is_under_directory(&p(r"D:\Apps\MyApp\helper.dll"), &proc));
+    }
+
+    #[test]
+    fn system_root_classification_ignores_case() {
+        // A Microsoft-signed module under %SystemRoot% is System whatever
+        // case the enumerated path uses; before the case-insensitive prefix
+        // check it fell through to InjectedOrExternal.
+        let proc = p(r"C:\Apps\MyApp\myapp.exe");
+        let module = p(r"c:\windows\system32\kernel32.dll");
+        let result = classify_module(&proc, &module, SignatureStatus::Microsoft, 5, &[]);
+        assert_eq!(result, ModuleProvenance::System);
+    }
+
+    #[test]
+    fn appinit_value_splits_on_commas_and_whitespace() {
+        assert_eq!(
+            split_appinit_dlls(r"C:\Tools\hook.dll, C:\Tools\other.dll"),
+            [r"C:\Tools\hook.dll", r"C:\Tools\other.dll"]
+        );
+        assert_eq!(
+            split_appinit_dlls(r"C:\Tools\hook.dll C:\Tools\other.dll"),
+            [r"C:\Tools\hook.dll", r"C:\Tools\other.dll"]
+        );
+        assert_eq!(
+            split_appinit_dlls("C:\\Tools\\hook.dll,\tC:\\Tools\\other.dll"),
+            [r"C:\Tools\hook.dll", r"C:\Tools\other.dll"]
+        );
+        assert!(split_appinit_dlls("").is_empty());
+        assert!(split_appinit_dlls(" , ").is_empty());
+    }
+
+    #[test]
+    fn ifeo_rejects_names_with_path_separators() {
+        // A separator would escape the IFEO root and read a different key;
+        // these return None before any registry access.
+        assert!(read_ifeo_entry(r"sub\key").is_none());
+        assert!(read_ifeo_entry("sub/key").is_none());
+        assert!(read_ifeo_entry(r"..\..\Evil").is_none());
+        assert!(read_ifeo_entry("").is_none());
+        // A plain name with no IFEO subkey is also None.
+        assert!(read_ifeo_entry("taskman-no-such-exe-xyz123.exe").is_none());
     }
 }

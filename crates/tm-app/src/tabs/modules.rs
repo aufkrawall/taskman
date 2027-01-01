@@ -15,6 +15,8 @@
 
 use eframe::egui;
 use std::cmp::Ordering;
+#[cfg(target_os = "windows")]
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -24,6 +26,8 @@ use tm_core::model::{InfluenceReason, ModuleProvenance};
 use tm_platform::actions::{
     MODULE_UNLOAD_SINGLE_RELEASE_MARKER, PlatformActions, ProcessModule, ProcessModuleCodeWindow,
 };
+#[cfg(target_os = "windows")]
+use tm_platform::win::authenticode::SignatureStatus;
 
 use crate::app::{InFlight, ProcessIdentity, TaskManApp};
 use crate::search;
@@ -328,6 +332,12 @@ pub struct State {
     /// AppInit_DLLs registry entries, cached once per dialog.
     #[cfg(target_os = "windows")]
     appinit_dlls: Vec<String>,
+    /// Authenticode signature per module path (lowercased), verified by the
+    /// background refresh thread when the module list completes. The UI
+    /// thread only reads this cache — WinVerifyTrust and the per-call file
+    /// stat must never run on it (see [`cache_module_signatures`]).
+    #[cfg(target_os = "windows")]
+    signatures: Arc<Mutex<HashMap<String, SignatureStatus>>>,
     /// Whether externally-injected modules are pinned to the top of the list.
     pin_external: bool,
 }
@@ -395,6 +405,8 @@ impl State {
             proc_exe_path,
             #[cfg(target_os = "windows")]
             appinit_dlls,
+            #[cfg(target_os = "windows")]
+            signatures: Arc::new(Mutex::new(HashMap::new())),
             pin_external: true,
         }
     }
@@ -492,6 +504,30 @@ fn merge_fetch(load: &mut LoadState, result: Result<Vec<ProcessModule>, String>)
     }
 }
 
+/// Verify every module's Authenticode signature and record the statuses in
+/// the page's cache, keyed by lowercased path. Runs on the background
+/// refresh thread BEFORE the list is published: `visible_modules` used to
+/// call `verify_file_signature` for 150-300 DLLs on every frame — each call
+/// stats the file even on a process-wide cache hit — and froze the GUI.
+/// Entries for modules that left the list are pruned so the cache stays
+/// bounded.
+#[cfg(target_os = "windows")]
+fn cache_module_signatures(
+    modules: &[ProcessModule],
+    signatures: &Arc<Mutex<HashMap<String, SignatureStatus>>>,
+) {
+    let current: HashSet<String> = modules
+        .iter()
+        .map(|module| module.path.to_ascii_lowercase())
+        .collect();
+    let mut cache = tm_core::sync::lock(signatures);
+    for module in modules {
+        let status = tm_platform::win::authenticode::verify_file_signature(&module.path);
+        cache.insert(module.path.to_ascii_lowercase(), status);
+    }
+    cache.retain(|path, _| current.contains(path));
+}
+
 fn begin_fetch(
     state: &mut State,
     actions: Arc<dyn PlatformActions>,
@@ -513,6 +549,8 @@ fn begin_fetch(
     let identity = state.identity.clone();
     let in_flight = state.fetch.clone();
     let wake = ctx.clone();
+    #[cfg(target_os = "windows")]
+    let signatures = state.signatures.clone();
     let spawned = std::thread::Builder::new()
         .name("tm-modules".into())
         .spawn(move || {
@@ -521,6 +559,12 @@ fn begin_fetch(
                 .list_process_modules(identity.pid, identity.start_epoch_s)
                 .map_err(|error| error.to_string());
             let ok = result.is_ok();
+            // Verify the signatures here, on the background thread, before
+            // the list is published: the UI thread only reads the cache.
+            #[cfg(target_os = "windows")]
+            if let Ok(modules) = &result {
+                cache_module_signatures(modules, &signatures);
+            }
             // The sample request performs its own identity-bound module read.
             // Do not issue a second broker query while the inventory is still
             // pending or unavailable (notably the first csrss rundown).
@@ -641,6 +685,8 @@ fn begin_unload(app: &TaskManApp, state: &mut State, module: ProcessModule, ctx:
     let toasts = app.shared.toasts.clone();
     let wake = ctx.clone();
     let module_name = module.name.clone();
+    #[cfg(target_os = "windows")]
+    let signatures = state.signatures.clone();
     let spawned = std::thread::Builder::new()
         .name("tm-module-unload".into())
         .spawn(move || {
@@ -676,6 +722,8 @@ fn begin_unload(app: &TaskManApp, state: &mut State, module: ProcessModule, ctx:
                                     candidate.base_address == module.base_address
                                         && candidate.path.eq_ignore_ascii_case(&module.path)
                                 });
+                                #[cfg(target_os = "windows")]
+                                cache_module_signatures(&modules, &signatures);
                                 *tm_core::sync::lock(&load) = LoadState::Ready(modules);
                                 observed_still_mapped = Some(still_mapped);
                             }
@@ -700,6 +748,8 @@ fn begin_unload(app: &TaskManApp, state: &mut State, module: ProcessModule, ctx:
                             candidate.base_address == module.base_address
                                 && candidate.path.eq_ignore_ascii_case(&module.path)
                         });
+                        #[cfg(target_os = "windows")]
+                        cache_module_signatures(&modules, &signatures);
                         *tm_core::sync::lock(&load) = LoadState::Ready(modules);
                         observed_still_mapped = Some(still_mapped);
                         if !still_mapped {
@@ -767,16 +817,21 @@ struct Row {
 }
 
 /// Compute the provenance of one module. Windows only: the classifier needs
-/// Authenticode signatures and the AppInit_DLLs registry value.
+/// Authenticode signatures and the AppInit_DLLs registry value. The signature
+/// is read from the cache the background refresh thread fills when the module
+/// list completes ([`cache_module_signatures`]); a module still waiting for
+/// its verification renders as unavailable, never with a fabricated status.
 #[cfg(target_os = "windows")]
 fn module_provenance(
     state: &State,
     module: &ProcessModule,
     origin_thread_count: usize,
 ) -> Option<ModuleProvenance> {
+    let signature = tm_core::sync::lock(&state.signatures)
+        .get(&module.path.to_ascii_lowercase())
+        .copied()?;
     let proc_path = std::path::Path::new(&state.proc_exe_path);
     let module_path = std::path::Path::new(&module.path);
-    let signature = tm_platform::win::authenticode::verify_file_signature(&module.path);
     Some(tm_platform::win::process_influences::classify_module(
         proc_path,
         module_path,
@@ -830,6 +885,31 @@ fn provenance_rank(provenance: &Option<ModuleProvenance>) -> u8 {
     }
 }
 
+/// The origin-thread count to classify a module with. A zero count is only
+/// a real NoOriginThreads signal when every start address is known: with
+/// incomplete evidence an unreadable start address might lie inside the
+/// module, so `Some((0, true))` maps to ORIGIN_THREADS_UNKNOWN (usize::MAX)
+/// and the reason is skipped rather than falsely raised. On non-Windows the
+/// value is ignored (provenance is None).
+fn origin_count_for_classification(threads: Option<(usize, bool)>) -> usize {
+    match threads {
+        Some((0, true)) | None => usize::MAX,
+        Some((count, _)) => count,
+    }
+}
+
+/// Pin externally-injected modules to the top regardless of sort order.
+/// Stable: within the pinned and the unpinned group the sorted order is
+/// preserved.
+fn pin_external_first(rows: &mut [Row]) {
+    rows.sort_by_key(|row| {
+        !matches!(
+            row.provenance,
+            Some(ModuleProvenance::InjectedOrExternal { .. })
+        )
+    });
+}
+
 fn visible_modules(
     state: &State,
     modules: &[ProcessModule],
@@ -842,10 +922,7 @@ fn visible_modules(
         .filter(|module| module_matches_filter(module, &needle))
         .map(|module| {
             let (threads, activity) = module_activity(module, threads);
-            // When thread evidence is unavailable, pass ORIGIN_THREADS_UNKNOWN
-            // so NoOriginThreads is skipped rather than falsely raised.
-            // On non-Windows the value is ignored (provenance is None).
-            let origin_count = threads.map(|(count, _)| count).unwrap_or(usize::MAX);
+            let origin_count = origin_count_for_classification(threads);
             let provenance = module_provenance(state, module, origin_count);
             Row {
                 module: module.clone(),
@@ -859,12 +936,7 @@ fn visible_modules(
     rows.sort_by(|a, b| tablekit::directed(compare_rows(a, b, state.sort), state.ascending));
     // Pin externally-injected modules to the top regardless of sort order.
     if state.pin_external {
-        rows.sort_by_key(|row| {
-            !matches!(
-                row.provenance,
-                Some(ModuleProvenance::InjectedOrExternal { .. })
-            )
-        });
+        pin_external_first(&mut rows);
     }
     rows
 }
@@ -1255,11 +1327,19 @@ pub fn show(
                         );
                         let (rect, response) = table.row(ui, pal, selected, module.base_address);
                         // Purple highlighting for externally-injected modules:
-                        // a left accent bar plus a subtle row tint, painted
-                        // after the selection/hover fill so both stay visible.
+                        // a left accent bar plus a row tint. The tint is
+                        // translucent and painted after the selection/hover
+                        // fill so both stay visible — an opaque tint would
+                        // hide the selection completely.
                         if is_external {
                             let painter = ui.painter_at(rect);
-                            painter.rect_filled(rect, 0.0, pal.injected_bg);
+                            let tint = egui::Color32::from_rgba_unmultiplied(
+                                pal.injected_bg.r(),
+                                pal.injected_bg.g(),
+                                pal.injected_bg.b(),
+                                0x66,
+                            );
+                            painter.rect_filled(rect, 0.0, tint);
                             let pill_h = (rect.height() - 8.0).max(4.0);
                             let pill = egui::Rect::from_min_size(
                                 egui::pos2(rect.left(), rect.center().y - pill_h * 0.5),
@@ -1936,15 +2016,73 @@ mod tests {
 
     #[test]
     fn pin_external_sorts_injected_modules_first() {
+        let external = || {
+            Some(ModuleProvenance::InjectedOrExternal {
+                reasons: vec![],
+                source_process: None,
+            })
+        };
+        let row = |name: &str, base: u64, provenance: Option<ModuleProvenance>| Row {
+            module: module(name, base, 1),
+            threads: None,
+            activity: ModuleActivity::NoThreads,
+            code_samples: None,
+            provenance,
+        };
+        let mut rows = vec![
+            row("system.dll", 1, Some(ModuleProvenance::System)),
+            row("injected.dll", 2, external()),
+            row("app.dll", 3, Some(ModuleProvenance::AppOwned)),
+            row("hook.dll", 4, external()),
+            row("shared.dll", 5, Some(ModuleProvenance::SharedRuntime)),
+            row("unknown.dll", 6, None),
+        ];
+        pin_external_first(&mut rows);
+        // External modules come first; within each group the input order is
+        // preserved (the sort is stable), and None provenance is not pinned.
+        let names: Vec<&str> = rows.iter().map(|row| row.module.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "injected.dll",
+                "hook.dll",
+                "system.dll",
+                "app.dll",
+                "shared.dll",
+                "unknown.dll",
+            ]
+        );
+    }
+
+    #[test]
+    fn origin_count_zero_with_incomplete_evidence_is_unknown() {
+        // Complete evidence: a real zero, so NoOriginThreads may fire.
+        assert_eq!(origin_count_for_classification(Some((0, false))), 0);
+        // Incomplete evidence: an unreadable start address might lie inside
+        // the module — zero proves nothing and must not raise the reason.
+        assert_eq!(
+            origin_count_for_classification(Some((0, true))),
+            usize::MAX
+        );
+        // No evidence at all: also unknown.
+        assert_eq!(origin_count_for_classification(None), usize::MAX);
+        // A positive lower bound stays a positive count either way.
+        assert_eq!(origin_count_for_classification(Some((3, true))), 3);
+        assert_eq!(origin_count_for_classification(Some((3, false))), 3);
+    }
+
+    #[test]
+    fn visible_modules_without_cached_signatures_keeps_sort_order() {
+        // With no signatures cached (the state every fresh page and every
+        // test starts in), no row has provenance, so pinning changes nothing
+        // on any platform: the name-sorted order is kept.
         let mut state = test_state(1, None, "target.exe");
         state.pin_external = true;
         let modules = vec![
-            module("system.dll", 1, 1),
-            module("injected.dll", 2, 2),
-            module("app.dll", 3, 3),
+            module("b.dll", 2, 2),
+            module("a.dll", 1, 1),
+            module("c.dll", 3, 3),
         ];
-        // Without provenance (non-Windows classifier returns None), pin-to-top
-        // is a no-op: all rows have None provenance and keep sort order.
         let rows = visible_modules(
             &state,
             &modules,
@@ -1954,18 +2092,57 @@ mod tests {
             },
             &CodeSamplesState::Loading,
         );
-        assert_eq!(rows.len(), 3);
-        // Pinned or not, the sort is stable and complete.
+        let names: Vec<&str> = rows.iter().map(|row| row.module.name.as_str()).collect();
+        assert_eq!(names, ["a.dll", "b.dll", "c.dll"]);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn pin_external_wiring_reorders_verified_rows() {
+        let mut state = test_state(1, None, "target.exe");
+        // Fill the signature cache exactly like the background refresh
+        // thread would after listing these modules.
+        {
+            let mut cache = tm_core::sync::lock(&state.signatures);
+            cache.insert(
+                r"c:\test\app.dll".to_string(),
+                SignatureStatus::Signed,
+            );
+            cache.insert(
+                r"d:\evil\hook.dll".to_string(),
+                SignatureStatus::Unsigned,
+            );
+        }
+        let app_module = ProcessModule {
+            name: "app.dll".into(),
+            path: r"C:\Test\app.dll".into(),
+            base_address: 1,
+            size_bytes: 1,
+        };
+        let hook_module = ProcessModule {
+            name: "hook.dll".into(),
+            path: r"D:\Evil\hook.dll".into(),
+            base_address: 2,
+            size_bytes: 1,
+        };
+        let modules = vec![app_module, hook_module];
+        let evidence = ThreadEvidence::Ready {
+            rows: &[],
+            sampled_at: Instant::now(),
+        };
+        // Name sort alone puts app.dll first.
         state.pin_external = false;
-        let rows_unpinned = visible_modules(
-            &state,
-            &modules,
-            ThreadEvidence::Ready {
-                rows: &[],
-                sampled_at: Instant::now(),
-            },
-            &CodeSamplesState::Loading,
-        );
-        assert_eq!(rows_unpinned.len(), 3);
+        let rows = visible_modules(&state, &modules, evidence, &CodeSamplesState::Loading);
+        assert_eq!(rows[0].module.name, "app.dll");
+        // With pinning, the external hook.dll comes first.
+        state.pin_external = true;
+        let rows = visible_modules(&state, &modules, evidence, &CodeSamplesState::Loading);
+        assert_eq!(rows[0].module.name, "hook.dll");
+        assert_eq!(rows[1].module.name, "app.dll");
+        assert!(matches!(
+            rows[0].provenance,
+            Some(ModuleProvenance::InjectedOrExternal { .. })
+        ));
+        assert_eq!(rows[1].provenance, Some(ModuleProvenance::AppOwned));
     }
 }
