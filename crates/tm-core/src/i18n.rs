@@ -1118,7 +1118,7 @@ keys! {
     AutorunsCategoryCodecs => ["Codecs", "Codecs"],
     AutorunsCategoryWinsock => ["Winsock-Anbieter (LSP)", "Winsock providers (LSP)"],
     ColCategory => ["Kategorie", "Category"],
-    AutorunsDescIfecDebugger => [
+    AutorunsDescIfeoDebugger => [
         "IFEO-Debugger-Hijack: Dieser Befehl wird anstelle des Programms ausgeführt",
         "IFEO Debugger hijack: this command runs instead of the image"
     ],

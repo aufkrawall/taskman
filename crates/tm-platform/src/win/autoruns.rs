@@ -424,7 +424,7 @@ fn scan_ifeo(win_dir: &str, out: &mut Vec<AutorunEntry>) {
                 enabled: true,
                 location: location.clone(),
                 description: Some(description.unwrap_or_else(|| {
-                    i18n::tr(K::AutorunsDescIfecDebugger).to_string()
+                    i18n::tr(K::AutorunsDescIfeoDebugger).to_string()
                 })),
             });
         }
@@ -454,10 +454,11 @@ fn scan_ifeo(win_dir: &str, out: &mut Vec<AutorunEntry>) {
             }
         }
 
-        // GlobalFlag / MitigationOptions / UseFilter: DWORD flags, shown as
-        // one entry per image when any of them is set.
+        // GlobalFlag / MitigationOptions / UseFilter: numeric flags, shown as
+        // one entry per image when any of them is set. MitigationOptions is a
+        // REG_QWORD bitmask, not text.
         let global_flag = read_dword(&key, "GlobalFlag");
-        let mitigation = read_text(&key, "MitigationOptions");
+        let mitigation = registry::qword(LOCAL_MACHINE, &subkey, "MitigationOptions");
         let use_filter = read_dword(&key, "UseFilter");
         if global_flag.is_some() || mitigation.is_some() || use_filter.is_some() {
             let mut flags = Vec::new();
@@ -465,7 +466,7 @@ fn scan_ifeo(win_dir: &str, out: &mut Vec<AutorunEntry>) {
                 flags.push(format!("GlobalFlag=0x{flag:x}"));
             }
             if let Some(m) = mitigation {
-                flags.push(format!("MitigationOptions={m}"));
+                flags.push(format!("MitigationOptions=0x{m:x}"));
             }
             if let Some(f) = use_filter {
                 flags.push(format!("UseFilter={f}"));
@@ -536,7 +537,7 @@ fn scan_appinit(win_dir: &str, out: &mut Vec<AutorunEntry>) {
 /// `DllDirectory32` values name search directories, not DLL mappings, and are
 /// skipped.
 fn scan_known_dlls(win_dir: &str, out: &mut Vec<AutorunEntry>) {
-    let system32 = format!(r"{win_dir}\System32").to_ascii_lowercase();
+    let system32 = format!(r"{win_dir}\System32\").to_ascii_lowercase();
     for (name, path_text) in enum_values(LOCAL_MACHINE, KNOWN_DLLS_KEY) {
         // DllDirectory/DllDirectory32 are search-path values, not DLL mappings.
         if name.eq_ignore_ascii_case("DllDirectory") || name.eq_ignore_ascii_case("DllDirectory32") {
@@ -1284,14 +1285,17 @@ fn scan_codecs(win_dir: &str, out: &mut Vec<AutorunEntry>) {
 }
 
 /// Winsock LSPs: the protocol and namespace catalogs under
-/// `HKLM\SYSTEM\CurrentControlSet\Services\WinSock2\Parameters` hold binary
-/// `PackedCatalogItem` values, one per numbered subkey. Both the 32-bit
-/// (`Catalog_Entries`) and 64-bit (`Catalog_Entries64`) catalogs are scanned.
+/// `HKLM\SYSTEM\CurrentControlSet\Services\WinSock2\Parameters`. Both the
+/// 32-bit (`Catalog_Entries`) and 64-bit (`Catalog_Entries64`) catalogs are
+/// scanned.
 ///
-/// Each `PackedCatalogItem` blob starts with a 260-byte ANSI `LibraryPath`
-/// (the provider DLL path as `char[MAX_PATH]`), followed by a fixed-layout
-/// structure: `WSAPROTOCOL_INFOW` for the protocol catalog, `WSANAMESPACE_INFOW`
-/// for the namespace catalog.
+/// The two catalog kinds store entries differently. The protocol catalog
+/// (`Protocol_Catalog9`) holds a binary `PackedCatalogItem` value per numbered
+/// subkey: a 260-byte ANSI `LibraryPath` (the provider DLL path as
+/// `char[MAX_PATH]`) followed by a `WSAPROTOCOL_INFOW` structure. The namespace
+/// catalog (`NameSpace_Catalog5`) instead stores plain named values on each
+/// numbered subkey: `LibraryPath` (REG_EXPAND_SZ/REG_SZ), `DisplayString`
+/// (REG_SZ) and `Enabled` (REG_DWORD).
 fn scan_winsock(win_dir: &str, out: &mut Vec<AutorunEntry>) {
     for (base_key, kind, is_protocol) in [
         (WINSOCK_PROTOCOL_CATALOG_KEY, "Protocol", true),
@@ -1304,21 +1308,33 @@ fn scan_winsock(win_dir: &str, out: &mut Vec<AutorunEntry>) {
             let Ok(key) = LOCAL_MACHINE.open(&subkey) else {
                 continue;
             };
-            let Some(blob) = read_binary(&key, "PackedCatalogItem") else {
-                continue;
-            };
-            let Some(parsed) = parse_packed_catalog_item(&blob, is_protocol) else {
-                continue;
+            // Protocol catalogs carry a binary PackedCatalogItem blob;
+            // namespace catalogs carry the named values on the subkey itself.
+            let (dll_path, display_name, enabled) = if is_protocol {
+                let Some(blob) = read_binary(&key, "PackedCatalogItem") else {
+                    continue;
+                };
+                let Some(parsed) = parse_packed_catalog_item(&blob, is_protocol) else {
+                    continue;
+                };
+                (parsed.dll_path, parsed.name, true)
+            } else {
+                let dll_path = read_text(&key, "LibraryPath");
+                let display_name = read_text(&key, "DisplayString");
+                let enabled = read_dword(&key, "Enabled").is_none_or(|v| v != 0);
+                if dll_path.is_none() && display_name.is_none() {
+                    continue;
+                }
+                (dll_path, display_name, enabled)
             };
 
-            // The provider DLL path: try the embedded string first, then
-            // fall back to the provider's service key via the catalog entry ID.
-            let path = parsed
-                .dll_path
+            // The provider DLL path: try the stored string first, then the
+            // expanded form if it points at a real local file.
+            let path = dll_path
                 .as_deref()
                 .and_then(|p| resolve_image_path(p, win_dir))
                 .or_else(|| {
-                    parsed.dll_path.as_deref().and_then(|p| {
+                    dll_path.as_deref().and_then(|p| {
                         let expanded = expand_system_root(&expand_env_vars(p), win_dir);
                         (authenticode::is_local_path(&expanded)
                             && std::path::Path::new(&expanded).exists())
@@ -1331,20 +1347,18 @@ fn scan_winsock(win_dir: &str, out: &mut Vec<AutorunEntry>) {
                 .map(probe_meta)
                 .unwrap_or((None, None, signature_str(SignatureStatus::Unknown)));
 
-            let display_name = parsed
-                .name
-                .clone()
-                .unwrap_or_else(|| format!("{kind} entry {subkey_name}"));
+            let display_name =
+                display_name.unwrap_or_else(|| format!("{kind} entry {subkey_name}"));
 
             out.push(AutorunEntry {
                 id: format!("winsock:{subkey}"),
                 category: AutorunCategory::Winsock,
                 name: format!("{kind}: {display_name}"),
                 path,
-                command: parsed.dll_path,
+                command: dll_path,
                 publisher,
                 signature,
-                enabled: true,
+                enabled,
                 location: format!(r"HKLM\{subkey}"),
                 description,
             });
@@ -1554,7 +1568,7 @@ fn scan_explorer_extra(win_dir: &str, out: &mut Vec<AutorunEntry>) {
                 .unwrap_or((None, None, signature_str(SignatureStatus::Unknown)));
             let name = clsid_display_name(&clsid).unwrap_or_else(|| clsid.clone());
             out.push(AutorunEntry {
-                id: format!("explorer:{base_key}:{clsid}"),
+                id: format!("explorer:{base_key}:{subkey_name}"),
                 category: AutorunCategory::Explorer,
                 name: format!("{kind}: {name}"),
                 path,
@@ -1567,7 +1581,9 @@ fn scan_explorer_extra(win_dir: &str, out: &mut Vec<AutorunEntry>) {
             });
         }
     }
-}------------------------------------------------------------- entry point
+}
+
+// ------------------------------------------------------------------ entry point
 
 /// Scan every autostart extensibility point and return all entries, sorted by
 /// category then name. The `Logon` category comes from the existing
@@ -1760,7 +1776,10 @@ mod tests {
             Some(r"C:\Vendor\app.exe --silent")
         );
         let desc = entry.description.as_deref().unwrap_or("");
-        assert!(desc.contains("Author: TEST\\Admin"), "description: {desc}");
+        assert!(
+            desc.contains(&i18n::trf(K::AutorunsDescAuthor, &[r"TEST\Admin"])),
+            "description: {desc}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1861,7 +1880,7 @@ mod tests {
         assert_eq!(parsed.name.as_deref(), Some("MSAFD Tcpip [TCP/IP]"));
         assert_eq!(
             parsed.dll_path.as_deref(),
-            Some(r"C:\\Windows\\System32\\mswsock.dll")
+            Some(r"C:\Windows\System32\mswsock.dll")
         );
     }
 
@@ -1889,7 +1908,7 @@ mod tests {
         assert_eq!(parsed.name.as_deref(), Some("MSWSock"));
         assert_eq!(
             parsed.dll_path.as_deref(),
-            Some(r"C:\\Windows\\System32\\winrnr.dll")
+            Some(r"C:\Windows\System32\winrnr.dll")
         );
     }
 
@@ -1905,16 +1924,16 @@ mod tests {
         // Security regression test: a UNC path in any registry value must not
         // trigger an SMB probe via Path::exists(). The is_local_path guard
         // must reject UNC paths before any filesystem access.
-        assert!(!authenticode::is_local_path(r"\\\\attacker\\share\\evil.dll"));
+        assert!(!authenticode::is_local_path(r"\\attacker\share\evil.dll"));
         assert!(!authenticode::is_local_path("//attacker/share/evil.dll"));
-        assert!(authenticode::is_local_path(r"C:\\Windows\\System32\\evil.dll"));
-        assert!(authenticode::is_local_path(r"C:\\Vendor\\app.exe"));
+        assert!(authenticode::is_local_path(r"C:\Windows\System32\evil.dll"));
+        assert!(authenticode::is_local_path(r"C:\Vendor\app.exe"));
 
         // resolve_image_path must return None for UNC paths without touching
         // the network.
         let win = windows_dir();
         assert_eq!(
-            resolve_image_path(r"\\\\attacker\\share\\evil.dll", &win),
+            resolve_image_path(r"\\attacker\share\evil.dll", &win),
             None
         );
         assert_eq!(
