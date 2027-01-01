@@ -11,6 +11,10 @@ members = [
   "crates/epaint",
   "crates/epaint_default_fonts",
   "crates/eframe",
+  "crates/egui_extras",
+  "crates/egui_inspection",
+  "crates/egui_kittest",
+  "crates/egui_system_font_provider",
 ]
 
 [workspace.package]
@@ -58,6 +62,12 @@ egui-wgpu = { version = "0.38.1", path = "crates/egui-wgpu", default-features = 
 egui_glow = { version = "0.38.1", path = "crates/egui_glow", default-features = false }
 eframe = { version = "0.38.1", path = "crates/eframe", default-features = false }
 egui_software = { version = "0.38.1", path = "crates/egui_software" }
+# Optional deps of eframe that are never enabled in this project's build.
+# Minimal stubs — only their Cargo.toml is read during resolution, never compiled.
+egui_extras = { version = "0.38.1", path = "crates/egui_extras", default-features = false }
+egui_inspection = { version = "0.38.1", path = "crates/egui_inspection", default-features = false }
+egui_kittest = { version = "0.38.1", path = "crates/egui_kittest", default-features = false }
+egui_system_font_provider = { version = "0.38.1", path = "crates/egui_system_font_provider", default-features = false }
 
 accesskit = "0.25.2"
 accesskit_consumer = "0.39.2"
