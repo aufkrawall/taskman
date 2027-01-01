@@ -88,8 +88,9 @@ wgpu = { version = "31", default-features = false, features = ["metal"], optiona
 [dev-dependencies]
 # Headless CPU rendering of the real widgets (src/render_snapshot.rs). `egui_software`
 # is our CPU painter in the egui fork; it is not on crates.io, so it is named directly
-# rather than through [patch.crates-io]. Keep the tag equal to the one there.
-egui_software = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.38.1-clearcpu.15" }
+# rather than through [patch.crates-io]. Uses the same vendored path as the root
+# [patch.crates-io] section (vendor/egui-clearcpu, tag 0.38.1-clearcpu.15).
+egui_software = { path = "../../vendor/egui-clearcpu/crates/egui_software" }
 png = "0.18"
 
 [target.'cfg(windows)'.dev-dependencies]

@@ -290,7 +290,7 @@ pub fn process_default_cpu_sets(process: HANDLE) -> Result<Vec<u32>> {
         return Ok(Vec::new());
     }
     // Read the error immediately: nothing may run Win32 in between.
-    let error = windows::core::Error::from_win32();
+    let error = windows::core::Error::from_thread();
     if error.code() != ERROR_INSUFFICIENT_BUFFER.to_hresult() {
         return Err(error);
     }
