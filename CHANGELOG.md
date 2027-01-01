@@ -12,6 +12,14 @@
 - **Child process priority policy:** The process priority menu can now make future child processes inherit the parent's overridden priority, reset them to Normal, or assign a specific priority class. A child's own saved or manually selected priority still takes precedence.
 - **Sidebar section gap:** A subtle divider now separates the core tabs from the advanced Services and Drivers sections in the left navigation.
 
+### Fixed
+
+- **Modules page freeze (Windows):** Process Properties → Modules no longer freezes the GUI. Verifying the Authenticode signatures of the 150–300 loaded DLLs ran on the UI thread on every frame; it now runs on the background refresh thread when the module list completes, and the page only reads the cached results. A module whose verification is still pending shows "—" rather than a guessed status.
+- **External-influence false positives (Windows):** Microsoft DLLs under %SystemRoot% are no longer flagged as external/injected when the path case differs — %SystemRoot% is commonly `C:\WINDOWS` while module paths read `C:\Windows\System32\...`; path prefix checks now compare case-insensitively, component by component. The "no origin threads" reason is also no longer raised when thread start addresses are only partially readable, because an unreadable start address might lie inside the module.
+- **AppInit DLL detection (Windows):** AppInit_DLLs is read as the REG_SZ value it actually is (comma/whitespace-separated paths) instead of as REG_MULTI_SZ, honors the LoadAppInit_DLLs gate (DLLs load only when it is 1), and checks the 32-bit WOW6432Node registry view as well. Before, the AppInit DLL influence reason could never fire.
+- **IFEO entries (Windows):** MitigationOptions is read as the REG_QWORD bitmask it is (displayed in hex, like GlobalFlag) instead of as text, subkeys with none of the tracked values are no longer listed as entries, and executable names containing path separators are rejected so they cannot escape the IFEO registry key.
+- **Injected-module highlighting:** The purple row tint for externally-injected modules is now translucent, so the selection and hover highlight stay visible on those rows.
+
 ## 0.1.49 - 2026-12-29
 
 ### Improved

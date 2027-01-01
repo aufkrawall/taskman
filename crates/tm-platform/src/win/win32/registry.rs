@@ -53,6 +53,13 @@ pub fn dword(root: &Key, path: &str, name: &str) -> Option<u32> {
     Some(u32::from_le_bytes(bytes.try_into().ok()?))
 }
 
+/// A `REG_QWORD` value, or `None` for any other type and when it is missing.
+pub fn qword(root: &Key, path: &str, name: &str) -> Option<u64> {
+    let value = root.open(path).ok()?.get_value(name).ok()?;
+    let bytes = (value.ty() == Type::U64).then_some(&*value)?;
+    Some(u64::from_le_bytes(bytes.try_into().ok()?))
+}
+
 /// Delete a value. One that does not exist is already deleted.
 pub fn remove_value(key: &Key, name: &str) -> Result<()> {
     match key.remove_value(name) {
@@ -117,5 +124,33 @@ mod tests {
         assert_eq!(decode(b"a\0b\0\0\0c\0"), "ab");
         assert_eq!(decode(b"a\0b"), "a");
         assert_eq!(decode(b""), "");
+    }
+
+    #[test]
+    fn qword_reads_only_u64_values() {
+        let path = format!(r"Software\TaskManTest-registry-qword-{}", std::process::id());
+        let key = CURRENT_USER
+            .options()
+            .read()
+            .write()
+            .create()
+            .volatile()
+            .open(&path)
+            .expect("test key");
+        let results = (|| -> Result<_> {
+            key.set_u64("qword", 0x1122_3344_5566_7788)?;
+            key.set_u32("dword", 7)?;
+            Ok((
+                qword(CURRENT_USER, &path, "qword"),
+                qword(CURRENT_USER, &path, "dword"),
+                qword(CURRENT_USER, &path, "missing"),
+            ))
+        })();
+        drop(key);
+        let _ = CURRENT_USER.remove_tree(&path);
+        assert_eq!(
+            results.expect("registry access"),
+            (Some(0x1122_3344_5566_7788), None, None)
+        );
     }
 }
