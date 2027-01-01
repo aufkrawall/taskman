@@ -111,6 +111,7 @@ mod perfcounters;
 pub mod present_gate;
 mod process_connections;
 pub(crate) mod process_file_io;
+pub mod process_influences;
 mod process_ops;
 mod process_threads;
 mod profile_etw;

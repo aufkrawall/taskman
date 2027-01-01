@@ -1442,6 +1442,99 @@ pub struct UserSession {
     pub process_count: usize,
 }
 
+/// Why a loaded module is classified as externally influenced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InfluenceReason {
+    /// Listed in the AppInit_DLLs registry value.
+    AppInitDLL,
+    /// Listed in IFEO VerifierDlls for this executable.
+    IFEOVerifierDll,
+    /// Not in the application's directory tree or any expected system location.
+    ExternalDirectory,
+    /// No valid Authenticode signature.
+    Unsigned,
+    /// Module starts no threads (classic injected hook/overlay DLL).
+    NoOriginThreads,
+    /// Loaded by another process (SetWindowsHookEx, CreateRemoteThread).
+    InjectedByProcess,
+    /// Resides in a temp directory, AppData, Public, or similar.
+    KnownSuspiciousPath,
+}
+
+/// Provenance classification of a loaded module.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ModuleProvenance {
+    /// Externally injected or otherwise not attributable to the app or OS.
+    InjectedOrExternal {
+        reasons: Vec<InfluenceReason>,
+        source_process: Option<String>,
+    },
+    /// In the target's executable directory or subtree, or same AppX package.
+    AppOwned,
+    /// Under %SystemRoot% (System32, SysWOW64, WinSxS, .NET GAC) and
+    /// Microsoft-signed.
+    System,
+    /// Program Files\\Common Files, GPU driver store, VC++/DirectX/Vulkan
+    /// runtime layers shared by many applications.
+    SharedRuntime,
+}
+
+impl ModuleProvenance {
+    /// Whether this provenance marks the module as externally influenced.
+    pub fn is_external(&self) -> bool {
+        matches!(self, ModuleProvenance::InjectedOrExternal { .. })
+    }
+
+    /// The reasons for an external classification, empty for owned modules.
+    pub fn reasons(&self) -> &[InfluenceReason] {
+        match self {
+            ModuleProvenance::InjectedOrExternal { reasons, .. } => reasons,
+            _ => &[],
+        }
+    }
+}
+
+/// One module flagged as externally loaded or injected.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InjectedModuleInfo {
+    pub name: String,
+    pub path: String,
+    pub base_address: u64,
+    pub size_bytes: u64,
+    pub reasons: Vec<InfluenceReason>,
+    pub source_process: Option<String>,
+}
+
+/// One Image File Execution Options entry targeting an executable.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IfeoEntry {
+    pub exe_name: String,
+    pub debugger: Option<String>,
+    pub global_flag: Option<u32>,
+    pub verifier_dlls: Option<String>,
+    pub mitigation_options: Option<String>,
+}
+
+/// Parent process metadata for the Influences page.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InfluenceParentInfo {
+    pub pid: u32,
+    pub name: String,
+    pub path: Option<String>,
+    pub priority_class: Option<String>,
+    pub has_child_priority_policy: bool,
+}
+
+/// All external factors affecting a process, for the Influences page.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ProcessInfluences {
+    pub injected_modules: Vec<InjectedModuleInfo>,
+    pub ifeo_entries: Vec<IfeoEntry>,
+    pub appinit_dlls: Vec<String>,
+    pub parent_info: Option<InfluenceParentInfo>,
+    pub mitigation_policies: Vec<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

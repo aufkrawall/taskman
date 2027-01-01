@@ -5,6 +5,7 @@ pub mod connections;
 pub mod details;
 pub mod drivers;
 pub mod hosted_services;
+pub mod influences;
 pub mod inspector;
 pub mod modules;
 pub mod performance;
