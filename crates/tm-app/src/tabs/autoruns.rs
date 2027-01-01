@@ -130,13 +130,15 @@ fn is_hidden_by_filter(entry: &AutorunEntry, hide_microsoft: bool, hide_windows:
         && let Some(path) = &entry.path
     {
         let lower = path.to_ascii_lowercase();
+        // Both prefixes carry a trailing backslash so that sibling
+        // directories such as C:\WindowsApps do not match C:\Windows.
         if let Ok(win_dir) = std::env::var("SystemRoot") {
-            if lower.starts_with(&win_dir.to_ascii_lowercase()) {
+            let prefix = format!("{}\\", win_dir.trim_end_matches('\\').to_ascii_lowercase());
+            if lower.starts_with(&prefix) {
                 return true;
             }
         }
         // Also match the conventional default when SystemRoot is unset.
-        // Trailing backslash avoids matching C:\WindowsApps.
         if lower.starts_with(r"c:\windows\") {
             return true;
         }
@@ -329,14 +331,16 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
                     let name_left = rect.left() + 24.0;
 
                     // Clip each column so long text ellipsizes instead of
-                    // overflowing into the next column.
+                    // overflowing into the next column. The max X is clamped
+                    // to the column's left edge so a very narrow window
+                    // cannot invert the clip rect.
                     let name_clip = egui::Rect::from_min_max(
                         egui::pos2(name_left, rect.top()),
-                        egui::pos2(pub_left - 8.0, rect.bottom()),
+                        egui::pos2((pub_left - 8.0).max(name_left), rect.bottom()),
                     );
                     let pub_clip = egui::Rect::from_min_max(
                         egui::pos2(pub_left, rect.top()),
-                        egui::pos2(sig_left - 8.0, rect.bottom()),
+                        egui::pos2((sig_left - 8.0).max(pub_left), rect.bottom()),
                     );
 
                     // Name, indented under the category header, clipped.
@@ -476,6 +480,31 @@ mod tests {
         // No path means the Windows filter cannot apply.
         let no_path = entry(AutorunCategory::IFEO, "app.exe", "Unknown", None);
         assert!(!is_hidden_by_filter(&no_path, false, true));
+    }
+
+    #[test]
+    fn hide_windows_filter_ignores_sibling_directories_of_the_windows_dir() {
+        // C:\WindowsApps must not match the C:\Windows prefix; the same
+        // holds for a sibling of whatever SystemRoot the machine uses.
+        // Both assertions fail without the trailing backslash on the
+        // SystemRoot prefix.
+        let store_app = entry(
+            AutorunCategory::Logon,
+            "storeapp",
+            "Signed",
+            Some(r"C:\WindowsApps\Vendor.App\app.dll"),
+        );
+        assert!(!is_hidden_by_filter(&store_app, false, true));
+        if let Ok(win_dir) = std::env::var("SystemRoot") {
+            let sibling = format!("{}Apps\\app.dll", win_dir.trim_end_matches('\\'));
+            let sibling_entry = entry(
+                AutorunCategory::Logon,
+                "sibling",
+                "Signed",
+                Some(sibling.as_str()),
+            );
+            assert!(!is_hidden_by_filter(&sibling_entry, false, true));
+        }
     }
 
     #[test]

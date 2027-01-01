@@ -26,6 +26,8 @@
 - **AppInit DLL detection (Windows):** AppInit_DLLs is read as the REG_SZ value it actually is (comma/whitespace-separated paths) instead of as REG_MULTI_SZ, honors the LoadAppInit_DLLs gate (DLLs load only when it is 1), and checks the 32-bit WOW6432Node registry view as well. Before, the AppInit DLL influence reason could never fire.
 - **IFEO entries (Windows):** MitigationOptions is read as the REG_QWORD bitmask it is (displayed in hex, like GlobalFlag) instead of as text, subkeys with none of the tracked values are no longer listed as entries, and executable names containing path separators are rejected so they cannot escape the IFEO registry key.
 - **Injected-module highlighting:** The purple row tint for externally-injected modules is now translucent, so the selection and hover highlight stay visible on those rows.
+- **Modules page freeze, round 2 (Windows):** The signature-cache mutex was still held across the entire verification loop on the background refresh thread, so the UI thread blocked on its cache reads every frame until all 150–300 WinVerifyTrust calls finished. The fresh status map is now built without holding the lock and swapped in under the lock in a single step.
+- **Autoruns Windows-directory filter, round 2:** The %SystemRoot% prefix check still lacked the trailing backslash, so entries under `C:\WindowsApps` were hidden as if they lived under `C:\Windows`. Both the %SystemRoot% and the fallback prefix now end in a backslash, and the advanced view's column clip rectangles are clamped so a very narrow window cannot produce inverted clip rects.
 
 ### Security
 

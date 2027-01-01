@@ -16,7 +16,7 @@
 use eframe::egui;
 use std::cmp::Ordering;
 #[cfg(target_os = "windows")]
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -509,23 +509,23 @@ fn merge_fetch(load: &mut LoadState, result: Result<Vec<ProcessModule>, String>)
 /// refresh thread BEFORE the list is published: `visible_modules` used to
 /// call `verify_file_signature` for 150-300 DLLs on every frame — each call
 /// stats the file even on a process-wide cache hit — and froze the GUI.
-/// Entries for modules that left the list are pruned so the cache stays
-/// bounded.
+/// The fresh map is built WITHOUT holding the cache lock — verification
+/// stats every file and would block the UI thread, which reads the cache on
+/// each frame — then swapped in under the lock in one step. Replacing the
+/// whole map also prunes entries for modules that left the list, so the
+/// cache stays bounded.
 #[cfg(target_os = "windows")]
 fn cache_module_signatures(
     modules: &[ProcessModule],
     signatures: &Arc<Mutex<HashMap<String, SignatureStatus>>>,
 ) {
-    let current: HashSet<String> = modules
-        .iter()
-        .map(|module| module.path.to_ascii_lowercase())
-        .collect();
-    let mut cache = tm_core::sync::lock(signatures);
+    let mut next = HashMap::new();
     for module in modules {
-        let status = tm_platform::win::authenticode::verify_file_signature(&module.path);
-        cache.insert(module.path.to_ascii_lowercase(), status);
+        let key = module.path.to_ascii_lowercase();
+        next.entry(key)
+            .or_insert_with(|| tm_platform::win::authenticode::verify_file_signature(&module.path));
     }
-    cache.retain(|path, _| current.contains(path));
+    *tm_core::sync::lock(signatures) = next;
 }
 
 fn begin_fetch(
