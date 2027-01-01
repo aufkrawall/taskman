@@ -154,6 +154,10 @@ mod tests {
     /// must leave one that starts a portable copy alone.
     #[test]
     fn only_a_value_naming_the_deleted_program_is_removed() {
+        if crate::in_agent_sandbox() {
+            eprintln!("skipping: requires registry/token access denied by agent sandbox");
+            return;
+        }
         let installed = std::path::Path::new(r"C:\Program Files\TaskMan\taskman.exe");
         let portable = std::path::Path::new(r"D:\Tools\taskman.exe");
         let owned = [command_for(installed, false), command_for(installed, true)];

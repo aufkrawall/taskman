@@ -55,6 +55,19 @@ pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
 
+/// Returns true when running inside the write-restricted agent sandbox
+/// (RR_SANDBOXED=1), which denies registry writes and token privilege changes.
+#[cfg(target_os = "windows")]
+pub fn in_agent_sandbox() -> bool {
+    std::env::var_os("RR_SANDBOXED").is_some()
+}
+
+/// Non-Windows platforms have no Windows registry or token privileges to restrict.
+#[cfg(not(target_os = "windows"))]
+pub fn in_agent_sandbox() -> bool {
+    false
+}
+
 /// OS locale detection: number/date formatting rules from regional settings.
 /// Windows queries the NLS APIs; other platforms fall back to env vars.
 pub fn detect_locale() -> tm_core::locale::LocaleFmt {
