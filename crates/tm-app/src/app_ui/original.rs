@@ -30,7 +30,7 @@ pub const SIDEBAR_W_COLLAPSED: f32 = 54.0;
 // ---------------------------------------------------------------- top search
 
 /// Height of the title bar the app draws itself, in points.
-const TITLEBAR_H: f32 = 42.0;
+pub const TITLEBAR_H: f32 = 42.0;
 
 /// The dialogs, menus and toasts on screen that reach into the title bar. Call
 /// at the end of a frame, when all of them are drawn.
@@ -94,11 +94,21 @@ pub fn top_search_panel(app: &mut TaskManApp, ui_root: &mut egui::Ui, pal: &Pale
     let bar_h = if integrated { TITLEBAR_H } else { 34.0 };
     let v_margin = if integrated { 0 } else { 6 };
 
+    // When Mica is active the strip paints transparent so the DWM material
+    // shows through. `app.mica_active` is only true when DWM accepted the
+    // backdrop AND the surface carries per-pixel alpha (DirectComposition) —
+    // painting transparent without both would show solid black.
+    let strip_fill = if app.mica_active {
+        egui::Color32::TRANSPARENT
+    } else {
+        pal.window_bg
+    };
+
     egui::Panel::top(egui::Id::unique("topsearch"))
         .resizable(false)
         .frame(
             egui::Frame::NONE
-                .fill(pal.window_bg)
+                .fill(strip_fill)
                 .inner_margin(egui::Margin::symmetric(0, v_margin)),
         )
         .show(ui_root, |ui| {
@@ -1701,6 +1711,20 @@ pub fn settings_dialog(app: &mut TaskManApp, ctx: &egui::Context, _pal: &theme::
             // own Tab traversal takes over.
             if first_frame && let Some(anchor) = anchor.filter(|resp| resp.enabled()) {
                 anchor.request_focus();
+            }
+
+            // Windows 11 only: the Mica material on the title bar. Hidden on
+            // older Windows and non-Windows hosts where it could never apply.
+            #[cfg(target_os = "windows")]
+            if tm_platform::supports_mica() {
+                ui.add_space(6.0);
+                let mut mica = app.shared.settings.mica_titlebar;
+                let resp = ui.checkbox(&mut mica, i18n::tr(K::MicaTitlebarLabel));
+                if resp.changed() {
+                    app.shared.settings.mica_titlebar = mica;
+                    app.save_settings();
+                }
+                ui.label(i18n::tr(K::MicaTitlebarHint));
             }
 
             ui.add_space(10.0);

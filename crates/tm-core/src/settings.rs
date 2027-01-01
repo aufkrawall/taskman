@@ -387,6 +387,10 @@ pub struct Settings {
     /// Advanced autoruns view: hide entries whose image lives under the
     /// Windows directory.
     pub autoruns_hide_windows: bool,
+    /// Windows 11: draw the title bar with the Mica material instead of a
+    /// solid caption colour. Requires Windows 11 22621+ and the user's
+    /// "Transparency effects" setting; ignored elsewhere. Default on.
+    pub mica_titlebar: bool,
 }
 
 impl Default for Settings {
@@ -444,6 +448,7 @@ impl Default for Settings {
             startup_advanced_view: false,
             autoruns_hide_microsoft: true,
             autoruns_hide_windows: true,
+            mica_titlebar: true,
         }
     }
 }
@@ -1080,6 +1085,7 @@ impl Settings {
         s.startup_advanced_view = b("general", "startup_advanced_view", s.startup_advanced_view);
         s.autoruns_hide_microsoft = b("general", "autoruns_hide_microsoft", s.autoruns_hide_microsoft);
         s.autoruns_hide_windows = b("general", "autoruns_hide_windows", s.autoruns_hide_windows);
+        s.mica_titlebar = b("general", "mica_titlebar", s.mica_titlebar);
         if let Some(v) = get("general", "text_smoothing").and_then(|v| TextSmoothing::from_cfg(v)) {
             s.text_smoothing = v;
         }
@@ -1348,6 +1354,7 @@ impl Settings {
                 "autoruns_hide_windows",
                 self.autoruns_hide_windows.to_string(),
             ),
+            ("mica_titlebar", self.mica_titlebar.to_string()),
             ("text_smoothing", self.text_smoothing.as_cfg().to_string()),
             ("render_mode", self.render_mode.as_cfg().to_string()),
             (
@@ -2116,6 +2123,27 @@ whatever=yes
         assert!(!s.save_config);
         assert!(s.always_on_top);
         assert_eq!(s.window_size, [640.0, 480.0]);
+    }
+
+    #[test]
+    fn mica_titlebar_defaults_on_and_round_trips() {
+        // Default is on: Windows 11 users get the material unless they opt out.
+        assert!(Settings::default().mica_titlebar);
+        // Absent key keeps the default.
+        let s = Settings::from_ini_text("[general]\nalways_on_top=1\n");
+        assert!(s.mica_titlebar);
+        // Explicit off parses and survives a save/load round trip.
+        let s = Settings::from_ini_text("[general]\nmica_titlebar=off\n");
+        assert!(!s.mica_titlebar);
+        let text = s.to_ini_text();
+        assert!(text.contains("mica_titlebar=false"), "saved: {text}");
+        let reloaded = Settings::from_ini_text(&text);
+        assert!(!reloaded.mica_titlebar);
+        // Explicit on also round-trips.
+        let s = Settings::from_ini_text("[general]\nmica_titlebar=on\n");
+        assert!(s.mica_titlebar);
+        let reloaded = Settings::from_ini_text(&s.to_ini_text());
+        assert!(reloaded.mica_titlebar);
     }
 
     #[test]

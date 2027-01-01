@@ -548,6 +548,16 @@ fn run_gui(mock: bool, args: &[String]) {
             // cloaked until that frame is really behind it.
             .with_visible(false)
             .with_icon(icon_data());
+        // On Windows 11 22621+, always request a DirectComposition surface so
+        // the Mica toggle works live in both directions. The surface carries
+        // per-pixel alpha; when Mica is off the app simply paints every pixel
+        // opaque. On older Windows or non-Windows hosts this is not requested
+        // and the opaque path is used. eframe falls back to an opaque window
+        // automatically if the transparent surface cannot be created.
+        #[cfg(target_os = "windows")]
+        if tm_platform::supports_mica() {
+            viewport = viewport.with_transparent(true);
+        }
         if let Some(pos) = window_position {
             viewport = viewport.with_position(pos);
         }
@@ -744,6 +754,7 @@ fn run_gui(mock: bool, args: &[String]) {
                     [palette.text.r(), palette.text.g(), palette.text.b()],
                     background,
                     matches!(cc.egui_ctx.theme(), eframe::egui::Theme::Dark),
+                    app_settings.mica_titlebar,
                 );
             } else {
                 tracing::warn!(

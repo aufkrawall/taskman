@@ -918,6 +918,11 @@ keys! {
         "Subpixel-Darstellung (ClearType/LCD) wird verwendet, wenn Anzeige und Plattform sie unterstützen; andernfalls wird der Text in Graustufen geglättet.",
         "Sub-pixel rendering (ClearType/LCD) is used when the display and platform support it; otherwise text is grayscale anti-aliased."
     ],
+    MicaTitlebarLabel => ["Mica-Titelleiste", "Mica title bar"],
+    MicaTitlebarHint => [
+        "Zeigt den Windows-11-Mica-Effekt in der Titelleiste. Erfordert Windows 11 (22621+) und aktivierte Transparenzeffekte.",
+        "Shows the Windows 11 Mica material in the title bar. Requires Windows 11 (22621+) and enabled Transparency effects."
+    ],
     CpuPerProcessUnavailable => [
         "Für diesen Prozess ließ sich im Messfenster kein CPU-Anteil ermitteln.",
         "No CPU share could be attributed to this process in the sampling window."
