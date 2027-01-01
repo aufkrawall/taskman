@@ -103,8 +103,7 @@ fn collect_influences(
     if let Ok(modules) = actions.list_process_modules(identity.pid, identity.start_epoch_s) {
         let proc_path = process
             .and_then(|p| p.exe_path.as_deref())
-            .unwrap_or_default();
-        let proc_path = Path::new(proc_path);
+            .unwrap_or_else(|| Path::new(""));
         // Origin thread counts need the Threads page's evidence, which this
         // page does not collect. Pass ORIGIN_THREADS_UNKNOWN so the
         // NoOriginThreads reason is skipped rather than falsely raised.

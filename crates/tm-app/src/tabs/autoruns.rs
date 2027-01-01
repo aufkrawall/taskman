@@ -242,17 +242,20 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
     ui.separator();
     ui.add_space(4.0);
 
-    let Some(res) = &app.autoruns.rows else {
-        ui.centered_and_justified(|ui| ui.label(i18n::tr(K::GatheringData)));
-        return;
-    };
-    let entries = match res {
-        Ok(entries) => entries,
-        Err(err) => {
+    // Clone the rows so the scroll closure below can borrow `app` mutably
+    // (selection, collapsed categories, shell actions) without colliding
+    // with a borrow of `app.autoruns.rows`.
+    let entries: Vec<AutorunEntry> = match &app.autoruns.rows {
+        None => {
+            ui.centered_and_justified(|ui| ui.label(i18n::tr(K::GatheringData)));
+            return;
+        }
+        Some(Err(err)) => {
             let msg = i18n::trf(K::AutorunsUnavailable, &[err]);
             ui.centered_and_justified(|ui| ui.colored_label(pal.heat_high, msg));
             return;
         }
+        Some(Ok(entries)) => entries.clone(),
     };
 
     let q = Query::new(&app.search);

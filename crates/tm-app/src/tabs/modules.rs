@@ -358,6 +358,7 @@ impl State {
                 crate::tabs::details::process_properties_target(snapshot.as_ref(), &identity)
                     .and_then(|process| process.exe_path.clone())
             })
+            .map(|path| path.to_string_lossy().into_owned())
             .unwrap_or_default();
         #[cfg(target_os = "windows")]
         let appinit_dlls = tm_platform::win::process_influences::read_appinit_dlls();
