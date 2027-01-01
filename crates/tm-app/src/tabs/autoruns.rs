@@ -136,7 +136,8 @@ fn is_hidden_by_filter(entry: &AutorunEntry, hide_microsoft: bool, hide_windows:
             }
         }
         // Also match the conventional default when SystemRoot is unset.
-        if lower.starts_with(r"c:\windows") {
+        // Trailing backslash avoids matching C:\WindowsApps.
+        if lower.starts_with(r"c:\windows\") {
             return true;
         }
     }
@@ -320,22 +321,36 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
                             .rect_filled(rect, 0.0, pal.accent.gamma_multiply(0.10));
                     }
 
-                    // Name, indented under the category header.
-                    ui.painter().text(
-                        egui::Pos2::new(rect.left() + 24.0, rect.center().y),
+                    // Column layout: name | publisher | signature.
+                    let sig_w = 90.0_f32;
+                    let pub_w = 200.0_f32;
+                    let sig_left = rect.right() - sig_w - 8.0;
+                    let pub_left = sig_left - pub_w - 8.0;
+                    let name_left = rect.left() + 24.0;
+
+                    // Clip each column so long text ellipsizes instead of
+                    // overflowing into the next column.
+                    let name_clip = egui::Rect::from_min_max(
+                        egui::pos2(name_left, rect.top()),
+                        egui::pos2(pub_left - 8.0, rect.bottom()),
+                    );
+                    let pub_clip = egui::Rect::from_min_max(
+                        egui::pos2(pub_left, rect.top()),
+                        egui::pos2(sig_left - 8.0, rect.bottom()),
+                    );
+
+                    // Name, indented under the category header, clipped.
+                    ui.painter().with_clip_rect(name_clip).text(
+                        egui::Pos2::new(name_left, rect.center().y),
                         egui::Align2::LEFT_CENTER,
                         &entry.name,
                         egui::FontId::proportional(13.0),
                         pal.text,
                     );
 
-                    // Publisher, right-aligned before the signature column.
-                    let sig_w = 90.0_f32;
-                    let pub_w = 200.0_f32;
-                    let sig_left = rect.right() - sig_w - 8.0;
-                    let pub_left = sig_left - pub_w - 8.0;
+                    // Publisher, clipped to its column.
                     if let Some(publisher) = &entry.publisher {
-                        ui.painter().text(
+                        ui.painter().with_clip_rect(pub_clip).text(
                             egui::Pos2::new(pub_left, rect.center().y),
                             egui::Align2::LEFT_CENTER,
                             publisher.as_str(),
@@ -351,22 +366,22 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
                         sig_color(&entry.signature, &pal, dark),
                     );
 
-                    // Tooltip: full path, command, location, description.
-                    let mut tooltip = String::new();
-                    if let Some(path) = &entry.path {
-                        tooltip.push_str(path);
-                        tooltip.push('\n');
-                    }
-                    if let Some(cmd) = &entry.command {
-                        tooltip.push_str(cmd);
-                        tooltip.push('\n');
-                    }
-                    tooltip.push_str(&entry.location);
-                    if let Some(desc) = &entry.description {
-                        tooltip.push('\n');
-                        tooltip.push_str(desc);
-                    }
-                    let resp = resp.on_hover_text(tooltip);
+                    // Tooltip: built lazily on hover so no string is allocated
+                    // for rows the user is not pointing at.
+                    let resp = resp.on_hover_ui(|ui| {
+                        let mut parts: Vec<&str> = Vec::new();
+                        if let Some(path) = &entry.path {
+                            parts.push(path.as_str());
+                        }
+                        if let Some(cmd) = &entry.command {
+                            parts.push(cmd.as_str());
+                        }
+                        parts.push(entry.location.as_str());
+                        if let Some(desc) = &entry.description {
+                            parts.push(desc.as_str());
+                        }
+                        ui.label(parts.join("\n"));
+                    });
 
                     if resp.clicked() {
                         app.autoruns.selected = Some(entry.id.clone());

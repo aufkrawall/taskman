@@ -20,6 +20,11 @@
 - **Mica backdrop applied to non-transparent surfaces:** The DWM Mica backdrop attribute was set even when the presentation path fell back to a non-transparent surface that cannot composite it. The backdrop request is now gated on the surface actually supporting per-pixel alpha.
 - **Core-type radio checkmark stale while paused:** The Processor cores submenu's radio button did not update while the update speed was paused, because query results were only drained on snapshot ticks. Results are now drained on every repaint.
 - **Signature cache grew without bound:** The Authenticode signature verification cache had no size limit; long-running sessions accumulated entries for every file ever seen. It is now capped at 4096 entries with simple eviction.
+- **Advanced autoruns view, code review findings:** Fixed a syntax error in the Scheduled Tasks location formatting, a duplicate `ColPath` i18n key, and a missing `Default` derive on `AutorunCategory`. The Winsock catalog parser now uses the correct `PackedCatalogItem` byte offsets (ANSI `LibraryPath` at offset 0, `WSAPROTOCOL_INFOW` at offset 260 with `szProtocol` at struct offset 116) and scans both 32-bit and 64-bit catalogs. The Scheduled Tasks scanner now finds tasks (files have no `.xml` extension and are UTF-16LE with BOM, not UTF-8). CLSIDs are normalized to `{...}` form before registry lookup, and shellex subkeys read the CLSID from the (Default) value when the subkey name is a friendly name. Services and IFEO enumeration caps raised to 2048 and 1024. KnownDLLs false positives fixed (bare DLL names resolve into System32; `DllDirectory` values skipped). Network provider keys now read from `Services\<provider>\NetworkProvider`. Service `\SystemRoot\` image paths resolve correctly. UI: text columns clip instead of overflowing, tooltips build lazily on hover, and the Windows-directory filter no longer matches `C:\WindowsApps`.
+
+### Security
+
+- **Advanced autoruns view, UNC/SMB probe guard:** Every `Path::exists()` call in the autoruns scanner is now guarded by `authenticode::is_local_path()`, so a UNC path (`\\attacker\share\evil.dll`) in any registry value can no longer trigger an outbound SMB connection. A regression test confirms UNC paths never reach the filesystem.
 
 ## 0.1.49 - 2026-12-29
 
