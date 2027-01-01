@@ -171,7 +171,12 @@ platform boundary (`tm-core` ← `tm-platform` ← `tm-app` / `tm-service`), and
     with the same application user model id claims it — the minimized-app
     case),
     `titlebar.rs` (the title bar the app draws itself: hit tests, caption hover,
-    maximized client area), `drivers.rs` (kernel driver list, signatures),
+    maximized client area), `drivers.rs` (kernel driver list),
+    `authenticode.rs` (offline Authenticode verification — embedded + Security
+    Catalog, `WinVerifyTrust`/`CryptCATAdmin*` — with a process-wide path+mtime
+    cache; public API `verify_file_signature(path) -> SignatureStatus` and
+    `is_local_path(path)`, shared by drivers and the upcoming autoruns scanner
+    and process influence detection),
     `window_chrome.rs` (DWM caption colour / dark mode / backdrop / cloaking,
     `force_foreground` (never merges input queues; safe from any thread) and
     `force_foreground_attached` (`AttachThreadInput` with the foreground thread
