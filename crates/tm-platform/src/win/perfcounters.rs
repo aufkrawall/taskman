@@ -22,7 +22,7 @@ use windows::Win32::System::Performance::{
 };
 use windows::core::PCWSTR;
 
-use super::win32::buffer::{AlignedBuf, pod};
+use super::win32::buffer::{AlignedBuf, pod, read_unaligned};
 use super::win32::{info, wide};
 
 pod! { MemoryListInformation, PDH_FMT_COUNTERVALUE_ITEM_W }
@@ -1028,6 +1028,146 @@ pub fn global_handle_thread_count() -> (usize, usize) {
     })
 }
 
+// ------------------------------------------------------------------ pagefiles
+
+/// `SystemPageFileInformation` (class 18). Not in the `windows` crate's
+/// enum; the layout has been stable since Windows NT and is what every
+/// process viewer uses. Returns a `NextEntryOffset`-linked array of these
+/// structs, each followed by its `PageFileName` UTF-16 bytes in the same
+/// buffer.
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct SystemPagefileInformation {
+    next_entry_offset: u32,
+    total_size_pages: u32,
+    total_in_use_pages: u32,
+    peak_usage_pages: u32,
+    page_file_name: windows::Win32::Foundation::UNICODE_STRING,
+}
+
+pod! { SystemPagefileInformation }
+
+/// `SystemPageFileInformation`.
+const SYSTEM_PAGEFILE_INFORMATION_CLASS: i32 = 18;
+
+/// One pagefile's raw record parsed out of the kernel buffer, before page
+/// counts are multiplied by the page size and the NT path is translated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RawPagefileEntry {
+    total_pages: u64,
+    used_pages: u64,
+    peak_pages: u64,
+    /// Raw NT path as the kernel reported it ("\\??\\C:\\pagefile.sys" or
+    /// "\\Device\\HarddiskVolume3\\pagefile.sys").
+    nt_path: String,
+}
+
+/// Parse the `SystemPageFileInformation` buffer into raw entries.
+///
+/// Pure function of the buffer bytes so unit tests can hand it a synthetic
+/// layout. Walks the `NextEntryOffset` chain with bounds checking at every
+/// step; a corrupt offset or a name pointer outside the buffer ends the walk
+/// rather than reading out of bounds. The name is read through the
+/// `UNICODE_STRING`'s own `Length` field, not by scanning for a terminator.
+fn parse_pagefile_buffer(buf: &[u8]) -> Vec<RawPagefileEntry> {
+    let mut entries = Vec::new();
+    let mut offset: usize = 0;
+    let record_size = size_of::<SystemPagefileInformation>();
+    loop {
+        let Some(record_end) = offset.checked_add(record_size) else {
+            break;
+        };
+        let Some(record_bytes) = buf.get(offset..record_end) else {
+            break;
+        };
+        let Some(record) = read_unaligned::<SystemPagefileInformation>(record_bytes) else {
+            break;
+        };
+        // The name buffer pointer is absolute (into this same allocation).
+        // Validate it lies inside the buffer before reading through it.
+        let name = if record.page_file_name.Buffer.is_null() {
+            None
+        } else {
+            let ptr = record.page_file_name.Buffer.0 as usize;
+            let base = buf.as_ptr() as usize;
+            match ptr.checked_sub(base) {
+                Some(name_offset) => {
+                    let name_len = record.page_file_name.Length as usize;
+                    match name_offset.checked_add(name_len) {
+                        Some(name_end) => buf.get(name_offset..name_end).map(|bytes| {
+                            let units: Vec<u16> = bytes
+                                .chunks_exact(2)
+                                .map(|pair| u16::from_ne_bytes([pair[0], pair[1]]))
+                                .collect();
+                            String::from_utf16_lossy(&units)
+                        }),
+                        None => None,
+                    }
+                }
+                None => None,
+            }
+        };
+        entries.push(RawPagefileEntry {
+            total_pages: u64::from(record.total_size_pages),
+            used_pages: u64::from(record.total_in_use_pages),
+            peak_pages: u64::from(record.peak_usage_pages),
+            nt_path: name.unwrap_or_default(),
+        });
+        if record.next_entry_offset == 0 {
+            break;
+        }
+        let Some(next) = offset.checked_add(record.next_entry_offset as usize) else {
+            break;
+        };
+        if next <= offset {
+            break;
+        }
+        offset = next;
+    }
+    entries
+}
+
+/// Strip the `\??\` prefix the kernel puts on DOS-style pagefile paths.
+/// `\Device\HarddiskVolumeN\...` paths are left for the caller's device map.
+fn strip_nt_prefix(path: &str) -> &str {
+    path.strip_prefix("\\??\\").unwrap_or(path)
+}
+
+/// Actual per-pagefile usage from `NtQuerySystemInformation(SystemPageFileInformation)`.
+///
+/// Returns `None` when the kernel refuses the query or reports no page size;
+/// the caller then marks pagefiles unavailable rather than showing an empty
+/// list. An empty `Vec` inside `Some` means the query succeeded and the
+/// system simply has no pagefile configured.
+pub fn query_page_files() -> Option<Vec<tm_core::model::PageFileInfo>> {
+    use windows::Wdk::System::SystemInformation::SYSTEM_INFORMATION_CLASS;
+
+    let buf = info::nt_system_buffer(
+        SYSTEM_INFORMATION_CLASS(SYSTEM_PAGEFILE_INFORMATION_CLASS),
+        256,
+        1 << 20,
+    )?;
+    let page_size = info::performance_information()?.PageSize as u64;
+    if page_size == 0 {
+        return None;
+    }
+    let raw_entries = parse_pagefile_buffer(buf.as_slice());
+    let entries = raw_entries
+        .iter()
+        .map(|raw| {
+            let stripped = strip_nt_prefix(&raw.nt_path);
+            let path = super::image_path::etw_dos_path(stripped);
+            tm_core::model::PageFileInfo {
+                path,
+                total_bytes: raw.total_pages * page_size,
+                used_bytes: raw.used_pages * page_size,
+                peak_bytes: (raw.peak_pages > 0).then_some(raw.peak_pages * page_size),
+            }
+        })
+        .collect();
+    Some(entries)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1299,5 +1439,138 @@ mod tests {
             !snap.is_fresh_at(t0 + PDH_STALE_AFTER + Duration::from_millis(1)),
             "stale PDH snapshots must expire to unavailable instead of serving frozen values"
         );
+    }
+
+    /// Build a synthetic `SystemPageFileInformation` buffer with `entries`
+    /// records, each followed by its UTF-16 name. The buffer is pre-allocated
+    /// so the name pointers can be absolute addresses into it.
+    ///
+    /// `SystemPagefileInformation` layout (64-bit, `#[repr(C)]`):
+    /// ```text
+    ///   0..4   next_entry_offset: u32
+    ///   4..8   total_size_pages: u32
+    ///   8..12  total_in_use_pages: u32
+    ///  12..16  peak_usage_pages: u32
+    ///  16..18  UNICODE_STRING.Length: u16
+    ///  18..20  UNICODE_STRING.MaximumLength: u16
+    ///  20..24  padding
+    ///  24..32  UNICODE_STRING.Buffer: *mut u16
+    /// ```
+    fn build_pagefile_buffer(entries: &[(u32, u32, u32, &str)]) -> Vec<u8> {
+        const RECORD_SIZE: usize = 32;
+        // First pass: compute total size and per-entry offsets.
+        let mut total_size = 0usize;
+        let mut offsets = Vec::new();
+        for &(_, _, _, name) in entries.iter() {
+            let name_bytes = name.encode_utf16().count() * 2;
+            let entry_size = (RECORD_SIZE + name_bytes + 7) / 8 * 8;
+            offsets.push((total_size, entry_size, name_bytes));
+            total_size += entry_size;
+        }
+        let mut buf = vec![0u8; total_size];
+        let base = buf.as_ptr() as usize;
+        for (i, &(total, used, peak, name)) in entries.iter().enumerate() {
+            let (entry_offset, entry_size, name_bytes) = offsets[i];
+            let name_units: Vec<u16> = name.encode_utf16().collect();
+            let next_offset = if i + 1 < entries.len() {
+                entry_size as u32
+            } else {
+                0
+            };
+            let name_ptr = (base + entry_offset + RECORD_SIZE) as u64;
+            // Write the record fields at their exact offsets.
+            buf[entry_offset..entry_offset + 4].copy_from_slice(&next_offset.to_ne_bytes());
+            buf[entry_offset + 4..entry_offset + 8].copy_from_slice(&total.to_ne_bytes());
+            buf[entry_offset + 8..entry_offset + 12].copy_from_slice(&used.to_ne_bytes());
+            buf[entry_offset + 12..entry_offset + 16].copy_from_slice(&peak.to_ne_bytes());
+            buf[entry_offset + 16..entry_offset + 18]
+                .copy_from_slice(&(name_bytes as u16).to_ne_bytes());
+            buf[entry_offset + 18..entry_offset + 20]
+                .copy_from_slice(&(name_bytes as u16).to_ne_bytes());
+            // Bytes 20..24 are padding (already zero).
+            buf[entry_offset + 24..entry_offset + 32].copy_from_slice(&name_ptr.to_ne_bytes());
+            // Write the name bytes right after the record.
+            let name_offset = entry_offset + RECORD_SIZE;
+            for (j, unit) in name_units.iter().enumerate() {
+                buf[name_offset + j * 2..name_offset + j * 2 + 2]
+                    .copy_from_slice(&unit.to_ne_bytes());
+            }
+        }
+        buf
+    }
+
+    #[test]
+    fn pagefile_buffer_parses_two_entries_with_byte_math() {
+        let buf = build_pagefile_buffer(&[
+            (1000, 250, 500, "\\??\\C:\\pagefile.sys"),
+            (2000, 1000, 1500, "\\??\\D:\\pagefile.sys"),
+        ]);
+        let entries = parse_pagefile_buffer(&buf);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].total_pages, 1000);
+        assert_eq!(entries[0].used_pages, 250);
+        assert_eq!(entries[0].peak_pages, 500);
+        assert_eq!(entries[0].nt_path, "\\??\\C:\\pagefile.sys");
+        assert_eq!(entries[1].total_pages, 2000);
+        assert_eq!(entries[1].used_pages, 1000);
+        assert_eq!(entries[1].peak_pages, 1500);
+        assert_eq!(entries[1].nt_path, "\\??\\D:\\pagefile.sys");
+    }
+
+    #[test]
+    fn pagefile_buffer_stops_at_zero_next_entry_offset() {
+        // Single entry: next_entry_offset = 0 terminates the walk.
+        let buf = build_pagefile_buffer(&[(4096, 128, 256, "\\??\\C:\\pagefile.sys")]);
+        let entries = parse_pagefile_buffer(&buf);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].nt_path, "\\??\\C:\\pagefile.sys");
+    }
+
+    #[test]
+    fn pagefile_buffer_empty_input_yields_no_entries() {
+        assert!(parse_pagefile_buffer(&[]).is_empty());
+        assert!(parse_pagefile_buffer(&[0u8; 8]).is_empty());
+    }
+
+    #[test]
+    fn pagefile_buffer_truncated_record_stops_walk() {
+        // A buffer too small for even one record yields nothing.
+        let buf = vec![0u8; 4];
+        assert!(parse_pagefile_buffer(&buf).is_empty());
+    }
+
+    #[test]
+    fn strip_nt_prefix_removes_object_manager_prefix() {
+        assert_eq!(strip_nt_prefix("\\??\\C:\\pagefile.sys"), "C:\\pagefile.sys");
+        assert_eq!(
+            strip_nt_prefix("\\Device\\HarddiskVolume3\\pagefile.sys"),
+            "\\Device\\HarddiskVolume3\\pagefile.sys"
+        );
+        assert_eq!(strip_nt_prefix("C:\\pagefile.sys"), "C:\\pagefile.sys");
+        assert_eq!(strip_nt_prefix(""), "");
+    }
+
+    /// Live kernel check of the hand-written `SYSTEM_PAGEFILE_INFORMATION`
+    /// layout: on a real Windows machine with a pagefile, the query must
+    /// return at least one entry with a plausible path and non-zero total.
+    #[test]
+    #[ignore = "reads live kernel pagefile info"]
+    fn pagefile_layout_decodes_plausible_entries() {
+        let Some(pagefiles) = query_page_files() else {
+            eprintln!("kernel refused the pagefile query; nothing to verify");
+            return;
+        };
+        if pagefiles.is_empty() {
+            eprintln!("system has no pagefile configured; nothing to verify");
+            return;
+        }
+        for pf in &pagefiles {
+            assert!(!pf.path.is_empty(), "pagefile path must not be empty");
+            assert!(pf.total_bytes > 0, "pagefile total must be non-zero: {pf:?}");
+            assert!(
+                pf.used_bytes <= pf.total_bytes,
+                "used {pf:?} exceeds total"
+            );
+        }
     }
 }

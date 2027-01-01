@@ -117,6 +117,51 @@ fn parse_kib(value: &str) -> Option<u64> {
     digits.parse::<u64>().ok().map(|kb| kb.saturating_mul(1024))
 }
 
+/// One swap device parsed from `/proc/swaps`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwapEntry {
+    /// Device path ("/dev/sda2", "/swapfile").
+    pub filename: String,
+    /// "partition" or "file".
+    pub kind: String,
+    pub total_bytes: u64,
+    pub used_bytes: u64,
+}
+
+/// Parse `/proc/swaps` into per-device entries.
+///
+/// Format: `Filename Type Size Used Priority` header, then one whitespace-
+/// separated row per active swap area. Sizes are in KiB. A malformed line is
+/// skipped rather than aborting the whole parse; an empty result means either
+/// no swap is configured or the file could not be read.
+pub fn parse_swaps(text: &str) -> Vec<SwapEntry> {
+    let mut entries = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        // Skip the header and empty lines.
+        if line.is_empty() || line.starts_with("Filename") {
+            continue;
+        }
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 5 {
+            continue;
+        }
+        let Some(size_kib) = fields[2].parse::<u64>().ok() else {
+            continue;
+        };
+        let Some(used_kib) = fields[3].parse::<u64>().ok() else {
+            continue;
+        };
+        entries.push(SwapEntry {
+            filename: fields[0].to_string(),
+            kind: fields[1].to_string(),
+            total_bytes: size_kib.saturating_mul(1024),
+            used_bytes: used_kib.saturating_mul(1024),
+        });
+    }
+    entries
+}
+
 /// Nice value (stat field 19) of a `/proc/<pid>/stat` record.
 ///
 /// Field 2 (comm) may contain spaces, parentheses and non-UTF-8 bytes, so the
@@ -913,6 +958,54 @@ Committed_AS:   12345 kB
         assert_eq!(meminfo.committed_as_bytes, None);
         assert_eq!(parse_meminfo("Cached: unreadable kB\n").cached_bytes, None);
         assert_eq!(parse_meminfo(""), Meminfo::default());
+    }
+
+    #[test]
+    fn swaps_parser_reads_partition_and_file_entries() {
+        let text = "\
+Filename                                Type            Size            Used            Priority
+/dev/sda2                               partition       8388608         1048576         -2
+/swapfile                               file            2097152         0               -3
+";
+        let entries = parse_swaps(text);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].filename, "/dev/sda2");
+        assert_eq!(entries[0].kind, "partition");
+        assert_eq!(entries[0].total_bytes, 8388608 * 1024);
+        assert_eq!(entries[0].used_bytes, 1048576 * 1024);
+        assert_eq!(entries[1].filename, "/swapfile");
+        assert_eq!(entries[1].kind, "file");
+        assert_eq!(entries[1].total_bytes, 2097152 * 1024);
+        assert_eq!(entries[1].used_bytes, 0);
+    }
+
+    #[test]
+    fn swaps_parser_skips_header_and_malformed_lines() {
+        // Header only -> no entries.
+        assert!(parse_swaps("Filename Type Size Used Priority\n").is_empty());
+        // Empty input -> no entries.
+        assert!(parse_swaps("").is_empty());
+        // Malformed lines are skipped, not fatal.
+        let text = "\
+Filename                                Type            Size            Used            Priority
+/dev/sda2                               partition       8388608         1048576         -2
+this is not a valid swaps line
+/short                                  file            1024
+/dev/sdb1                               partition       notanumber      0               -3
+";
+        let entries = parse_swaps(text);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].filename, "/dev/sda2");
+    }
+
+    #[test]
+    fn swaps_parser_handles_extra_whitespace() {
+        let text = "  /dev/sda2    partition    4096    512    -2  ";
+        let entries = parse_swaps(text);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].filename, "/dev/sda2");
+        assert_eq!(entries[0].total_bytes, 4096 * 1024);
+        assert_eq!(entries[0].used_bytes, 512 * 1024);
     }
 
     /// `42 (Web Content (x))` with nice -5 (stat field 19): comm with spaces

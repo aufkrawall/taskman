@@ -1094,6 +1094,11 @@ impl SystemCollector for LinuxCollector {
             .map(|text| linux_telemetry::parse_meminfo(&text))
             .unwrap_or_default();
         let page_lists = linux_telemetry::page_lists(&meminfo);
+        // Per-swap-device usage from /proc/swaps. None when the file cannot
+        // be read; the page then shows "—" rather than an empty list.
+        let swap_entries = std::fs::read_to_string("/proc/swaps")
+            .map(|text| linux_telemetry::parse_swaps(&text))
+            .ok();
         // Device-level DRM/NVML stats are cheap to query and keep Performance
         // GPU graphs continuous while hidden to tray. The GPU readers follow
         // any GPU demand too: the adapters' engine lists are folded from the
@@ -1171,6 +1176,18 @@ impl SystemCollector for LinuxCollector {
                     non_paged_pool_bytes: 0,
                     swap_total_bytes: self.sys.total_swap(),
                     swap_used_bytes: self.sys.used_swap(),
+                    page_files_available: swap_entries.is_some(),
+                    page_files: swap_entries.map_or_else(Vec::new, |entries| {
+                        entries
+                            .iter()
+                            .map(|e| tm_core::model::PageFileInfo {
+                                path: e.filename.clone(),
+                                total_bytes: e.total_bytes,
+                                used_bytes: e.used_bytes,
+                                peak_bytes: None,
+                            })
+                            .collect()
+                    }),
                     modified_bytes: page_lists.map_or(0, |(modified, _, _)| modified),
                     standby_bytes: page_lists.map_or(0, |(_, standby, _)| standby),
                     free_bytes: page_lists.map_or(0, |(_, _, free)| free),

@@ -2401,12 +2401,127 @@ fn memory_page(app: &mut TaskManApp, ui: &mut egui::Ui, pal: &Palette) {
             });
         },
     );
+
+    // ---- Per-pagefile actual usage (NOT commit charge) ----
+    pagefiles_section(ui, pal, m);
+
     // Attached here, not beside the charts: `window(app)` borrows the app's
     // history for the whole page body.
     for chart in &chart_menus {
         time_window_context_menu(app, chart);
     }
     ui.add_space(16.0);
+}
+
+/// Per-pagefile usage rows below the memory stats block.
+///
+/// Shows each pagefile's path, used/total bytes, percentage, and a thin
+/// progress bar. "None" when the query succeeded but no pagefile exists;
+/// "—" when the platform could not enumerate them at all.
+fn pagefiles_section(ui: &mut egui::Ui, pal: &Palette, m: &tm_core::model::MemoryInfo) {
+    ui.add_space(10.0);
+    ui.horizontal(|ui| {
+        ui.add_space(GUTTER);
+        ui.label(
+            egui::RichText::new(i18n::tr(K::PageFilesHeading))
+                .size(13.0)
+                .color(pal.text_dim),
+        );
+    });
+    ui.add_space(4.0);
+
+    if !m.page_files_available {
+        ui.horizontal(|ui| {
+            ui.add_space(GUTTER);
+            ui.label(
+                egui::RichText::new("—")
+                    .size(12.0)
+                    .color(pal.text_dim),
+            );
+        });
+        return;
+    }
+    if m.page_files.is_empty() {
+        ui.horizontal(|ui| {
+            ui.add_space(GUTTER);
+            ui.label(
+                egui::RichText::new(i18n::tr(K::NoPageFiles))
+                    .size(12.0)
+                    .color(pal.text_dim),
+            );
+        });
+        return;
+    }
+
+    for pf in &m.page_files {
+        ui.horizontal(|ui| {
+            ui.add_space(GUTTER);
+            let row_w = content_width(ui);
+            let (rect, _) =
+                ui.allocate_exact_size(egui::vec2(row_w, 40.0), egui::Sense::hover());
+
+            // Path line.
+            paint_ellipsized(
+                ui,
+                Pos2::new(rect.left(), rect.top() + 8.0),
+                Align2::LEFT_CENTER,
+                &pf.path,
+                FontId::proportional(12.0),
+                pal.text,
+                row_w,
+            );
+
+            // Usage line: "342 MB / 4.0 GB (8.3%)" + optional peak.
+            let usage = match pf.used_pct() {
+                Some(pct) => format!(
+                    "{} / {} ({:.1}%)",
+                    format::format_bytes_loc(pf.used_bytes),
+                    format::format_bytes_loc(pf.total_bytes),
+                    pct,
+                ),
+                None => format!(
+                    "{} / {}",
+                    format::format_bytes_loc(pf.used_bytes),
+                    format::format_bytes_loc(pf.total_bytes),
+                ),
+            };
+            let usage_text = match pf.peak_bytes {
+                Some(peak) if peak > 0 => format!(
+                    "{}    {}",
+                    usage,
+                    i18n::trf(K::PageFilePeak, &[&format::format_bytes_loc(peak)]),
+                ),
+                _ => usage,
+            };
+            paint_ellipsized(
+                ui,
+                Pos2::new(rect.left(), rect.top() + 24.0),
+                Align2::LEFT_CENTER,
+                &usage_text,
+                FontId::proportional(11.0),
+                pal.text_dim,
+                row_w,
+            );
+
+            // Thin progress bar at the bottom of the row.
+            if let Some(pct) = pf.used_pct() {
+                let bar_rect = egui::Rect::from_min_size(
+                    egui::Pos2::new(rect.left(), rect.bottom() - 4.0),
+                    egui::vec2(row_w, 3.0),
+                );
+                ui.painter().rect_filled(bar_rect, 1.0, pal.card_bg_hover);
+                let fill_w = row_w * (pct / 100.0).clamp(0.0, 1.0);
+                if fill_w > 0.0 {
+                    let fill_rect = egui::Rect::from_min_size(
+                        egui::Pos2::new(rect.left(), rect.bottom() - 4.0),
+                        egui::vec2(fill_w, 3.0),
+                    );
+                    ui.painter().rect_filled(fill_rect, 1.0, pal.memory_graph);
+                }
+            }
+        });
+        ui.add_space(2.0);
+    }
 }
 
 // ---------------------------------------------------------------- Disk page

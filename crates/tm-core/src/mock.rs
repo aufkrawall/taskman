@@ -81,6 +81,13 @@ pub fn snapshot(seed: u32) -> Snapshot {
             non_paged_pool_bytes: 400 * 1024 * 1024,
             swap_total_bytes: 0,
             swap_used_bytes: 0,
+            page_files_available: true,
+            page_files: vec![PageFileInfo {
+                path: "C:\\pagefile.sys".into(),
+                total_bytes: 4 * 1024 * 1024 * 1024,
+                used_bytes: (512.0 + (s * 64.0) % 1024.0) as u64 * 1024 * 1024,
+                peak_bytes: Some(1536 * 1024 * 1024),
+            }],
             installed_bytes: 32 * 1024 * 1024 * 1024,
             hw_reserved_bytes: 0,
             speed_mts: 4800,
