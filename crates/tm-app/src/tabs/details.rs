@@ -2660,7 +2660,9 @@ pub(crate) fn core_type_submenu(
                 rule_key.is_some() && current.is_some(),
             )
             .on_disabled_hover_text(i18n::tr(K::SaveRuleNeedsPath));
-            if save.changed() && let Some(rule_key) = rule_key.as_deref() {
+            if save.changed()
+                && let Some(rule_key) = rule_key.as_deref()
+            {
                 update_saved_core_type(app, rule_key, save_core_type.then_some(current).flatten());
             }
         }

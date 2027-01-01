@@ -7,7 +7,7 @@
 //! path+mtime process-wide, so classifying a module list costs one cached
 //! lookup per distinct module path.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use tm_core::model::{InfluenceReason, ModuleProvenance};
 
@@ -19,8 +19,7 @@ use super::win32::registry::{self, LOCAL_MACHINE};
 /// every GUI process that does not opt out — but only while the
 /// LoadAppInit_DLLs gate value is 1.
 const APPINIT_KEY: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Windows";
-const APPINIT_KEY_WOW64: &str =
-    r"SOFTWARE\WOW6432Node\Microsoft\Windows NT\CurrentVersion\Windows";
+const APPINIT_KEY_WOW64: &str = r"SOFTWARE\WOW6432Node\Microsoft\Windows NT\CurrentVersion\Windows";
 const APPINIT_VALUE: &str = "AppInit_DLLs";
 const APPINIT_GATE_VALUE: &str = "LoadAppInit_DLLs";
 
@@ -160,9 +159,7 @@ fn is_shared_runtime_path(path: &Path) -> bool {
         return true;
     }
     // .NET GAC and assembly folders.
-    if lower.contains("\\microsoft.net\\assembly\\")
-        || lower.contains("\\assembly\\gac_")
-    {
+    if lower.contains("\\microsoft.net\\assembly\\") || lower.contains("\\assembly\\gac_") {
         return true;
     }
     // WinSxS manifests and polymorphic binaries.
@@ -305,6 +302,7 @@ pub fn classify_modules(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn p(path: &str) -> PathBuf {
         PathBuf::from(path)
@@ -314,13 +312,7 @@ mod tests {
     fn system_root_microsoft_signed_is_system() {
         let proc = p(r"C:\Apps\MyApp\myapp.exe");
         let module = p(r"C:\Windows\System32\kernel32.dll");
-        let result = classify_module(
-            &proc,
-            &module,
-            SignatureStatus::Microsoft,
-            5,
-            &[],
-        );
+        let result = classify_module(&proc, &module, SignatureStatus::Microsoft, 5, &[]);
         assert_eq!(result, ModuleProvenance::System);
     }
 
@@ -328,13 +320,7 @@ mod tests {
     fn system_root_unsigned_is_not_system() {
         let proc = p(r"C:\Apps\MyApp\myapp.exe");
         let module = p(r"C:\Windows\System32\evil.dll");
-        let result = classify_module(
-            &proc,
-            &module,
-            SignatureStatus::Unsigned,
-            5,
-            &[],
-        );
+        let result = classify_module(&proc, &module, SignatureStatus::Unsigned, 5, &[]);
         // Under SystemRoot but not Microsoft-signed: falls through to
         // InjectedOrExternal with Unsigned reason.
         match result {
@@ -349,13 +335,7 @@ mod tests {
     fn app_directory_is_app_owned() {
         let proc = p(r"C:\Apps\MyApp\myapp.exe");
         let module = p(r"C:\Apps\MyApp\helper.dll");
-        let result = classify_module(
-            &proc,
-            &module,
-            SignatureStatus::Signed,
-            3,
-            &[],
-        );
+        let result = classify_module(&proc, &module, SignatureStatus::Signed, 3, &[]);
         assert_eq!(result, ModuleProvenance::AppOwned);
     }
 
@@ -363,13 +343,7 @@ mod tests {
     fn app_subdirectory_is_app_owned() {
         let proc = p(r"C:\Apps\MyApp\myapp.exe");
         let module = p(r"C:\Apps\MyApp\plugins\plugin.dll");
-        let result = classify_module(
-            &proc,
-            &module,
-            SignatureStatus::Unsigned,
-            0,
-            &[],
-        );
+        let result = classify_module(&proc, &module, SignatureStatus::Unsigned, 0, &[]);
         assert_eq!(result, ModuleProvenance::AppOwned);
     }
 
@@ -377,13 +351,7 @@ mod tests {
     fn common_files_is_shared_runtime() {
         let proc = p(r"C:\Apps\MyApp\myapp.exe");
         let module = p(r"C:\Program Files\Common Files\Vendor\runtime.dll");
-        let result = classify_module(
-            &proc,
-            &module,
-            SignatureStatus::Signed,
-            2,
-            &[],
-        );
+        let result = classify_module(&proc, &module, SignatureStatus::Signed, 2, &[]);
         assert_eq!(result, ModuleProvenance::SharedRuntime);
     }
 
@@ -391,24 +359,12 @@ mod tests {
     fn winsxs_is_shared_runtime() {
         let proc = p(r"C:\Apps\MyApp\myapp.exe");
         let module = p(r"C:\Windows\WinSxS\amd64_microsoft.vc90.crt_abc123\msvcr90.dll");
-        let result = classify_module(
-            &proc,
-            &module,
-            SignatureStatus::Microsoft,
-            1,
-            &[],
-        );
+        let result = classify_module(&proc, &module, SignatureStatus::Microsoft, 1, &[]);
         // WinSxS under SystemRoot + Microsoft-signed hits the System rule
         // first; without the signature it is SharedRuntime.
         assert_eq!(result, ModuleProvenance::System);
 
-        let result = classify_module(
-            &proc,
-            &module,
-            SignatureStatus::Signed,
-            1,
-            &[],
-        );
+        let result = classify_module(&proc, &module, SignatureStatus::Signed, 1, &[]);
         assert_eq!(result, ModuleProvenance::SharedRuntime);
     }
 
@@ -416,13 +372,7 @@ mod tests {
     fn temp_path_is_suspicious() {
         let proc = p(r"C:\Apps\MyApp\myapp.exe");
         let module = p(r"C:\Users\Bob\AppData\Local\Temp\inject.dll");
-        let result = classify_module(
-            &proc,
-            &module,
-            SignatureStatus::Unsigned,
-            0,
-            &[],
-        );
+        let result = classify_module(&proc, &module, SignatureStatus::Unsigned, 0, &[]);
         match result {
             ModuleProvenance::InjectedOrExternal { reasons, .. } => {
                 assert!(reasons.contains(&InfluenceReason::ExternalDirectory));
@@ -439,13 +389,7 @@ mod tests {
         let proc = p(r"C:\Apps\MyApp\myapp.exe");
         let module = p(r"C:\Tools\hook.dll");
         let appinit = vec![r"C:\Tools\hook.dll".to_string()];
-        let result = classify_module(
-            &proc,
-            &module,
-            SignatureStatus::Signed,
-            4,
-            &appinit,
-        );
+        let result = classify_module(&proc, &module, SignatureStatus::Signed, 4, &appinit);
         match result {
             ModuleProvenance::InjectedOrExternal { reasons, .. } => {
                 assert!(reasons.contains(&InfluenceReason::AppInitDLL));
@@ -462,13 +406,7 @@ mod tests {
     fn external_signed_with_threads_has_minimal_reasons() {
         let proc = p(r"C:\Apps\MyApp\myapp.exe");
         let module = p(r"C:\Vendor\SDK\vendor.dll");
-        let result = classify_module(
-            &proc,
-            &module,
-            SignatureStatus::Signed,
-            7,
-            &[],
-        );
+        let result = classify_module(&proc, &module, SignatureStatus::Signed, 7, &[]);
         match result {
             ModuleProvenance::InjectedOrExternal { reasons, .. } => {
                 assert_eq!(reasons, vec![InfluenceReason::ExternalDirectory]);
@@ -483,19 +421,15 @@ mod tests {
         // A module in the same directory as a System32 process: System wins
         // because the process itself lives under SystemRoot.
         let module = p(r"C:\Windows\System32\ntdll.dll");
-        let result = classify_module(
-            &proc,
-            &module,
-            SignatureStatus::Microsoft,
-            10,
-            &[],
-        );
+        let result = classify_module(&proc, &module, SignatureStatus::Microsoft, 10, &[]);
         assert_eq!(result, ModuleProvenance::System);
     }
 
     #[test]
     fn is_suspicious_path_detects_temp_and_appdata() {
-        assert!(is_suspicious_path(&p(r"C:\Users\Bob\AppData\Local\Temp\x.dll")));
+        assert!(is_suspicious_path(&p(
+            r"C:\Users\Bob\AppData\Local\Temp\x.dll"
+        )));
         assert!(is_suspicious_path(&p(r"C:\Windows\Temp\x.dll")));
         assert!(is_suspicious_path(&p(r"C:\Users\Public\x.dll")));
         assert!(is_suspicious_path(&p(r"C:\ProgramData\x.dll")));
@@ -518,7 +452,9 @@ mod tests {
             r"C:\Windows\System32\DriverStore\FileRepository\nvapi.dll"
         )));
         assert!(!is_shared_runtime_path(&p(r"C:\Apps\MyApp\helper.dll")));
-        assert!(!is_shared_runtime_path(&p(r"C:\Windows\System32\kernel32.dll")));
+        assert!(!is_shared_runtime_path(&p(
+            r"C:\Windows\System32\kernel32.dll"
+        )));
     }
 
     #[test]
@@ -527,7 +463,10 @@ mod tests {
             &p(r"C:\Tools\Hook.dll"),
             &p(r"c:\tools\hook.DLL")
         ));
-        assert!(!paths_equivalent(&p(r"C:\Tools\a.dll"), &p(r"C:\Tools\b.dll")));
+        assert!(!paths_equivalent(
+            &p(r"C:\Tools\a.dll"),
+            &p(r"C:\Tools\b.dll")
+        ));
     }
 
     #[test]

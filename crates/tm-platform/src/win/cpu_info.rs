@@ -582,7 +582,10 @@ mod tests {
     fn uniform_cpu_is_not_hybrid() {
         // One distinct EfficiencyClass, whatever its number: no choice to offer.
         let entries: Vec<_> = (0..8).map(|lp| cpu_set(lp, 0, lp as u8, 0)).collect();
-        assert_eq!(performance_class(entries.iter().map(|e| e.efficiency_class)), None);
+        assert_eq!(
+            performance_class(entries.iter().map(|e| e.efficiency_class)),
+            None
+        );
         assert_eq!(group_cpu_sets(&entries), HybridCoreGroups::default());
         assert!(!group_cpu_sets(&entries).is_hybrid);
     }
@@ -615,8 +618,14 @@ mod tests {
         assert_eq!(groups.p_core_cpu_sets, (100..116).collect::<Vec<_>>());
         assert_eq!(groups.e_core_cpu_sets, (116..124).collect::<Vec<_>>());
         // Masks are complete: the affinity fallback may use them.
-        assert_eq!(groups.p_core_mask.count_ones() as usize, groups.p_core_count);
-        assert_eq!(groups.e_core_mask.count_ones() as usize, groups.e_core_count);
+        assert_eq!(
+            groups.p_core_mask.count_ones() as usize,
+            groups.p_core_count
+        );
+        assert_eq!(
+            groups.e_core_mask.count_ones() as usize,
+            groups.e_core_count
+        );
     }
 
     /// Meteor/Lunar Lake carry THREE classes (LP-E=0, E=1, P=2). Every class
@@ -632,7 +641,10 @@ mod tests {
             cpu_set(5, 0, 4, 0),
             cpu_set(6, 0, 5, 0),
         ];
-        assert_eq!(performance_class(entries.iter().map(|e| e.efficiency_class)), Some(2));
+        assert_eq!(
+            performance_class(entries.iter().map(|e| e.efficiency_class)),
+            Some(2)
+        );
         let groups = group_cpu_sets(&entries);
         assert!(groups.is_hybrid);
         assert_eq!(groups.p_core_count, 2);
@@ -680,7 +692,10 @@ mod tests {
             groups.p_core_count,
             "an incomplete mask must be detectable"
         );
-        assert_eq!(groups.e_core_mask.count_ones() as usize, groups.e_core_count);
+        assert_eq!(
+            groups.e_core_mask.count_ones() as usize,
+            groups.e_core_count
+        );
     }
 
     #[test]
@@ -701,10 +716,16 @@ mod tests {
         let groups = group_core_classes(&cores);
         assert_eq!(groups.e_core_count, 2);
         assert_eq!(groups.e_core_mask, 0);
-        assert_ne!(groups.e_core_mask.count_ones() as usize, groups.e_core_count);
+        assert_ne!(
+            groups.e_core_mask.count_ones() as usize,
+            groups.e_core_count
+        );
 
         // Uniform classes: not hybrid.
-        assert_eq!(group_core_classes(&[(0u8, 8u32, 0xFFu64)]), HybridCoreGroups::default());
+        assert_eq!(
+            group_core_classes(&[(0u8, 8u32, 0xFFu64)]),
+            HybridCoreGroups::default()
+        );
     }
 
     /// Live: on a hybrid machine the probe finds both tiers with complete

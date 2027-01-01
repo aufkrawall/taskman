@@ -10,8 +10,6 @@ spec = importlib.util.spec_from_file_location("taskman_build", ROOT / "build.py"
 build = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(build)
 
-EGUI_FORK = "https://github.com/aufkrawall/egui-clearcpu"
-
 
 class ForkTests(unittest.TestCase):
     def test_the_gate_covers_the_vendored_forks(self):
@@ -30,24 +28,42 @@ class ForkTests(unittest.TestCase):
         self.assertTrue(all("source" not in p for p in old), old)
 
     def test_every_egui_crate_comes_from_the_same_fork_tag(self):
-        """Mixing sources puts two incompatible copies of egui into the build."""
+        """Mixing sources puts two incompatible copies of egui into the build.
+
+        The fork is vendored as one tree at vendor/egui-clearcpu — one directory
+        is one tag — so every egui crate must be a path pin into that tree and
+        carry no registry or git source in Cargo.lock.
+        """
         root = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))
         app = tomllib.loads((ROOT / "crates/tm-app/Cargo.toml").read_text(encoding="utf-8"))
         lock = tomllib.loads((ROOT / "Cargo.lock").read_text(encoding="utf-8"))
 
+        vendor = (ROOT / "vendor" / "egui-clearcpu").resolve()
         patches = {k: v for k, v in root["patch"]["crates-io"].items() if k not in {"winit", "zbus"}}
-        pins = {(v["git"], v["tag"]) for v in patches.values()}
+        pins = {}
+        for name, pin in patches.items():
+            self.assertIn("path", pin, f"{name} is not a vendored path pin: {pin}")
+            pins[name] = (ROOT / pin["path"]).resolve()
         software = app["dev-dependencies"]["egui_software"]
-        pins.add((software["git"], software["tag"]))
-        self.assertEqual(len(pins), 1, f"mixed pins: {pins}")
-        url, tag = pins.pop()
-        self.assertEqual(url, EGUI_FORK)
+        self.assertIn("path", software, f"egui_software is not a vendored path pin: {software}")
+        pins["egui_software"] = (ROOT / "crates/tm-app" / software["path"]).resolve()
+        for name, path in pins.items():
+            self.assertTrue(path.is_relative_to(vendor), f"{name} is pinned outside {vendor}: {path}")
+            self.assertTrue((path / "Cargo.toml").is_file(), f"{name}: {path}")
 
-        ours = {*patches, "egui_software"}
+        ours = set(pins)
         sources = {p["name"]: p.get("source", "") for p in lock["package"] if p["name"] in ours}
         self.assertEqual(set(sources), ours)
         for name, source in sources.items():
-            self.assertTrue(source.startswith(f"git+{url}?tag={tag}#"), f"{name}: {source}")
+            self.assertEqual(source, "", f"{name} must come from the vendored path, not {source!r}")
+
+        # One vendored tree is one tag: every locked egui crate carries the
+        # version the vendored workspace declares.
+        fork = tomllib.loads((vendor / "Cargo.toml").read_text(encoding="utf-8"))
+        version = fork["workspace"]["package"]["version"]
+        for p in lock["package"]:
+            if p["name"] in ours:
+                self.assertEqual(p["version"], version, f"{p['name']} {p['version']} != vendored {version}")
 
     def test_the_apps_use_the_system_clipboard(self):
         """Without the feature egui fakes a clipboard, and everything still builds and passes."""

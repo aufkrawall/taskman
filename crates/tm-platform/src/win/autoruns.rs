@@ -26,8 +26,7 @@ use super::{drivers, startup, version};
 const MAX_ITEMS: usize = 200;
 
 const WINLOGON_KEY: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon";
-const IFEO_KEY: &str =
-    r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options";
+const IFEO_KEY: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options";
 const APPINIT_KEY: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Windows";
 const KNOWN_DLLS_KEY: &str = r"SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs";
 const LSA_KEY: &str = r"SYSTEM\CurrentControlSet\Control\Lsa";
@@ -38,8 +37,7 @@ const SHELL_EXECUTE_HOOKS_KEY: &str =
     r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\ShellExecuteHooks";
 const SHELL_SERVICE_OBJECTS_KEY: &str =
     r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\ShellServiceObjects";
-const BHO_KEY: &str =
-    r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Browser Helper Objects";
+const BHO_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Browser Helper Objects";
 const CLSID_KEY: &str = r"SOFTWARE\Classes\CLSID";
 const DRIVERS32_KEY: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Drivers32";
 const DRIVERS32_WOW64_KEY: &str =
@@ -65,11 +63,26 @@ const SHELLEX_HANDLER_KINDS: &[(&str, &str)] = &[
     (r"*\shellex\CopyHookHandlers", "CopyHookHandler"),
     (r"*\shellex\PropertySheetHandlers", "PropertySheetHandler"),
     (r"*\shellex\ColumnHandlers", "ColumnHandler"),
-    (r"Directory\shellex\ContextMenuHandlers", "DirectoryContextMenuHandler"),
-    (r"Directory\shellex\DragDropHandlers", "DirectoryDragDropHandler"),
-    (r"Directory\shellex\CopyHookHandlers", "DirectoryCopyHookHandler"),
-    (r"Directory\shellex\PropertySheetHandlers", "DirectoryPropertySheetHandler"),
-    (r"Folder\shellex\ContextMenuHandlers", "FolderContextMenuHandler"),
+    (
+        r"Directory\shellex\ContextMenuHandlers",
+        "DirectoryContextMenuHandler",
+    ),
+    (
+        r"Directory\shellex\DragDropHandlers",
+        "DirectoryDragDropHandler",
+    ),
+    (
+        r"Directory\shellex\CopyHookHandlers",
+        "DirectoryCopyHookHandler",
+    ),
+    (
+        r"Directory\shellex\PropertySheetHandlers",
+        "DirectoryPropertySheetHandler",
+    ),
+    (
+        r"Folder\shellex\ContextMenuHandlers",
+        "FolderContextMenuHandler",
+    ),
     (r"Folder\shellex\ColumnHandlers", "FolderColumnHandler"),
     (
         r"AllFileSystemObjects\shellex\ContextMenuHandlers",
@@ -146,9 +159,7 @@ fn resolve_image_path(raw: &str, win_dir: &str) -> Option<String> {
             None => (rest.to_string(), trimmed.len()),
         }
     } else {
-        let end = trimmed
-            .find(char::is_whitespace)
-            .unwrap_or(trimmed.len());
+        let end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
         (trimmed[..end].to_string(), end)
     };
     if first_token.is_empty() {
@@ -348,10 +359,11 @@ fn scan_winlogon(win_dir: &str, out: &mut Vec<AutorunEntry>) {
         };
         for item in split_list(&text) {
             let path = resolve_image_path(&item, win_dir);
-            let (description, publisher, signature) = path
-                .as_deref()
-                .map(probe_meta)
-                .unwrap_or((None, None, signature_str(SignatureStatus::Unknown)));
+            let (description, publisher, signature) = path.as_deref().map(probe_meta).unwrap_or((
+                None,
+                None,
+                signature_str(SignatureStatus::Unknown),
+            ));
             out.push(AutorunEntry {
                 id: format!("winlogon:{WINLOGON_KEY}:{value_name}:{item}"),
                 category: AutorunCategory::Winlogon,
@@ -374,10 +386,11 @@ fn scan_winlogon(win_dir: &str, out: &mut Vec<AutorunEntry>) {
             continue;
         }
         let path = resolve_image_path(&text, win_dir);
-        let (description, publisher, signature) = path
-            .as_deref()
-            .map(probe_meta)
-            .unwrap_or((None, None, signature_str(SignatureStatus::Unknown)));
+        let (description, publisher, signature) = path.as_deref().map(probe_meta).unwrap_or((
+            None,
+            None,
+            signature_str(SignatureStatus::Unknown),
+        ));
         out.push(AutorunEntry {
             id: format!("winlogon:{WINLOGON_KEY}:{value_name}"),
             category: AutorunCategory::Winlogon,
@@ -409,10 +422,11 @@ fn scan_ifeo(win_dir: &str, out: &mut Vec<AutorunEntry>) {
             && !debugger.trim().is_empty()
         {
             let path = resolve_image_path(&debugger, win_dir);
-            let (description, publisher, signature) = path
-                .as_deref()
-                .map(probe_meta)
-                .unwrap_or((None, None, signature_str(SignatureStatus::Unknown)));
+            let (description, publisher, signature) = path.as_deref().map(probe_meta).unwrap_or((
+                None,
+                None,
+                signature_str(SignatureStatus::Unknown),
+            ));
             out.push(AutorunEntry {
                 id: format!("ifeo:{subkey}:Debugger"),
                 category: AutorunCategory::IFEO,
@@ -423,9 +437,10 @@ fn scan_ifeo(win_dir: &str, out: &mut Vec<AutorunEntry>) {
                 signature,
                 enabled: true,
                 location: location.clone(),
-                description: Some(description.unwrap_or_else(|| {
-                    i18n::tr(K::AutorunsDescIfeoDebugger).to_string()
-                })),
+                description: Some(
+                    description
+                        .unwrap_or_else(|| i18n::tr(K::AutorunsDescIfeoDebugger).to_string()),
+                ),
             });
         }
 
@@ -503,10 +518,11 @@ fn scan_appinit(win_dir: &str, out: &mut Vec<AutorunEntry>) {
     };
     for dll in split_list(&dlls) {
         let path = resolve_image_path(&dll, win_dir);
-        let (description, publisher, signature) = path
-            .as_deref()
-            .map(probe_meta)
-            .unwrap_or((None, None, signature_str(SignatureStatus::Unknown)));
+        let (description, publisher, signature) = path.as_deref().map(probe_meta).unwrap_or((
+            None,
+            None,
+            signature_str(SignatureStatus::Unknown),
+        ));
         // Gate state overrides the file description: a disabled AppInit list
         // means none of these DLLs load regardless of what the file is.
         let desc = if !load_enabled {
@@ -540,28 +556,33 @@ fn scan_known_dlls(win_dir: &str, out: &mut Vec<AutorunEntry>) {
     let system32 = format!(r"{win_dir}\System32\").to_ascii_lowercase();
     for (name, path_text) in enum_values(LOCAL_MACHINE, KNOWN_DLLS_KEY) {
         // DllDirectory/DllDirectory32 are search-path values, not DLL mappings.
-        if name.eq_ignore_ascii_case("DllDirectory") || name.eq_ignore_ascii_case("DllDirectory32") {
+        if name.eq_ignore_ascii_case("DllDirectory") || name.eq_ignore_ascii_case("DllDirectory32")
+        {
             continue;
         }
         let expanded = expand_system_root(&expand_env_vars(&path_text), win_dir);
-        let path = if authenticode::is_local_path(&expanded)
-            && std::path::Path::new(&expanded).exists()
-        {
-            Some(expanded.clone())
-        } else {
-            resolve_image_path(&path_text, win_dir)
-        };
-        let (description, publisher, signature) = path
-            .as_deref()
-            .map(probe_meta)
-            .unwrap_or((None, None, signature_str(SignatureStatus::Unknown)));
+        let path =
+            if authenticode::is_local_path(&expanded) && std::path::Path::new(&expanded).exists() {
+                Some(expanded.clone())
+            } else {
+                resolve_image_path(&path_text, win_dir)
+            };
+        let (description, publisher, signature) = path.as_deref().map(probe_meta).unwrap_or((
+            None,
+            None,
+            signature_str(SignatureStatus::Unknown),
+        ));
         // Check the resolved path, not the raw expanded value: Windows stores
         // bare names (kernel32.dll) that resolve into System32.
-        let outside_system32 = path.as_deref().is_some_and(|p| {
-            !p.to_ascii_lowercase().starts_with(&system32)
-        }) || (path.is_none() && !expanded.to_ascii_lowercase().starts_with(&system32));
+        let outside_system32 = path
+            .as_deref()
+            .is_some_and(|p| !p.to_ascii_lowercase().starts_with(&system32))
+            || (path.is_none() && !expanded.to_ascii_lowercase().starts_with(&system32));
         let description = if outside_system32 {
-            Some(i18n::trf(K::AutorunsDescKnownDllOutside, &[expanded.as_str()]))
+            Some(i18n::trf(
+                K::AutorunsDescKnownDllOutside,
+                &[expanded.as_str()],
+            ))
         } else {
             description
         };
@@ -597,10 +618,11 @@ fn scan_lsa(win_dir: &str, out: &mut Vec<AutorunEntry>) {
                 continue;
             }
             let path = resolve_image_path(&package, win_dir);
-            let (description, publisher, signature) = path
-                .as_deref()
-                .map(probe_meta)
-                .unwrap_or((None, None, signature_str(SignatureStatus::Unknown)));
+            let (description, publisher, signature) = path.as_deref().map(probe_meta).unwrap_or((
+                None,
+                None,
+                signature_str(SignatureStatus::Unknown),
+            ));
             out.push(AutorunEntry {
                 id: format!("lsa:{LSA_KEY}:{value_name}:{package}"),
                 category: AutorunCategory::Lsa,
@@ -630,8 +652,7 @@ fn scan_network_providers(win_dir: &str, out: &mut Vec<AutorunEntry>) {
     };
     for provider in split_list(&order) {
         // The provider's own key holds its display name and DLL path.
-        let provider_key =
-            format!(r"SYSTEM\CurrentControlSet\Services\{provider}\NetworkProvider");
+        let provider_key = format!(r"SYSTEM\CurrentControlSet\Services\{provider}\NetworkProvider");
         let mut display = provider.clone();
         let mut path = None;
         if let Ok(pk) = LOCAL_MACHINE.open(&provider_key) {
@@ -642,10 +663,11 @@ fn scan_network_providers(win_dir: &str, out: &mut Vec<AutorunEntry>) {
                 path = resolve_image_path(&dll, win_dir);
             }
         }
-        let (description, publisher, signature) = path
-            .as_deref()
-            .map(probe_meta)
-            .unwrap_or((None, None, signature_str(SignatureStatus::Unknown)));
+        let (description, publisher, signature) = path.as_deref().map(probe_meta).unwrap_or((
+            None,
+            None,
+            signature_str(SignatureStatus::Unknown),
+        ));
         out.push(AutorunEntry {
             id: format!("network_provider:{NETWORK_PROVIDER_ORDER_KEY}:{provider}"),
             category: AutorunCategory::NetworkProviders,
@@ -680,10 +702,11 @@ fn scan_print(win_dir: &str, out: &mut Vec<AutorunEntry>) {
                 continue;
             }
             let path = resolve_image_path(&driver, win_dir);
-            let (description, publisher, signature) = path
-                .as_deref()
-                .map(probe_meta)
-                .unwrap_or((None, None, signature_str(SignatureStatus::Unknown)));
+            let (description, publisher, signature) = path.as_deref().map(probe_meta).unwrap_or((
+                None,
+                None,
+                signature_str(SignatureStatus::Unknown),
+            ));
             out.push(AutorunEntry {
                 id: format!("print:{subkey}:Driver"),
                 category: AutorunCategory::PrintMonitors,
@@ -707,10 +730,11 @@ fn scan_explorer(win_dir: &str, out: &mut Vec<AutorunEntry>) {
     // ShellExecuteHooks: values are CLSID -> description.
     for (clsid, description) in enum_values(LOCAL_MACHINE, SHELL_EXECUTE_HOOKS_KEY) {
         let path = resolve_clsid_path(&clsid, win_dir);
-        let (desc, publisher, signature) = path
-            .as_deref()
-            .map(probe_meta)
-            .unwrap_or((None, None, signature_str(SignatureStatus::Unknown)));
+        let (desc, publisher, signature) = path.as_deref().map(probe_meta).unwrap_or((
+            None,
+            None,
+            signature_str(SignatureStatus::Unknown),
+        ));
         let name = clsid_display_name(&clsid).unwrap_or_else(|| description.clone());
         out.push(AutorunEntry {
             id: format!("explorer:{SHELL_EXECUTE_HOOKS_KEY}:{clsid}"),
@@ -733,10 +757,11 @@ fn scan_explorer(win_dir: &str, out: &mut Vec<AutorunEntry>) {
     ] {
         for clsid in enum_subkeys(LOCAL_MACHINE, base_key) {
             let path = resolve_clsid_path(&clsid, win_dir);
-            let (description, publisher, signature) = path
-                .as_deref()
-                .map(probe_meta)
-                .unwrap_or((None, None, signature_str(SignatureStatus::Unknown)));
+            let (description, publisher, signature) = path.as_deref().map(probe_meta).unwrap_or((
+                None,
+                None,
+                signature_str(SignatureStatus::Unknown),
+            ));
             let name = clsid_display_name(&clsid).unwrap_or_else(|| clsid.clone());
             out.push(AutorunEntry {
                 id: format!("explorer:{base_key}:{clsid}"),
@@ -822,15 +847,19 @@ fn decode_task_xml(bytes: &[u8]) -> Option<String> {
     let text = if bytes.starts_with(&[0xFF, 0xFE]) {
         // UTF-16LE with BOM.
         let units: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
             .collect();
         String::from_utf16_lossy(&units)
     } else if bytes.starts_with(&[0xFE, 0xFF]) {
         // UTF-16BE with BOM.
         let units: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
-            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_be_bytes(*c))
             .collect();
         String::from_utf16_lossy(&units)
     } else if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
@@ -849,11 +878,7 @@ fn decode_task_xml(bytes: &[u8]) -> Option<String> {
 /// Returns `None` when the file is not a task definition or has no exec
 /// action. The task name is the file path relative to the Tasks root, with
 /// `\` separators, matching the Task Scheduler library tree.
-fn parse_task_xml(
-    path: &std::path::Path,
-    tasks_root: &str,
-    win_dir: &str,
-) -> Option<AutorunEntry> {
+fn parse_task_xml(path: &std::path::Path, tasks_root: &str, win_dir: &str) -> Option<AutorunEntry> {
     let bytes = std::fs::read(path).ok()?;
     let xml = decode_task_xml(&bytes)?;
     let doc = roxmltree::Document::parse(&xml).ok()?;
@@ -872,7 +897,10 @@ fn parse_task_xml(
     // RegistrationInfo: author and description.
     let mut author = None;
     let mut description = None;
-    if let Some(info) = root.children().find(|n| n.tag_name().name() == "RegistrationInfo") {
+    if let Some(info) = root
+        .children()
+        .find(|n| n.tag_name().name() == "RegistrationInfo")
+    {
         for child in info.children() {
             match child.tag_name().name() {
                 "Author" => author = child.text().map(str::to_string),
@@ -925,10 +953,10 @@ fn parse_task_xml(
                     // a class registration rather than a file path.
                     let mut class_id = String::new();
                     for field in action.children() {
-                        if field.tag_name().name() == "ClassId" {
-                            if let Some(text) = field.text() {
-                                class_id = text.to_string();
-                            }
+                        if field.tag_name().name() == "ClassId"
+                            && let Some(text) = field.text()
+                        {
+                            class_id = text.to_string();
                         }
                     }
                     if !class_id.is_empty() {
@@ -953,25 +981,26 @@ fn parse_task_xml(
         format!("{first_command} {first_args}")
     };
 
-    let (path_resolved, desc, publisher, signature) = if let Some(stripped) =
-        first_command.strip_prefix("COM:")
-    {
-        // COM handler: resolve the CLSID's server DLL.
-        let clsid = normalize_clsid(stripped);
-        let resolved = resolve_clsid_path(&clsid, win_dir);
-        let (d, p, s) = resolved
-            .as_deref()
-            .map(probe_meta)
-            .unwrap_or((None, None, signature_str(SignatureStatus::Unknown)));
-        (resolved, d, p, s)
-    } else {
-        let resolved = resolve_image_path(first_command, win_dir);
-        let (d, p, s) = resolved
-            .as_deref()
-            .map(probe_meta)
-            .unwrap_or((None, None, signature_str(SignatureStatus::Unknown)));
-        (resolved, d, p, s)
-    };
+    let (path_resolved, desc, publisher, signature) =
+        if let Some(stripped) = first_command.strip_prefix("COM:") {
+            // COM handler: resolve the CLSID's server DLL.
+            let clsid = normalize_clsid(stripped);
+            let resolved = resolve_clsid_path(&clsid, win_dir);
+            let (d, p, s) = resolved.as_deref().map(probe_meta).unwrap_or((
+                None,
+                None,
+                signature_str(SignatureStatus::Unknown),
+            ));
+            (resolved, d, p, s)
+        } else {
+            let resolved = resolve_image_path(first_command, win_dir);
+            let (d, p, s) = resolved.as_deref().map(probe_meta).unwrap_or((
+                None,
+                None,
+                signature_str(SignatureStatus::Unknown),
+            ));
+            (resolved, d, p, s)
+        };
 
     // Build the description: author + extra actions + original description.
     let mut desc_parts: Vec<String> = Vec::new();
@@ -990,7 +1019,10 @@ fn parse_task_xml(
             })
             .collect();
         let extras_joined = extras.join("; ");
-        desc_parts.push(i18n::trf(K::AutorunsDescAdditionalActions, &[extras_joined.as_str()]));
+        desc_parts.push(i18n::trf(
+            K::AutorunsDescAdditionalActions,
+            &[extras_joined.as_str()],
+        ));
     }
     if let Some(d) = description {
         desc_parts.push(d);
@@ -1071,10 +1103,11 @@ fn scan_services(win_dir: &str, out: &mut Vec<AutorunEntry>) {
         } else {
             resolve_service_image_path(&image_path, win_dir)
         };
-        let (description, publisher, signature) = path
-            .as_deref()
-            .map(probe_meta)
-            .unwrap_or((None, None, signature_str(SignatureStatus::Unknown)));
+        let (description, publisher, signature) = path.as_deref().map(probe_meta).unwrap_or((
+            None,
+            None,
+            signature_str(SignatureStatus::Unknown),
+        ));
 
         let mut desc_parts: Vec<String> = vec![i18n::trf(K::AutorunsDescStart, &[start_label])];
         if let Some(d) = description_text {
@@ -1204,7 +1237,10 @@ fn scan_drivers(out: &mut Vec<AutorunEntry>) {
 
         let mut desc_parts: Vec<String> = Vec::new();
         if !driver.startup_type.is_empty() && driver.startup_type != "—" {
-            desc_parts.push(i18n::trf(K::AutorunsDescStart, &[driver.startup_type.as_str()]));
+            desc_parts.push(i18n::trf(
+                K::AutorunsDescStart,
+                &[driver.startup_type.as_str()],
+            ));
         }
         if driver.is_core {
             desc_parts.push(i18n::tr(K::AutorunsDescCoreKernel).to_string());
@@ -1255,19 +1291,17 @@ fn scan_drivers(out: &mut Vec<AutorunEntry>) {
 /// load into media applications. Both the native and the Wow6432Node view are
 /// scanned; 32-bit codec DLLs on 64-bit Windows live under the Wow6432Node.
 fn scan_codecs(win_dir: &str, out: &mut Vec<AutorunEntry>) {
-    for (base_key, view) in [
-        (DRIVERS32_KEY, "64-bit"),
-        (DRIVERS32_WOW64_KEY, "32-bit"),
-    ] {
+    for (base_key, view) in [(DRIVERS32_KEY, "64-bit"), (DRIVERS32_WOW64_KEY, "32-bit")] {
         for (name, dll_text) in enum_values(LOCAL_MACHINE, base_key) {
             if dll_text.trim().is_empty() {
                 continue;
             }
             let path = resolve_image_path(&dll_text, win_dir);
-            let (description, publisher, signature) = path
-                .as_deref()
-                .map(probe_meta)
-                .unwrap_or((None, None, signature_str(SignatureStatus::Unknown)));
+            let (description, publisher, signature) = path.as_deref().map(probe_meta).unwrap_or((
+                None,
+                None,
+                signature_str(SignatureStatus::Unknown),
+            ));
             out.push(AutorunEntry {
                 id: format!("codecs:{base_key}:{name}"),
                 category: AutorunCategory::Codecs,
@@ -1342,10 +1376,11 @@ fn scan_winsock(win_dir: &str, out: &mut Vec<AutorunEntry>) {
                     })
                 });
 
-            let (description, publisher, signature) = path
-                .as_deref()
-                .map(probe_meta)
-                .unwrap_or((None, None, signature_str(SignatureStatus::Unknown)));
+            let (description, publisher, signature) = path.as_deref().map(probe_meta).unwrap_or((
+                None,
+                None,
+                signature_str(SignatureStatus::Unknown),
+            ));
 
             let display_name =
                 display_name.unwrap_or_else(|| format!("{kind} entry {subkey_name}"));
@@ -1483,8 +1518,10 @@ fn read_utf16_string(blob: &[u8], offset: usize, max_units: usize) -> Option<Str
     }
     let slice = &blob[offset..offset + byte_len];
     let units: Vec<u16> = slice
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
         .collect();
     let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
     if end == 0 {
@@ -1519,10 +1556,11 @@ fn scan_explorer_extra(win_dir: &str, out: &mut Vec<AutorunEntry>) {
         };
         let clsid = normalize_clsid(&clsid);
         let path = resolve_clsid_path(&clsid, win_dir);
-        let (description, publisher, signature) = path
-            .as_deref()
-            .map(probe_meta)
-            .unwrap_or((None, None, signature_str(SignatureStatus::Unknown)));
+        let (description, publisher, signature) = path.as_deref().map(probe_meta).unwrap_or((
+            None,
+            None,
+            signature_str(SignatureStatus::Unknown),
+        ));
         let name = clsid_display_name(&clsid).unwrap_or_else(|| subkey_name.clone());
         out.push(AutorunEntry {
             id: format!("explorer:{SHELL_ICON_OVERLAY_KEY}:{subkey_name}"),
@@ -1562,10 +1600,11 @@ fn scan_explorer_extra(win_dir: &str, out: &mut Vec<AutorunEntry>) {
                 continue;
             }
             let path = resolve_clsid_path(&clsid, win_dir);
-            let (description, publisher, signature) = path
-                .as_deref()
-                .map(probe_meta)
-                .unwrap_or((None, None, signature_str(SignatureStatus::Unknown)));
+            let (description, publisher, signature) = path.as_deref().map(probe_meta).unwrap_or((
+                None,
+                None,
+                signature_str(SignatureStatus::Unknown),
+            ));
             let name = clsid_display_name(&clsid).unwrap_or_else(|| clsid.clone());
             out.push(AutorunEntry {
                 id: format!("explorer:{base_key}:{subkey_name}"),
@@ -1595,10 +1634,11 @@ pub fn list_autoruns() -> Vec<AutorunEntry> {
     // Logon: reuse the existing Run-key + Startup-folder scan.
     for item in startup::list_startup() {
         let path = startup::command_target(&item.command);
-        let (description, publisher, signature) = path
-            .as_deref()
-            .map(probe_meta)
-            .unwrap_or((None, item.publisher.clone(), signature_str(SignatureStatus::Unknown)));
+        let (description, publisher, signature) = path.as_deref().map(probe_meta).unwrap_or((
+            None,
+            item.publisher.clone(),
+            signature_str(SignatureStatus::Unknown),
+        ));
         out.push(AutorunEntry {
             id: format!("logon:{}", item.id),
             category: AutorunCategory::Logon,
@@ -1660,7 +1700,11 @@ mod tests {
         );
         assert_eq!(
             split_list("a.dll,b.dll, c.dll"),
-            vec!["a.dll".to_string(), "b.dll".to_string(), "c.dll".to_string()]
+            vec![
+                "a.dll".to_string(),
+                "b.dll".to_string(),
+                "c.dll".to_string()
+            ]
         );
         assert_eq!(
             split_list("a.dll b.dll"),
@@ -1733,10 +1777,7 @@ mod tests {
 
     #[test]
     fn category_keys_are_stable_and_unique() {
-        let keys: HashSet<&str> = AutorunCategory::ALL
-            .iter()
-            .map(|c| c.as_str())
-            .collect();
+        let keys: HashSet<&str> = AutorunCategory::ALL.iter().map(|c| c.as_str()).collect();
         assert_eq!(keys.len(), AutorunCategory::ALL.len());
     }
 
@@ -1932,14 +1973,8 @@ mod tests {
         // resolve_image_path must return None for UNC paths without touching
         // the network.
         let win = windows_dir();
-        assert_eq!(
-            resolve_image_path(r"\\attacker\share\evil.dll", &win),
-            None
-        );
-        assert_eq!(
-            resolve_image_path("//attacker/share/evil.dll", &win),
-            None
-        );
+        assert_eq!(resolve_image_path(r"\\attacker\share\evil.dll", &win), None);
+        assert_eq!(resolve_image_path("//attacker/share/evil.dll", &win), None);
     }
 
     #[test]
@@ -1979,12 +2014,12 @@ mod tests {
         assert!(decode_task_xml(&[]).is_none());
     }
 
-
     #[test]
     fn resolve_service_image_path_handles_system_root() {
         let win = windows_dir();
         // \SystemRoot\ prefix.
-        let result = resolve_service_image_path(r"\SystemRoot\System32\svchost.exe -k netsvcs", &win);
+        let result =
+            resolve_service_image_path(r"\SystemRoot\System32\svchost.exe -k netsvcs", &win);
         assert!(
             result.is_some(),
             "\\SystemRoot\\ path should resolve: {result:?}"
@@ -2013,18 +2048,15 @@ mod tests {
         let mut ids = HashSet::new();
         for entry in &entries {
             assert!(!entry.id.is_empty(), "entry without id: {entry:?}");
-            assert!(!entry.location.is_empty(), "entry without location: {entry:?}");
             assert!(
-                ids.insert(&entry.id),
-                "duplicate entry id: {}",
-                entry.id
+                !entry.location.is_empty(),
+                "entry without location: {entry:?}"
             );
+            assert!(ids.insert(&entry.id), "duplicate entry id: {}", entry.id);
         }
         // The Logon category is always populated on a real Windows machine.
         assert!(
-            entries
-                .iter()
-                .any(|e| e.category == AutorunCategory::Logon),
+            entries.iter().any(|e| e.category == AutorunCategory::Logon),
             "no Logon entries"
         );
         // Services and Drivers are always present on a real Windows machine.

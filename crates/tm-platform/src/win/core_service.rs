@@ -1338,10 +1338,7 @@ impl PlatformActions for BrokeredActions {
                 BrokerValue::CoreType(preference) => Some(preference),
                 _ => None,
             },
-            || {
-                self.local
-                    .get_core_type_checked(pid, Some(start_epoch_s))
-            },
+            || self.local.get_core_type_checked(pid, Some(start_epoch_s)),
         )
     }
 

@@ -136,7 +136,10 @@ mod tests {
             eprintln!("skipping: requires registry/token access denied by agent sandbox");
             return;
         }
-        let path = format!(r"Software\TaskManTest-registry-qword-{}", std::process::id());
+        let path = format!(
+            r"Software\TaskManTest-registry-qword-{}",
+            std::process::id()
+        );
         let key = CURRENT_USER
             .options()
             .read()

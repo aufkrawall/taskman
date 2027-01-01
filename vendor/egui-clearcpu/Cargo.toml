@@ -17,9 +17,10 @@ members = [
   "crates/epaint",
   "crates/epaint_default_fonts",
 
-  "examples/*",
-  "tests/*",
-
+  # Vendored partial copy: upstream's examples/ and tests/ trees are not
+  # included, so their member globs are dropped here. A glob that matches
+  # nothing makes every cargo command rooted in this workspace fail to load
+  # (cargo fmt --all from the main checkout among them).
   "xtask",
 ]
 

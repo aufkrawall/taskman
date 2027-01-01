@@ -108,7 +108,11 @@ pub fn apply(hwnd: isize, look: TitleBar) -> bool {
     let backdrop_set = set_attr(
         hwnd,
         DWMWA_SYSTEMBACKDROP_TYPE,
-        &if want_mica { DWMSBT_MAINWINDOW } else { DWMSBT_NONE },
+        &if want_mica {
+            DWMSBT_MAINWINDOW
+        } else {
+            DWMSBT_NONE
+        },
     );
     let mica_active = want_mica && backdrop_set;
 
@@ -156,8 +160,10 @@ fn os_build_at_least(min_build: u32) -> bool {
     else {
         return false;
     };
-    let mut info = OSVERSIONINFOW::default();
-    info.dwOSVersionInfoSize = std::mem::size_of::<OSVERSIONINFOW>() as u32;
+    let mut info = OSVERSIONINFOW {
+        dwOSVersionInfoSize: std::mem::size_of::<OSVERSIONINFOW>() as u32,
+        ..Default::default()
+    };
     // SAFETY: `info` is a valid, correctly sized OSVERSIONINFOW that
     // RtlGetVersion writes to.
     let status = unsafe { rtl_get_version(&mut info) };
@@ -1040,7 +1046,8 @@ mod tests {
         // transparency preference: all three are required.
         let expected = supports_mica() && transparency_effects_enabled();
         assert_eq!(
-            mica, expected,
+            mica,
+            expected,
             "mica={mica} but supports_mica={} and transparency={}",
             supports_mica(),
             transparency_effects_enabled()

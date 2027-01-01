@@ -920,10 +920,8 @@ pub fn sidebar(app: &mut TaskManApp, ui_root: &mut egui::Ui, pal: &Palette) {
                 // core tabs above them with a subtle divider.
                 if tab == crate::app::Tab::Services {
                     ui.add_space(6.0);
-                    let (rect, _) = ui.allocate_exact_size(
-                        egui::vec2(ui.available_width(), 1.0),
-                        Sense::hover(),
-                    );
+                    let (rect, _) = ui
+                        .allocate_exact_size(egui::vec2(ui.available_width(), 1.0), Sense::hover());
                     ui.painter().line_segment(
                         [
                             Pos2::new(rect.left() + 8.0, rect.center().y),

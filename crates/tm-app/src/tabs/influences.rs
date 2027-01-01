@@ -90,13 +90,13 @@ fn collect_influences(
 ) -> Result<InfluencesData, String> {
     use std::path::Path;
 
-    let mut data = InfluencesData::default();
-
     // AppInit DLLs and IFEO entry come from the registry.
-    data.appinit_dlls = tm_platform::win::process_influences::read_appinit_dlls();
+    let mut data = InfluencesData {
+        appinit_dlls: tm_platform::win::process_influences::read_appinit_dlls(),
+        ..Default::default()
+    };
     if let Some(process) = process {
-        data.ifeo_entry =
-            tm_platform::win::process_influences::read_ifeo_entry(&process.name);
+        data.ifeo_entry = tm_platform::win::process_influences::read_ifeo_entry(&process.name);
     }
 
     // Classify every loaded module; keep the external ones.
@@ -109,8 +109,7 @@ fn collect_influences(
         // NoOriginThreads reason is skipped rather than falsely raised.
         let appinit = &data.appinit_dlls;
         for module in &modules {
-            let signature =
-                tm_platform::win::authenticode::verify_file_signature(&module.path);
+            let signature = tm_platform::win::authenticode::verify_file_signature(&module.path);
             let provenance = tm_platform::win::process_influences::classify_module(
                 proc_path,
                 Path::new(&module.path),
@@ -153,14 +152,29 @@ fn collect_influences(
         let policies = [
             ("DEP", security.dep.map(|v| format!("{v:#x}"))),
             ("ASLR", security.aslr.map(|v| format!("{v:#x}"))),
-            ("DynamicCode", security.dynamic_code.map(|v| format!("{v:#x}"))),
-            ("CFG", security.control_flow_guard.map(|v| format!("{v:#x}"))),
+            (
+                "DynamicCode",
+                security.dynamic_code.map(|v| format!("{v:#x}")),
+            ),
+            (
+                "CFG",
+                security.control_flow_guard.map(|v| format!("{v:#x}")),
+            ),
             ("Signature", security.signature.map(|v| format!("{v:#x}"))),
             ("ImageLoad", security.image_load.map(|v| format!("{v:#x}"))),
-            ("ChildProcess", security.child_process.map(|v| format!("{v:#x}"))),
-            ("ShadowStack", security.user_shadow_stack.map(|v| format!("{v:#x}"))),
+            (
+                "ChildProcess",
+                security.child_process.map(|v| format!("{v:#x}")),
+            ),
+            (
+                "ShadowStack",
+                security.user_shadow_stack.map(|v| format!("{v:#x}")),
+            ),
             ("SEHOP", security.sehop.map(|v| format!("{v:#x}"))),
-            ("PayloadRestriction", security.payload_restriction.map(|v| format!("{v:#x}"))),
+            (
+                "PayloadRestriction",
+                security.payload_restriction.map(|v| format!("{v:#x}")),
+            ),
         ];
         for (name, value) in policies {
             if let Some(value) = value {
@@ -241,10 +255,10 @@ fn show_windows(ui: &mut egui::Ui, state: &mut State, pal: &theme::Palette) {
                     egui::vec2(3.0, ui.text_style_height(&egui::TextStyle::Body)),
                     egui::Sense::hover(),
                 );
-                ui.painter_at(rect).rect_filled(rect, 1.5, pal.injected_text);
+                ui.painter_at(rect)
+                    .rect_filled(rect, 1.5, pal.injected_text);
                 ui.label(&module.name);
-                let reasons: Vec<&str> =
-                    module.reasons.iter().map(reason_label).collect();
+                let reasons: Vec<&str> = module.reasons.iter().map(reason_label).collect();
                 ui.label(
                     egui::RichText::new(reasons.join(" + "))
                         .small()
@@ -273,7 +287,11 @@ fn show_windows(ui: &mut egui::Ui, state: &mut State, pal: &theme::Palette) {
         if let Some(debugger) = &ifeo.debugger {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(i18n::tr(K::InfluencesIfEoDebugger)).small());
-                ui.label(egui::RichText::new(debugger).small().color(pal.injected_text));
+                ui.label(
+                    egui::RichText::new(debugger)
+                        .small()
+                        .color(pal.injected_text),
+                );
             });
         }
         if let Some(flag) = ifeo.global_flag {

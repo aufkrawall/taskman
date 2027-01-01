@@ -1083,7 +1083,11 @@ impl Settings {
         s.close_to_tray = b("general", "close_to_tray", s.close_to_tray);
         s.start_with_windows = b("general", "start_with_windows", s.start_with_windows);
         s.startup_advanced_view = b("general", "startup_advanced_view", s.startup_advanced_view);
-        s.autoruns_hide_microsoft = b("general", "autoruns_hide_microsoft", s.autoruns_hide_microsoft);
+        s.autoruns_hide_microsoft = b(
+            "general",
+            "autoruns_hide_microsoft",
+            s.autoruns_hide_microsoft,
+        );
         s.autoruns_hide_windows = b("general", "autoruns_hide_windows", s.autoruns_hide_windows);
         s.mica_titlebar = b("general", "mica_titlebar", s.mica_titlebar);
         if let Some(v) = get("general", "text_smoothing").and_then(|v| TextSmoothing::from_cfg(v)) {

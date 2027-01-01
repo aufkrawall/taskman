@@ -20,9 +20,9 @@ use windows::Win32::System::SystemInformation::{FIRMWARE_TABLE_PROVIDER, GetSyst
 use windows::Win32::System::Threading::{
     GetProcessDefaultCpuSets, GetProcessInformation, GetProcessMitigationPolicy,
     PROCESS_BASIC_INFORMATION, PROCESS_INFORMATION_CLASS, PROCESS_MITIGATION_POLICY,
-    PROCESS_POWER_THROTTLING_STATE, PROCESS_PROTECTION_LEVEL_INFORMATION,
-    SetProcessDefaultCpuSets, SetProcessInformation, SetThreadInformation,
-    THREAD_INFORMATION_CLASS, THREAD_POWER_THROTTLING_STATE,
+    PROCESS_POWER_THROTTLING_STATE, PROCESS_PROTECTION_LEVEL_INFORMATION, SetProcessDefaultCpuSets,
+    SetProcessInformation, SetThreadInformation, THREAD_INFORMATION_CLASS,
+    THREAD_POWER_THROTTLING_STATE,
 };
 use windows::core::Result;
 

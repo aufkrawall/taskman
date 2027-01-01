@@ -2433,11 +2433,7 @@ fn pagefiles_section(ui: &mut egui::Ui, pal: &Palette, m: &tm_core::model::Memor
     if !m.page_files_available {
         ui.horizontal(|ui| {
             ui.add_space(GUTTER);
-            ui.label(
-                egui::RichText::new("—")
-                    .size(12.0)
-                    .color(pal.text_dim),
-            );
+            ui.label(egui::RichText::new("—").size(12.0).color(pal.text_dim));
         });
         return;
     }
@@ -2457,8 +2453,7 @@ fn pagefiles_section(ui: &mut egui::Ui, pal: &Palette, m: &tm_core::model::Memor
         ui.horizontal(|ui| {
             ui.add_space(GUTTER);
             let row_w = content_width(ui);
-            let (rect, _) =
-                ui.allocate_exact_size(egui::vec2(row_w, 40.0), egui::Sense::hover());
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(row_w, 40.0), egui::Sense::hover());
 
             // Path line.
             paint_ellipsized(

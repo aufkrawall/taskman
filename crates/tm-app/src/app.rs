@@ -600,6 +600,7 @@ pub struct TaskManApp {
     /// flight, so the per-frame menu draw spawns at most one query per
     /// process generation.
     core_type_queried: HashSet<ProcessIdentity>,
+    #[allow(clippy::type_complexity)]
     core_type_results: Arc<Mutex<Vec<(ProcessIdentity, Option<CoreTypePreference>)>>>,
     /// Machine-wide integration state is queried off the UI thread. A stuck
     /// service/SCM must never freeze the Settings window.
@@ -1982,9 +1983,10 @@ impl TaskManApp {
             tm_core::sync::lock(&results).push((query_identity, preference));
         };
         let wake_ctx = ctx.clone();
-        let queued = self.shared.executor.as_ref().is_some_and(|executor| {
-            executor.run_quiet(move || wake_ctx.request_repaint(), job)
-        });
+        let queued =
+            self.shared.executor.as_ref().is_some_and(|executor| {
+                executor.run_quiet(move || wake_ctx.request_repaint(), job)
+            });
         if !queued {
             // The queue was full (or there is no executor): allow a later
             // frame to retry instead of staying silent for the generation.

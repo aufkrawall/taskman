@@ -1073,10 +1073,7 @@ fn parse_pagefile_buffer(buf: &[u8]) -> Vec<RawPagefileEntry> {
     let mut entries = Vec::new();
     let mut offset: usize = 0;
     let record_size = size_of::<SystemPagefileInformation>();
-    loop {
-        let Some(record_end) = offset.checked_add(record_size) else {
-            break;
-        };
+    while let Some(record_end) = offset.checked_add(record_size) {
         let Some(record_bytes) = buf.get(offset..record_end) else {
             break;
         };
@@ -1096,8 +1093,10 @@ fn parse_pagefile_buffer(buf: &[u8]) -> Vec<RawPagefileEntry> {
                     match name_offset.checked_add(name_len) {
                         Some(name_end) => buf.get(name_offset..name_end).map(|bytes| {
                             let units: Vec<u16> = bytes
-                                .chunks_exact(2)
-                                .map(|pair| u16::from_ne_bytes([pair[0], pair[1]]))
+                                .as_chunks::<2>()
+                                .0
+                                .iter()
+                                .map(|pair| u16::from_ne_bytes(*pair))
                                 .collect();
                             String::from_utf16_lossy(&units)
                         }),
@@ -1472,7 +1471,7 @@ mod tests {
         let mut offsets = Vec::new();
         for &(_, _, _, name) in entries.iter() {
             let name_bytes = name.encode_utf16().count() * 2;
-            let entry_size = (RECORD_SIZE + name_bytes + 7) / 8 * 8;
+            let entry_size = (RECORD_SIZE + name_bytes).div_ceil(8) * 8;
             offsets.push((total_size, entry_size, name_bytes));
             total_size += entry_size;
         }
@@ -1563,7 +1562,10 @@ mod tests {
 
     #[test]
     fn strip_nt_prefix_removes_object_manager_prefix() {
-        assert_eq!(strip_nt_prefix("\\??\\C:\\pagefile.sys"), "C:\\pagefile.sys");
+        assert_eq!(
+            strip_nt_prefix("\\??\\C:\\pagefile.sys"),
+            "C:\\pagefile.sys"
+        );
         assert_eq!(
             strip_nt_prefix("\\Device\\HarddiskVolume3\\pagefile.sys"),
             "\\Device\\HarddiskVolume3\\pagefile.sys"
@@ -1588,11 +1590,11 @@ mod tests {
         }
         for pf in &pagefiles {
             assert!(!pf.path.is_empty(), "pagefile path must not be empty");
-            assert!(pf.total_bytes > 0, "pagefile total must be non-zero: {pf:?}");
             assert!(
-                pf.used_bytes <= pf.total_bytes,
-                "used {pf:?} exceeds total"
+                pf.total_bytes > 0,
+                "pagefile total must be non-zero: {pf:?}"
             );
+            assert!(pf.used_bytes <= pf.total_bytes, "used {pf:?} exceeds total");
         }
     }
 }

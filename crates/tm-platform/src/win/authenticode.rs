@@ -735,7 +735,10 @@ fn probe_signature(path: &str) -> (SignatureStatus, bool) {
 
     let outcome = verify_offline(path);
     if let Some(VerifyOutcome::Verified { signer: None }) = &outcome {
-        tracing::warn!(path, "verified signature without extractable signer subject");
+        tracing::warn!(
+            path,
+            "verified signature without extractable signer subject"
+        );
     }
     if outcome.is_none() {
         // Transient API/IO failure — re-probed next cycle; debug-level only so
@@ -886,8 +889,7 @@ mod tests {
     /// place kept the old file's signature until the app was restarted.
     #[test]
     fn a_replaced_file_is_verified_again() {
-        let system_root =
-            std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
         let path = std::env::temp_dir().join(format!("tm-sig-{}.sys", std::process::id()));
         std::fs::copy(format!(r"{system_root}\System32\ntdll.dll"), &path).unwrap();
         let text = path.to_str().unwrap();

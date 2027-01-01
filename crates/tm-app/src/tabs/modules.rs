@@ -961,9 +961,7 @@ fn provenance_label(provenance: &Option<ModuleProvenance>) -> String {
         }
         Some(ModuleProvenance::AppOwned) => i18n::tr(K::ProvenanceAppOwned).to_string(),
         Some(ModuleProvenance::System) => i18n::tr(K::ProvenanceSystem).to_string(),
-        Some(ModuleProvenance::SharedRuntime) => {
-            i18n::tr(K::ProvenanceSharedRuntime).to_string()
-        }
+        Some(ModuleProvenance::SharedRuntime) => i18n::tr(K::ProvenanceSharedRuntime).to_string(),
         None => "—".to_string(),
     }
 }
@@ -1637,10 +1635,7 @@ mod tests {
     /// Test State with platform-appropriate defaults for the provenance fields.
     fn test_state(pid: u32, start_epoch_s: Option<i64>, name: &str) -> State {
         State::new(
-            ProcessIdentity {
-                pid,
-                start_epoch_s,
-            },
+            ProcessIdentity { pid, start_epoch_s },
             name.into(),
             SortColumn::Name,
             true,
@@ -2061,10 +2056,7 @@ mod tests {
         assert_eq!(origin_count_for_classification(Some((0, false))), 0);
         // Incomplete evidence: an unreadable start address might lie inside
         // the module — zero proves nothing and must not raise the reason.
-        assert_eq!(
-            origin_count_for_classification(Some((0, true))),
-            usize::MAX
-        );
+        assert_eq!(origin_count_for_classification(Some((0, true))), usize::MAX);
         // No evidence at all: also unknown.
         assert_eq!(origin_count_for_classification(None), usize::MAX);
         // A positive lower bound stays a positive count either way.
@@ -2105,14 +2097,8 @@ mod tests {
         // thread would after listing these modules.
         {
             let mut cache = tm_core::sync::lock(&state.signatures);
-            cache.insert(
-                r"c:\test\app.dll".to_string(),
-                SignatureStatus::Signed,
-            );
-            cache.insert(
-                r"d:\evil\hook.dll".to_string(),
-                SignatureStatus::Unsigned,
-            );
+            cache.insert(r"c:\test\app.dll".to_string(), SignatureStatus::Signed);
+            cache.insert(r"d:\evil\hook.dll".to_string(), SignatureStatus::Unsigned);
         }
         let app_module = ProcessModule {
             name: "app.dll".into(),

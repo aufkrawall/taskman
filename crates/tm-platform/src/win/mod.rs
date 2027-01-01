@@ -1,8 +1,8 @@
 //! Windows backend.
 
-mod autostart;
 pub mod authenticode;
 pub mod autoruns;
+mod autostart;
 mod broker_caller;
 pub mod core_service;
 mod cpu_info;

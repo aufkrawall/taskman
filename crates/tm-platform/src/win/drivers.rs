@@ -136,11 +136,7 @@ fn to_driver_status(status: SignatureStatus) -> DriverSignatureStatus {
 /// [`authenticode`]), so this helper performs no caching of its own.
 fn probe_meta(path: &str) -> (String, String, DriverSignatureStatus) {
     if path.is_empty() || !authenticode::is_local_path(path) {
-        return (
-            String::new(),
-            String::new(),
-            DriverSignatureStatus::Unknown,
-        );
+        return (String::new(), String::new(), DriverSignatureStatus::Unknown);
     }
     let [description, publisher] = version::query(path);
     let signature = to_driver_status(authenticode::verify_file_signature(path));

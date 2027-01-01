@@ -126,9 +126,7 @@ fn is_hidden_by_filter(entry: &AutorunEntry, hide_microsoft: bool, hide_windows:
     if hide_microsoft && entry.signature == "Microsoft" {
         return true;
     }
-    if hide_windows
-        && let Some(path) = &entry.path
-    {
+    if hide_windows && let Some(path) = &entry.path {
         let lower = path.to_ascii_lowercase();
         // Both prefixes carry a trailing backslash so that sibling
         // directories such as C:\WindowsApps do not match C:\Windows.
@@ -292,7 +290,7 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
                 let header_resp = ui
                     .horizontal(|ui| {
                         let chevron_text = if collapsed { ">" } else { "v" };
-                        let resp = ui.label(
+                        ui.label(
                             egui::RichText::new(format!(
                                 "{}  {} ({})",
                                 chevron_text,
@@ -300,8 +298,7 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
                                 members.len()
                             ))
                             .strong(),
-                        );
-                        resp
+                        )
                     })
                     .response
                     .interact(egui::Sense::click());
@@ -395,8 +392,12 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
                     }
                     menu::context_menu_kb(&resp, false, |ui| {
                         ui.set_min_width(180.0);
-                        if menu::item_enabled(ui, i18n::tr(K::OpenFileLocation), entry.path.is_some())
-                            .clicked()
+                        if menu::item_enabled(
+                            ui,
+                            i18n::tr(K::OpenFileLocation),
+                            entry.path.is_some(),
+                        )
+                        .clicked()
                             && let Some(path) = &entry.path
                         {
                             let actions = app.actions.clone();
@@ -412,9 +413,7 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
                         {
                             let actions = app.actions.clone();
                             let path = path.clone();
-                            app.run_shell_action(ui.ctx(), move || {
-                                actions.open_properties(&path)
-                            });
+                            app.run_shell_action(ui.ctx(), move || actions.open_properties(&path));
                             ui.close();
                         }
                         if menu::item(ui, i18n::tr(K::OnlineSearch)).clicked() {
@@ -515,7 +514,13 @@ mod tests {
         let logon = entry(AutorunCategory::Logon, "run", "Signed", None);
         let ifeo = entry(AutorunCategory::IFEO, "app.exe", "Unknown", None);
         let q = Query::new("");
-        assert!(matches_filters(&logon, CategoryFilter::All, &q, false, false));
+        assert!(matches_filters(
+            &logon,
+            CategoryFilter::All,
+            &q,
+            false,
+            false
+        ));
         assert!(matches_filters(
             &logon,
             CategoryFilter::One(AutorunCategory::Logon),
@@ -549,10 +554,34 @@ mod tests {
         );
         e.publisher = Some("Vendor Inc".to_string());
         e.location = r"HKLM\...\Browser Helper Objects".to_string();
-        assert!(matches_filters(&e, CategoryFilter::All, &Query::new("bho"), false, false));
-        assert!(matches_filters(&e, CategoryFilter::All, &Query::new("vendor"), false, false));
-        assert!(matches_filters(&e, CategoryFilter::All, &Query::new("helper"), false, false));
-        assert!(!matches_filters(&e, CategoryFilter::All, &Query::new("zzz"), false, false));
+        assert!(matches_filters(
+            &e,
+            CategoryFilter::All,
+            &Query::new("bho"),
+            false,
+            false
+        ));
+        assert!(matches_filters(
+            &e,
+            CategoryFilter::All,
+            &Query::new("vendor"),
+            false,
+            false
+        ));
+        assert!(matches_filters(
+            &e,
+            CategoryFilter::All,
+            &Query::new("helper"),
+            false,
+            false
+        ));
+        assert!(!matches_filters(
+            &e,
+            CategoryFilter::All,
+            &Query::new("zzz"),
+            false,
+            false
+        ));
     }
 
     #[test]
