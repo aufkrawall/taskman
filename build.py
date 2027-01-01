@@ -109,12 +109,63 @@ LINUX_MUSL_PAYLOAD_FILES = ("README.md",)
 # the only place the distinction can be made.
 TEXT_ARTIFACT_SUFFIXES = (".desktop", ".service", ".svg", ".xml", ".md", ".in")
 
+# --- Agent-sandbox support --------------------------------------------------
+# Everything in this section is gated on SANDBOX, so a run outside the sandbox
+# is completely unaffected. The agent sandbox (RR_SANDBOXED=1) blocks the
+# Schannel TLS stack cargo uses to reach crates.io and denies writes outside
+# the checkout; Python's own HTTPS keeps working there.
+SANDBOX = os.environ.get("RR_SANDBOXED") is not None
+if SANDBOX:
+    # Force every cargo process offline, including the ones a cargo subcommand
+    # spawns itself: `cargo fmt` runs `cargo metadata`, which has no
+    # `--offline` flag on the fmt command line but inherits this variable.
+    os.environ.setdefault("CARGO_NET_OFFLINE", "true")
+    # Writes outside the checkout are denied, so cargo's home belongs inside
+    # it — but only when that home actually holds a registry: an empty one
+    # cannot resolve a single crate in offline mode, while the host's default
+    # cargo home stays readable (and its package-cache lock usable) from
+    # inside the sandbox. An explicit CARGO_HOME in the environment wins.
+    _sandbox_cargo_home = ROOT / "target" / "cargo-home"
+    _sandbox_registry = _sandbox_cargo_home / "registry"
+    if not os.environ.get("CARGO_HOME") and any(
+        (_sandbox_registry / sub).is_dir() and any((_sandbox_registry / sub).iterdir())
+        for sub in ("src", "cache")
+    ):
+        os.environ["CARGO_HOME"] = str(_sandbox_cargo_home)
+
 
 def log(msg: str) -> None:
     print(f"[build] {msg}", flush=True)
 
 
+# Cargo subcommands that accept `--offline`. In the sandbox cargo cannot reach
+# crates.io (its TLS stack is blocked), so these must stay off the network.
+# `fmt` is deliberately absent — cargo-fmt rejects the flag; its internal
+# `cargo metadata` call is covered by CARGO_NET_OFFLINE instead — and so is
+# `audit`, which is opt-in and has no `--offline` either.
+OFFLINE_SUBCOMMANDS = frozenset({
+    "bench", "build", "check", "clippy", "doc", "install", "metadata",
+    "package", "run", "rustc", "test", "tree", "zigbuild",
+})
+
+
+def _offline_argv(cmd: list[str]) -> list[str]:
+    """`cmd` with `--offline` injected right after the subcommand, sandbox only.
+
+    Only cargo's own subcommands are touched: the first argument must be the
+    cargo executable and the second a subcommand that accepts the flag.
+    Everything else — rustup, makepkg, wsl, the payload tool — passes through
+    unchanged, as does a command that already carries `--offline`.
+    """
+    if not SANDBOX or len(cmd) < 2 or "--offline" in cmd:
+        return cmd
+    if Path(cmd[0]).stem.lower() != "cargo" or cmd[1] not in OFFLINE_SUBCOMMANDS:
+        return cmd
+    return [cmd[0], cmd[1], "--offline", *cmd[2:]]
+
+
 def run(cmd: list[str], env: dict | None = None, cwd: Path | None = None) -> bool:
+    cmd = _offline_argv(cmd)
     print(f"$ {' '.join(cmd)}", flush=True)
     merged = os.environ.copy()
     if env:
@@ -1992,6 +2043,12 @@ def main() -> int:
     )
     args = ap.parse_args()
 
+    if SANDBOX:
+        # The sandbox blocks WSL and the network a missing toolchain would
+        # need, so artifacts that cannot be built here are logged as skips
+        # instead of failing the run.
+        args.allow_missing = True
+
     profile = "dev" if args.debug else "release"
     version = read_version()
 
@@ -2010,7 +2067,11 @@ def main() -> int:
         ok = True
         for test in sorted((ROOT / "tools" / "tests").glob("test_*.py")):
             ok &= run([sys.executable, str(test)])
-        ok &= run([cargo(), "fmt", "--all", "--", "--check"])
+        # Member-scoped on purpose: `--all` also formats path dependencies of
+        # workspace members, which since the egui-clearcpu vendoring reaches
+        # into vendor/ — and the vendored forks are deliberately not formatted
+        # with this nightly (each has its own gate, see check_fork).
+        ok &= run([cargo(), "fmt", "--", "--check"])
         ok &= run(
             [
                 cargo(),
@@ -2187,11 +2248,22 @@ def main() -> int:
     # skip it with the rest: the PKGBUILD compiles the Linux binaries itself,
     # which a host-only run deliberately avoids.
     if not args.no_package and not args.no_arch_package and linux_requested:
-        if not build_arch_package(version):
+        if SANDBOX:
+            log(
+                "sandbox (RR_SANDBOXED): skipping the arch package - makepkg runs "
+                "in a WSL distro, which the sandbox blocks"
+            )
+        elif not build_arch_package(version):
             failures += 1
 
     if not args.no_package and not args.no_distro_packages:
-        if not build_distro_packages(version, linux_distro_exes, profile):
+        if SANDBOX:
+            if linux_distro_exes:
+                log(
+                    "sandbox (RR_SANDBOXED): skipping the deb/rpm packages - the "
+                    "payload staging runs in a WSL distro, which the sandbox blocks"
+                )
+        elif not build_distro_packages(version, linux_distro_exes, profile):
             failures += 1
 
     # The sidecars are written last and the run refuses to finish while any
