@@ -1406,9 +1406,6 @@ pub struct StartupItem {
 }
 
 /// Autostart extensibility-point category for the advanced autoruns view.
-///
-/// Phase 1 covers the registry-based points; Services, Drivers, Scheduled
-/// Tasks, Codecs and Winsock follow in later phases.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AutorunCategory {
     /// Run keys and Startup folders (the existing Startup tab list).
@@ -1429,7 +1426,16 @@ pub enum AutorunCategory {
     PrintMonitors,
     /// Explorer shell extensions: ShellExecuteHooks, ShellServiceObjects, BHOs.
     Explorer,
-    // Phase 2+: Services, Drivers, ScheduledTasks, Codecs, Winsock.
+    /// Task Scheduler tasks (XML definitions under System32\Tasks).
+    ScheduledTasks,
+    /// Windows services (SCM-registered Win32 services).
+    Services,
+    /// Kernel drivers (SCM-registered drivers and loaded kernel modules).
+    Drivers,
+    /// Installable codecs (Drivers32 registry values).
+    Codecs,
+    /// Winsock layered service providers (Protocol_Catalog9/NameSpace_Catalog5).
+    Winsock,
 }
 
 impl AutorunCategory {
@@ -1445,11 +1451,16 @@ impl AutorunCategory {
             AutorunCategory::NetworkProviders => "network_providers",
             AutorunCategory::PrintMonitors => "print_monitors",
             AutorunCategory::Explorer => "explorer",
+            AutorunCategory::ScheduledTasks => "scheduled_tasks",
+            AutorunCategory::Services => "services",
+            AutorunCategory::Drivers => "drivers",
+            AutorunCategory::Codecs => "codecs",
+            AutorunCategory::Winsock => "winsock",
         }
     }
 
-    /// All Phase 1 categories in display order.
-    pub const PHASE1: [AutorunCategory; 9] = [
+    /// All categories in display order.
+    pub const ALL: [AutorunCategory; 14] = [
         AutorunCategory::Logon,
         AutorunCategory::Winlogon,
         AutorunCategory::IFEO,
@@ -1459,6 +1470,11 @@ impl AutorunCategory {
         AutorunCategory::NetworkProviders,
         AutorunCategory::PrintMonitors,
         AutorunCategory::Explorer,
+        AutorunCategory::ScheduledTasks,
+        AutorunCategory::Services,
+        AutorunCategory::Drivers,
+        AutorunCategory::Codecs,
+        AutorunCategory::Winsock,
     ];
 }
 

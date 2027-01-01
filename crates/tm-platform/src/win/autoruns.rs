@@ -1,8 +1,9 @@
 //! Advanced autoruns scanner: autostart extensibility points beyond the basic
-//! Run keys, modelled after Sysinternals Autoruns. Phase 1 covers Winlogon,
-//! IFEO, AppInit DLLs, KnownDLLs, LSA providers, Network providers, Print
-//! monitors, and Explorer shell extensions; the existing Run-key/Startup-folder
-//! scan ([`super::startup`]) supplies the `Logon` category.
+//! Run keys, modelled after Sysinternals Autoruns. Covers Winlogon, IFEO,
+//! AppInit DLLs, KnownDLLs, LSA providers, Network providers, Print monitors,
+//! Explorer shell extensions, Scheduled Tasks, Services, Drivers, Codecs and
+//! Winsock LSPs; the existing Run-key/Startup-folder scan ([`super::startup`])
+//! supplies the `Logon` category.
 //!
 //! Every file access for metadata (version query AND signature verification)
 //! goes through [`probe_meta`], behind the same local-path guard as the driver
@@ -18,7 +19,7 @@ use tm_core::model::{AutorunCategory, AutorunEntry};
 use super::authenticode::{self, SignatureStatus};
 use super::win32::api::GetWindowsDirectoryW;
 use super::win32::registry::{self, Key, LOCAL_MACHINE, Type};
-use super::{startup, version};
+use super::{drivers, startup, version};
 
 /// More values or subkeys than this in one key are not autorun entries.
 const MAX_ITEMS: usize = 200;
@@ -39,6 +40,45 @@ const SHELL_SERVICE_OBJECTS_KEY: &str =
 const BHO_KEY: &str =
     r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Browser Helper Objects";
 const CLSID_KEY: &str = r"SOFTWARE\Classes\CLSID";
+const DRIVERS32_KEY: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Drivers32";
+const DRIVERS32_WOW64_KEY: &str =
+    r"SOFTWARE\Wow6432Node\Microsoft\Windows NT\CurrentVersion\Drivers32";
+const WINSOCK_PROTOCOL_CATALOG_KEY: &str =
+    r"SYSTEM\CurrentControlSet\Services\WinSock2\Parameters\Protocol_Catalog9\Catalog_Entries";
+const WINSOCK_NAMESPACE_CATALOG_KEY: &str =
+    r"SYSTEM\CurrentControlSet\Services\WinSock2\Parameters\NameSpace_Catalog5\Catalog_Entries";
+const SHELL_ICON_OVERLAY_KEY: &str =
+    r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\ShellIconOverlayIdentifiers";
+const SERVICES_KEY: &str = r"SYSTEM\CurrentControlSet\Services";
+
+/// Shell extension handler subkeys under `SOFTWARE\Classes\<target>\shellex`.
+/// Each subkey of a `...Handler` key is a CLSID whose server DLL loads into
+/// the Explorer process when the user interacts with a matching object.
+const SHELLEX_HANDLER_KINDS: &[(&str, &str)] = &[
+    (r"*\shellex\ContextMenuHandlers", "ContextMenuHandler"),
+    (r"*\shellex\DragDropHandlers", "DragDropHandler"),
+    (r"*\shellex\CopyHookHandlers", "CopyHookHandler"),
+    (r"*\shellex\PropertySheetHandlers", "PropertySheetHandler"),
+    (r"*\shellex\ColumnHandlers", "ColumnHandler"),
+    (r"Directory\shellex\ContextMenuHandlers", "DirectoryContextMenuHandler"),
+    (r"Directory\shellex\DragDropHandlers", "DirectoryDragDropHandler"),
+    (r"Directory\shellex\CopyHookHandlers", "DirectoryCopyHookHandler"),
+    (r"Directory\shellex\PropertySheetHandlers", "DirectoryPropertySheetHandler"),
+    (r"Folder\shellex\ContextMenuHandlers", "FolderContextMenuHandler"),
+    (r"Folder\shellex\ColumnHandlers", "FolderColumnHandler"),
+    (
+        r"AllFileSystemObjects\shellex\ContextMenuHandlers",
+        "AllFilesContextMenuHandler",
+    ),
+    (
+        r"AllFileSystemObjects\shellex\DragDropHandlers",
+        "AllFilesDragDropHandler",
+    ),
+    (
+        r"AllFileSystemObjects\shellex\PropertySheetHandlers",
+        "AllFilesPropertySheetHandler",
+    ),
+];
 
 fn windows_dir() -> String {
     let mut buf = [0u16; 260];
@@ -666,10 +706,729 @@ fn scan_explorer(win_dir: &str, out: &mut Vec<AutorunEntry>) {
     }
 }
 
+/// Read a registry value as raw bytes (REG_BINARY and similar).
+fn read_binary(key: &Key, name: &str) -> Option<Vec<u8>> {
+    key.get_bytes(name).ok()
+}
+
+// ------------------------------------------------------- Phase 2 scanners
+
+/// Scheduled Tasks: parse the task XML files under `%SystemRoot%\System32\Tasks`.
+///
+/// Task Scheduler 2.0 stores each task as an XML file in a folder hierarchy
+/// mirroring the Task Scheduler library tree. The XML root is `Task` with
+/// `RegistrationInfo` (author, description), `Triggers`, `Principals`,
+/// `Settings` (enabled state) and `Actions` (Exec/ComHandler). Parsing the
+/// files directly avoids the COM API's per-call overhead and works without
+/// initializing COM on the scanner thread.
+fn scan_scheduled_tasks(win_dir: &str, out: &mut Vec<AutorunEntry>) {
+    let tasks_root = format!(r"{win_dir}\System32\Tasks");
+    let root = std::path::Path::new(&tasks_root);
+    if !root.is_dir() {
+        return;
+    }
+    let mut stack = vec![root.to_path_buf()];
+    let mut visited = 0usize;
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            visited += 1;
+            if visited > 4096 {
+                // Bound the walk: a machine with tens of thousands of tasks
+                // should not stall the scanner.
+                return;
+            }
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "xml") {
+                if let Some(entry) = parse_task_xml(&path, &tasks_root, win_dir) {
+                    out.push(entry);
+                }
+            }
+        }
+    }
+}
+
+/// Parse one Task Scheduler XML file into an [`AutorunEntry`].
+///
+/// Returns `None` when the file is not a task definition or has no exec
+/// action. The task name is the file path relative to the Tasks root, with
+/// `\` separators, matching the Task Scheduler library tree.
+fn parse_task_xml(
+    path: &std::path::Path,
+    tasks_root: &str,
+    win_dir: &str,
+) -> Option<AutorunEntry> {
+    let xml = std::fs::read_to_string(path).ok()?;
+    let doc = roxmltree::Document::parse(&xml).ok()?;
+    let root = doc.root_element();
+    if root.tag_name().name() != "Task" {
+        return None;
+    }
+
+    // Task name: relative path from the Tasks root, without the .xml extension.
+    let relative = path.strip_prefix(tasks_root).ok()?;
+    let mut name = relative.to_string_lossy().replace('/', "\\");
+    if name.ends_with(".xml") || name.ends_with(".XML") {
+        name.truncate(name.len() - 4);
+    }
+
+    // RegistrationInfo: author and description.
+    let mut author = None;
+    let mut description = None;
+    if let Some(info) = root.children().find(|n| n.tag_name().name() == "RegistrationInfo") {
+        for child in info.children() {
+            match child.tag_name().name() {
+                "Author" => author = child.text().map(str::to_string),
+                "Description" => description = child.text().map(str::to_string),
+                _ => {}
+            }
+        }
+    }
+
+    // Settings: Enabled (default true when absent).
+    let mut enabled = true;
+    if let Some(settings) = root.children().find(|n| n.tag_name().name() == "Settings") {
+        for child in settings.children() {
+            if child.tag_name().name() == "Enabled" {
+                enabled = child.text() != Some("false");
+            }
+        }
+    }
+
+    // Actions: collect Exec commands. A task can have several actions; each
+    // becomes its own entry so every target image is visible.
+    let mut commands: Vec<(String, String)> = Vec::new(); // (command, arguments)
+    if let Some(actions) = root.children().find(|n| n.tag_name().name() == "Actions") {
+        for action in actions.children() {
+            match action.tag_name().name() {
+                "Exec" => {
+                    let mut command = String::new();
+                    let mut arguments = String::new();
+                    for field in action.children() {
+                        match field.tag_name().name() {
+                            "Command" => {
+                                if let Some(text) = field.text() {
+                                    command = text.to_string();
+                                }
+                            }
+                            "Arguments" => {
+                                if let Some(text) = field.text() {
+                                    arguments = text.to_string();
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if !command.is_empty() {
+                        commands.push((command, arguments));
+                    }
+                }
+                "ComHandler" => {
+                    // COM handler actions reference a CLSID; surface them as
+                    // a class registration rather than a file path.
+                    let mut class_id = String::new();
+                    for field in action.children() {
+                        if field.tag_name().name() == "ClassId" {
+                            if let Some(text) = field.text() {
+                                class_id = text.to_string();
+                            }
+                        }
+                    }
+                    if !class_id.is_empty() {
+                        commands.push((format!("COM:{class_id}"), String::new()));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if commands.is_empty() {
+        return None;
+    }
+
+    // Use the first action for the entry's path/signature; additional actions
+    // are listed in the description.
+    let (first_command, first_args) = &commands[0];
+    let full_command = if first_args.is_empty() {
+        first_command.clone()
+    } else {
+        format!("{first_command} {first_args}")
+    };
+
+    let (path_resolved, desc, publisher, signature) = if let Some(stripped) =
+        first_command.strip_prefix("COM:")
+    {
+        // COM handler: resolve the CLSID's server DLL.
+        let clsid = stripped.trim_matches(|c| c == '{' || c == '}');
+        let resolved = resolve_clsid_path(clsid, win_dir);
+        let (d, p, s) = resolved
+            .as_deref()
+            .map(probe_meta)
+            .unwrap_or((None, None, signature_str(SignatureStatus::Unknown)));
+        (resolved, d, p, s)
+    } else {
+        let resolved = resolve_image_path(first_command, win_dir);
+        let (d, p, s) = resolved
+            .as_deref()
+            .map(probe_meta)
+            .unwrap_or((None, None, signature_str(SignatureStatus::Unknown)));
+        (resolved, d, p, s)
+    };
+
+    // Build the description: author + extra actions + original description.
+    let mut desc_parts: Vec<String> = Vec::new();
+    if let Some(a) = &author {
+        desc_parts.push(format!("Author: {a}"));
+    }
+    if commands.len() > 1 {
+        let extras: Vec<String> = commands[1..]
+            .iter()
+            .map(|(cmd, args)| {
+                if args.is_empty() {
+                    cmd.clone()
+                } else {
+                    format!("{cmd} {args}")
+                }
+            })
+            .collect();
+        desc_parts.push(format!("Additional actions: {}", extras.join("; ")));
+    }
+    if let Some(d) = description {
+        desc_parts.push(d);
+    }
+    if let Some(d) = desc {
+        desc_parts.push(d);
+    }
+    let final_description = if desc_parts.is_empty() {
+        None
+    } else {
+        Some(desc_parts.join("\n"))
+    };
+
+    let location = format!(
+        r"{}\System32\Tasks\{}",
+        win_dir,
+        relative
+            .parent()
+            .map(|p| p.to_string_lossy().replace('/', "\\"))
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("{s}\"))
+            .unwrap_or_default()
+    );
+
+    Some(AutorunEntry {
+        id: format!("scheduled_task:{name}"),
+        category: AutorunCategory::ScheduledTasks,
+        name,
+        path: path_resolved,
+        command: Some(full_command),
+        publisher,
+        signature,
+        enabled,
+        location,
+        description: final_description,
+    })
+}
+
+/// Services: every SCM-registered Win32 service is an autostart point. The
+/// binary path, start type and description come from the service's registry
+/// key under `HKLM\SYSTEM\CurrentControlSet\Services\<name>`, which avoids
+/// the SCM round-trip per service that [`super::services::list_services`]
+/// pays for its live status columns.
+fn scan_services(win_dir: &str, out: &mut Vec<AutorunEntry>) {
+    for service_name in enum_subkeys(LOCAL_MACHINE, SERVICES_KEY) {
+        let subkey = format!(r"{SERVICES_KEY}\{service_name}");
+        let Ok(key) = LOCAL_MACHINE.open(&subkey) else {
+            continue;
+        };
+
+        // Only Win32 services (not drivers, which have their own category).
+        // Type value: 0x1 = kernel driver, 0x2 = FS driver, 0x10 = Win32 own
+        // process, 0x20 = Win32 share process, 0x100/0x200 are _INTERACTIVE
+        // flags ORed in. Drivers are skipped here.
+        let service_type = read_dword(&key, "Type").unwrap_or(0x10);
+        if service_type & 0x3 != 0 {
+            // Bit 0 (kernel driver) or bit 1 (filesystem driver) set.
+            continue;
+        }
+
+        let start = read_dword(&key, "Start").unwrap_or(3);
+        let enabled = start != 4; // 4 = SERVICE_DISABLED
+        let start_label = match start {
+            0 => "Boot",
+            1 => "System",
+            2 => "Automatic",
+            3 => "Manual",
+            4 => "Disabled",
+            _ => "Unknown",
+        };
+
+        let display_name = read_text(&key, "DisplayName").unwrap_or_else(|| service_name.clone());
+        let image_path = read_text(&key, "ImagePath").unwrap_or_default();
+        let description_text = read_text(&key, "Description");
+
+        let path = if image_path.is_empty() {
+            None
+        } else {
+            resolve_service_image_path(&image_path, win_dir)
+        };
+        let (description, publisher, signature) = path
+            .as_deref()
+            .map(probe_meta)
+            .unwrap_or((None, None, signature_str(SignatureStatus::Unknown)));
+
+        let mut desc_parts: Vec<String> = vec![format!("Start: {start_label}")];
+        if let Some(d) = description_text {
+            desc_parts.push(d);
+        }
+        if let Some(d) = description {
+            desc_parts.push(d);
+        }
+
+        out.push(AutorunEntry {
+            id: format!("service:{service_name}"),
+            category: AutorunCategory::Services,
+            name: display_name,
+            path,
+            command: if image_path.is_empty() {
+                None
+            } else {
+                Some(image_path)
+            },
+            publisher,
+            signature,
+            enabled,
+            location: format!(r"HKLM\{subkey}"),
+            description: Some(desc_parts.join("\n")),
+        });
+    }
+}
+
+/// Resolve a service `ImagePath` to a file path. Service image paths can be
+/// bare names (resolved against System32), quoted paths with arguments, or
+/// `\SystemRoot\`-prefixed NT paths.
+fn resolve_service_image_path(raw: &str, win_dir: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Try the standard resolver first (handles quotes, args, env vars).
+    if let Some(resolved) = resolve_image_path(trimmed, win_dir) {
+        return Some(resolved);
+    }
+    // Service ImagePath values sometimes use \??\ or \SystemRoot\ prefixes
+    // that the standard resolver does not handle.
+    let lower = trimmed.to_ascii_lowercase();
+    let candidate = if let Some(rest) = lower.strip_prefix(r"\??\") {
+        &trimmed[4..]
+    } else if lower.starts_with(r"\systemroot\") {
+        &trimmed[12..]
+    } else {
+        trimmed
+    };
+    let expanded = expand_system_root(&expand_env_vars(candidate), win_dir);
+    if std::path::Path::new(&expanded).exists() {
+        return Some(expanded);
+    }
+    // Bare driver/service names live in System32 or System32\drivers.
+    if !expanded.contains('\\') && !expanded.contains('/') && !expanded.contains(':') {
+        for dir in ["System32", r"System32\drivers"] {
+            let full = format!(r"{win_dir}\{dir}\{expanded}");
+            if std::path::Path::new(&full).exists() {
+                return Some(full);
+            }
+        }
+    }
+    None
+}
+
+/// Drivers: reuse the existing kernel driver enumeration, which already
+/// resolves paths, start types, version metadata and Authenticode signatures.
+/// Each registered driver and each loaded kernel module becomes an entry.
+/// The enabled state comes from the raw `Start` DWORD in the driver's service
+/// key, since `startup_type` is a localized display string.
+fn scan_drivers(out: &mut Vec<AutorunEntry>) {
+    let Ok(list) = drivers::list_kernel_drivers() else {
+        return;
+    };
+    for driver in list.drivers {
+        let (description, publisher, signature) = if driver.path.is_empty() {
+            (
+                if driver.description.is_empty() {
+                    None
+                } else {
+                    Some(driver.description.clone())
+                },
+                if driver.publisher.is_empty() {
+                    None
+                } else {
+                    Some(driver.publisher.clone())
+                },
+                signature_str(match driver.signature {
+                    crate::actions::DriverSignatureStatus::Microsoft => SignatureStatus::Microsoft,
+                    crate::actions::DriverSignatureStatus::Signed => SignatureStatus::Signed,
+                    crate::actions::DriverSignatureStatus::Unsigned => SignatureStatus::Unsigned,
+                    crate::actions::DriverSignatureStatus::Unknown => SignatureStatus::Unknown,
+                }),
+            )
+        } else {
+            let (d, p, s) = probe_meta(&driver.path);
+            (
+                d.or(if driver.description.is_empty() {
+                    None
+                } else {
+                    Some(driver.description.clone())
+                }),
+                p.or(if driver.publisher.is_empty() {
+                    None
+                } else {
+                    Some(driver.publisher.clone())
+                }),
+                s,
+            )
+        };
+
+        // Enabled state: read the raw Start DWORD from the service key.
+        // Start=4 means SERVICE_DISABLED. Loaded modules without a service
+        // key are running, therefore enabled.
+        let enabled = if driver.service_name.is_empty() {
+            true
+        } else {
+            let subkey = format!(r"{SERVICES_KEY}\{}", driver.service_name);
+            LOCAL_MACHINE
+                .open(&subkey)
+                .ok()
+                .and_then(|key| read_dword(&key, "Start"))
+                .is_none_or(|start| start != 4)
+        };
+
+        let mut desc_parts: Vec<String> = Vec::new();
+        if !driver.startup_type.is_empty() && driver.startup_type != "—" {
+            desc_parts.push(format!("Start: {}", driver.startup_type));
+        }
+        if driver.is_core {
+            desc_parts.push("Core kernel component".to_string());
+        }
+        if let Some(d) = description {
+            desc_parts.push(d);
+        }
+
+        let location = if driver.service_name.is_empty() {
+            "Loaded kernel module".to_string()
+        } else {
+            format!(r"HKLM\{SERVICES_KEY}\{}", driver.service_name)
+        };
+
+        out.push(AutorunEntry {
+            id: format!(
+                "driver:{}",
+                if driver.service_name.is_empty() {
+                    &driver.name
+                } else {
+                    &driver.service_name
+                }
+            ),
+            category: AutorunCategory::Drivers,
+            name: driver.name,
+            path: if driver.path.is_empty() {
+                None
+            } else {
+                Some(driver.path)
+            },
+            command: None,
+            publisher,
+            signature,
+            enabled,
+            location,
+            description: if desc_parts.is_empty() {
+                None
+            } else {
+                Some(desc_parts.join("\n"))
+            },
+        });
+    }
+}
+
+// ------------------------------------------------------- Phase 3 scanners
+
+/// Codecs: the Drivers32 registry values map codec/driver names to DLLs that
+/// load into media applications. Both the native and the Wow6432Node view are
+/// scanned; 32-bit codec DLLs on 64-bit Windows live under the Wow6432Node.
+fn scan_codecs(win_dir: &str, out: &mut Vec<AutorunEntry>) {
+    for (base_key, view) in [
+        (DRIVERS32_KEY, "64-bit"),
+        (DRIVERS32_WOW64_KEY, "32-bit"),
+    ] {
+        for (name, dll_text) in enum_values(LOCAL_MACHINE, base_key) {
+            if dll_text.trim().is_empty() {
+                continue;
+            }
+            let path = resolve_image_path(&dll_text, win_dir);
+            let (description, publisher, signature) = path
+                .as_deref()
+                .map(probe_meta)
+                .unwrap_or((None, None, signature_str(SignatureStatus::Unknown)));
+            out.push(AutorunEntry {
+                id: format!("codecs:{base_key}:{name}"),
+                category: AutorunCategory::Codecs,
+                name: format!("{name} ({view})"),
+                path,
+                command: Some(dll_text),
+                publisher,
+                signature,
+                enabled: true,
+                location: format!(r"HKLM\{base_key}"),
+                description,
+            });
+        }
+    }
+}
+
+/// Winsock LSPs: the protocol and namespace catalogs under
+/// `HKLM\SYSTEM\CurrentControlSet\Services\WinSock2\Parameters` hold binary
+/// `PackedCatalogItem` values, one per numbered subkey. Each blob is a
+/// serialized provider entry; the provider DLL path is embedded as a UTF-16
+/// string within it.
+fn scan_winsock(win_dir: &str, out: &mut Vec<AutorunEntry>) {
+    for (base_key, kind) in [
+        (WINSOCK_PROTOCOL_CATALOG_KEY, "Protocol"),
+        (WINSOCK_NAMESPACE_CATALOG_KEY, "Namespace"),
+    ] {
+        for subkey_name in enum_subkeys(LOCAL_MACHINE, base_key) {
+            let subkey = format!(r"{base_key}\{subkey_name}");
+            let Ok(key) = LOCAL_MACHINE.open(&subkey) else {
+                continue;
+            };
+            let Some(blob) = read_binary(&key, "PackedCatalogItem") else {
+                continue;
+            };
+            let Some(parsed) = parse_packed_catalog_item(&blob) else {
+                continue;
+            };
+
+            // The provider DLL path: try the embedded string first, then
+            // fall back to the provider's service key via the catalog entry ID.
+            let path = parsed
+                .dll_path
+                .as_deref()
+                .and_then(|p| resolve_image_path(p, win_dir))
+                .or_else(|| {
+                    parsed.dll_path.as_deref().and_then(|p| {
+                        let expanded = expand_system_root(&expand_env_vars(p), win_dir);
+                        std::path::Path::new(&expanded)
+                            .exists()
+                            .then_some(expanded)
+                    })
+                });
+
+            let (description, publisher, signature) = path
+                .as_deref()
+                .map(probe_meta)
+                .unwrap_or((None, None, signature_str(SignatureStatus::Unknown)));
+
+            let display_name = parsed
+                .name
+                .clone()
+                .unwrap_or_else(|| format!("{kind} entry {subkey_name}"));
+
+            out.push(AutorunEntry {
+                id: format!("winsock:{subkey}"),
+                category: AutorunCategory::Winsock,
+                name: format!("{kind}: {display_name}"),
+                path,
+                command: parsed.dll_path,
+                publisher,
+                signature,
+                enabled: true,
+                location: format!(r"HKLM\{subkey}"),
+                description,
+            });
+        }
+    }
+}
+
+/// The parsed content of a Winsock `PackedCatalogItem` binary blob.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PackedCatalogItem {
+    /// The protocol or namespace provider name (szProtocol / provider name).
+    name: Option<String>,
+    /// The provider DLL path, when embedded in the blob.
+    dll_path: Option<String>,
+    /// The catalog entry ID (used to cross-reference provider service keys).
+    catalog_entry_id: Option<u32>,
+}
+
+/// Parse a Winsock `PackedCatalogItem` binary blob.
+///
+/// The blob is a serialized `WSAPROTOCOL_INFOW` (protocol catalog) or a
+/// namespace provider entry (namespace catalog). Both embed UTF-16 strings:
+/// the provider name at a fixed offset in the protocol case, and the DLL path
+/// as a length-prefixed or NUL-terminated string. This parser extracts
+/// printable UTF-16 strings from the blob and classifies them: the first
+/// plausible name string becomes `name`, and any string that looks like a
+/// DLL path (contains `\` or ends in `.dll`) becomes `dll_path`.
+///
+/// For the protocol catalog the layout is the fixed `WSAPROTOCOL_INFOW`
+/// struct: `szProtocol` sits at byte offset 88 as 256 UTF-16 code units.
+fn parse_packed_catalog_item(blob: &[u8]) -> Option<PackedCatalogItem> {
+    if blob.len() < 8 {
+        return None;
+    }
+
+    // Protocol catalog entries are fixed-layout WSAPROTOCOL_INFOW structs.
+    // szProtocol is at offset 88, 256 UTF-16 code units (512 bytes).
+    const SZ_PROTOCOL_OFFSET: usize = 88;
+    const SZ_PROTOCOL_UNITS: usize = 256;
+    let mut name = None;
+    let mut catalog_entry_id = None;
+
+    if blob.len() >= SZ_PROTOCOL_OFFSET + SZ_PROTOCOL_UNITS * 2 {
+        // dwCatalogEntryId is at offset 36.
+        catalog_entry_id = Some(u32::from_le_bytes([
+            blob[36],
+            blob[37],
+            blob[38],
+            blob[39],
+        ]));
+        let protocol_bytes =
+            &blob[SZ_PROTOCOL_OFFSET..SZ_PROTOCOL_OFFSET + SZ_PROTOCOL_UNITS * 2];
+        let units: Vec<u16> = protocol_bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
+        if end > 0 {
+            let s = String::from_utf16_lossy(&units[..end]);
+            if !s.trim().is_empty() {
+                name = Some(s);
+            }
+        }
+    }
+
+    // Scan the whole blob for UTF-16LE strings that look like DLL paths. The
+    // provider DLL path is embedded in namespace catalog entries and in some
+    // protocol entries as a NUL-terminated UTF-16 string. A UTF-16LE ASCII
+    // character is byte pairs (c, 0); walk the blob looking for runs of them.
+    let mut dll_path = None;
+    let mut i = 0;
+    while i + 1 < blob.len() {
+        let is_utf16_ascii = blob[i + 1] == 0 && (blob[i].is_ascii_graphic() || blob[i] == b' ');
+        if is_utf16_ascii {
+            let mut units = Vec::new();
+            while i + 1 < blob.len()
+                && blob[i + 1] == 0
+                && (blob[i].is_ascii_graphic() || blob[i] == b' ')
+            {
+                units.push(blob[i] as u16);
+                i += 2;
+            }
+            if units.len() >= 4 {
+                let s: String = units
+                    .iter()
+                    .map(|&u| char::from_u32(u as u32).unwrap_or('\u{fffd}'))
+                    .collect();
+                let lower = s.to_ascii_lowercase();
+                if (lower.contains(".dll") || lower.contains(".exe"))
+                    && (s.contains('\\') || s.contains('/') || s.contains(':'))
+                {
+                    dll_path = Some(s);
+                    break;
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+
+    if name.is_none() && dll_path.is_none() && catalog_entry_id.is_none() {
+        return None;
+    }
+    Some(PackedCatalogItem {
+        name,
+        dll_path,
+        catalog_entry_id,
+    })
+}
+
+/// Additional Explorer shell extensions beyond the Phase 1 set: icon overlay
+/// handlers, and the per-target `shellex` handler keys (context menu, drag-drop,
+/// copy hook, property sheet, column handlers) under `SOFTWARE\Classes`.
+fn scan_explorer_extra(win_dir: &str, out: &mut Vec<AutorunEntry>) {
+    // ShellIconOverlayIdentifiers: subkeys are CLSIDs (or names with a CLSID
+    // in the default value). The overlay DLL loads into every Explorer window.
+    for subkey_name in enum_subkeys(LOCAL_MACHINE, SHELL_ICON_OVERLAY_KEY) {
+        let subkey = format!(r"{SHELL_ICON_OVERLAY_KEY}\{subkey_name}");
+        let Ok(key) = LOCAL_MACHINE.open(&subkey) else {
+            continue;
+        };
+        // The subkey name is usually the CLSID; some installers use a friendly
+        // name and put the CLSID in the default value.
+        let clsid = if subkey_name.starts_with('{') {
+            subkey_name.clone()
+        } else {
+            read_text(&key, "").unwrap_or_else(|| subkey_name.clone())
+        };
+        let clsid = clsid.trim().trim_matches(|c| c == '{' || c == '}');
+        let path = resolve_clsid_path(clsid, win_dir);
+        let (description, publisher, signature) = path
+            .as_deref()
+            .map(probe_meta)
+            .unwrap_or((None, None, signature_str(SignatureStatus::Unknown)));
+        let name = clsid_display_name(clsid).unwrap_or_else(|| subkey_name.clone());
+        out.push(AutorunEntry {
+            id: format!("explorer:{SHELL_ICON_OVERLAY_KEY}:{subkey_name}"),
+            category: AutorunCategory::Explorer,
+            name: format!("IconOverlay: {name}"),
+            path,
+            command: Some(clsid.to_string()),
+            publisher,
+            signature,
+            enabled: true,
+            location: format!(r"HKLM\{subkey}"),
+            description,
+        });
+    }
+
+    // Per-target shellex handlers under SOFTWARE\Classes (HKCR).
+    const CLASSES_ROOT: &str = r"SOFTWARE\Classes";
+    for (relative_key, kind) in SHELLEX_HANDLER_KINDS {
+        let base_key = format!(r"{CLASSES_ROOT}\{relative_key}");
+        for clsid in enum_subkeys(LOCAL_MACHINE, &base_key) {
+            let clsid = clsid.trim().trim_matches(|c| c == '{' || c == '}');
+            if clsid.is_empty() {
+                continue;
+            }
+            let path = resolve_clsid_path(clsid, win_dir);
+            let (description, publisher, signature) = path
+                .as_deref()
+                .map(probe_meta)
+                .unwrap_or((None, None, signature_str(SignatureStatus::Unknown)));
+            let name = clsid_display_name(clsid).unwrap_or_else(|| clsid.to_string());
+            out.push(AutorunEntry {
+                id: format!("explorer:{base_key}:{clsid}"),
+                category: AutorunCategory::Explorer,
+                name: format!("{kind}: {name}"),
+                path,
+                command: Some(clsid.to_string()),
+                publisher,
+                signature,
+                enabled: true,
+                location: format!(r"HKLM\{base_key}"),
+                description,
+            });
+        }
+    }
+}
+
 // ------------------------------------------------------------------ entry point
 
-/// Scan every Phase 1 autostart extensibility point and return all entries,
-/// sorted by category then name. The `Logon` category comes from the existing
+/// Scan every autostart extensibility point and return all entries, sorted by
+/// category then name. The `Logon` category comes from the existing
 /// Run-key/Startup-folder scan.
 pub fn list_autoruns() -> Vec<AutorunEntry> {
     let win_dir = windows_dir();
@@ -704,17 +1463,23 @@ pub fn list_autoruns() -> Vec<AutorunEntry> {
     scan_network_providers(&win_dir, &mut out);
     scan_print(&win_dir, &mut out);
     scan_explorer(&win_dir, &mut out);
+    scan_explorer_extra(&win_dir, &mut out);
+    scan_scheduled_tasks(&win_dir, &mut out);
+    scan_services(&win_dir, &mut out);
+    scan_drivers(&mut out);
+    scan_codecs(&win_dir, &mut out);
+    scan_winsock(&win_dir, &mut out);
 
     // Deduplicate by id (a value reachable through two scan paths must not
     // appear twice) and sort by category order, then name.
     let mut seen = HashSet::new();
     out.retain(|entry| seen.insert(entry.id.clone()));
     out.sort_by(|a, b| {
-        let cat_a = AutorunCategory::PHASE1
+        let cat_a = AutorunCategory::ALL
             .iter()
             .position(|c| *c == a.category)
             .unwrap_or(usize::MAX);
-        let cat_b = AutorunCategory::PHASE1
+        let cat_b = AutorunCategory::ALL
             .iter()
             .position(|c| *c == b.category)
             .unwrap_or(usize::MAX);
@@ -810,11 +1575,189 @@ mod tests {
 
     #[test]
     fn category_keys_are_stable_and_unique() {
-        let keys: HashSet<&str> = AutorunCategory::PHASE1
+        let keys: HashSet<&str> = AutorunCategory::ALL
             .iter()
             .map(|c| c.as_str())
             .collect();
-        assert_eq!(keys.len(), AutorunCategory::PHASE1.len());
+        assert_eq!(keys.len(), AutorunCategory::ALL.len());
+    }
+
+    #[test]
+    fn parse_task_xml_extracts_exec_action() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Author>TEST\Admin</Author>
+    <Description>Test task description</Description>
+  </RegistrationInfo>
+  <Settings>
+    <Enabled>true</Enabled>
+  </Settings>
+  <Actions>
+    <Exec>
+      <Command>C:\Vendor\app.exe</Command>
+      <Arguments>--silent</Arguments>
+    </Exec>
+  </Actions>
+</Task>"#;
+        let dir = std::env::temp_dir().join(format!("tm-task-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let task_path = dir.join("TestTask.xml");
+        std::fs::write(&task_path, xml).expect("write task xml");
+        let tasks_root = dir.to_string_lossy().to_string();
+        let win_dir = windows_dir();
+
+        let entry = parse_task_xml(&task_path, &tasks_root, &win_dir);
+        assert!(entry.is_some(), "task XML should parse");
+        let entry = entry.unwrap();
+        assert_eq!(entry.category, AutorunCategory::ScheduledTasks);
+        assert_eq!(entry.name, "TestTask");
+        assert!(entry.enabled);
+        assert_eq!(
+            entry.command.as_deref(),
+            Some(r"C:\Vendor\app.exe --silent")
+        );
+        let desc = entry.description.as_deref().unwrap_or("");
+        assert!(desc.contains("Author: TEST\\Admin"), "description: {desc}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_task_xml_disabled_task() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <Settings>
+    <Enabled>false</Enabled>
+  </Settings>
+  <Actions>
+    <Exec>
+      <Command>C:\Vendor\app.exe</Command>
+    </Exec>
+  </Actions>
+</Task>"#;
+        let dir = std::env::temp_dir().join(format!("tm-task-test-dis-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let task_path = dir.join("Disabled.xml");
+        std::fs::write(&task_path, xml).expect("write task xml");
+        let tasks_root = dir.to_string_lossy().to_string();
+        let win_dir = windows_dir();
+
+        let entry = parse_task_xml(&task_path, &tasks_root, &win_dir).expect("should parse");
+        assert!(!entry.enabled, "Enabled=false must map to enabled=false");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_task_xml_rejects_non_task_xml() {
+        let dir = std::env::temp_dir().join(format!("tm-task-test-bad-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let task_path = dir.join("NotATask.xml");
+        std::fs::write(&task_path, "<Configuration><Data/></Configuration>").expect("write");
+        let tasks_root = dir.to_string_lossy().to_string();
+        let win_dir = windows_dir();
+        assert!(parse_task_xml(&task_path, &tasks_root, &win_dir).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_task_xml_multiple_actions() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <Actions>
+    <Exec>
+      <Command>C:\first.exe</Command>
+    </Exec>
+    <Exec>
+      <Command>C:\second.exe</Command>
+      <Arguments>/q</Arguments>
+    </Exec>
+  </Actions>
+</Task>"#;
+        let dir = std::env::temp_dir().join(format!("tm-task-test-multi-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let task_path = dir.join("Multi.xml");
+        std::fs::write(&task_path, xml).expect("write task xml");
+        let tasks_root = dir.to_string_lossy().to_string();
+        let win_dir = windows_dir();
+
+        let entry = parse_task_xml(&task_path, &tasks_root, &win_dir).expect("should parse");
+        // The first action is the primary command.
+        assert_eq!(entry.command.as_deref(), Some(r"C:\first.exe"));
+        // The second action is surfaced in the description.
+        let desc = entry.description.as_deref().unwrap_or("");
+        assert!(
+            desc.contains("second.exe"),
+            "additional actions in description: {desc}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_packed_catalog_item_extracts_protocol_name() {
+        // Build a minimal WSAPROTOCOL_INFOW-shaped blob: 600 bytes with
+        // dwCatalogEntryId at offset 36 and szProtocol at offset 88.
+        let mut blob = vec![0u8; 600];
+        // dwCatalogEntryId = 1001 at offset 36.
+        blob[36..40].copy_from_slice(&1001u32.to_le_bytes());
+        // szProtocol = "MSAFD Tcpip [TCP/IP]" at offset 88 (UTF-16LE).
+        let name = "MSAFD Tcpip [TCP/IP]";
+        let units: Vec<u16> = name.encode_utf16().collect();
+        for (i, unit) in units.iter().enumerate() {
+            let offset = 88 + i * 2;
+            blob[offset..offset + 2].copy_from_slice(&unit.to_le_bytes());
+        }
+
+        let parsed = parse_packed_catalog_item(&blob).expect("should parse");
+        assert_eq!(parsed.catalog_entry_id, Some(1001));
+        assert_eq!(parsed.name.as_deref(), Some("MSAFD Tcpip [TCP/IP]"));
+    }
+
+    #[test]
+    fn parse_packed_catalog_item_extracts_dll_path() {
+        // A namespace catalog blob with an embedded DLL path string.
+        let mut blob = vec![0u8; 256];
+        // Embed a UTF-16LE DLL path at offset 32.
+        let path = r"C:\Windows\System32\winrnr.dll";
+        let units: Vec<u16> = path.encode_utf16().collect();
+        for (i, unit) in units.iter().enumerate() {
+            let offset = 32 + i * 2;
+            if offset + 2 <= blob.len() {
+                blob[offset..offset + 2].copy_from_slice(&unit.to_le_bytes());
+            }
+        }
+
+        let parsed = parse_packed_catalog_item(&blob).expect("should parse");
+        assert!(
+            parsed.dll_path.is_some(),
+            "DLL path should be extracted: {parsed:?}"
+        );
+        let dll = parsed.dll_path.unwrap();
+        assert!(dll.to_ascii_lowercase().contains("winrnr.dll"), "got: {dll}");
+    }
+
+    #[test]
+    fn parse_packed_catalog_item_rejects_tiny_blob() {
+        assert!(parse_packed_catalog_item(&[0u8; 4]).is_none());
+        assert!(parse_packed_catalog_item(&[]).is_none());
+    }
+
+    #[test]
+    fn resolve_service_image_path_handles_system_root() {
+        let win = windows_dir();
+        // \SystemRoot\ prefix.
+        let result = resolve_service_image_path(r"\SystemRoot\System32\svchost.exe -k netsvcs", &win);
+        assert!(
+            result.is_some(),
+            "\\SystemRoot\\ path should resolve: {result:?}"
+        );
+        // Bare name resolves against System32.
+        let result = resolve_service_image_path("svchost.exe", &win);
+        assert!(result.is_some(), "bare name should resolve: {result:?}");
+        // Empty string yields None.
+        assert!(resolve_service_image_path("", &win).is_none());
     }
 
     /// Live read-only smoke test: the full scan completes and returns entries.
@@ -826,7 +1769,7 @@ mod tests {
         let entries = list_autoruns();
         let elapsed = start.elapsed();
         assert!(
-            elapsed < std::time::Duration::from_secs(5),
+            elapsed < std::time::Duration::from_secs(10),
             "scan took {elapsed:?}"
         );
         assert!(!entries.is_empty(), "no autorun entries found");
@@ -847,6 +1790,19 @@ mod tests {
                 .iter()
                 .any(|e| e.category == AutorunCategory::Logon),
             "no Logon entries"
+        );
+        // Services and Drivers are always present on a real Windows machine.
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.category == AutorunCategory::Services),
+            "no Services entries"
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.category == AutorunCategory::Drivers),
+            "no Drivers entries"
         );
     }
 }

@@ -1107,6 +1107,11 @@ keys! {
     AutorunsCategoryNetworkProviders => ["Netzwerkanbieter", "Network providers"],
     AutorunsCategoryPrintMonitors => ["Druckmonitore und -anbieter", "Print monitors and providers"],
     AutorunsCategoryExplorer => ["Explorer-Erweiterungen", "Explorer extensions"],
+    AutorunsCategoryScheduledTasks => ["Geplante Tasks", "Scheduled tasks"],
+    AutorunsCategoryServices => ["Dienste", "Services"],
+    AutorunsCategoryDrivers => ["Treiber", "Drivers"],
+    AutorunsCategoryCodecs => ["Codecs", "Codecs"],
+    AutorunsCategoryWinsock => ["Winsock-Anbieter (LSP)", "Winsock providers (LSP)"],
     ColCategory => ["Kategorie", "Category"],
     ColPath => ["Pfad", "Path"],
 

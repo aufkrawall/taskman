@@ -1,8 +1,9 @@
 //! Advanced autoruns view: every autostart extensibility point (Winlogon,
 //! IFEO, AppInit DLLs, KnownDLLs, LSA, network providers, print monitors,
-//! Explorer extensions) plus the basic Run-key/Startup-folder entries, grouped
-//! by category with collapsible headers, signature status, and Microsoft /
-//! Windows entry filters.
+//! Explorer extensions, scheduled tasks, services, drivers, codecs, Winsock
+//! LSPs) plus the basic Run-key/Startup-folder entries, grouped by category
+//! with collapsible headers, signature status, and Microsoft / Windows entry
+//! filters.
 //!
 //! Shown inside the Startup tab when `settings.startup_advanced_view` is on;
 //! the basic view stays the default.
@@ -77,6 +78,11 @@ fn category_label_key(category: AutorunCategory) -> K {
         AutorunCategory::NetworkProviders => K::AutorunsCategoryNetworkProviders,
         AutorunCategory::PrintMonitors => K::AutorunsCategoryPrintMonitors,
         AutorunCategory::Explorer => K::AutorunsCategoryExplorer,
+        AutorunCategory::ScheduledTasks => K::AutorunsCategoryScheduledTasks,
+        AutorunCategory::Services => K::AutorunsCategoryServices,
+        AutorunCategory::Drivers => K::AutorunsCategoryDrivers,
+        AutorunCategory::Codecs => K::AutorunsCategoryCodecs,
+        AutorunCategory::Winsock => K::AutorunsCategoryWinsock,
     }
 }
 
@@ -200,7 +206,7 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
                 app.autoruns.filter = CategoryFilter::All;
                 ui.close();
             }
-            for cat in AutorunCategory::PHASE1 {
+            for cat in AutorunCategory::ALL {
                 if menu::item(ui, category_label(cat)).clicked() {
                     app.autoruns.filter = CategoryFilter::One(cat);
                     ui.close();
@@ -251,9 +257,9 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
     let hide_windows = app.shared.settings.autoruns_hide_windows;
     let filter = app.autoruns.filter;
 
-    // Group the visible entries by category, in PHASE1 display order.
+    // Group the visible entries by category, in ALL display order.
     let mut grouped: Vec<(AutorunCategory, Vec<&AutorunEntry>)> = Vec::new();
-    for cat in AutorunCategory::PHASE1 {
+    for cat in AutorunCategory::ALL {
         let members: Vec<&AutorunEntry> = entries
             .iter()
             .filter(|e| {
@@ -503,9 +509,9 @@ mod tests {
     }
 
     #[test]
-    fn every_phase1_category_has_a_label_key() {
+    fn every_category_has_a_label_key() {
         // Exhaustive match: adding a category without a label fails to compile.
-        for cat in AutorunCategory::PHASE1 {
+        for cat in AutorunCategory::ALL {
             let _ = category_label_key(cat);
         }
     }
