@@ -77,17 +77,17 @@ fn normalize_driver_path(raw: &str, win_dir: &str) -> String {
     } else if let Some(rest) = trimmed.strip_prefix(r"\??\") {
         rest.to_string()
     } else if lower.starts_with(r"\systemroot\") {
-        format!(r"{win_dir}\\{}", &trimmed[12..])
+        format!(r"{win_dir}\{}", &trimmed[12..])
     } else if lower.starts_with(r"systemroot\") {
-        format!(r"{win_dir}\\{}", &trimmed[11..])
+        format!(r"{win_dir}\{}", &trimmed[11..])
     } else if lower.starts_with(r"%systemroot%\") {
-        format!(r"{win_dir}\\{}", &trimmed[13..])
+        format!(r"{win_dir}\{}", &trimmed[13..])
     } else if lower.starts_with(r"system32\")
         || lower.starts_with(r"syswow64\")
         || lower.starts_with(r"\system32\")
     {
         let stripped = trimmed.trim_start_matches('\\');
-        format!(r"{win_dir}\\{stripped}")
+        format!(r"{win_dir}\{stripped}")
     } else if !trimmed.contains(':') && !trimmed.starts_with(r"\\") {
         format!(r"{win_dir}\System32\drivers\{trimmed}")
     } else {
