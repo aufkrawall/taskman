@@ -102,6 +102,38 @@ pub struct CpuInfo {
 
 // ---------------------------------------------------------------- memory
 
+/// Actual usage of one pagefile / swap device — NOT commit charge.
+///
+/// Windows reports this from `NtQuerySystemInformation(SystemPageFileInformation)`;
+/// Linux from `/proc/swaps`. The commit charge (`commit_used_bytes`) is a
+/// different number: it counts pagefile-backed AND RAM-backed committed pages,
+/// while this is the physical backing store's own used/total byte counts.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageFileInfo {
+    /// DOS path on Windows ("C:\\pagefile.sys"), device path on Linux
+    /// ("/dev/sda2", "/swapfile").
+    pub path: String,
+    pub total_bytes: u64,
+    pub used_bytes: u64,
+    /// Peak usage since boot, when the platform reports it (Windows does,
+    /// Linux does not).
+    #[serde(default)]
+    pub peak_bytes: Option<u64>,
+}
+
+impl PageFileInfo {
+    /// Share of this pagefile in use, or `None` while the platform reports no
+    /// total (`total_bytes == 0` is its "unreported" signal): an unmeasured
+    /// pagefile and a full one must never read the same.
+    pub fn used_pct(&self) -> Option<f32> {
+        if self.total_bytes == 0 {
+            return None;
+        }
+        let pct = self.used_bytes as f32 / self.total_bytes as f32 * 100.0;
+        pct.is_finite().then_some(pct)
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MemoryInfo {
     pub total_bytes: u64,
@@ -135,6 +167,15 @@ pub struct MemoryInfo {
     pub non_paged_pool_bytes: u64,
     pub swap_total_bytes: u64,
     pub swap_used_bytes: u64,
+    /// Whether the platform could enumerate per-pagefile usage at all.
+    /// `false` means the query was unavailable (not that there are no
+    /// pagefiles): the page renders "—" rather than an empty list.
+    #[serde(default)]
+    pub page_files_available: bool,
+    /// Actual per-pagefile usage (NOT commit charge). Empty when
+    /// `page_files_available` is false or when the system has no pagefile.
+    #[serde(default)]
+    pub page_files: Vec<PageFileInfo>,
     /// Physically installed RAM (SMBIOS), before hardware reservations.
     pub installed_bytes: u64,
     /// Memory reserved by hardware/firmware (installed - usable).
@@ -1628,5 +1669,39 @@ mod tests {
         let b = super::monotonic_epoch_ms();
         assert!(a > 0);
         assert!(b >= a);
+    }
+
+    #[test]
+    fn page_file_used_pct_edge_cases() {
+        // No total reported -> None (unmeasured, not empty).
+        let unknown = PageFileInfo::default();
+        assert_eq!(unknown.used_pct(), None);
+
+        // Zero used on a real total -> Some(0.0), a measured idle.
+        let idle = PageFileInfo {
+            path: "C:\\pagefile.sys".into(),
+            total_bytes: 4 * 1024 * 1024 * 1024,
+            used_bytes: 0,
+            peak_bytes: None,
+        };
+        assert_eq!(idle.used_pct(), Some(0.0));
+
+        // Half used.
+        let half = PageFileInfo {
+            path: "C:\\pagefile.sys".into(),
+            total_bytes: 4 * 1024 * 1024 * 1024,
+            used_bytes: 2 * 1024 * 1024 * 1024,
+            peak_bytes: None,
+        };
+        assert_eq!(half.used_pct(), Some(50.0));
+
+        // Full.
+        let full = PageFileInfo {
+            path: "C:\\pagefile.sys".into(),
+            total_bytes: 1024,
+            used_bytes: 1024,
+            peak_bytes: None,
+        };
+        assert_eq!(full.used_pct(), Some(100.0));
     }
 }

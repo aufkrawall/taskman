@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Per-pagefile usage on the Memory page:** `Performance → Memory` now lists each pagefile with its path, actual used/total bytes, percentage used, and a progress bar. Windows reads the kernel's own pagefile table (`NtQuerySystemInformation(SystemPageFileInformation)`), Linux parses `/proc/swaps`. This is the physical backing store's real usage, not the commit charge. Platforms that cannot enumerate pagefiles show "—".
+
 ## 0.1.49 - 2026-12-29
 
 ### Improved

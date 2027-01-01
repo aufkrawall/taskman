@@ -1792,6 +1792,10 @@ impl Sampler {
         // The page-list breakdown is one extra NT query per tick; it is cheap
         // and constant-size, unlike the grow-and-retry process table.
         let page_lists = perfcounters::query_windows_memory_lists();
+        // Actual per-pagefile usage from the kernel's pagefile table. None
+        // means the query was refused; the page then shows "—" rather than
+        // an empty list.
+        let page_files = perfcounters::query_page_files();
 
         // ---- PDH: asynchronous demand-gated collection ------------------------
         // Collecting wildcard GPU/Disk/Perflib PDH queries on a dedicated
@@ -2273,6 +2277,8 @@ impl Sampler {
                 non_paged_pool_bytes: win_mem.non_paged_pool,
                 swap_total_bytes: 0,
                 swap_used_bytes: 0,
+                page_files_available: page_files.is_some(),
+                page_files: page_files.unwrap_or_default(),
                 installed_bytes: self.ram_static.as_ref().map_or(0, |r| r.installed_bytes),
                 hw_reserved_bytes: self
                     .ram_static
