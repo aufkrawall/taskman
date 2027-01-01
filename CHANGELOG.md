@@ -5,6 +5,8 @@
 ### Added
 
 - **Per-pagefile usage on the Memory page:** `Performance → Memory` now lists each pagefile with its path, actual used/total bytes, percentage used, and a progress bar. Windows reads the kernel's own pagefile table (`NtQuerySystemInformation(SystemPageFileInformation)`), Linux parses `/proc/swaps`. This is the physical backing store's real usage, not the commit charge. Platforms that cannot enumerate pagefiles show "—".
+- **Child process priority policy:** The process priority menu can now make future child processes inherit the parent's overridden priority, reset them to Normal, or assign a specific priority class. A child's own saved or manually selected priority still takes precedence.
+- **Sidebar section gap:** A subtle divider now separates the core tabs from the advanced Services and Drivers sections in the left navigation.
 
 ## 0.1.49 - 2026-12-29
 

@@ -22,8 +22,8 @@ use std::sync::{Arc, Mutex};
 use tm_core::demand::TelemetryDemand;
 use tm_core::engine::EngineHandle;
 use tm_core::i18n::{self, K};
-use tm_core::model::Snapshot;
-use tm_core::settings::{Settings, SettingsWriter};
+use tm_core::model::{PriorityClass, Snapshot};
+use tm_core::settings::{ChildPriorityPolicy, ProcessRule, Settings, SettingsWriter};
 use tm_platform::actions::PlatformActions;
 
 /// One tick of history used to drive all Performance-tab charts.
@@ -329,6 +329,53 @@ impl ActiveDump {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RuntimeChildRule {
+    policy: ChildPriorityPolicy,
+    parent_priority: Option<PriorityClass>,
+}
+
+impl RuntimeChildRule {
+    fn priority(self) -> Option<PriorityClass> {
+        let priority = match self.policy {
+            ChildPriorityPolicy::Inherit => self.parent_priority?,
+            ChildPriorityPolicy::NoInherit => PriorityClass::Normal,
+            ChildPriorityPolicy::Override(priority) => priority,
+        };
+        (priority != PriorityClass::Unknown).then_some(priority)
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct PriorityResolution {
+    priority: Option<PriorityClass>,
+    from_child_policy: bool,
+}
+
+fn resolve_automatic_priority(
+    own_priority: Option<PriorityClass>,
+    manually_overridden: bool,
+    parent_rule: Option<RuntimeChildRule>,
+) -> PriorityResolution {
+    if manually_overridden {
+        return PriorityResolution::default();
+    }
+    if let Some(priority) = own_priority {
+        return PriorityResolution {
+            priority: Some(priority),
+            from_child_policy: false,
+        };
+    }
+    let Some(parent_rule) = parent_rule else {
+        return PriorityResolution::default();
+    };
+    let priority = parent_rule.priority();
+    PriorityResolution {
+        priority,
+        from_child_policy: priority.is_some(),
+    }
+}
+
 struct ProcessRuleResult {
     identity: ProcessIdentity,
     error: Option<String>,
@@ -518,6 +565,18 @@ pub struct TaskManApp {
     process_rule_failures: HashMap<ProcessIdentity, u8>,
     process_rule_results: Arc<Mutex<Vec<ProcessRuleResult>>>,
     process_rules_enabled: bool,
+    /// Child policies of the parents in the current snapshot, keyed by the
+    /// parent's exact identity rather than a reusable PID.
+    runtime_child_priority: HashMap<ProcessIdentity, RuntimeChildRule>,
+    /// Explicit priority choices always beat automatic rules for that process
+    /// generation. The value also supplies an unsaved parent priority to
+    /// `ChildPriorityPolicy::Inherit`.
+    manual_priority_overrides: HashMap<ProcessIdentity, PriorityClass>,
+    /// Identities already evaluated for a parent policy. This keeps a policy
+    /// edit limited to future children instead of rewriting existing ones.
+    child_priority_seen: HashSet<ProcessIdentity>,
+    /// Parent-derived priorities in a failed dispatch that may be retried.
+    child_policy_retries: HashSet<ProcessIdentity>,
     /// Machine-wide integration state is queried off the UI thread. A stuck
     /// service/SCM must never freeze the Settings window.
     pub core_service_state: Option<tm_platform::actions::CoreServiceState>,
@@ -1346,6 +1405,10 @@ impl TaskManApp {
             process_rule_failures: HashMap::new(),
             process_rule_results: Arc::new(Mutex::new(Vec::new())),
             process_rules_enabled: !mock,
+            runtime_child_priority: HashMap::new(),
+            manual_priority_overrides: HashMap::new(),
+            child_priority_seen: HashSet::new(),
+            child_policy_retries: HashSet::new(),
             core_service_state: None,
             task_manager_replacement_state: None,
             advanced_state_result: Arc::new(Mutex::new(None)),
@@ -1559,16 +1622,25 @@ impl TaskManApp {
             return;
         }
 
+        let incomplete_parents = snapshot
+            .processes
+            .iter()
+            .filter(|process| process.creation_identity().is_none() || process.exe_path.is_none())
+            .map(|process| process.pid)
+            .collect::<HashSet<_>>();
+        let mut identities_by_pid = HashMap::new();
         let live = snapshot
             .processes
             .iter()
             .filter_map(|process| {
-                process
-                    .creation_identity()
-                    .map(|start_epoch_s| ProcessIdentity {
+                process.creation_identity().map(|start_epoch_s| {
+                    let identity = ProcessIdentity {
                         pid: process.pid,
                         start_epoch_s: Some(start_epoch_s),
-                    })
+                    };
+                    identities_by_pid.insert(process.pid, identity.clone());
+                    identity
+                })
             })
             .collect::<HashSet<_>>();
         self.process_rules_applied
@@ -1577,6 +1649,12 @@ impl TaskManApp {
             .retain(|identity| live.contains(identity));
         self.process_rule_failures
             .retain(|identity, _| live.contains(identity));
+        self.manual_priority_overrides
+            .retain(|identity, _| live.contains(identity));
+        self.child_priority_seen
+            .retain(|identity| live.contains(identity));
+        self.child_policy_retries
+            .retain(|identity| live.contains(identity));
 
         let completed = std::mem::take(&mut *tm_core::sync::lock(&self.process_rule_results));
         for result in completed {
@@ -1600,9 +1678,45 @@ impl TaskManApp {
                 }
             } else {
                 self.process_rule_failures.remove(&result.identity);
+                self.child_policy_retries.remove(&result.identity);
                 self.process_rules_applied.insert(result.identity);
             }
         }
+
+        let mut active_child_rules = HashMap::new();
+        for parent in &snapshot.processes {
+            if parent.pid == std::process::id() {
+                continue;
+            }
+            let (Some(start_epoch_s), Some(path)) = (parent.creation_identity(), &parent.exe_path)
+            else {
+                continue;
+            };
+            let key = tm_core::settings::process_rule_key(path);
+            let Some(rule) = self.shared.settings.process_rules.get(&key) else {
+                continue;
+            };
+            let Some(policy) = rule.child_priority else {
+                continue;
+            };
+            let identity = ProcessIdentity {
+                pid: parent.pid,
+                start_epoch_s: Some(start_epoch_s),
+            };
+            let parent_priority = self
+                .manual_priority_overrides
+                .get(&identity)
+                .copied()
+                .or(rule.priority);
+            active_child_rules.insert(
+                identity,
+                RuntimeChildRule {
+                    policy,
+                    parent_priority,
+                },
+            );
+        }
+        self.runtime_child_priority = active_child_rules;
 
         let mut pending = Vec::new();
         for process in &snapshot.processes {
@@ -1614,9 +1728,7 @@ impl TaskManApp {
             if process.pid == std::process::id() {
                 continue;
             }
-            let (Some(start_epoch_s), Some(path)) =
-                (process.creation_identity(), &process.exe_path)
-            else {
+            let Some(start_epoch_s) = process.creation_identity() else {
                 continue;
             };
             let identity = ProcessIdentity {
@@ -1634,11 +1746,45 @@ impl TaskManApp {
             {
                 continue;
             }
-            let key = tm_core::settings::process_rule_key(path);
-            if let Some(rule) = self.shared.settings.process_rules.get(&key)
-                && !rule.is_empty()
-            {
-                pending.push((identity, rule.clone()));
+            let own_rule = process.exe_path.as_deref().and_then(|path| {
+                let key = tm_core::settings::process_rule_key(path);
+                self.shared.settings.process_rules.get(&key).cloned()
+            });
+            let first_seen = !self.child_priority_seen.contains(&identity);
+            let retry_child_policy = self.child_policy_retries.contains(&identity);
+            let parent_rule = if first_seen || retry_child_policy {
+                process
+                    .ppid
+                    .and_then(|ppid| identities_by_pid.get(&ppid))
+                    .and_then(|parent| self.runtime_child_priority.get(parent).copied())
+            } else {
+                None
+            };
+            // Missing parent metadata must not make a child permanently miss
+            // a policy that was already saved for that parent image.
+            let wait_for_parent = process
+                .ppid
+                .is_some_and(|ppid| incomplete_parents.contains(&ppid));
+            let resolution = resolve_automatic_priority(
+                own_rule.as_ref().and_then(|rule| rule.priority),
+                self.manual_priority_overrides.contains_key(&identity),
+                parent_rule,
+            );
+            let effective_rule = ProcessRule {
+                priority: resolution.priority,
+                affinity_mask: own_rule.as_ref().and_then(|rule| rule.affinity_mask),
+                child_priority: None,
+            };
+            if !wait_for_parent {
+                self.child_priority_seen.insert(identity.clone());
+            }
+            if resolution.from_child_policy {
+                self.child_policy_retries.insert(identity.clone());
+            } else {
+                self.child_policy_retries.remove(&identity);
+            }
+            if !effective_rule.is_empty() {
+                pending.push((identity, effective_rule));
             }
         }
 
@@ -1698,6 +1844,20 @@ impl TaskManApp {
                     });
                 }
             }
+        }
+    }
+
+    /// Record a direct user choice before its asynchronous action starts, so
+    /// later automatic evaluations cannot overwrite that choice.
+    pub(crate) fn record_manual_priority_overrides(
+        &mut self,
+        targets: &[ProcessIdentity],
+        priority: PriorityClass,
+    ) {
+        for identity in targets {
+            self.manual_priority_overrides
+                .insert(identity.clone(), priority);
+            self.child_policy_retries.remove(identity);
         }
     }
 
@@ -3971,6 +4131,98 @@ mod tests {
         // Non-divisible windows round UP so the requested span always fits
         // (240 s / 1.5 s = exactly 160 here).
         assert_eq!(history_cap_for(241, 1.5), 161);
+    }
+
+    #[test]
+    fn child_priority_policy_actively_resolves_the_requested_class() {
+        let parent = |policy, parent_priority| {
+            Some(RuntimeChildRule {
+                policy,
+                parent_priority,
+            })
+        };
+        let inherit = parent(ChildPriorityPolicy::Inherit, Some(PriorityClass::High));
+        let reset = parent(ChildPriorityPolicy::NoInherit, Some(PriorityClass::High));
+        let override_low = parent(
+            ChildPriorityPolicy::Override(PriorityClass::Low),
+            Some(PriorityClass::High),
+        );
+        assert_eq!(
+            resolve_automatic_priority(None, false, inherit),
+            PriorityResolution {
+                priority: Some(PriorityClass::High),
+                from_child_policy: true,
+            }
+        );
+        assert_eq!(
+            resolve_automatic_priority(None, false, reset),
+            PriorityResolution {
+                priority: Some(PriorityClass::Normal),
+                from_child_policy: true,
+            }
+        );
+        assert_eq!(
+            resolve_automatic_priority(None, false, override_low),
+            PriorityResolution {
+                priority: Some(PriorityClass::Low),
+                from_child_policy: true,
+            }
+        );
+    }
+
+    #[test]
+    fn targeted_child_priority_overrides_beat_the_parent_policy() {
+        let parent = Some(RuntimeChildRule {
+            policy: ChildPriorityPolicy::Override(PriorityClass::Low),
+            parent_priority: Some(PriorityClass::High),
+        });
+        assert_eq!(
+            resolve_automatic_priority(Some(PriorityClass::AboveNormal), false, parent),
+            PriorityResolution {
+                priority: Some(PriorityClass::AboveNormal),
+                from_child_policy: false,
+            }
+        );
+        assert_eq!(
+            resolve_automatic_priority(Some(PriorityClass::AboveNormal), true, parent),
+            PriorityResolution::default(),
+            "a direct manual choice also suppresses a queued saved rule"
+        );
+    }
+
+    #[test]
+    fn child_policy_never_dispatches_an_unknown_priority() {
+        for policy in [
+            ChildPriorityPolicy::Inherit,
+            ChildPriorityPolicy::Override(PriorityClass::Unknown),
+        ] {
+            assert_eq!(
+                resolve_automatic_priority(
+                    None,
+                    false,
+                    Some(RuntimeChildRule {
+                        policy,
+                        parent_priority: None,
+                    }),
+                ),
+                PriorityResolution::default()
+            );
+        }
+        assert_eq!(
+            resolve_automatic_priority(
+                None,
+                false,
+                Some(RuntimeChildRule {
+                    policy: ChildPriorityPolicy::NoInherit,
+                    parent_priority: None,
+                }),
+            ),
+            PriorityResolution {
+                priority: Some(PriorityClass::Normal),
+                from_child_policy: true,
+            },
+            "reset to Normal is active even without a parent override"
+        );
     }
 
     /// The prefetch hands the cache a page's DISTINCT image paths in row
