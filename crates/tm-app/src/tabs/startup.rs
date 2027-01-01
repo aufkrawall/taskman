@@ -130,6 +130,14 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
     let pal = theme::palette(ui);
     let frame_ctx = ui.ctx().clone();
 
+    // Advanced autoruns view: delegate entirely when the setting is on. The
+    // toggle button lives in both views' tab headers.
+    if app.shared.settings.startup_advanced_view {
+        advanced_header(app, ui, &pal);
+        crate::tabs::autoruns::show(app, ui);
+        return;
+    }
+
     {
         let stale = {
             let guard = tm_core::sync::lock(&app.shared.startup_cache);
@@ -186,6 +194,18 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
         ui,
         &pal,
         |app, ui| {
+            // Switch to the advanced autoruns view.
+            if crate::app_ui::header_cmd_button(
+                ui,
+                &pal,
+                Icon::Hamburger,
+                i18n::tr(K::AutorunsAdvanced),
+                true,
+            ) {
+                app.shared.settings.startup_advanced_view = true;
+                app.save_settings();
+            }
+            crate::app_ui::vsep(ui, &pal);
             let sel: Option<StartupItem> = selected_id.as_ref().and_then(|id| {
                 let guard = tm_core::sync::lock(&app.shared.startup_cache);
                 guard
@@ -763,6 +783,36 @@ pub fn properties_dialog(app: &mut TaskManApp, ctx: &egui::Context, _pal: &theme
         ctx.data_mut(|d| d.remove_temp::<Option<egui::Id>>(restore_id));
         app.startup_props = None;
     }
+}
+
+/// Tab header for the advanced autoruns view: a "Basic" button to switch back
+/// to the Run-key list, plus the refresh menu.
+fn advanced_header(app: &mut TaskManApp, ui: &mut egui::Ui, pal: &theme::Palette) {
+    crate::app_ui::tab_header(
+        app,
+        ui,
+        pal,
+        |app, ui| {
+            if crate::app_ui::header_cmd_button(
+                ui,
+                pal,
+                Icon::Startup,
+                i18n::tr(K::AutorunsBasic),
+                true,
+            ) {
+                app.shared.settings.startup_advanced_view = false;
+                app.save_settings();
+            }
+        },
+        |app, ui| {
+            if menu::item(ui, i18n::tr(K::RefreshNow)).clicked() {
+                app.autoruns.request_refresh();
+                app.refresh_all();
+                ui.close();
+            }
+            crate::app_ui::row_spacing_menu(app, ui, "startup");
+        },
+    );
 }
 
 #[cfg(test)]

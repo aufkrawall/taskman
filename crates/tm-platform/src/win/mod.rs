@@ -2,6 +2,7 @@
 
 mod autostart;
 pub mod authenticode;
+pub mod autoruns;
 mod broker_caller;
 pub mod core_service;
 mod cpu_info;
@@ -607,6 +608,9 @@ impl PlatformActions for WinActions {
     }
     fn list_startup(&self) -> Result<Vec<StartupItem>> {
         Ok(startup::list_startup())
+    }
+    fn list_autoruns(&self) -> Result<Vec<AutorunEntry>> {
+        Ok(autoruns::list_autoruns())
     }
     fn set_startup_enabled(&self, item_id: &str, location: &str, enabled: bool) -> Result<()> {
         startup::set_startup_enabled(item_id, location, enabled)

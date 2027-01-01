@@ -625,6 +625,12 @@ pub trait PlatformActions: Send + Sync {
     fn set_startup_enabled(&self, _item_id: &str, _location: &str, _enabled: bool) -> Result<()> {
         Err(tm_core::TmError::Unsupported("startup toggle"))
     }
+    /// Advanced autoruns: every autostart extensibility point (Winlogon, IFEO,
+    /// AppInit DLLs, KnownDLLs, LSA, network providers, print monitors,
+    /// Explorer extensions) plus the basic Run-key/Startup-folder entries.
+    fn list_autoruns(&self) -> Result<Vec<tm_core::model::AutorunEntry>> {
+        Err(tm_core::TmError::Unsupported("advanced autoruns"))
+    }
 
     // ------------------------------------------------ users
     fn list_user_sessions(&self) -> Result<Vec<UserSession>> {

@@ -505,6 +505,8 @@ pub struct TaskManApp {
     pub services_selected_name: Option<String>,
     // Kernel drivers tab.
     pub drivers: crate::tabs::drivers::State,
+    // Advanced autoruns view (inside the Startup tab).
+    pub autoruns: crate::tabs::autoruns::State,
 
     /// Pending cross-tab navigation ("Go to details" with exact identity).
     pub pending_details_focus: Option<PendingDetailsFocus>,
@@ -1378,6 +1380,7 @@ impl TaskManApp {
             pending_dump_pick: None,
             services_selected_name: None,
             drivers,
+            autoruns: crate::tabs::autoruns::State::default(),
             pending_details_focus: None,
             scroll_to_pid: None,
             engine_started: false,
@@ -2121,6 +2124,7 @@ impl TaskManApp {
         // instead of reading one of the caches above, so it has to be asked
         // itself — otherwise F5 and "Refresh now (F5)" leave its list alone.
         self.drivers.request_refresh();
+        self.autoruns.request_refresh();
         // Display caches rebuild on the next snapshot/tick generation.
         self.processes_state.invalidate();
         self.details_state.invalidate();
