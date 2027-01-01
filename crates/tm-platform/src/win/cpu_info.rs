@@ -414,8 +414,9 @@ fn enumerate_cpu_sets() -> Option<Vec<CpuSetEntry>> {
     // Walk the variable-length entries. Each starts with Size + Type; the
     // CpuSet union member is valid only for the CpuSetInformation type.
     // Bound the walk by the length the second call reported, not the
-    // buffer's capacity: the kernel writes only `len` bytes.
-    let walk_len = len as usize;
+    // buffer's capacity: the kernel writes only `len` bytes. Clamp to the
+    // buffer as defense in depth against a stale, larger report.
+    let walk_len = (len as usize).min(buf.len());
     const HEADER: usize = 2 * size_of::<u32>();
     let mut entries = Vec::new();
     let mut offset = 0usize;
@@ -480,8 +481,9 @@ fn enumerate_core_classes() -> Option<Vec<(u8, u32, u64)>> {
     }
 
     // Bound the walk by the length the second call reported, not the
-    // buffer's capacity: the kernel writes only `len` bytes.
-    let walk_len = len as usize;
+    // buffer's capacity: the kernel writes only `len` bytes. Clamp to the
+    // buffer as defense in depth against a stale, larger report.
+    let walk_len = (len as usize).min(buf.len());
     const HEADER: usize = 2 * size_of::<u32>();
     let mut cores = Vec::new();
     let mut offset = 0usize;

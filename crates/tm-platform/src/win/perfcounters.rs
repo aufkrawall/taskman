@@ -1157,6 +1157,9 @@ pub fn query_page_files() -> Option<Vec<tm_core::model::PageFileInfo>> {
     if page_size == 0 {
         return None;
     }
+    // Clamp to the buffer as defense in depth: never slice past the
+    // allocation even if the reported length exceeds the bytes written.
+    let needed = needed.min(buf.len());
     let raw_entries = parse_pagefile_buffer(&buf.as_slice()[..needed]);
     let entries = raw_entries
         .iter()
