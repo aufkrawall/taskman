@@ -23,7 +23,9 @@ use tm_core::demand::TelemetryDemand;
 use tm_core::engine::EngineHandle;
 use tm_core::i18n::{self, K};
 use tm_core::model::{PriorityClass, Snapshot};
-use tm_core::settings::{ChildPriorityPolicy, ProcessRule, Settings, SettingsWriter};
+use tm_core::settings::{
+    ChildPriorityPolicy, CoreTypePreference, ProcessRule, Settings, SettingsWriter,
+};
 use tm_platform::actions::PlatformActions;
 
 /// One tick of history used to drive all Performance-tab charts.
@@ -379,6 +381,9 @@ fn resolve_automatic_priority(
 struct ProcessRuleResult {
     identity: ProcessIdentity,
     error: Option<String>,
+    /// The core-type preference the rule applied, when it had one, so the
+    /// context-menu radios can reflect it without a re-query.
+    core_type: Option<CoreTypePreference>,
 }
 
 struct AdvancedStateResult {
@@ -577,6 +582,15 @@ pub struct TaskManApp {
     child_priority_seen: HashSet<ProcessIdentity>,
     /// Parent-derived priorities in a failed dispatch that may be retried.
     child_policy_retries: HashSet<ProcessIdentity>,
+    /// Last known core-type preference per exact process identity: what a
+    /// menu click or a saved rule applied, or what an on-open query read
+    /// back. Pruned every snapshot like the rule sets above.
+    core_type_state: HashMap<ProcessIdentity, CoreTypePreference>,
+    /// Identities whose current core type was already queried or is in
+    /// flight, so the per-frame menu draw spawns at most one query per
+    /// process generation.
+    core_type_queried: HashSet<ProcessIdentity>,
+    core_type_results: Arc<Mutex<Vec<(ProcessIdentity, Option<CoreTypePreference>)>>>,
     /// Machine-wide integration state is queried off the UI thread. A stuck
     /// service/SCM must never freeze the Settings window.
     pub core_service_state: Option<tm_platform::actions::CoreServiceState>,
@@ -1409,6 +1423,9 @@ impl TaskManApp {
             manual_priority_overrides: HashMap::new(),
             child_priority_seen: HashSet::new(),
             child_policy_retries: HashSet::new(),
+            core_type_state: HashMap::new(),
+            core_type_queried: HashSet::new(),
+            core_type_results: Arc::new(Mutex::new(Vec::new())),
             core_service_state: None,
             task_manager_replacement_state: None,
             advanced_state_result: Arc::new(Mutex::new(None)),
@@ -1655,6 +1672,20 @@ impl TaskManApp {
             .retain(|identity| live.contains(identity));
         self.child_policy_retries
             .retain(|identity| live.contains(identity));
+        self.core_type_state
+            .retain(|identity, _| live.contains(identity));
+        self.core_type_queried
+            .retain(|identity| live.contains(identity));
+
+        // Core-type queries the context menus spawned: record what they read
+        // back, unless a click or rule already recorded a newer answer for
+        // that identity (an in-flight query may predate it).
+        let queried = std::mem::take(&mut *tm_core::sync::lock(&self.core_type_results));
+        for (identity, preference) in queried {
+            if let Some(preference) = preference {
+                self.core_type_state.entry(identity).or_insert(preference);
+            }
+        }
 
         let completed = std::mem::take(&mut *tm_core::sync::lock(&self.process_rule_results));
         for result in completed {
@@ -1679,6 +1710,10 @@ impl TaskManApp {
             } else {
                 self.process_rule_failures.remove(&result.identity);
                 self.child_policy_retries.remove(&result.identity);
+                if let Some(core_type) = result.core_type {
+                    self.core_type_state
+                        .insert(result.identity.clone(), core_type);
+                }
                 self.process_rules_applied.insert(result.identity);
             }
         }
@@ -1774,6 +1809,13 @@ impl TaskManApp {
                 priority: resolution.priority,
                 affinity_mask: own_rule.as_ref().and_then(|rule| rule.affinity_mask),
                 child_priority: None,
+                // A saved core type only means something on a hybrid CPU;
+                // on a uniform machine applying it would fail every tick.
+                core_type: if snapshot.cpu.is_hybrid {
+                    own_rule.as_ref().and_then(|rule| rule.core_type)
+                } else {
+                    None
+                },
             };
             if !wait_for_parent {
                 self.child_priority_seen.insert(identity.clone());
@@ -1817,11 +1859,19 @@ impl TaskManApp {
                             mask,
                         )?;
                     }
+                    if let Some(preference) = rule.core_type {
+                        actions.set_core_type_checked(
+                            identity.pid,
+                            identity.start_epoch_s,
+                            preference,
+                        )?;
+                    }
                     priority
                 })();
                 tm_core::sync::lock(&results).push(ProcessRuleResult {
                     identity: completed_identity,
                     error: outcome.err().map(|error| error.to_string()),
+                    core_type: rule.core_type,
                 });
             };
             let wake_ctx = ctx.clone();
@@ -1832,6 +1882,7 @@ impl TaskManApp {
                         tm_core::sync::lock(&dispatch_results).push(ProcessRuleResult {
                             identity: queued_identity,
                             error: Some(i18n::tr(K::ActionQueueFull).to_string()),
+                            core_type: None,
                         });
                     }
                 }
@@ -1841,6 +1892,7 @@ impl TaskManApp {
                     tm_core::sync::lock(&dispatch_results).push(ProcessRuleResult {
                         identity: queued_identity,
                         error: Some(i18n::tr(K::ActionFailed).to_string()),
+                        core_type: None,
                     });
                 }
             }
@@ -1858,6 +1910,55 @@ impl TaskManApp {
             self.manual_priority_overrides
                 .insert(identity.clone(), priority);
             self.child_policy_retries.remove(identity);
+        }
+    }
+
+    /// Record a direct core-type choice optimistically, before its
+    /// asynchronous action starts, so the menu radios reflect it on the very
+    /// next frame. A failed action reports itself by toast, like priority.
+    pub(crate) fn record_core_type_overrides(
+        &mut self,
+        targets: &[ProcessIdentity],
+        preference: CoreTypePreference,
+    ) {
+        for identity in targets {
+            self.core_type_state.insert(identity.clone(), preference);
+        }
+    }
+
+    /// The core-type preference the menu radios should tick for `identity`:
+    /// the last recorded or queried answer. `None` while the on-open query
+    /// is still in flight or when the process carries a custom restriction
+    /// that matches no tier — no radio ticks rather than a guessed one.
+    pub(crate) fn core_type_of(&self, identity: &ProcessIdentity) -> Option<CoreTypePreference> {
+        self.core_type_state.get(identity).copied()
+    }
+
+    /// Spawn the one-shot query that reads a process's CURRENT core-type
+    /// preference when its context menu opens. At most one query per process
+    /// generation: the per-frame menu draw must not re-spawn it.
+    pub(crate) fn query_core_type_once(&mut self, identity: &ProcessIdentity, ctx: &egui::Context) {
+        if !self.core_type_queried.insert(identity.clone()) {
+            return;
+        }
+        let actions = self.actions.clone();
+        let results = self.core_type_results.clone();
+        let query_identity = identity.clone();
+        let job = move || {
+            let preference = actions
+                .get_core_type_checked(query_identity.pid, query_identity.start_epoch_s)
+                .ok()
+                .flatten();
+            tm_core::sync::lock(&results).push((query_identity, preference));
+        };
+        let wake_ctx = ctx.clone();
+        let queued = self.shared.executor.as_ref().is_some_and(|executor| {
+            executor.run_quiet(move || wake_ctx.request_repaint(), job)
+        });
+        if !queued {
+            // The queue was full (or there is no executor): allow a later
+            // frame to retry instead of staying silent for the generation.
+            self.core_type_queried.remove(identity);
         }
     }
 

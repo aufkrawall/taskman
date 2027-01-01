@@ -98,6 +98,19 @@ pub struct CpuInfo {
     pub l3_kb: u64,
     /// "Enabled" / "Disabled" / "Unknown" — hardware virtualization state.
     pub virtualization: String,
+    /// Whether the CPU has more than one efficiency class (Intel 12th+ gen,
+    /// AMD Zen 4+). False on a uniform CPU — the P/E-core controls stay
+    /// hidden there because there is nothing to choose between.
+    #[serde(default)]
+    pub is_hybrid: bool,
+    /// Logical processors on Performance cores (the highest EfficiencyClass).
+    /// 0 = unknown or not hybrid.
+    #[serde(default)]
+    pub p_core_count: usize,
+    /// Logical processors on Efficiency cores (every class below the highest).
+    /// 0 = unknown or not hybrid.
+    #[serde(default)]
+    pub e_core_count: usize,
 }
 
 // ---------------------------------------------------------------- memory

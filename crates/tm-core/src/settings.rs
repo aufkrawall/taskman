@@ -201,6 +201,24 @@ pub enum ChildPriorityPolicy {
     Override(PriorityClass),
 }
 
+/// Which core types of a hybrid CPU a process may run on.
+///
+/// The mapping from Windows `EfficiencyClass` values to P/E cores is NOT
+/// fixed (Intel 12th-14th gen reports E=0/P=1, Meteor Lake adds a third
+/// class), so this enum names the intent, never a class number: the platform
+/// layer resolves it against the enumerated topology — the highest class is
+/// the Performance cores, every lower class counts as Efficiency.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoreTypePreference {
+    /// Default — no restriction; the scheduler picks any core.
+    Both,
+    /// P-cores only (highest EfficiencyClass).
+    Performance,
+    /// E-cores only (every class below the highest).
+    Efficiency,
+}
+
 /// Optional policy applied whenever an executable starts. Rules are keyed by
 /// normalized full image path, never by PID or bare file name, so unrelated
 /// programs cannot accidentally inherit each other's scheduling policy.
@@ -210,11 +228,16 @@ pub struct ProcessRule {
     pub affinity_mask: Option<u64>,
     #[serde(default)]
     pub child_priority: Option<ChildPriorityPolicy>,
+    #[serde(default)]
+    pub core_type: Option<CoreTypePreference>,
 }
 
 impl ProcessRule {
     pub fn is_empty(&self) -> bool {
-        self.priority.is_none() && self.affinity_mask.is_none() && self.child_priority.is_none()
+        self.priority.is_none()
+            && self.affinity_mask.is_none()
+            && self.child_priority.is_none()
+            && self.core_type.is_none()
     }
 }
 
@@ -1762,6 +1785,7 @@ text_smoothing=banana
                 priority: Some(PriorityClass::AboveNormal),
                 affinity_mask: Some(0x35),
                 child_priority: Some(ChildPriorityPolicy::Override(PriorityClass::Low)),
+                core_type: Some(CoreTypePreference::Performance),
             },
         );
 
@@ -2171,6 +2195,22 @@ details=name,true
     }
 
     #[test]
+    fn core_type_preference_serialization_round_trips() {
+        for (preference, expected) in [
+            (CoreTypePreference::Both, r#""both""#),
+            (CoreTypePreference::Performance, r#""performance""#),
+            (CoreTypePreference::Efficiency, r#""efficiency""#),
+        ] {
+            let json = serde_json::to_string(&preference).unwrap();
+            assert_eq!(json, expected);
+            assert_eq!(
+                serde_json::from_str::<CoreTypePreference>(&json).unwrap(),
+                preference
+            );
+        }
+    }
+
+    #[test]
     fn process_rule_emptiness_includes_child_priority() {
         let mut rule = ProcessRule::default();
         assert!(rule.is_empty());
@@ -2186,9 +2226,14 @@ details=name,true
         rule.affinity_mask = Some(1);
         assert!(!rule.is_empty());
 
+        rule.affinity_mask = None;
+        rule.core_type = Some(CoreTypePreference::Efficiency);
+        assert!(!rule.is_empty());
+
         let legacy: ProcessRule =
             serde_json::from_str(r#"{"priority":"High","affinity_mask":3}"#).unwrap();
         assert_eq!(legacy.child_priority, None);
+        assert_eq!(legacy.core_type, None);
     }
 
     #[test]

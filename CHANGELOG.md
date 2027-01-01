@@ -4,6 +4,7 @@
 
 ### Added
 
+- **P-core/E-core execution preference on hybrid CPUs:** The process context menus (Processes and Details) gain a **Processor cores** submenu on hybrid CPUs (Intel 12th gen and newer, AMD Zen 4 and newer) with *Both (default)*, *Performance cores only* and *Efficiency cores only*. The choice uses the Windows CPU Sets API — soft scheduler hints that cooperate with Thread Director — and can be saved per program like priority and affinity. The submenu stays hidden on uniform CPUs.
 - **Per-pagefile usage on the Memory page:** `Performance → Memory` now lists each pagefile with its path, actual used/total bytes, percentage used, and a progress bar. Windows reads the kernel's own pagefile table (`NtQuerySystemInformation(SystemPageFileInformation)`), Linux parses `/proc/swaps`. This is the physical backing store's real usage, not the commit charge. Platforms that cannot enumerate pagefiles show "—".
 - **Child process priority policy:** The process priority menu can now make future child processes inherit the parent's overridden priority, reset them to Normal, or assign a specific priority class. A child's own saved or manually selected priority still takes precedence.
 - **Sidebar section gap:** A subtle divider now separates the core tabs from the advanced Services and Drivers sections in the left navigation.

@@ -92,7 +92,7 @@ platform boundary (`tm-core` ← `tm-platform` ← `tm-app` / `tm-service`), and
     GPU instance parser), `gpu.rs` (DXGI discovery + LUID-keyed merge,
     busiest-engine semantics with per-engine sums across processes; the
     per-process view is restricted to the merged adapter set), `process_ops.rs` (kill/suspend/priority/
-    affinity/EcoQoS/UAC virtualization/token security, with `refuse_self`
+    affinity/EcoQoS/hybrid-core-type (CPU Sets, P/E-core preference)/UAC virtualization/token security, with `refuse_self`
     rejecting the scheduling changes that would stall the keyboard hook thread, `token_identity`
     (account + string SID) and `IsProcessCritical`, SCM service catalog
     mapping PID → executable path, hosted service display name(s) and

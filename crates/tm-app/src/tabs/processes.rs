@@ -2213,9 +2213,37 @@ fn scheduling_menu_items(
             ctx,
             identity_of(row),
             targets,
-            save_rule.flatten(),
+            save_rule.clone().flatten(),
         );
         ui.close();
+    }
+    // Core-type restriction exists only on a hybrid CPU; on a uniform one
+    // there is nothing to choose between, so the entry stays hidden.
+    if app.actions.capabilities().set_core_type
+        && app
+            .latest_snapshot()
+            .is_some_and(|snapshot| snapshot.cpu.is_hybrid)
+    {
+        let targets = scope(app);
+        let current = if targets.len() == 1 {
+            // Read the process's CURRENT setting once per generation; the
+            // answer lands in core_type_state on a later frame.
+            app.query_core_type_once(&targets[0], ctx);
+            app.core_type_of(&targets[0])
+        } else {
+            // Group or batch rows: tick only a preference every target is
+            // already known to share; no per-target queries.
+            crate::tabs::details::shared_core_type(app, &targets)
+        };
+        crate::tabs::details::core_type_submenu(
+            app,
+            ui,
+            ctx,
+            &batch_label(i18n::tr(K::ProcessorCores)),
+            current,
+            save_rule.clone(),
+            &scope,
+        );
     }
 }
 

@@ -8,6 +8,7 @@ use tm_core::error::Result;
 use tm_core::model::{
     PriorityClass, ProcStatus, ServiceInfo, ServiceStatus, StartupItem, UserSession,
 };
+use tm_core::settings::CoreTypePreference;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Capabilities {
@@ -32,6 +33,9 @@ pub struct Capabilities {
     pub suspend_resume: bool,
     pub set_priority: bool,
     pub set_affinity: bool,
+    /// Hybrid-CPU core type preferences (P-cores/E-cores/both) can be applied.
+    /// The UI additionally requires a hybrid CPU from the snapshot.
+    pub set_core_type: bool,
     pub efficiency_mode: bool,
     pub run_new_task: bool,
     /// Arbitrary Run may use an elevated launch path. Linux and macOS keep
@@ -720,6 +724,31 @@ pub trait PlatformActions: Send + Sync {
         _mask: u64,
     ) -> Result<()> {
         Err(tm_core::TmError::Unsupported("affinity"))
+    }
+    /// Restrict `pid`'s threads to one core type of a hybrid CPU (Windows
+    /// CPU Sets; soft scheduler hints, not a hard affinity).
+    fn set_core_type(&self, pid: u32, preference: CoreTypePreference) -> Result<()> {
+        self.set_core_type_checked(pid, None, preference)
+    }
+    fn set_core_type_checked(
+        &self,
+        _pid: u32,
+        _expected_start_epoch_s: Option<i64>,
+        _preference: CoreTypePreference,
+    ) -> Result<()> {
+        Err(tm_core::TmError::Unsupported("core type"))
+    }
+    /// The core-type preference currently applied to `pid`; `Ok(None)` when
+    /// it carries a custom restriction that matches no tier.
+    fn get_core_type(&self, pid: u32) -> Result<Option<CoreTypePreference>> {
+        self.get_core_type_checked(pid, None)
+    }
+    fn get_core_type_checked(
+        &self,
+        _pid: u32,
+        _expected_start_epoch_s: Option<i64>,
+    ) -> Result<Option<CoreTypePreference>> {
+        Err(tm_core::TmError::Unsupported("core type"))
     }
     fn set_efficiency_mode(&self, pid: u32, on: bool) -> Result<()> {
         self.set_efficiency_mode_checked(pid, None, on)
