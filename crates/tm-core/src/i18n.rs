@@ -799,6 +799,14 @@ keys! {
         "Priorität für dieses Programm speichern",
         "Save priority for this program"
     ],
+    ChildProcessPriority => ["Unterprozess-Priorität", "Child process priority"],
+    ChildPriorityInherit => [
+        "Übergeordnete Priorität erben",
+        "Inherit parent priority"
+    ],
+    ChildPriorityReset => ["Auf Normal zurücksetzen", "Reset to Normal"],
+    ChildPriorityOverride => ["Festlegen auf…", "Override to…"],
+    ChildPriorityNone => ["Keine Unterprozess-Richtlinie", "No child policy"],
     SetAffinity => ["Affinität festlegen…", "Set affinity…"],
     SaveAffinityForProgram => [
         "Affinität für dieses Programm speichern",

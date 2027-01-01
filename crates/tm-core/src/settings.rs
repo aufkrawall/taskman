@@ -187,6 +187,20 @@ pub struct SortPreference {
     pub ascending: bool,
 }
 
+/// Priority policy applied to future children of an executable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "mode", content = "priority")]
+pub enum ChildPriorityPolicy {
+    /// Actively enforce the parent's overridden priority, even when the
+    /// launcher explicitly resets the child to Normal.
+    Inherit,
+    /// Actively reset future children to Normal instead of accepting the
+    /// priority class Windows copies from the parent by default.
+    NoInherit,
+    /// Force future children to a specific priority class.
+    Override(PriorityClass),
+}
+
 /// Optional policy applied whenever an executable starts. Rules are keyed by
 /// normalized full image path, never by PID or bare file name, so unrelated
 /// programs cannot accidentally inherit each other's scheduling policy.
@@ -194,11 +208,13 @@ pub struct SortPreference {
 pub struct ProcessRule {
     pub priority: Option<PriorityClass>,
     pub affinity_mask: Option<u64>,
+    #[serde(default)]
+    pub child_priority: Option<ChildPriorityPolicy>,
 }
 
 impl ProcessRule {
     pub fn is_empty(&self) -> bool {
-        self.priority.is_none() && self.affinity_mask.is_none()
+        self.priority.is_none() && self.affinity_mask.is_none() && self.child_priority.is_none()
     }
 }
 
@@ -1745,6 +1761,7 @@ text_smoothing=banana
             ProcessRule {
                 priority: Some(PriorityClass::AboveNormal),
                 affinity_mask: Some(0x35),
+                child_priority: Some(ChildPriorityPolicy::Override(PriorityClass::Low)),
             },
         );
 
@@ -2132,6 +2149,46 @@ details=name,true
         assert!(tree(
             "[general]\ndetails_tree_hierarchical=true\n[sort]\ndetails=name,true\n"
         ));
+    }
+
+    #[test]
+    fn child_priority_policy_serialization_round_trips() {
+        for (policy, expected) in [
+            (ChildPriorityPolicy::Inherit, r#"{"mode":"inherit"}"#),
+            (ChildPriorityPolicy::NoInherit, r#"{"mode":"no_inherit"}"#),
+            (
+                ChildPriorityPolicy::Override(PriorityClass::High),
+                r#"{"mode":"override","priority":"High"}"#,
+            ),
+        ] {
+            let json = serde_json::to_string(&policy).unwrap();
+            assert_eq!(json, expected);
+            assert_eq!(
+                serde_json::from_str::<ChildPriorityPolicy>(&json).unwrap(),
+                policy
+            );
+        }
+    }
+
+    #[test]
+    fn process_rule_emptiness_includes_child_priority() {
+        let mut rule = ProcessRule::default();
+        assert!(rule.is_empty());
+
+        rule.child_priority = Some(ChildPriorityPolicy::Inherit);
+        assert!(!rule.is_empty());
+
+        rule.child_priority = None;
+        rule.priority = Some(PriorityClass::Normal);
+        assert!(!rule.is_empty());
+
+        rule.priority = None;
+        rule.affinity_mask = Some(1);
+        assert!(!rule.is_empty());
+
+        let legacy: ProcessRule =
+            serde_json::from_str(r#"{"priority":"High","affinity_mask":3}"#).unwrap();
+        assert_eq!(legacy.child_priority, None);
     }
 
     #[test]

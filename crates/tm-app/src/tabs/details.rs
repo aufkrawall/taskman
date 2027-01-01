@@ -14,6 +14,7 @@ use tm_core::i18n::{self, K};
 use tm_core::model::{
     DumpType, PriorityClass, ProcStatus, ProcessEntry, UacVirtualization, is_plausible_parent,
 };
+use tm_core::settings::ChildPriorityPolicy;
 
 use crate::app::TaskManApp;
 use crate::icons::Icon;
@@ -2414,6 +2415,7 @@ fn set_priority_for_targets(
         app.shared.toast(i18n::tr(K::ProcessExited));
         return;
     }
+    app.record_manual_priority_overrides(&targets, cls);
     let actions = app.actions.clone();
     let completed = Arc::new(AtomicUsize::new(0));
     let completed_for_msg = completed.clone();
@@ -2493,6 +2495,27 @@ fn update_saved_priority(app: &mut TaskManApp, key: &str, priority: Option<Prior
     app.save_settings();
 }
 
+fn update_saved_child_priority(
+    app: &mut TaskManApp,
+    key: &str,
+    policy: Option<ChildPriorityPolicy>,
+) {
+    let empty = {
+        let rule = app
+            .shared
+            .settings
+            .process_rules
+            .entry(key.to_string())
+            .or_default();
+        rule.child_priority = policy;
+        rule.is_empty()
+    };
+    if empty {
+        app.shared.settings.process_rules.remove(key);
+    }
+    app.save_settings();
+}
+
 fn update_saved_affinity(app: &mut TaskManApp, key: &str, affinity_mask: Option<u64>) {
     let empty = {
         let rule = app
@@ -2508,6 +2531,48 @@ fn update_saved_affinity(app: &mut TaskManApp, key: &str, affinity_mask: Option<
         app.shared.settings.process_rules.remove(key);
     }
     app.save_settings();
+}
+
+fn child_priority_submenu(app: &mut TaskManApp, ui: &mut egui::Ui, rule_key: &str) {
+    menu::submenu(ui, i18n::tr(K::ChildProcessPriority), |ui| {
+        let current = app
+            .shared
+            .settings
+            .process_rules
+            .get(rule_key)
+            .and_then(|rule| rule.child_priority);
+        for (policy, key) in [
+            (ChildPriorityPolicy::Inherit, K::ChildPriorityInherit),
+            (ChildPriorityPolicy::NoInherit, K::ChildPriorityReset),
+        ] {
+            if menu::check(ui, i18n::tr(key), current == Some(policy)).clicked() {
+                let next = (current != Some(policy)).then_some(policy);
+                update_saved_child_priority(app, rule_key, next);
+                ui.close();
+            }
+        }
+        menu::submenu(ui, i18n::tr(K::ChildPriorityOverride), |ui| {
+            for (cls, key) in [
+                (PriorityClass::Realtime, K::PrioRealtime),
+                (PriorityClass::High, K::PrioHigh),
+                (PriorityClass::AboveNormal, K::PrioAboveNormal),
+                (PriorityClass::Normal, K::PrioNormal),
+                (PriorityClass::BelowNormal, K::PrioBelowNormal),
+                (PriorityClass::Low, K::PrioLow),
+            ] {
+                let policy = ChildPriorityPolicy::Override(cls);
+                if menu::check(ui, i18n::tr(key), current == Some(policy)).clicked() {
+                    update_saved_child_priority(app, rule_key, Some(policy));
+                    ui.close();
+                }
+            }
+        });
+        menu::separator(ui);
+        if menu::check(ui, i18n::tr(K::ChildPriorityNone), current.is_none()).clicked() {
+            update_saved_child_priority(app, rule_key, None);
+            ui.close();
+        }
+    });
 }
 
 /// The Priority submenu shared by the Details and Processes context menus.
@@ -2571,6 +2636,12 @@ pub(crate) fn priority_submenu(
                 && let Some(rule_key) = rule_key.as_deref()
             {
                 update_saved_priority(app, rule_key, save_priority.then_some(known).flatten());
+            }
+            if app.actions.capabilities().set_priority
+                && let Some(rule_key) = rule_key.as_deref()
+            {
+                menu::separator(ui);
+                child_priority_submenu(app, ui, rule_key);
             }
         }
     });

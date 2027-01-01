@@ -24,7 +24,7 @@ platform boundary (`tm-core` ← `tm-platform` ← `tm-app` / `tm-service`), and
     sample window, and it renders as "—", never as 0 %), `engine.rs` (sampling engine:
     lazy start via collector factory, event notifier, Refresh-while-paused),
     `settings.rs` (INI config + persisted Details tree view, per-table sort +
-    per-image priority/affinity rules, tray/autostart options +
+    per-image priority/affinity/child-priority rules, tray/autostart options +
     bounded 4 MiB startup input +
     ID-keyed column prefs: widths, visibility overrides and user order under
     `[columns.<table>]` / `.visible` / `.order` sections + debounced
