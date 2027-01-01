@@ -14,6 +14,7 @@
 
 use std::collections::HashSet;
 
+use tm_core::i18n::{self, K};
 use tm_core::model::{AutorunCategory, AutorunEntry};
 
 use super::authenticode::{self, SignatureStatus};
@@ -45,8 +46,12 @@ const DRIVERS32_WOW64_KEY: &str =
     r"SOFTWARE\Wow6432Node\Microsoft\Windows NT\CurrentVersion\Drivers32";
 const WINSOCK_PROTOCOL_CATALOG_KEY: &str =
     r"SYSTEM\CurrentControlSet\Services\WinSock2\Parameters\Protocol_Catalog9\Catalog_Entries";
+const WINSOCK_PROTOCOL_CATALOG64_KEY: &str =
+    r"SYSTEM\CurrentControlSet\Services\WinSock2\Parameters\Protocol_Catalog9\Catalog_Entries64";
 const WINSOCK_NAMESPACE_CATALOG_KEY: &str =
     r"SYSTEM\CurrentControlSet\Services\WinSock2\Parameters\NameSpace_Catalog5\Catalog_Entries";
+const WINSOCK_NAMESPACE_CATALOG64_KEY: &str =
+    r"SYSTEM\CurrentControlSet\Services\WinSock2\Parameters\NameSpace_Catalog5\Catalog_Entries64";
 const SHELL_ICON_OVERLAY_KEY: &str =
     r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\ShellIconOverlayIdentifiers";
 const SERVICES_KEY: &str = r"SYSTEM\CurrentControlSet\Services";
@@ -177,13 +182,13 @@ fn resolve_image_path(raw: &str, win_dir: &str) -> Option<String> {
     };
     let expanded = expand_env_vars(&candidate);
     let expanded = expand_system_root(&expanded, win_dir);
-    if std::path::Path::new(&expanded).exists() {
+    if authenticode::is_local_path(&expanded) && std::path::Path::new(&expanded).exists() {
         return Some(expanded);
     }
     // A bare DLL/EXE name lives in System32.
     if !expanded.contains('\\') && !expanded.contains('/') && !expanded.contains(':') {
         let system32 = format!(r"{win_dir}\System32\{expanded}");
-        if std::path::Path::new(&system32).exists() {
+        if authenticode::is_local_path(&system32) && std::path::Path::new(&system32).exists() {
             return Some(system32);
         }
     }
@@ -235,18 +240,30 @@ fn read_dword(key: &Key, name: &str) -> Option<u32> {
 
 /// Enumerate subkey names of `path` under `hive`, capped at [`MAX_ITEMS`].
 fn enum_subkeys(hive: &Key, path: &str) -> Vec<String> {
+    enum_subkeys_capped(hive, path, MAX_ITEMS)
+}
+
+/// Enumerate subkey names of `path` under `hive`, capped at `cap`.
+/// Services and IFEO use higher caps: Windows 11 has 500-800 services.
+fn enum_subkeys_capped(hive: &Key, path: &str, cap: usize) -> Vec<String> {
     let Ok(key) = hive.open(path) else {
         return Vec::new();
     };
     let Ok(keys) = key.keys() else {
         return Vec::new();
     };
-    keys.take(MAX_ITEMS).collect()
+    keys.take(cap).collect()
 }
 
 /// Enumerate the values of `path` under `hive` as `(name, text)` pairs,
 /// capped at [`MAX_ITEMS`].
 fn enum_values(hive: &Key, path: &str) -> Vec<(String, String)> {
+    enum_values_capped(hive, path, MAX_ITEMS)
+}
+
+/// Enumerate the values of `path` under `hive` as `(name, text)` pairs,
+/// capped at `cap`.
+fn enum_values_capped(hive: &Key, path: &str, cap: usize) -> Vec<(String, String)> {
     let Ok(key) = hive.open(path) else {
         return Vec::new();
     };
@@ -254,7 +271,7 @@ fn enum_values(hive: &Key, path: &str) -> Vec<(String, String)> {
         return Vec::new();
     };
     values
-        .take(MAX_ITEMS)
+        .take(cap)
         .filter_map(|(name, value)| {
             let text = match value.ty() {
                 Type::String | Type::ExpandString => registry::decode(&value),
@@ -265,9 +282,25 @@ fn enum_values(hive: &Key, path: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Normalize a CLSID to the `{...}` form the registry requires.
+///
+/// Some registry values store the CLSID with braces, some without. Windows
+/// registry keys under `SOFTWARE\\Classes\\CLSID` always use the braced form,
+/// so lookups must normalize before building the key path.
+fn normalize_clsid(clsid: &str) -> String {
+    let trimmed = clsid.trim();
+    if trimmed.starts_with('{') && trimmed.ends_with('}') {
+        trimmed.to_string()
+    } else {
+        let inner = trimmed.trim_matches(|c| c == '{' || c == '}');
+        format!("{{{inner}}}")
+    }
+}
+
 /// Resolve the file behind a CLSID key's `InProcServer32`/`LocalServer32`
 /// default value, for shell-extension entries that only name a CLSID.
 fn resolve_clsid_path(clsid: &str, win_dir: &str) -> Option<String> {
+    let clsid = normalize_clsid(clsid);
     for server in ["InProcServer32", "LocalServer32"] {
         let subkey = format!(r"{CLSID_KEY}\{clsid}\{server}");
         let Ok(key) = LOCAL_MACHINE.open(&subkey) else {
@@ -280,7 +313,7 @@ fn resolve_clsid_path(clsid: &str, win_dir: &str) -> Option<String> {
                 return resolved;
             }
             let expanded = expand_system_root(&expand_env_vars(&path), win_dir);
-            if std::path::Path::new(&expanded).exists() {
+            if authenticode::is_local_path(&expanded) && std::path::Path::new(&expanded).exists() {
                 return Some(expanded);
             }
         }
@@ -290,6 +323,7 @@ fn resolve_clsid_path(clsid: &str, win_dir: &str) -> Option<String> {
 
 /// Look up the display name of a CLSID key (its default value).
 fn clsid_display_name(clsid: &str) -> Option<String> {
+    let clsid = normalize_clsid(clsid);
     let subkey = format!(r"{CLSID_KEY}\{clsid}");
     let key = LOCAL_MACHINE.open(&subkey).ok()?;
     read_text(&key, "").filter(|s| !s.is_empty())
@@ -363,7 +397,7 @@ fn scan_winlogon(win_dir: &str, out: &mut Vec<AutorunEntry>) {
 /// (the classic hijack point), `GlobalFlag`, `VerifierDlls`, `MitigationOptions`
 /// and `UseFilter`. An entry with `Debugger` set is flagged in its description.
 fn scan_ifeo(win_dir: &str, out: &mut Vec<AutorunEntry>) {
-    for exe_name in enum_subkeys(LOCAL_MACHINE, IFEO_KEY) {
+    for exe_name in enum_subkeys_capped(LOCAL_MACHINE, IFEO_KEY, 1024) {
         let subkey = format!(r"{IFEO_KEY}\{exe_name}");
         let Ok(key) = LOCAL_MACHINE.open(&subkey) else {
             continue;
@@ -390,7 +424,7 @@ fn scan_ifeo(win_dir: &str, out: &mut Vec<AutorunEntry>) {
                 enabled: true,
                 location: location.clone(),
                 description: Some(description.unwrap_or_else(|| {
-                    "IFEO Debugger hijack: this command runs instead of the image".to_string()
+                    i18n::tr(K::AutorunsDescIfecDebugger).to_string()
                 })),
             });
         }
@@ -475,9 +509,9 @@ fn scan_appinit(win_dir: &str, out: &mut Vec<AutorunEntry>) {
         // Gate state overrides the file description: a disabled AppInit list
         // means none of these DLLs load regardless of what the file is.
         let desc = if !load_enabled {
-            Some("LoadAppInit_DLLs=0: AppInit DLLs are currently disabled".to_string())
+            Some(i18n::tr(K::AutorunsDescAppinitDisabled).to_string())
         } else if require_signed {
-            Some("RequireSignedAppInit_DLLs=1: only signed DLLs load".to_string())
+            Some(i18n::tr(K::AutorunsDescAppinitRequireSigned).to_string())
         } else {
             description
         };
@@ -496,14 +530,22 @@ fn scan_appinit(win_dir: &str, out: &mut Vec<AutorunEntry>) {
     }
 }
 
-/// KnownDLLs: every value maps a DLL name to its path. Entries outside
-/// System32 are flagged — a KnownDLL outside the system directory is a
-/// classic persistence/hijack location.
+/// KnownDLLs: every value maps a DLL name to its path. Entries whose resolved
+/// path falls outside System32 are flagged — a KnownDLL outside the system
+/// directory is a classic persistence/hijack location. The `DllDirectory` and
+/// `DllDirectory32` values name search directories, not DLL mappings, and are
+/// skipped.
 fn scan_known_dlls(win_dir: &str, out: &mut Vec<AutorunEntry>) {
     let system32 = format!(r"{win_dir}\System32").to_ascii_lowercase();
     for (name, path_text) in enum_values(LOCAL_MACHINE, KNOWN_DLLS_KEY) {
+        // DllDirectory/DllDirectory32 are search-path values, not DLL mappings.
+        if name.eq_ignore_ascii_case("DllDirectory") || name.eq_ignore_ascii_case("DllDirectory32") {
+            continue;
+        }
         let expanded = expand_system_root(&expand_env_vars(&path_text), win_dir);
-        let path = if std::path::Path::new(&expanded).exists() {
+        let path = if authenticode::is_local_path(&expanded)
+            && std::path::Path::new(&expanded).exists()
+        {
             Some(expanded.clone())
         } else {
             resolve_image_path(&path_text, win_dir)
@@ -512,11 +554,13 @@ fn scan_known_dlls(win_dir: &str, out: &mut Vec<AutorunEntry>) {
             .as_deref()
             .map(probe_meta)
             .unwrap_or((None, None, signature_str(SignatureStatus::Unknown)));
-        let outside_system32 = !expanded.to_ascii_lowercase().starts_with(&system32);
+        // Check the resolved path, not the raw expanded value: Windows stores
+        // bare names (kernel32.dll) that resolve into System32.
+        let outside_system32 = path.as_deref().is_some_and(|p| {
+            !p.to_ascii_lowercase().starts_with(&system32)
+        }) || (path.is_none() && !expanded.to_ascii_lowercase().starts_with(&system32));
         let description = if outside_system32 {
-            Some(format!(
-                "KnownDLL outside System32: {expanded}",
-            ))
+            Some(i18n::trf(K::AutorunsDescKnownDllOutside, &[expanded.as_str()]))
         } else {
             description
         };
@@ -573,7 +617,9 @@ fn scan_lsa(win_dir: &str, out: &mut Vec<AutorunEntry>) {
 }
 
 /// Network providers: the `ProviderOrder` value lists provider names in load
-/// order; each provider's DLL lives under `...\NetworkProvider\<name>`.
+/// order; each provider's DLL lives under
+/// `HKLM\SYSTEM\CurrentControlSet\Services\<provider>\NetworkProvider`
+/// (values `ProviderPath` and `Name`).
 fn scan_network_providers(win_dir: &str, out: &mut Vec<AutorunEntry>) {
     let Ok(key) = LOCAL_MACHINE.open(NETWORK_PROVIDER_ORDER_KEY) else {
         return;
@@ -583,11 +629,12 @@ fn scan_network_providers(win_dir: &str, out: &mut Vec<AutorunEntry>) {
     };
     for provider in split_list(&order) {
         // The provider's own key holds its display name and DLL path.
-        let provider_key = format!(r"SYSTEM\CurrentControlSet\Control\NetworkProvider\{provider}");
+        let provider_key =
+            format!(r"SYSTEM\CurrentControlSet\Services\{provider}\NetworkProvider");
         let mut display = provider.clone();
         let mut path = None;
         if let Ok(pk) = LOCAL_MACHINE.open(&provider_key) {
-            if let Some(name) = read_text(&pk, "DisplayName") {
+            if let Some(name) = read_text(&pk, "Name") {
                 display = name;
             }
             if let Some(dll) = read_text(&pk, "ProviderPath") {
@@ -716,17 +763,20 @@ fn read_binary(key: &Key, name: &str) -> Option<Vec<u8>> {
 /// Scheduled Tasks: parse the task XML files under `%SystemRoot%\System32\Tasks`.
 ///
 /// Task Scheduler 2.0 stores each task as an XML file in a folder hierarchy
-/// mirroring the Task Scheduler library tree. The XML root is `Task` with
-/// `RegistrationInfo` (author, description), `Triggers`, `Principals`,
-/// `Settings` (enabled state) and `Actions` (Exec/ComHandler). Parsing the
-/// files directly avoids the COM API's per-call overhead and works without
-/// initializing COM on the scanner thread.
+/// mirroring the Task Scheduler library tree. Task files have no `.xml`
+/// extension — the file name IS the task name. Files are UTF-16LE with a BOM.
+/// The XML root is `Task` with `RegistrationInfo` (author, description),
+/// `Triggers`, `Principals`, `Settings` (enabled state) and `Actions`
+/// (Exec/ComHandler). Parsing the files directly avoids the COM API's per-call
+/// overhead and works without initializing COM on the scanner thread.
 fn scan_scheduled_tasks(win_dir: &str, out: &mut Vec<AutorunEntry>) {
     let tasks_root = format!(r"{win_dir}\System32\Tasks");
     let root = std::path::Path::new(&tasks_root);
     if !root.is_dir() {
         return;
     }
+    /// Skip files larger than 1 MiB — a real task definition is a few KB.
+    const MAX_TASK_FILE_BYTES: u64 = 1024 * 1024;
     let mut stack = vec![root.to_path_buf()];
     let mut visited = 0usize;
     while let Some(dir) = stack.pop() {
@@ -743,13 +793,54 @@ fn scan_scheduled_tasks(win_dir: &str, out: &mut Vec<AutorunEntry>) {
             let path = entry.path();
             if path.is_dir() {
                 stack.push(path);
-            } else if path.extension().is_some_and(|ext| ext == "xml") {
-                if let Some(entry) = parse_task_xml(&path, &tasks_root, win_dir) {
-                    out.push(entry);
-                }
+                continue;
+            }
+            // Task files have no extension; skip anything unreasonably large.
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.len() > MAX_TASK_FILE_BYTES {
+                continue;
+            }
+            if let Some(entry) = parse_task_xml(&path, &tasks_root, win_dir) {
+                out.push(entry);
             }
         }
     }
+}
+
+/// Decode a Task Scheduler XML file's raw bytes to a string.
+///
+/// Task files are typically UTF-16LE with a BOM (`FF FE`), but UTF-16BE
+/// (`FE FF`) and UTF-8 (`EF BB BF` or no BOM) also occur. The BOM is stripped
+/// along with any leading `\u{feff}` character.
+fn decode_task_xml(bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let text = if bytes.starts_with(&[0xFF, 0xFE]) {
+        // UTF-16LE with BOM.
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else if bytes.starts_with(&[0xFE, 0xFF]) {
+        // UTF-16BE with BOM.
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        // UTF-8 with BOM.
+        String::from_utf8_lossy(&bytes[3..]).to_string()
+    } else {
+        // No BOM: assume UTF-8.
+        String::from_utf8_lossy(bytes).to_string()
+    };
+    // Strip a leading BOM character that survived decoding.
+    Some(text.trim_start_matches('\u{feff}').to_string())
 }
 
 /// Parse one Task Scheduler XML file into an [`AutorunEntry`].
@@ -762,7 +853,8 @@ fn parse_task_xml(
     tasks_root: &str,
     win_dir: &str,
 ) -> Option<AutorunEntry> {
-    let xml = std::fs::read_to_string(path).ok()?;
+    let bytes = std::fs::read(path).ok()?;
+    let xml = decode_task_xml(&bytes)?;
     let doc = roxmltree::Document::parse(&xml).ok()?;
     let root = doc.root_element();
     if root.tag_name().name() != "Task" {
@@ -864,8 +956,8 @@ fn parse_task_xml(
         first_command.strip_prefix("COM:")
     {
         // COM handler: resolve the CLSID's server DLL.
-        let clsid = stripped.trim_matches(|c| c == '{' || c == '}');
-        let resolved = resolve_clsid_path(clsid, win_dir);
+        let clsid = normalize_clsid(stripped);
+        let resolved = resolve_clsid_path(&clsid, win_dir);
         let (d, p, s) = resolved
             .as_deref()
             .map(probe_meta)
@@ -883,7 +975,7 @@ fn parse_task_xml(
     // Build the description: author + extra actions + original description.
     let mut desc_parts: Vec<String> = Vec::new();
     if let Some(a) = &author {
-        desc_parts.push(format!("Author: {a}"));
+        desc_parts.push(i18n::trf(K::AutorunsDescAuthor, &[a.as_str()]));
     }
     if commands.len() > 1 {
         let extras: Vec<String> = commands[1..]
@@ -896,7 +988,8 @@ fn parse_task_xml(
                 }
             })
             .collect();
-        desc_parts.push(format!("Additional actions: {}", extras.join("; ")));
+        let extras_joined = extras.join("; ");
+        desc_parts.push(i18n::trf(K::AutorunsDescAdditionalActions, &[extras_joined.as_str()]));
     }
     if let Some(d) = description {
         desc_parts.push(d);
@@ -917,7 +1010,7 @@ fn parse_task_xml(
             .parent()
             .map(|p| p.to_string_lossy().replace('/', "\\"))
             .filter(|s| !s.is_empty())
-            .map(|s| format!("{s}\"))
+            .map(|s| format!("{s}\\"))
             .unwrap_or_default()
     );
 
@@ -941,7 +1034,7 @@ fn parse_task_xml(
 /// the SCM round-trip per service that [`super::services::list_services`]
 /// pays for its live status columns.
 fn scan_services(win_dir: &str, out: &mut Vec<AutorunEntry>) {
-    for service_name in enum_subkeys(LOCAL_MACHINE, SERVICES_KEY) {
+    for service_name in enum_subkeys_capped(LOCAL_MACHINE, SERVICES_KEY, 2048) {
         let subkey = format!(r"{SERVICES_KEY}\{service_name}");
         let Ok(key) = LOCAL_MACHINE.open(&subkey) else {
             continue;
@@ -960,12 +1053,12 @@ fn scan_services(win_dir: &str, out: &mut Vec<AutorunEntry>) {
         let start = read_dword(&key, "Start").unwrap_or(3);
         let enabled = start != 4; // 4 = SERVICE_DISABLED
         let start_label = match start {
-            0 => "Boot",
-            1 => "System",
-            2 => "Automatic",
-            3 => "Manual",
-            4 => "Disabled",
-            _ => "Unknown",
+            0 => i18n::tr(K::StartupBoot),
+            1 => i18n::tr(K::StartupSystem),
+            2 => i18n::tr(K::StartupAutomatic),
+            3 => i18n::tr(K::StartupManual),
+            4 => i18n::tr(K::StartupDisabled),
+            _ => i18n::tr(K::SigUnknown),
         };
 
         let display_name = read_text(&key, "DisplayName").unwrap_or_else(|| service_name.clone());
@@ -982,7 +1075,7 @@ fn scan_services(win_dir: &str, out: &mut Vec<AutorunEntry>) {
             .map(probe_meta)
             .unwrap_or((None, None, signature_str(SignatureStatus::Unknown)));
 
-        let mut desc_parts: Vec<String> = vec![format!("Start: {start_label}")];
+        let mut desc_parts: Vec<String> = vec![i18n::trf(K::AutorunsDescStart, &[start_label])];
         if let Some(d) = description_text {
             desc_parts.push(d);
         }
@@ -1022,24 +1115,25 @@ fn resolve_service_image_path(raw: &str, win_dir: &str) -> Option<String> {
         return Some(resolved);
     }
     // Service ImagePath values sometimes use \??\ or \SystemRoot\ prefixes
-    // that the standard resolver does not handle.
+    // that the standard resolver does not handle. The \SystemRoot\ prefix is
+    // replaced with the real Windows directory here, not stripped bare.
     let lower = trimmed.to_ascii_lowercase();
-    let candidate = if let Some(rest) = lower.strip_prefix(r"\??\") {
-        &trimmed[4..]
+    let candidate: String = if lower.starts_with(r"\??\") {
+        trimmed[4..].to_string()
     } else if lower.starts_with(r"\systemroot\") {
-        &trimmed[12..]
+        format!(r"{win_dir}\{}", &trimmed[12..])
     } else {
-        trimmed
+        trimmed.to_string()
     };
-    let expanded = expand_system_root(&expand_env_vars(candidate), win_dir);
-    if std::path::Path::new(&expanded).exists() {
+    let expanded = expand_system_root(&expand_env_vars(&candidate), win_dir);
+    if authenticode::is_local_path(&expanded) && std::path::Path::new(&expanded).exists() {
         return Some(expanded);
     }
     // Bare driver/service names live in System32 or System32\drivers.
     if !expanded.contains('\\') && !expanded.contains('/') && !expanded.contains(':') {
         for dir in ["System32", r"System32\drivers"] {
             let full = format!(r"{win_dir}\{dir}\{expanded}");
-            if std::path::Path::new(&full).exists() {
+            if authenticode::is_local_path(&full) && std::path::Path::new(&full).exists() {
                 return Some(full);
             }
         }
@@ -1109,17 +1203,17 @@ fn scan_drivers(out: &mut Vec<AutorunEntry>) {
 
         let mut desc_parts: Vec<String> = Vec::new();
         if !driver.startup_type.is_empty() && driver.startup_type != "—" {
-            desc_parts.push(format!("Start: {}", driver.startup_type));
+            desc_parts.push(i18n::trf(K::AutorunsDescStart, &[driver.startup_type.as_str()]));
         }
         if driver.is_core {
-            desc_parts.push("Core kernel component".to_string());
+            desc_parts.push(i18n::tr(K::AutorunsDescCoreKernel).to_string());
         }
         if let Some(d) = description {
             desc_parts.push(d);
         }
 
         let location = if driver.service_name.is_empty() {
-            "Loaded kernel module".to_string()
+            i18n::tr(K::AutorunsDescLoadedModule).to_string()
         } else {
             format!(r"HKLM\{SERVICES_KEY}\{}", driver.service_name)
         };
@@ -1191,13 +1285,19 @@ fn scan_codecs(win_dir: &str, out: &mut Vec<AutorunEntry>) {
 
 /// Winsock LSPs: the protocol and namespace catalogs under
 /// `HKLM\SYSTEM\CurrentControlSet\Services\WinSock2\Parameters` hold binary
-/// `PackedCatalogItem` values, one per numbered subkey. Each blob is a
-/// serialized provider entry; the provider DLL path is embedded as a UTF-16
-/// string within it.
+/// `PackedCatalogItem` values, one per numbered subkey. Both the 32-bit
+/// (`Catalog_Entries`) and 64-bit (`Catalog_Entries64`) catalogs are scanned.
+///
+/// Each `PackedCatalogItem` blob starts with a 260-byte ANSI `LibraryPath`
+/// (the provider DLL path as `char[MAX_PATH]`), followed by a fixed-layout
+/// structure: `WSAPROTOCOL_INFOW` for the protocol catalog, `WSANAMESPACE_INFOW`
+/// for the namespace catalog.
 fn scan_winsock(win_dir: &str, out: &mut Vec<AutorunEntry>) {
-    for (base_key, kind) in [
-        (WINSOCK_PROTOCOL_CATALOG_KEY, "Protocol"),
-        (WINSOCK_NAMESPACE_CATALOG_KEY, "Namespace"),
+    for (base_key, kind, is_protocol) in [
+        (WINSOCK_PROTOCOL_CATALOG_KEY, "Protocol", true),
+        (WINSOCK_PROTOCOL_CATALOG64_KEY, "Protocol64", true),
+        (WINSOCK_NAMESPACE_CATALOG_KEY, "Namespace", false),
+        (WINSOCK_NAMESPACE_CATALOG64_KEY, "Namespace64", false),
     ] {
         for subkey_name in enum_subkeys(LOCAL_MACHINE, base_key) {
             let subkey = format!(r"{base_key}\{subkey_name}");
@@ -1207,7 +1307,7 @@ fn scan_winsock(win_dir: &str, out: &mut Vec<AutorunEntry>) {
             let Some(blob) = read_binary(&key, "PackedCatalogItem") else {
                 continue;
             };
-            let Some(parsed) = parse_packed_catalog_item(&blob) else {
+            let Some(parsed) = parse_packed_catalog_item(&blob, is_protocol) else {
                 continue;
             };
 
@@ -1220,9 +1320,9 @@ fn scan_winsock(win_dir: &str, out: &mut Vec<AutorunEntry>) {
                 .or_else(|| {
                     parsed.dll_path.as_deref().and_then(|p| {
                         let expanded = expand_system_root(&expand_env_vars(p), win_dir);
-                        std::path::Path::new(&expanded)
-                            .exists()
-                            .then_some(expanded)
+                        (authenticode::is_local_path(&expanded)
+                            && std::path::Path::new(&expanded).exists())
+                        .then_some(expanded)
                     })
                 });
 
@@ -1255,9 +1355,9 @@ fn scan_winsock(win_dir: &str, out: &mut Vec<AutorunEntry>) {
 /// The parsed content of a Winsock `PackedCatalogItem` binary blob.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PackedCatalogItem {
-    /// The protocol or namespace provider name (szProtocol / provider name).
+    /// The protocol or namespace provider name (szProtocol / lpszIdentifier).
     name: Option<String>,
-    /// The provider DLL path, when embedded in the blob.
+    /// The provider DLL path from the ANSI LibraryPath prefix.
     dll_path: Option<String>,
     /// The catalog entry ID (used to cross-reference provider service keys).
     catalog_entry_id: Option<u32>,
@@ -1265,85 +1365,69 @@ struct PackedCatalogItem {
 
 /// Parse a Winsock `PackedCatalogItem` binary blob.
 ///
-/// The blob is a serialized `WSAPROTOCOL_INFOW` (protocol catalog) or a
-/// namespace provider entry (namespace catalog). Both embed UTF-16 strings:
-/// the provider name at a fixed offset in the protocol case, and the DLL path
-/// as a length-prefixed or NUL-terminated string. This parser extracts
-/// printable UTF-16 strings from the blob and classifies them: the first
-/// plausible name string becomes `name`, and any string that looks like a
-/// DLL path (contains `\` or ends in `.dll`) becomes `dll_path`.
+/// Both catalog kinds share a 260-byte ANSI `LibraryPath` prefix (the provider
+/// DLL path as `char[MAX_PATH]`). What follows differs:
 ///
-/// For the protocol catalog the layout is the fixed `WSAPROTOCOL_INFOW`
-/// struct: `szProtocol` sits at byte offset 88 as 256 UTF-16 code units.
-fn parse_packed_catalog_item(blob: &[u8]) -> Option<PackedCatalogItem> {
-    if blob.len() < 8 {
+/// * Protocol catalog (`is_protocol = true`): a `WSAPROTOCOL_INFOW` struct.
+///   `dwCatalogEntryId` sits at struct offset 36 (blob offset 296) and
+///   `szProtocol` at struct offset 116 (blob offset 376) as 256 UTF-16 code
+///   units.
+/// * Namespace catalog (`is_protocol = false`): a `WSANAMESPACE_INFOW` struct.
+///   `dwCatalogEntryId` sits at struct offset 16 (blob offset 276) and
+///   `lpszIdentifier` at struct offset 48 (blob offset 308) as 256 UTF-16
+///   code units.
+fn parse_packed_catalog_item(blob: &[u8], is_protocol: bool) -> Option<PackedCatalogItem> {
+    // Every PackedCatalogItem starts with the 260-byte ANSI LibraryPath.
+    const LIBRARY_PATH_LEN: usize = 260;
+    if blob.len() < LIBRARY_PATH_LEN {
         return None;
     }
 
-    // Protocol catalog entries are fixed-layout WSAPROTOCOL_INFOW structs.
-    // szProtocol is at offset 88, 256 UTF-16 code units (512 bytes).
-    const SZ_PROTOCOL_OFFSET: usize = 88;
-    const SZ_PROTOCOL_UNITS: usize = 256;
-    let mut name = None;
-    let mut catalog_entry_id = None;
+    let dll_path = read_ansi_string(blob, 0, LIBRARY_PATH_LEN);
 
-    if blob.len() >= SZ_PROTOCOL_OFFSET + SZ_PROTOCOL_UNITS * 2 {
-        // dwCatalogEntryId is at offset 36.
-        catalog_entry_id = Some(u32::from_le_bytes([
-            blob[36],
-            blob[37],
-            blob[38],
-            blob[39],
-        ]));
-        let protocol_bytes =
-            &blob[SZ_PROTOCOL_OFFSET..SZ_PROTOCOL_OFFSET + SZ_PROTOCOL_UNITS * 2];
-        let units: Vec<u16> = protocol_bytes
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .collect();
-        let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
-        if end > 0 {
-            let s = String::from_utf16_lossy(&units[..end]);
-            if !s.trim().is_empty() {
-                name = Some(s);
-            }
-        }
-    }
+    let (name, catalog_entry_id) = if is_protocol {
+        // WSAPROTOCOL_INFOW at blob offset 260.
+        // dwCatalogEntryId at struct offset 36 -> blob offset 296.
+        // szProtocol at struct offset 116 -> blob offset 376, 256 UTF-16 units.
+        const STRUCT_OFFSET: usize = LIBRARY_PATH_LEN;
+        const CATALOG_ENTRY_ID_OFFSET: usize = STRUCT_OFFSET + 36;
+        const SZ_PROTOCOL_OFFSET: usize = STRUCT_OFFSET + 116;
+        const SZ_PROTOCOL_UNITS: usize = 256;
 
-    // Scan the whole blob for UTF-16LE strings that look like DLL paths. The
-    // provider DLL path is embedded in namespace catalog entries and in some
-    // protocol entries as a NUL-terminated UTF-16 string. A UTF-16LE ASCII
-    // character is byte pairs (c, 0); walk the blob looking for runs of them.
-    let mut dll_path = None;
-    let mut i = 0;
-    while i + 1 < blob.len() {
-        let is_utf16_ascii = blob[i + 1] == 0 && (blob[i].is_ascii_graphic() || blob[i] == b' ');
-        if is_utf16_ascii {
-            let mut units = Vec::new();
-            while i + 1 < blob.len()
-                && blob[i + 1] == 0
-                && (blob[i].is_ascii_graphic() || blob[i] == b' ')
-            {
-                units.push(blob[i] as u16);
-                i += 2;
-            }
-            if units.len() >= 4 {
-                let s: String = units
-                    .iter()
-                    .map(|&u| char::from_u32(u as u32).unwrap_or('\u{fffd}'))
-                    .collect();
-                let lower = s.to_ascii_lowercase();
-                if (lower.contains(".dll") || lower.contains(".exe"))
-                    && (s.contains('\\') || s.contains('/') || s.contains(':'))
-                {
-                    dll_path = Some(s);
-                    break;
-                }
-            }
+        let id = if CATALOG_ENTRY_ID_OFFSET + 4 <= blob.len() {
+            Some(u32::from_le_bytes([
+                blob[CATALOG_ENTRY_ID_OFFSET],
+                blob[CATALOG_ENTRY_ID_OFFSET + 1],
+                blob[CATALOG_ENTRY_ID_OFFSET + 2],
+                blob[CATALOG_ENTRY_ID_OFFSET + 3],
+            ]))
         } else {
-            i += 1;
-        }
-    }
+            None
+        };
+        let name = read_utf16_string(blob, SZ_PROTOCOL_OFFSET, SZ_PROTOCOL_UNITS);
+        (name, id)
+    } else {
+        // WSANAMESPACE_INFOW at blob offset 260.
+        // dwCatalogEntryId at struct offset 16 -> blob offset 276.
+        // lpszIdentifier at struct offset 48 -> blob offset 308, 256 UTF-16 units.
+        const STRUCT_OFFSET: usize = LIBRARY_PATH_LEN;
+        const CATALOG_ENTRY_ID_OFFSET: usize = STRUCT_OFFSET + 16;
+        const IDENTIFIER_OFFSET: usize = STRUCT_OFFSET + 48;
+        const IDENTIFIER_UNITS: usize = 256;
+
+        let id = if CATALOG_ENTRY_ID_OFFSET + 4 <= blob.len() {
+            Some(u32::from_le_bytes([
+                blob[CATALOG_ENTRY_ID_OFFSET],
+                blob[CATALOG_ENTRY_ID_OFFSET + 1],
+                blob[CATALOG_ENTRY_ID_OFFSET + 2],
+                blob[CATALOG_ENTRY_ID_OFFSET + 3],
+            ]))
+        } else {
+            None
+        };
+        let name = read_utf16_string(blob, IDENTIFIER_OFFSET, IDENTIFIER_UNITS);
+        (name, id)
+    };
 
     if name.is_none() && dll_path.is_none() && catalog_entry_id.is_none() {
         return None;
@@ -1353,6 +1437,52 @@ fn parse_packed_catalog_item(blob: &[u8]) -> Option<PackedCatalogItem> {
         dll_path,
         catalog_entry_id,
     })
+}
+
+/// Read a NUL-terminated ANSI string from `blob` starting at `offset`,
+/// bounded by `max_len` bytes.
+fn read_ansi_string(blob: &[u8], offset: usize, max_len: usize) -> Option<String> {
+    if offset >= blob.len() {
+        return None;
+    }
+    let end = (offset + max_len).min(blob.len());
+    let slice = &blob[offset..end];
+    let nul = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+    if nul == 0 {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&slice[..nul]).to_string();
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Read a NUL-terminated UTF-16LE string from `blob` starting at `offset`,
+/// reading at most `max_units` code units.
+fn read_utf16_string(blob: &[u8], offset: usize, max_units: usize) -> Option<String> {
+    let byte_len = max_units * 2;
+    if offset + byte_len > blob.len() {
+        return None;
+    }
+    let slice = &blob[offset..offset + byte_len];
+    let units: Vec<u16> = slice
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
+    if end == 0 {
+        return None;
+    }
+    let s = String::from_utf16_lossy(&units[..end]);
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
 }
 
 /// Additional Explorer shell extensions beyond the Phase 1 set: icon overlay
@@ -1373,19 +1503,19 @@ fn scan_explorer_extra(win_dir: &str, out: &mut Vec<AutorunEntry>) {
         } else {
             read_text(&key, "").unwrap_or_else(|| subkey_name.clone())
         };
-        let clsid = clsid.trim().trim_matches(|c| c == '{' || c == '}');
-        let path = resolve_clsid_path(clsid, win_dir);
+        let clsid = normalize_clsid(&clsid);
+        let path = resolve_clsid_path(&clsid, win_dir);
         let (description, publisher, signature) = path
             .as_deref()
             .map(probe_meta)
             .unwrap_or((None, None, signature_str(SignatureStatus::Unknown)));
-        let name = clsid_display_name(clsid).unwrap_or_else(|| subkey_name.clone());
+        let name = clsid_display_name(&clsid).unwrap_or_else(|| subkey_name.clone());
         out.push(AutorunEntry {
             id: format!("explorer:{SHELL_ICON_OVERLAY_KEY}:{subkey_name}"),
             category: AutorunCategory::Explorer,
             name: format!("IconOverlay: {name}"),
             path,
-            command: Some(clsid.to_string()),
+            command: Some(clsid.clone()),
             publisher,
             signature,
             enabled: true,
@@ -1398,23 +1528,37 @@ fn scan_explorer_extra(win_dir: &str, out: &mut Vec<AutorunEntry>) {
     const CLASSES_ROOT: &str = r"SOFTWARE\Classes";
     for (relative_key, kind) in SHELLEX_HANDLER_KINDS {
         let base_key = format!(r"{CLASSES_ROOT}\{relative_key}");
-        for clsid in enum_subkeys(LOCAL_MACHINE, &base_key) {
-            let clsid = clsid.trim().trim_matches(|c| c == '{' || c == '}');
-            if clsid.is_empty() {
+        for subkey_name in enum_subkeys(LOCAL_MACHINE, &base_key) {
+            // Shellex subkeys often use a friendly name and store the CLSID
+            // in the subkey's (Default) value rather than the subkey name.
+            let clsid = if subkey_name.starts_with('{') {
+                subkey_name.clone()
+            } else {
+                let subkey = format!(r"{base_key}\{subkey_name}");
+                let Ok(key) = LOCAL_MACHINE.open(&subkey) else {
+                    continue;
+                };
+                match read_text(&key, "") {
+                    Some(default) if !default.trim().is_empty() => default,
+                    _ => subkey_name.clone(),
+                }
+            };
+            let clsid = normalize_clsid(&clsid);
+            if clsid == "{}" {
                 continue;
             }
-            let path = resolve_clsid_path(clsid, win_dir);
+            let path = resolve_clsid_path(&clsid, win_dir);
             let (description, publisher, signature) = path
                 .as_deref()
                 .map(probe_meta)
                 .unwrap_or((None, None, signature_str(SignatureStatus::Unknown)));
-            let name = clsid_display_name(clsid).unwrap_or_else(|| clsid.to_string());
+            let name = clsid_display_name(&clsid).unwrap_or_else(|| clsid.clone());
             out.push(AutorunEntry {
                 id: format!("explorer:{base_key}:{clsid}"),
                 category: AutorunCategory::Explorer,
                 name: format!("{kind}: {name}"),
                 path,
-                command: Some(clsid.to_string()),
+                command: Some(clsid.clone()),
                 publisher,
                 signature,
                 enabled: true,
@@ -1423,9 +1567,7 @@ fn scan_explorer_extra(win_dir: &str, out: &mut Vec<AutorunEntry>) {
             });
         }
     }
-}
-
-// ------------------------------------------------------------------ entry point
+}------------------------------------------------------------- entry point
 
 /// Scan every autostart extensibility point and return all entries, sorted by
 /// category then name. The `Logon` category comes from the existing
@@ -1697,52 +1839,127 @@ mod tests {
 
     #[test]
     fn parse_packed_catalog_item_extracts_protocol_name() {
-        // Build a minimal WSAPROTOCOL_INFOW-shaped blob: 600 bytes with
-        // dwCatalogEntryId at offset 36 and szProtocol at offset 88.
-        let mut blob = vec![0u8; 600];
-        // dwCatalogEntryId = 1001 at offset 36.
-        blob[36..40].copy_from_slice(&1001u32.to_le_bytes());
-        // szProtocol = "MSAFD Tcpip [TCP/IP]" at offset 88 (UTF-16LE).
+        // Protocol catalog blob: 260-byte ANSI LibraryPath prefix, then
+        // WSAPROTOCOL_INFOW. dwCatalogEntryId at blob offset 296 (260+36),
+        // szProtocol at blob offset 376 (260+116).
+        let mut blob = vec![0u8; 900];
+        // ANSI LibraryPath at offset 0.
+        let dll = b"C:\\Windows\\System32\\mswsock.dll\0";
+        blob[..dll.len()].copy_from_slice(dll);
+        // dwCatalogEntryId = 1001 at blob offset 296.
+        blob[296..300].copy_from_slice(&1001u32.to_le_bytes());
+        // szProtocol = "MSAFD Tcpip [TCP/IP]" at blob offset 376 (UTF-16LE).
         let name = "MSAFD Tcpip [TCP/IP]";
         let units: Vec<u16> = name.encode_utf16().collect();
         for (i, unit) in units.iter().enumerate() {
-            let offset = 88 + i * 2;
+            let offset = 376 + i * 2;
             blob[offset..offset + 2].copy_from_slice(&unit.to_le_bytes());
         }
 
-        let parsed = parse_packed_catalog_item(&blob).expect("should parse");
+        let parsed = parse_packed_catalog_item(&blob, true).expect("should parse");
         assert_eq!(parsed.catalog_entry_id, Some(1001));
         assert_eq!(parsed.name.as_deref(), Some("MSAFD Tcpip [TCP/IP]"));
+        assert_eq!(
+            parsed.dll_path.as_deref(),
+            Some(r"C:\\Windows\\System32\\mswsock.dll")
+        );
     }
 
     #[test]
-    fn parse_packed_catalog_item_extracts_dll_path() {
-        // A namespace catalog blob with an embedded DLL path string.
-        let mut blob = vec![0u8; 256];
-        // Embed a UTF-16LE DLL path at offset 32.
-        let path = r"C:\Windows\System32\winrnr.dll";
-        let units: Vec<u16> = path.encode_utf16().collect();
+    fn parse_packed_catalog_item_extracts_namespace_name() {
+        // Namespace catalog blob: 260-byte ANSI LibraryPath prefix, then
+        // WSANAMESPACE_INFOW. dwCatalogEntryId at blob offset 276 (260+16),
+        // lpszIdentifier at blob offset 308 (260+48).
+        let mut blob = vec![0u8; 900];
+        // ANSI LibraryPath at offset 0.
+        let dll = b"C:\\Windows\\System32\\winrnr.dll\0";
+        blob[..dll.len()].copy_from_slice(dll);
+        // dwCatalogEntryId = 2001 at blob offset 276.
+        blob[276..280].copy_from_slice(&2001u32.to_le_bytes());
+        // lpszIdentifier = "MSWSock" at blob offset 308 (UTF-16LE).
+        let name = "MSWSock";
+        let units: Vec<u16> = name.encode_utf16().collect();
         for (i, unit) in units.iter().enumerate() {
-            let offset = 32 + i * 2;
-            if offset + 2 <= blob.len() {
-                blob[offset..offset + 2].copy_from_slice(&unit.to_le_bytes());
-            }
+            let offset = 308 + i * 2;
+            blob[offset..offset + 2].copy_from_slice(&unit.to_le_bytes());
         }
 
-        let parsed = parse_packed_catalog_item(&blob).expect("should parse");
-        assert!(
-            parsed.dll_path.is_some(),
-            "DLL path should be extracted: {parsed:?}"
+        let parsed = parse_packed_catalog_item(&blob, false).expect("should parse");
+        assert_eq!(parsed.catalog_entry_id, Some(2001));
+        assert_eq!(parsed.name.as_deref(), Some("MSWSock"));
+        assert_eq!(
+            parsed.dll_path.as_deref(),
+            Some(r"C:\\Windows\\System32\\winrnr.dll")
         );
-        let dll = parsed.dll_path.unwrap();
-        assert!(dll.to_ascii_lowercase().contains("winrnr.dll"), "got: {dll}");
     }
 
     #[test]
     fn parse_packed_catalog_item_rejects_tiny_blob() {
-        assert!(parse_packed_catalog_item(&[0u8; 4]).is_none());
-        assert!(parse_packed_catalog_item(&[]).is_none());
+        assert!(parse_packed_catalog_item(&[0u8; 4], true).is_none());
+        assert!(parse_packed_catalog_item(&[], true).is_none());
+        assert!(parse_packed_catalog_item(&[0u8; 259], true).is_none());
     }
+
+    #[test]
+    fn unc_paths_never_reach_exists() {
+        // Security regression test: a UNC path in any registry value must not
+        // trigger an SMB probe via Path::exists(). The is_local_path guard
+        // must reject UNC paths before any filesystem access.
+        assert!(!authenticode::is_local_path(r"\\\\attacker\\share\\evil.dll"));
+        assert!(!authenticode::is_local_path("//attacker/share/evil.dll"));
+        assert!(authenticode::is_local_path(r"C:\\Windows\\System32\\evil.dll"));
+        assert!(authenticode::is_local_path(r"C:\\Vendor\\app.exe"));
+
+        // resolve_image_path must return None for UNC paths without touching
+        // the network.
+        let win = windows_dir();
+        assert_eq!(
+            resolve_image_path(r"\\\\attacker\\share\\evil.dll", &win),
+            None
+        );
+        assert_eq!(
+            resolve_image_path("//attacker/share/evil.dll", &win),
+            None
+        );
+    }
+
+    #[test]
+    fn decode_task_xml_handles_utf16le_bom() {
+        // Task Scheduler files are UTF-16LE with BOM (FF FE).
+        let xml = "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\n<Task version=\"1.2\"><Actions><Exec><Command>C:\\Vendor\\app.exe</Command></Exec></Actions></Task>";
+        // Encode as UTF-16LE with BOM.
+        let mut bytes = vec![0xFF, 0xFE];
+        for unit in xml.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        let decoded = decode_task_xml(&bytes).expect("should decode");
+        assert!(decoded.contains("<Task"), "decoded: {decoded}");
+        assert!(decoded.contains("app.exe"), "decoded: {decoded}");
+        assert!(!decoded.starts_with('\u{feff}'), "BOM not stripped");
+    }
+
+    #[test]
+    fn decode_task_xml_handles_utf8() {
+        let xml = "<?xml version=\"1.0\"?><Task><Actions/></Task>";
+        let decoded = decode_task_xml(xml.as_bytes()).expect("should decode");
+        assert!(decoded.contains("<Task"), "decoded: {decoded}");
+    }
+
+    #[test]
+    fn decode_task_xml_handles_utf8_bom() {
+        let xml = "<?xml version=\"1.0\"?><Task><Actions/></Task>";
+        let mut bytes = vec![0xEF, 0xBB, 0xBF];
+        bytes.extend_from_slice(xml.as_bytes());
+        let decoded = decode_task_xml(&bytes).expect("should decode");
+        assert!(decoded.contains("<Task"), "decoded: {decoded}");
+        assert!(!decoded.starts_with('\u{feff}'), "BOM not stripped");
+    }
+
+    #[test]
+    fn decode_task_xml_rejects_empty() {
+        assert!(decode_task_xml(&[]).is_none());
+    }
+
 
     #[test]
     fn resolve_service_image_path_handles_system_root() {

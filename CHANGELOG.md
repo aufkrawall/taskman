@@ -12,6 +12,14 @@
 - **Child process priority policy:** The process priority menu can now make future child processes inherit the parent's overridden priority, reset them to Normal, or assign a specific priority class. A child's own saved or manually selected priority still takes precedence.
 - **Sidebar section gap:** A subtle divider now separates the core tabs from the advanced Services and Drivers sections in the left navigation.
 
+### Fixed
+
+- **Advanced autoruns view, code review findings:** Fixed a syntax error in the Scheduled Tasks location formatting, a duplicate `ColPath` i18n key, and a missing `Default` derive on `AutorunCategory`. The Winsock catalog parser now uses the correct `PackedCatalogItem` byte offsets (ANSI `LibraryPath` at offset 0, `WSAPROTOCOL_INFOW` at offset 260 with `szProtocol` at struct offset 116) and scans both 32-bit and 64-bit catalogs. The Scheduled Tasks scanner now finds tasks (files have no `.xml` extension and are UTF-16LE with BOM, not UTF-8). CLSIDs are normalized to `{...}` form before registry lookup, and shellex subkeys read the CLSID from the (Default) value when the subkey name is a friendly name. Services and IFEO enumeration caps raised to 2048 and 1024. KnownDLLs false positives fixed (bare DLL names resolve into System32; `DllDirectory` values skipped). Network provider keys now read from `Services\<provider>\NetworkProvider`. Service `\SystemRoot\` image paths resolve correctly. UI: text columns clip instead of overflowing, tooltips build lazily on hover, and the Windows-directory filter no longer matches `C:\WindowsApps`.
+
+### Security
+
+- **Advanced autoruns view, UNC/SMB probe guard:** Every `Path::exists()` call in the autoruns scanner is now guarded by `authenticode::is_local_path()`, so a UNC path (`\\attacker\share\evil.dll`) in any registry value can no longer trigger an outbound SMB connection. A regression test confirms UNC paths never reach the filesystem.
+
 ## 0.1.49 - 2026-12-29
 
 ### Improved

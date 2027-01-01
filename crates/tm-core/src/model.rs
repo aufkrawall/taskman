@@ -1406,9 +1406,10 @@ pub struct StartupItem {
 }
 
 /// Autostart extensibility-point category for the advanced autoruns view.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum AutorunCategory {
     /// Run keys and Startup folders (the existing Startup tab list).
+    #[default]
     Logon,
     /// Winlogon values: Userinit, Shell, Notify, GinaDLL, UIHost, System.
     Winlogon,

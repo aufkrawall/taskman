@@ -1118,7 +1118,27 @@ keys! {
     AutorunsCategoryCodecs => ["Codecs", "Codecs"],
     AutorunsCategoryWinsock => ["Winsock-Anbieter (LSP)", "Winsock providers (LSP)"],
     ColCategory => ["Kategorie", "Category"],
-    ColPath => ["Pfad", "Path"],
+    AutorunsDescIfecDebugger => [
+        "IFEO-Debugger-Hijack: Dieser Befehl wird anstelle des Programms ausgeführt",
+        "IFEO Debugger hijack: this command runs instead of the image"
+    ],
+    AutorunsDescAppinitDisabled => [
+        "LoadAppInit_DLLs=0: AppInit-DLLs sind derzeit deaktiviert",
+        "LoadAppInit_DLLs=0: AppInit DLLs are currently disabled"
+    ],
+    AutorunsDescAppinitRequireSigned => [
+        "RequireSignedAppInit_DLLs=1: nur signierte DLLs werden geladen",
+        "RequireSignedAppInit_DLLs=1: only signed DLLs load"
+    ],
+    AutorunsDescKnownDllOutside => [
+        "KnownDLL außerhalb von System32: {}",
+        "KnownDLL outside System32: {}"
+    ],
+    AutorunsDescStart => ["Start: {}", "Start: {}"],
+    AutorunsDescCoreKernel => ["Core-Kernel-Komponente", "Core kernel component"],
+    AutorunsDescLoadedModule => ["Geladenes Kernel-Modul", "Loaded kernel module"],
+    AutorunsDescAuthor => ["Autor: {}", "Author: {}"],
+    AutorunsDescAdditionalActions => ["Zusätzliche Aktionen: {}", "Additional actions: {}"],
 
     // ------------------------------------------------ services tab
     ServicesUnavailable => ["Dienste nicht verfügbar: {}", "Services unavailable: {}"],
