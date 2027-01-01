@@ -1142,16 +1142,22 @@ fn strip_nt_prefix(path: &str) -> &str {
 pub fn query_page_files() -> Option<Vec<tm_core::model::PageFileInfo>> {
     use windows::Wdk::System::SystemInformation::SYSTEM_INFORMATION_CLASS;
 
-    let buf = info::nt_system_buffer(
+    let (buf, needed) = info::nt_system_buffer_len(
         SYSTEM_INFORMATION_CLASS(SYSTEM_PAGEFILE_INFORMATION_CLASS),
         256,
         1 << 20,
     )?;
+    // When no pagefile exists, Windows returns SUCCESS with ReturnLength==0
+    // and leaves the buffer zeroed. Parsing that would yield one phantom
+    // empty record; zero bytes written means zero pagefiles.
+    if needed == 0 {
+        return Some(Vec::new());
+    }
     let page_size = info::performance_information()?.PageSize as u64;
     if page_size == 0 {
         return None;
     }
-    let raw_entries = parse_pagefile_buffer(buf.as_slice());
+    let raw_entries = parse_pagefile_buffer(&buf.as_slice()[..needed]);
     let entries = raw_entries
         .iter()
         .map(|raw| {
@@ -1530,6 +1536,19 @@ mod tests {
     fn pagefile_buffer_empty_input_yields_no_entries() {
         assert!(parse_pagefile_buffer(&[]).is_empty());
         assert!(parse_pagefile_buffer(&[0u8; 8]).is_empty());
+    }
+
+    /// Regression: when no pagefile exists, Windows returns SUCCESS with
+    /// ReturnLength==0 and leaves the buffer zeroed. Parsing the full
+    /// zeroed buffer yields one phantom all-zero record; slicing to the
+    /// reported length (0) yields none. `query_page_files` now slices.
+    #[test]
+    fn pagefile_zeroed_buffer_sliced_to_zero_yields_no_phantom_entry() {
+        let zeroed = vec![0u8; 256];
+        // The bug: parsing the full zeroed buffer reads one phantom record.
+        assert_eq!(parse_pagefile_buffer(&zeroed).len(), 1);
+        // The fix: slice to the length Windows actually wrote (0).
+        assert!(parse_pagefile_buffer(&zeroed[..0]).is_empty());
     }
 
     #[test]

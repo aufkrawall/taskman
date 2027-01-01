@@ -1517,6 +1517,19 @@ impl TaskManApp {
     /// actual repaint — the engine notifier guarantees freshness).
     fn poll_engine(&mut self, ctx: &egui::Context) -> Option<Arc<Snapshot>> {
         let latest = self.engine.latest()?;
+
+        // Core-type queries the context menus spawned: record what they read
+        // back, unless a click or rule already recorded a newer answer for
+        // that identity (an in-flight query may predate it). Drained here on
+        // every repaint, not just on snapshot ticks, so the radio checkmark
+        // updates even while paused.
+        let queried = std::mem::take(&mut *tm_core::sync::lock(&self.core_type_results));
+        for (identity, preference) in queried {
+            if let Some(preference) = preference {
+                self.core_type_state.entry(identity).or_insert(preference);
+            }
+        }
+
         if latest.timestamp_ms != self.history.last().map_or(0, |h| h.t_ms) {
             let pt = HistoryPoint {
                 t_ms: latest.timestamp_ms,
@@ -1689,16 +1702,6 @@ impl TaskManApp {
         self.core_type_queried
             .retain(|identity| live.contains(identity));
 
-        // Core-type queries the context menus spawned: record what they read
-        // back, unless a click or rule already recorded a newer answer for
-        // that identity (an in-flight query may predate it).
-        let queried = std::mem::take(&mut *tm_core::sync::lock(&self.core_type_results));
-        for (identity, preference) in queried {
-            if let Some(preference) = preference {
-                self.core_type_state.entry(identity).or_insert(preference);
-            }
-        }
-
         let completed = std::mem::take(&mut *tm_core::sync::lock(&self.process_rule_results));
         for result in completed {
             self.process_rules_inflight.remove(&result.identity);
@@ -1778,6 +1781,13 @@ impl TaskManApp {
             let Some(start_epoch_s) = process.creation_identity() else {
                 continue;
             };
+            // Defer all rule application until the child's own exe_path is
+            // known. Applying a parent's child_priority now would mark the
+            // identity as applied and permanently skip the child's own saved
+            // rules once exe_path arrives.
+            if process.exe_path.is_none() {
+                continue;
+            }
             let identity = ProcessIdentity {
                 pid: process.pid,
                 start_epoch_s: Some(start_epoch_s),
@@ -1800,10 +1810,18 @@ impl TaskManApp {
             let first_seen = !self.child_priority_seen.contains(&identity);
             let retry_child_policy = self.child_policy_retries.contains(&identity);
             let parent_rule = if first_seen || retry_child_policy {
-                process
-                    .ppid
-                    .and_then(|ppid| identities_by_pid.get(&ppid))
-                    .and_then(|parent| self.runtime_child_priority.get(parent).copied())
+                process.ppid.and_then(|ppid| {
+                    let parent_identity = identities_by_pid.get(&ppid)?;
+                    // A recycled PPID must not match: the parent must have
+                    // started no later than the child.
+                    if !tm_core::model::parent_start_is_plausible(
+                        parent_identity.start_epoch_s,
+                        Some(start_epoch_s),
+                    ) {
+                        return None;
+                    }
+                    self.runtime_child_priority.get(parent_identity).copied()
+                })
             } else {
                 None
             };
@@ -3919,19 +3937,20 @@ impl TaskManApp {
                     move || ctx.request_repaint()
                 }),
             );
+            // Mica is only truly active when BOTH DWM accepted the backdrop
+            // AND the presentation path can composite per-pixel alpha. The
+            // BitBlt/DIB fallback cannot — transparent pixels would paint
+            // solid black there. Gate the DWM backdrop request on the
+            // surface capability so a BitBlt fallback never gets DWMSBT_MAINWINDOW.
+            let transparent_surface = frame.info().transparent_surface;
             let backdrop_ok = tm_platform::apply_title_bar(
                 hwnd,
                 caption,
                 [pal.text.r(), pal.text.g(), pal.text.b()],
                 [pal.window_bg.r(), pal.window_bg.g(), pal.window_bg.b()],
                 dark,
-                mica_setting,
+                mica_setting && transparent_surface,
             );
-            // Mica is only truly active when BOTH DWM accepted the backdrop
-            // AND the presentation path can composite per-pixel alpha. The
-            // BitBlt/DIB fallback cannot — transparent pixels would paint
-            // solid black there.
-            let transparent_surface = frame.info().transparent_surface;
             self.mica_active = backdrop_ok && transparent_surface;
             // Extend the DWM frame over the title bar strip so the material
             // has somewhere to show. 1 px (rounded corners only) when Mica

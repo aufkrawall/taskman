@@ -413,15 +413,18 @@ fn enumerate_cpu_sets() -> Option<Vec<CpuSetEntry>> {
 
     // Walk the variable-length entries. Each starts with Size + Type; the
     // CpuSet union member is valid only for the CpuSetInformation type.
+    // Bound the walk by the length the second call reported, not the
+    // buffer's capacity: the kernel writes only `len` bytes.
+    let walk_len = len as usize;
     const HEADER: usize = 2 * size_of::<u32>();
     let mut entries = Vec::new();
     let mut offset = 0usize;
-    while offset + HEADER <= buf.len() {
+    while offset + HEADER <= walk_len {
         let Some(&[size, ty]) = buf.records::<u32>(offset, 2) else {
             break;
         };
         let size = size as usize;
-        if size < HEADER || offset + size > buf.len() {
+        if size < HEADER || offset + size > walk_len {
             break; // safety against malformed data
         }
         if ty as i32 == CpuSetInformation.0 {
@@ -476,15 +479,18 @@ fn enumerate_core_classes() -> Option<Vec<(u8, u32, u64)>> {
         return None;
     }
 
+    // Bound the walk by the length the second call reported, not the
+    // buffer's capacity: the kernel writes only `len` bytes.
+    let walk_len = len as usize;
     const HEADER: usize = 2 * size_of::<u32>();
     let mut cores = Vec::new();
     let mut offset = 0usize;
-    while offset + HEADER <= buf.len() {
+    while offset + HEADER <= walk_len {
         let Some(&[_, size]) = buf.records::<u32>(offset, 2) else {
             break;
         };
         let size = size as usize;
-        if size < HEADER || offset + size > buf.len() {
+        if size < HEADER || offset + size > walk_len {
             break; // safety against malformed data
         }
         // Read unaligned for the same reason as the CPU set walk.
@@ -603,7 +609,7 @@ mod tests {
         assert_eq!(groups.p_core_count, 16);
         assert_eq!(groups.e_core_count, 8);
         assert_eq!(groups.p_core_mask, 0xFFFF);
-        assert_eq!(groups.e_core_mask, 0xFF00);
+        assert_eq!(groups.e_core_mask, 0xFF_0000);
         assert_eq!(groups.p_core_cpu_sets, (100..116).collect::<Vec<_>>());
         assert_eq!(groups.e_core_cpu_sets, (116..124).collect::<Vec<_>>());
         // Masks are complete: the affinity fallback may use them.

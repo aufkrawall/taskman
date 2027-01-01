@@ -178,11 +178,25 @@ pub fn nt_system_buffer(
     initial: usize,
     limit: usize,
 ) -> Option<AlignedBuf> {
+    nt_system_buffer_len(class, initial, limit).map(|(buf, _)| buf)
+}
+
+/// [`nt_system_buffer`] that also returns the length Windows actually wrote.
+///
+/// Some classes (notably `SystemPageFileInformation`) report SUCCESS with a
+/// zero length when there is nothing to report; the buffer stays zeroed and
+/// parsing it would yield phantom records. Callers walking variable-length
+/// data must slice to the returned length, and treat `0` as "no entries".
+pub fn nt_system_buffer_len(
+    class: SYSTEM_INFORMATION_CLASS,
+    initial: usize,
+    limit: usize,
+) -> Option<(AlignedBuf, usize)> {
     let mut buf = AlignedBuf::zeroed(initial);
     loop {
         let (status, needed) = nt_system_bytes(class, buf.as_mut_slice());
         if status.is_ok() {
-            return Some(buf);
+            return Some((buf, needed));
         }
         if status != STATUS_INFO_LENGTH_MISMATCH || needed > limit {
             return None;
@@ -257,9 +271,12 @@ pub fn firmware_table(provider: FIRMWARE_TABLE_PROVIDER, id: u32) -> Option<Vec<
 /// not a hard affinity — which is why they are preferred over
 /// `SetProcessAffinityMask` for core-type restrictions.
 pub fn set_process_default_cpu_sets(process: HANDLE, ids: &[u32]) -> Result<()> {
+    // An empty slice has a dangling non-null pointer (0x4); Windows expects
+    // NULL to clear the defaults, so map empty to None.
+    let ids = (!ids.is_empty()).then_some(ids);
     // SAFETY: the slice carries its own pointer and length, and Windows only
     // reads it for the duration of the call.
-    unsafe { SetProcessDefaultCpuSets(process, Some(ids)) }.ok()
+    unsafe { SetProcessDefaultCpuSets(process, ids) }.ok()
 }
 
 /// `GetProcessDefaultCpuSets`: the default CPU set IDs of `process`. Empty

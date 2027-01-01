@@ -74,7 +74,9 @@ pub const SERVICE_LOG_FILE_PREFIX: &str = "taskman-service.log";
 // v16 adds `KernelModuleBases`, the read-only module map (path plus base
 // address) that Windows stops disclosing to an unelevated caller; without it
 // the Drivers tab's base-address column could only ever fill for an elevated
-// GUI.
+// GUI. v17 adds `SetCoreType`/`GetCoreType`, the identity-bound per-process
+// core-type preference query and set, so an unelevated GUI can read and apply
+// P-core/E-core restrictions on hybrid CPUs through the broker.
 pub const PROTOCOL_VERSION: u16 = 17;
 
 const PIPE_NAME: &str = r"\\.\pipe\Taskman.Core.v1";
