@@ -1,0 +1,21 @@
+# Build another project against this checkout instead of the tag it pins:
+#
+#     cargo build --config ../egui-clearcpu/scripts/local-checkout.toml
+#
+# Cargo then drops the `source` lines of these crates from that project's Cargo.lock;
+# restore the file afterwards. Paths are relative to the repository root.
+
+[patch.crates-io]
+ecolor = { path = "crates/ecolor" }
+eframe = { path = "crates/eframe" }
+egui = { path = "crates/egui" }
+egui-wgpu = { path = "crates/egui-wgpu" }
+egui-winit = { path = "crates/egui-winit" }
+egui_glow = { path = "crates/egui_glow" }
+emath = { path = "crates/emath" }
+epaint = { path = "crates/epaint" }
+epaint_default_fonts = { path = "crates/epaint_default_fonts" }
+
+# `egui_software` is not on crates.io, so projects name this repository directly.
+[patch."https://github.com/aufkrawall/egui-clearcpu"]
+egui_software = { path = "crates/egui_software" }
