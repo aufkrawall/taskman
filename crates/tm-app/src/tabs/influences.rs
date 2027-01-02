@@ -43,24 +43,33 @@ pub struct InfluencesData {
     // ---- Anti-cheat detections (Phase 2) ----
     /// Debugger attachment evidence. `None` when the query was not attempted
     /// (non-Windows); `Some` with `error` set when access was denied.
+    #[cfg(target_os = "windows")]
     pub debugger_info: Option<DebuggerInfo>,
     /// Overlay windows drawn on top of the target's windows.
+    #[cfg(target_os = "windows")]
     pub overlay_windows: Vec<OverlayWindowInfo>,
     /// Threads whose start address lies outside every loaded module.
+    #[cfg(target_os = "windows")]
     pub thread_start_issues: Vec<ThreadStartIssue>,
     /// Whether thread start addresses were available at all. `false` means
     /// the kernel withheld them (or the thread list failed) — the empty
     /// `thread_start_issues` then must not read as "all clean".
+    #[cfg(target_os = "windows")]
     pub thread_starts_available: bool,
     /// Executable memory regions not backed by any loaded module.
+    #[cfg(target_os = "windows")]
     pub unbacked_regions: Vec<UnbackedRegionInfo>,
     /// Why the memory scan failed. `None` means it ran to completion.
+    #[cfg(target_os = "windows")]
     pub unbacked_error: Option<String>,
     /// AppCertDlls registry entries (load into every process).
+    #[cfg(target_os = "windows")]
     pub appcert_dlls: Vec<String>,
     /// SilentProcessExit entry for this executable.
+    #[cfg(target_os = "windows")]
     pub silent_process_exit: Option<SilentProcessExitInfo>,
     /// AppCompatFlags Layers shim flags for this executable.
+    #[cfg(target_os = "windows")]
     pub appcompat_layers: Vec<AppCompatLayerInfo>,
 }
 
