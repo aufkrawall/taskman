@@ -32,8 +32,11 @@ use windows::Wdk::System::Threading::{
 };
 use windows::Win32::Foundation::{HANDLE, RECT};
 use windows::Win32::System::Diagnostics::Debug::{
-    CONTEXT, CONTEXT_DEBUG_REGISTERS_AMD64, CheckRemoteDebuggerPresent, GetThreadContext,
-    ReadProcessMemory,
+    CheckRemoteDebuggerPresent, ReadProcessMemory,
+};
+#[cfg(target_arch = "x86_64")]
+use windows::Win32::System::Diagnostics::Debug::{
+    CONTEXT, CONTEXT_DEBUG_REGISTERS_AMD64, GetThreadContext,
 };
 use windows::Win32::System::Memory::{
     MEM_COMMIT, MEM_MAPPED, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE, PAGE_EXECUTE_READ,
@@ -621,6 +624,11 @@ pub fn detect_debugger(
 /// thread with `THREAD_GET_CONTEXT`; returns `false` when the thread cannot
 /// be opened (protected process, exited thread) — the caller treats the
 /// absence as "no evidence", not as a clean bill.
+///
+/// x86_64-only: the `CONTEXT` struct exposes `Dr0`-`Dr3` only on x86/x86_64.
+/// ARM64 uses DBGBVR/DBGBCR debug registers that the windows crate does not
+/// surface through `CONTEXT`, so the check is skipped there.
+#[cfg(target_arch = "x86_64")]
 fn thread_has_hardware_breakpoint(tid: u32) -> bool {
     let Ok(thread) = handle::open_thread(th::THREAD_GET_CONTEXT, tid) else {
         return false;
@@ -634,6 +642,14 @@ fn thread_has_hardware_breakpoint(tid: u32) -> bool {
     // thread — it is a point-in-time register snapshot.
     let ok = unsafe { GetThreadContext(thread.raw(), &mut context) }.is_ok();
     ok && (context.Dr0 != 0 || context.Dr1 != 0 || context.Dr2 != 0 || context.Dr3 != 0)
+}
+
+/// ARM64 stub: hardware breakpoint registers (DBGBVR/DBGBCR) are not exposed
+/// via the standard `CONTEXT` struct in the windows crate, so this check
+/// always reports no evidence on non-x86_64 targets.
+#[cfg(not(target_arch = "x86_64"))]
+fn thread_has_hardware_breakpoint(_tid: u32) -> bool {
+    false
 }
 
 /// Scan for overlay windows drawn on top of the target process's windows:
