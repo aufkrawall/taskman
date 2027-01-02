@@ -1936,6 +1936,32 @@ pub fn set_core_type_preference_checked(
             })?;
             api::SetProcessAffinityMask(process.raw(), native)
                 .map_err(|e| TmError::platform("SetProcessAffinityMask", e.to_string()))?;
+            // Release a previous ForceAll EcoQoS opt-out so the OS manages
+            // execution-speed throttling again. Query first and only reset
+            // when the control is explicitly claimed and cleared (opted
+            // out); an active Efficiency Mode (StateMask bit set) is left
+            // untouched, as is a process that never touched EcoQoS.
+            let flag = th::PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+            if let Ok(current) = info::process_information(
+                process.raw(),
+                th::ProcessPowerThrottling,
+                th::PROCESS_POWER_THROTTLING_STATE {
+                    Version: th::PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                    ..Default::default()
+                },
+            ) && current.ControlMask & flag != 0
+                && current.StateMask & flag == 0
+            {
+                let reset = th::PROCESS_POWER_THROTTLING_STATE {
+                    Version: th::PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                    ControlMask: 0,
+                    StateMask: 0,
+                };
+                info::set_process_information(process.raw(), th::ProcessPowerThrottling, &reset)
+                    .map_err(|e| {
+                        TmError::platform("SetProcessInformation(EcoQoS)", e.to_string())
+                    })?;
+            }
         }
         CoreTypePreference::Performance | CoreTypePreference::Efficiency => {
             let performance = preference == CoreTypePreference::Performance;
@@ -1996,11 +2022,14 @@ pub fn set_core_type_preference_checked(
             // Restore the full system affinity mask in case an earlier
             // application restricted it through the fallback path. The
             // handle carries query access for exactly this comparison.
+            // On >64-LP systems a multi-group process reports a process
+            // mask of 0; that already means "runs anywhere", so only
+            // restore when the mask is non-zero and actually restricted.
             let mut process_mask: usize = 0;
             let mut system_mask: usize = 0;
             api::GetProcessAffinityMask(process.raw(), &mut process_mask, &mut system_mask)
                 .map_err(|e| TmError::platform("GetProcessAffinityMask", e.to_string()))?;
-            if process_mask != system_mask {
+            if process_mask != 0 && process_mask != system_mask {
                 api::SetProcessAffinityMask(process.raw(), system_mask)
                     .map_err(|e| TmError::platform("SetProcessAffinityMask", e.to_string()))?;
             }
@@ -2154,7 +2183,10 @@ pub(crate) fn is_force_all_state(
     let Some(groups) = groups else {
         return false;
     };
-    if affinity_mask != system_mask {
+    // A zero affinity mask means a multi-group process on a >64-LP system;
+    // GetProcessAffinityMask cannot report its real mask, so the mask check
+    // is skipped rather than treated as a restriction.
+    if affinity_mask != 0 && affinity_mask != system_mask {
         return false;
     }
     let flag = th::PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
@@ -3920,7 +3952,14 @@ mod tests {
         // Affinity mask still restricted.
         assert!(!is_force_all_state(&all_sets, 0b1111, 0xFF, some, flag, 0));
         // Incomplete CPU set list (P-cores only).
-        assert!(!is_force_all_state(&[10, 11, 12, 13], 0xFF, 0xFF, some, flag, 0));
+        assert!(!is_force_all_state(
+            &[10, 11, 12, 13],
+            0xFF,
+            0xFF,
+            some,
+            flag,
+            0
+        ));
         // No hybrid topology known.
         assert!(!is_force_all_state(&all_sets, 0xFF, 0xFF, None, flag, 0));
         // A topology without CPU Set IDs leaves no evidence to detect.

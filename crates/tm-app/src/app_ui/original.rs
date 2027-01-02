@@ -95,11 +95,14 @@ pub fn top_search_panel(app: &mut TaskManApp, ui_root: &mut egui::Ui, pal: &Pale
     let v_margin = if integrated { 0 } else { 6 };
 
     // When Mica is active the strip paints transparent so the DWM material
-    // shows through — but only when the title bar is one of the configured
-    // Mica areas. `app.mica_active` is only true when DWM accepted the
-    // backdrop AND the surface carries per-pixel alpha (DirectComposition) —
-    // painting transparent without both would show solid black.
-    let strip_fill = if app.mica_active && app.shared.settings.mica_titlebar {
+    // shows through — but only when the title bar or the top bar is one of
+    // the configured Mica areas. `app.mica_active` is only true when DWM
+    // accepted the backdrop AND the surface carries per-pixel alpha
+    // (DirectComposition) — painting transparent without both would show
+    // solid black.
+    let strip_fill = if app.mica_active
+        && (app.shared.settings.mica_titlebar || app.shared.settings.mica_topbar)
+    {
         egui::Color32::TRANSPARENT
     } else {
         pal.window_bg

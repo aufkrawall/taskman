@@ -1969,7 +1969,7 @@ impl TaskManApp {
             } else {
                 self.child_policy_retries.remove(&identity);
             }
-            if core_type_resolution.from_child_policy {
+            if core_type_resolution.from_child_policy && snapshot.cpu.is_hybrid {
                 self.child_core_type_retries.insert(identity.clone());
             } else {
                 self.child_core_type_retries.remove(&identity);
