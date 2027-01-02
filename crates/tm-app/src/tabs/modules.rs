@@ -839,6 +839,9 @@ fn module_provenance(
         signature,
         origin_thread_count,
         &state.appinit_dlls,
+        // The Modules page does not read the target's IFEO entry; VerifierDll
+        // tagging lives on the Influences page, which does.
+        &[],
     ))
 }
 
@@ -974,8 +977,9 @@ fn reason_label(reason: &InfluenceReason) -> &'static str {
         InfluenceReason::ExternalDirectory => i18n::tr(K::ReasonExternalDirectory),
         InfluenceReason::Unsigned => i18n::tr(K::ReasonUnsigned),
         InfluenceReason::NoOriginThreads => i18n::tr(K::ReasonNoOriginThreads),
-        InfluenceReason::InjectedByProcess => i18n::tr(K::ReasonInjectedByProcess),
         InfluenceReason::KnownSuspiciousPath => i18n::tr(K::ReasonKnownSuspiciousPath),
+        InfluenceReason::ProxyDllSideload => i18n::tr(K::ReasonProxyDllSideload),
+        InfluenceReason::NonMicrosoftSystemDll => i18n::tr(K::ReasonNonMicrosoftSystemDll),
     }
 }
 

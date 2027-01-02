@@ -7,11 +7,12 @@
 //! path+mtime process-wide, so classifying a module list costs one cached
 //! lookup per distinct module path.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use tm_core::model::{InfluenceReason, ModuleProvenance};
 
-use super::authenticode::{SignatureStatus, verify_file_signature};
+use super::authenticode::SignatureStatus;
+use super::win32::file::long_path;
 use super::win32::registry::{self, LOCAL_MACHINE};
 
 /// The AppInit_DLLs registry key under Windows NT CurrentVersion, in both
@@ -196,6 +197,115 @@ fn paths_equivalent(a: &Path, b: &Path) -> bool {
         .eq_ignore_ascii_case(&b.to_string_lossy())
 }
 
+/// File names of Windows system DLLs that proxy-DLL sideloading tools
+/// (ReShade, Special K, ENB, classic game-directory cheats) shadow by
+/// dropping a same-named DLL next to the target executable. The loader
+/// resolves these names from the application directory before System32.
+/// Matching is case-insensitive on the file name alone.
+const KNOWN_SYSTEM_DLL_NAMES: &[&str] = &[
+    "d3d8.dll",
+    "d3d9.dll",
+    "d3d10.dll",
+    "d3d10_1.dll",
+    "d3d11.dll",
+    "d3d12.dll",
+    "dxgi.dll",
+    "dinput.dll",
+    "dinput8.dll",
+    "dsound.dll",
+    "xinput1_1.dll",
+    "xinput1_2.dll",
+    "xinput1_3.dll",
+    "xinput1_4.dll",
+    "xinput9_1_0.dll",
+    "version.dll",
+    "winmm.dll",
+    "opengl32.dll",
+    "glu32.dll",
+    "ws2_32.dll",
+    "wsock32.dll",
+    "dbghelp.dll",
+    "msimg32.dll",
+    "uxtheme.dll",
+    "cryptbase.dll",
+    "crypt32.dll",
+    "winhttp.dll",
+    "wininet.dll",
+    "urlmon.dll",
+    "nvd3d9wrap.dll",
+    "nvapi.dll",
+    "d3dcompiler_47.dll",
+    "vulkan-1.dll",
+    "openal32.dll",
+    "bink2w64.dll",
+    "steam_api.dll",
+    "steam_api64.dll",
+];
+
+/// Whether `module_path`'s file name collides with a known system DLL name.
+fn is_known_system_dll_name(module_path: &Path) -> bool {
+    let Some(name) = module_path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    KNOWN_SYSTEM_DLL_NAMES
+        .iter()
+        .any(|known| name.eq_ignore_ascii_case(known))
+}
+
+/// The system's System32 directory (`%SystemRoot%\System32`).
+fn system32_dir() -> Option<PathBuf> {
+    std::env::var("SystemRoot")
+        .ok()
+        .map(|root| Path::new(&root).join("System32"))
+}
+
+/// Normalize a path for comparison: resolve 8.3 short names to their long
+/// form via `GetLongPathNameW`. Paths that do not exist on disk (or already
+/// long) are returned unchanged.
+fn normalize_path(path: &Path) -> PathBuf {
+    long_path(path)
+}
+
+/// Whether an AppInit_DLLs entry matches a loaded module path. AppInit
+/// entries are frequently 8.3 short paths (`C:\PROGRA~1\...`) or bare DLL
+/// names resolved against System32, while the module enumerator reports
+/// canonical long paths. Both sides are normalized through
+/// `GetLongPathNameW`; bare names are additionally resolved against
+/// System32 before comparison.
+fn appinit_entry_matches(entry: &str, module_path: &Path) -> bool {
+    let entry_path = Path::new(entry);
+    // A bare file name (no directory component) resolves against System32.
+    let resolved: PathBuf = if entry_path.parent().is_none_or(|p| p.as_os_str().is_empty()) {
+        match system32_dir() {
+            Some(dir) => dir.join(entry_path),
+            None => entry_path.to_path_buf(),
+        }
+    } else {
+        entry_path.to_path_buf()
+    };
+    let normalized_entry = normalize_path(&resolved);
+    let normalized_module = normalize_path(module_path);
+    paths_equivalent(&normalized_entry, &normalized_module)
+}
+
+/// Whether an IFEO VerifierDlls entry matches a loaded module path.
+/// VerifierDlls is a whitespace-separated list of DLL paths (frequently bare
+/// names resolved against System32); the same normalization as AppInit
+/// applies.
+fn ifeo_verifier_dll_matches(entry: &str, module_path: &Path) -> bool {
+    appinit_entry_matches(entry, module_path)
+}
+
+/// Split an IFEO VerifierDlls REG_SZ value into its DLL paths: entries are
+/// separated by whitespace.
+pub fn split_verifier_dlls(value: &str) -> Vec<String> {
+    value
+        .split_whitespace()
+        .filter(|part| !part.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 /// Sentinel for `origin_thread_count` when thread evidence is unavailable:
 /// the NoOriginThreads reason is skipped rather than falsely raised.
 pub const ORIGIN_THREADS_UNKNOWN: usize = usize::MAX;
@@ -206,41 +316,104 @@ pub const ORIGIN_THREADS_UNKNOWN: usize = usize::MAX;
 /// specific than the next:
 /// 1. System: under %SystemRoot% AND Microsoft-signed. A Microsoft-signed
 ///    binary in System32 is the OS, full stop.
-/// 2. AppOwned: in the target's executable directory or subtree. The app
-///    chose to ship and load it.
-/// 3. SharedRuntime: Program Files\Common Files, driver store, .NET GAC,
-///    WinSxS. Shared by many apps, not specific to this one.
+/// 2. AppOwned: in the target's executable directory or subtree — unless the
+///    module shadows a known system DLL name without being Microsoft-signed
+///    (proxy DLL sideloading: ReShade, Special K, ENB, cheat proxies).
+/// 3. SharedRuntime: Program Files\\Common Files, driver store, .NET GAC,
+///    WinSxS — but only when signed; an unsigned DLL in a shared location is
+///    external, not shared.
 /// 4. Everything else is InjectedOrExternal, with the reasons accumulated.
 ///
 /// `origin_thread_count` is the number of threads whose start address lies
 /// inside this module. Zero is a classic injected-hook signal: the DLL
 /// executes on threads that were already running. [`ORIGIN_THREADS_UNKNOWN`]
 /// skips the check entirely.
+///
+/// `ifeo_verifier_dlls` is the split contents of the target executable's IFEO
+/// `VerifierDlls` value; matching modules are tagged with
+/// [`InfluenceReason::IFEOVerifierDll`] even when they would otherwise
+/// classify as AppOwned or System.
 pub fn classify_module(
     proc_path: &Path,
     module_path: &Path,
     signature: SignatureStatus,
     origin_thread_count: usize,
     appinit_dlls: &[String],
+    ifeo_verifier_dlls: &[String],
 ) -> ModuleProvenance {
-    // 1. System: under %SystemRoot% AND Microsoft-signed.
-    if is_under_system_root(module_path) && signature == SignatureStatus::Microsoft {
+    let under_system_root = is_under_system_root(module_path);
+    let under_app_dir = is_under_directory(module_path, proc_path);
+    let in_shared_runtime = is_shared_runtime_path(module_path);
+
+    // IFEO VerifierDlls and AppInit_DLLs mark a module as externally
+    // influenced regardless of where it resides — even in System32 or the
+    // app directory, which is exactly where AppVerifier places its DLLs.
+    let ifeo_match = ifeo_verifier_dlls
+        .iter()
+        .any(|dll| ifeo_verifier_dll_matches(dll, module_path));
+    let appinit_match = appinit_dlls
+        .iter()
+        .any(|dll| appinit_entry_matches(dll, module_path));
+
+    // 1. System: under %SystemRoot% AND Microsoft-signed, with no registry
+    //    hook naming it.
+    if under_system_root
+        && signature == SignatureStatus::Microsoft
+        && !ifeo_match
+        && !appinit_match
+    {
         return ModuleProvenance::System;
     }
 
-    // 2. AppOwned: in the target's exe directory or subtree.
-    if is_under_directory(module_path, proc_path) {
+    // 2. AppOwned: in the target's exe directory or subtree. A module whose
+    //    file name shadows a known system DLL without being Microsoft-signed
+    //    is a proxy DLL sideload (ReShade, Special K, ENB) and is external.
+    if under_app_dir && !ifeo_match && !appinit_match {
+        if is_known_system_dll_name(module_path) && signature != SignatureStatus::Microsoft {
+            let mut reasons = vec![InfluenceReason::ProxyDllSideload];
+            if matches!(
+                signature,
+                SignatureStatus::Unsigned | SignatureStatus::Unknown
+            ) {
+                reasons.push(InfluenceReason::Unsigned);
+            }
+            return ModuleProvenance::InjectedOrExternal {
+                reasons,
+                source_process: None,
+            };
+        }
         return ModuleProvenance::AppOwned;
     }
 
-    // 3. SharedRuntime: common files, driver store, .NET, WinSxS.
-    if is_shared_runtime_path(module_path) {
+    // 3. SharedRuntime: common files, driver store, .NET, WinSxS. Only
+    //    signed modules earn the shared classification; an unsigned DLL
+    //    dropped into Common Files or WinSxS is external.
+    if in_shared_runtime
+        && !ifeo_match
+        && !appinit_match
+        && matches!(
+            signature,
+            SignatureStatus::Signed | SignatureStatus::Microsoft
+        )
+    {
         return ModuleProvenance::SharedRuntime;
     }
 
     // 4. InjectedOrExternal: accumulate every applicable reason.
     let mut reasons = Vec::new();
 
+    if ifeo_match {
+        reasons.push(InfluenceReason::IFEOVerifierDll);
+    }
+    if appinit_match {
+        reasons.push(InfluenceReason::AppInitDLL);
+    }
+    if under_app_dir
+        && is_known_system_dll_name(module_path)
+        && signature != SignatureStatus::Microsoft
+    {
+        reasons.push(InfluenceReason::ProxyDllSideload);
+    }
     if !is_expected_location(module_path, proc_path) {
         reasons.push(InfluenceReason::ExternalDirectory);
     }
@@ -250,16 +423,20 @@ pub fn classify_module(
     ) {
         reasons.push(InfluenceReason::Unsigned);
     }
+    // A signed non-Microsoft DLL under %SystemRoot% would otherwise produce
+    // an empty reason list: it is in an expected location, signed, and not
+    // in a suspicious path. Name the condition explicitly.
+    if under_system_root
+        && signature == SignatureStatus::Signed
+        && !ifeo_match
+        && !appinit_match
+    {
+        reasons.push(InfluenceReason::NonMicrosoftSystemDll);
+    }
     // ORIGIN_THREADS_UNKNOWN (usize::MAX) is not 0, so the NoOriginThreads
     // reason is skipped when thread evidence is unavailable.
     if origin_thread_count == 0 {
         reasons.push(InfluenceReason::NoOriginThreads);
-    }
-    if appinit_dlls
-        .iter()
-        .any(|dll| paths_equivalent(Path::new(dll), module_path))
-    {
-        reasons.push(InfluenceReason::AppInitDLL);
     }
     if is_suspicious_path(module_path) {
         reasons.push(InfluenceReason::KnownSuspiciousPath);
@@ -269,34 +446,6 @@ pub fn classify_module(
         reasons,
         source_process: None,
     }
-}
-
-/// Classify every module of a process, verifying each module's Authenticode
-/// signature through the process-wide cache.
-///
-/// `proc_path` is the target's executable path, `modules` the enumerated
-/// module list, and `origin_thread_counts` maps each module's base address
-/// to the number of threads that start inside it.
-pub fn classify_modules(
-    proc_path: &Path,
-    modules: &[crate::actions::ProcessModule],
-    origin_thread_counts: &std::collections::HashMap<u64, usize>,
-) -> Vec<(u64, ModuleProvenance)> {
-    let appinit_dlls = read_appinit_dlls();
-    modules
-        .iter()
-        .map(|module| {
-            let path = Path::new(&module.path);
-            let signature = verify_file_signature(&module.path);
-            let thread_count = origin_thread_counts
-                .get(&module.base_address)
-                .copied()
-                .unwrap_or(0);
-            let provenance =
-                classify_module(proc_path, path, signature, thread_count, &appinit_dlls);
-            (module.base_address, provenance)
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -312,7 +461,7 @@ mod tests {
     fn system_root_microsoft_signed_is_system() {
         let proc = p(r"C:\Apps\MyApp\myapp.exe");
         let module = p(r"C:\Windows\System32\kernel32.dll");
-        let result = classify_module(&proc, &module, SignatureStatus::Microsoft, 5, &[]);
+        let result = classify_module(&proc, &module, SignatureStatus::Microsoft, 5, &[], &[]);
         assert_eq!(result, ModuleProvenance::System);
     }
 
@@ -320,7 +469,7 @@ mod tests {
     fn system_root_unsigned_is_not_system() {
         let proc = p(r"C:\Apps\MyApp\myapp.exe");
         let module = p(r"C:\Windows\System32\evil.dll");
-        let result = classify_module(&proc, &module, SignatureStatus::Unsigned, 5, &[]);
+        let result = classify_module(&proc, &module, SignatureStatus::Unsigned, 5, &[], &[]);
         // Under SystemRoot but not Microsoft-signed: falls through to
         // InjectedOrExternal with Unsigned reason.
         match result {
@@ -335,7 +484,7 @@ mod tests {
     fn app_directory_is_app_owned() {
         let proc = p(r"C:\Apps\MyApp\myapp.exe");
         let module = p(r"C:\Apps\MyApp\helper.dll");
-        let result = classify_module(&proc, &module, SignatureStatus::Signed, 3, &[]);
+        let result = classify_module(&proc, &module, SignatureStatus::Signed, 3, &[], &[]);
         assert_eq!(result, ModuleProvenance::AppOwned);
     }
 
@@ -343,7 +492,7 @@ mod tests {
     fn app_subdirectory_is_app_owned() {
         let proc = p(r"C:\Apps\MyApp\myapp.exe");
         let module = p(r"C:\Apps\MyApp\plugins\plugin.dll");
-        let result = classify_module(&proc, &module, SignatureStatus::Unsigned, 0, &[]);
+        let result = classify_module(&proc, &module, SignatureStatus::Unsigned, 0, &[], &[]);
         assert_eq!(result, ModuleProvenance::AppOwned);
     }
 
@@ -351,7 +500,7 @@ mod tests {
     fn common_files_is_shared_runtime() {
         let proc = p(r"C:\Apps\MyApp\myapp.exe");
         let module = p(r"C:\Program Files\Common Files\Vendor\runtime.dll");
-        let result = classify_module(&proc, &module, SignatureStatus::Signed, 2, &[]);
+        let result = classify_module(&proc, &module, SignatureStatus::Signed, 2, &[], &[]);
         assert_eq!(result, ModuleProvenance::SharedRuntime);
     }
 
@@ -359,12 +508,12 @@ mod tests {
     fn winsxs_is_shared_runtime() {
         let proc = p(r"C:\Apps\MyApp\myapp.exe");
         let module = p(r"C:\Windows\WinSxS\amd64_microsoft.vc90.crt_abc123\msvcr90.dll");
-        let result = classify_module(&proc, &module, SignatureStatus::Microsoft, 1, &[]);
+        let result = classify_module(&proc, &module, SignatureStatus::Microsoft, 1, &[], &[]);
         // WinSxS under SystemRoot + Microsoft-signed hits the System rule
         // first; without the signature it is SharedRuntime.
         assert_eq!(result, ModuleProvenance::System);
 
-        let result = classify_module(&proc, &module, SignatureStatus::Signed, 1, &[]);
+        let result = classify_module(&proc, &module, SignatureStatus::Signed, 1, &[], &[]);
         assert_eq!(result, ModuleProvenance::SharedRuntime);
     }
 
@@ -372,7 +521,7 @@ mod tests {
     fn temp_path_is_suspicious() {
         let proc = p(r"C:\Apps\MyApp\myapp.exe");
         let module = p(r"C:\Users\Bob\AppData\Local\Temp\inject.dll");
-        let result = classify_module(&proc, &module, SignatureStatus::Unsigned, 0, &[]);
+        let result = classify_module(&proc, &module, SignatureStatus::Unsigned, 0, &[], &[]);
         match result {
             ModuleProvenance::InjectedOrExternal { reasons, .. } => {
                 assert!(reasons.contains(&InfluenceReason::ExternalDirectory));
@@ -389,7 +538,7 @@ mod tests {
         let proc = p(r"C:\Apps\MyApp\myapp.exe");
         let module = p(r"C:\Tools\hook.dll");
         let appinit = vec![r"C:\Tools\hook.dll".to_string()];
-        let result = classify_module(&proc, &module, SignatureStatus::Signed, 4, &appinit);
+        let result = classify_module(&proc, &module, SignatureStatus::Signed, 4, &appinit, &[]);
         match result {
             ModuleProvenance::InjectedOrExternal { reasons, .. } => {
                 assert!(reasons.contains(&InfluenceReason::AppInitDLL));
@@ -406,7 +555,7 @@ mod tests {
     fn external_signed_with_threads_has_minimal_reasons() {
         let proc = p(r"C:\Apps\MyApp\myapp.exe");
         let module = p(r"C:\Vendor\SDK\vendor.dll");
-        let result = classify_module(&proc, &module, SignatureStatus::Signed, 7, &[]);
+        let result = classify_module(&proc, &module, SignatureStatus::Signed, 7, &[], &[]);
         match result {
             ModuleProvenance::InjectedOrExternal { reasons, .. } => {
                 assert_eq!(reasons, vec![InfluenceReason::ExternalDirectory]);
@@ -421,7 +570,7 @@ mod tests {
         // A module in the same directory as a System32 process: System wins
         // because the process itself lives under SystemRoot.
         let module = p(r"C:\Windows\System32\ntdll.dll");
-        let result = classify_module(&proc, &module, SignatureStatus::Microsoft, 10, &[]);
+        let result = classify_module(&proc, &module, SignatureStatus::Microsoft, 10, &[], &[]);
         assert_eq!(result, ModuleProvenance::System);
     }
 
@@ -531,7 +680,7 @@ mod tests {
         // check it fell through to InjectedOrExternal.
         let proc = p(r"C:\Apps\MyApp\myapp.exe");
         let module = p(r"c:\windows\system32\kernel32.dll");
-        let result = classify_module(&proc, &module, SignatureStatus::Microsoft, 5, &[]);
+        let result = classify_module(&proc, &module, SignatureStatus::Microsoft, 5, &[], &[]);
         assert_eq!(result, ModuleProvenance::System);
     }
 
@@ -563,5 +712,147 @@ mod tests {
         assert!(read_ifeo_entry("").is_none());
         // A plain name with no IFEO subkey is also None.
         assert!(read_ifeo_entry("taskman-no-such-exe-xyz123.exe").is_none());
+    }
+
+    #[test]
+    fn proxy_dll_sideload_in_app_dir_is_external() {
+        // ReShade/Special K drop a d3d11.dll next to the game exe. It must
+        // not classify as AppOwned.
+        let proc = p(r"C:\Games\MyGame\mygame.exe");
+        let module = p(r"C:\Games\MyGame\d3d11.dll");
+        let result = classify_module(&proc, &module, SignatureStatus::Signed, 3, &[], &[]);
+        match result {
+            ModuleProvenance::InjectedOrExternal { reasons, .. } => {
+                assert!(reasons.contains(&InfluenceReason::ProxyDllSideload));
+                assert!(!reasons.contains(&InfluenceReason::Unsigned));
+            }
+            other => panic!("expected InjectedOrExternal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn proxy_dll_sideload_unsigned_also_flags_unsigned() {
+        let proc = p(r"C:\Games\MyGame\mygame.exe");
+        let module = p(r"C:\Games\MyGame\dxgi.dll");
+        let result = classify_module(&proc, &module, SignatureStatus::Unsigned, 0, &[], &[]);
+        match result {
+            ModuleProvenance::InjectedOrExternal { reasons, .. } => {
+                assert!(reasons.contains(&InfluenceReason::ProxyDllSideload));
+                assert!(reasons.contains(&InfluenceReason::Unsigned));
+            }
+            other => panic!("expected InjectedOrExternal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn microsoft_signed_system_dll_name_in_app_dir_is_app_owned() {
+        // A Microsoft-signed d3d11.dll in the app dir (e.g. a redistributable)
+        // is not a proxy sideload.
+        let proc = p(r"C:\Games\MyGame\mygame.exe");
+        let module = p(r"C:\Games\MyGame\d3d11.dll");
+        let result = classify_module(&proc, &module, SignatureStatus::Microsoft, 3, &[], &[]);
+        assert_eq!(result, ModuleProvenance::AppOwned);
+    }
+
+    #[test]
+    fn non_system_dll_name_in_app_dir_is_app_owned() {
+        let proc = p(r"C:\Games\MyGame\mygame.exe");
+        let module = p(r"C:\Games\MyGame\helper.dll");
+        let result = classify_module(&proc, &module, SignatureStatus::Unsigned, 0, &[], &[]);
+        assert_eq!(result, ModuleProvenance::AppOwned);
+    }
+
+    #[test]
+    fn unsigned_shared_runtime_is_external() {
+        // An unsigned DLL dropped into Common Files must not classify as
+        // SharedRuntime.
+        let proc = p(r"C:\Apps\MyApp\myapp.exe");
+        let module = p(r"C:\Program Files\Common Files\Vendor\evil.dll");
+        let result = classify_module(&proc, &module, SignatureStatus::Unsigned, 3, &[], &[]);
+        match result {
+            ModuleProvenance::InjectedOrExternal { reasons, .. } => {
+                assert!(reasons.contains(&InfluenceReason::Unsigned));
+            }
+            other => panic!("expected InjectedOrExternal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn signed_shared_runtime_is_shared() {
+        let proc = p(r"C:\Apps\MyApp\myapp.exe");
+        let module = p(r"C:\Program Files\Common Files\Vendor\runtime.dll");
+        let result = classify_module(&proc, &module, SignatureStatus::Signed, 3, &[], &[]);
+        assert_eq!(result, ModuleProvenance::SharedRuntime);
+    }
+
+    #[test]
+    fn signed_non_microsoft_under_system_root_has_reason() {
+        // A third-party signed DLL in System32 must not produce an empty
+        // reason list.
+        let proc = p(r"C:\Apps\MyApp\myapp.exe");
+        let module = p(r"C:\Windows\System32\vendor.dll");
+        let result = classify_module(&proc, &module, SignatureStatus::Signed, 5, &[], &[]);
+        match result {
+            ModuleProvenance::InjectedOrExternal { reasons, .. } => {
+                assert!(
+                    reasons.contains(&InfluenceReason::NonMicrosoftSystemDll),
+                    "reasons: {reasons:?}"
+                );
+                assert!(!reasons.is_empty());
+            }
+            other => panic!("expected InjectedOrExternal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ifeo_verifier_dll_is_flagged() {
+        let proc = p(r"C:\Apps\MyApp\myapp.exe");
+        let module = p(r"C:\Windows\System32\verifier.dll");
+        let verifier_dlls = vec![r"C:\Windows\System32\verifier.dll".to_string()];
+        let result =
+            classify_module(&proc, &module, SignatureStatus::Microsoft, 5, &[], &verifier_dlls);
+        match result {
+            ModuleProvenance::InjectedOrExternal { reasons, .. } => {
+                assert!(reasons.contains(&InfluenceReason::IFEOVerifierDll));
+            }
+            other => panic!("expected InjectedOrExternal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ifeo_verifier_dll_in_app_dir_is_flagged() {
+        // AppVerifier DLLs can live next to the exe; they must still flag.
+        let proc = p(r"C:\Apps\MyApp\myapp.exe");
+        let module = p(r"C:\Apps\MyApp\verifier.dll");
+        let verifier_dlls = vec![r"C:\Apps\MyApp\verifier.dll".to_string()];
+        let result =
+            classify_module(&proc, &module, SignatureStatus::Signed, 3, &[], &verifier_dlls);
+        match result {
+            ModuleProvenance::InjectedOrExternal { reasons, .. } => {
+                assert!(reasons.contains(&InfluenceReason::IFEOVerifierDll));
+            }
+            other => panic!("expected InjectedOrExternal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn split_verifier_dlls_splits_on_whitespace() {
+        assert_eq!(
+            split_verifier_dlls(r"C:\Tools\a.dll C:\Tools\b.dll"),
+            [r"C:\Tools\a.dll", r"C:\Tools\b.dll"]
+        );
+        assert_eq!(split_verifier_dlls("verifier.dll"), ["verifier.dll"]);
+        assert!(split_verifier_dlls("").is_empty());
+        assert!(split_verifier_dlls("   ").is_empty());
+    }
+
+    #[test]
+    fn known_system_dll_names_match_case_insensitively() {
+        assert!(is_known_system_dll_name(&p(r"C:\Games\d3d11.dll")));
+        assert!(is_known_system_dll_name(&p(r"C:\Games\D3D11.DLL")));
+        assert!(is_known_system_dll_name(&p(r"C:\Games\dxgi.dll")));
+        assert!(is_known_system_dll_name(&p(r"C:\Games\version.dll")));
+        assert!(!is_known_system_dll_name(&p(r"C:\Games\helper.dll")));
+        assert!(!is_known_system_dll_name(&p(r"C:\Games\mygame.exe")));
     }
 }

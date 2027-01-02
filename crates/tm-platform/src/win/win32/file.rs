@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Storage::FileSystem::{
     CreateDirectoryW, FILE_DISPOSITION_INFO, FILE_RENAME_INFO, FileDispositionInfo, FileRenameInfo,
-    GETFINALPATHNAMEBYHANDLE_FLAGS, GetFinalPathNameByHandleW, MOVE_FILE_FLAGS, MoveFileExW,
-    QueryDosDeviceW, SetFileInformationByHandle,
+    GETFINALPATHNAMEBYHANDLE_FLAGS, GetFinalPathNameByHandleW, GetLongPathNameW, MOVE_FILE_FLAGS,
+    MoveFileExW, QueryDosDeviceW, SetFileInformationByHandle,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::ProcessStatus::K32GetMappedFileNameW;
@@ -93,6 +93,29 @@ pub fn create_directory(path: &Path, security: &SecurityDescriptor) -> Result<()
     // SAFETY: `path` is NUL-terminated, and the attributes point to `security`,
     // which outlives the call.
     unsafe { CreateDirectoryW(PCWSTR(path.as_ptr()), Some(&security.attributes())) }
+}
+
+/// The long (non-8.3) form of `path`, for comparing paths that may have been
+/// stored as short names. Returns `path` unchanged when it is already long or
+/// the conversion fails (the file does not exist, for instance).
+pub fn long_path(path: &Path) -> PathBuf {
+    let wide_path = super::wide(path);
+    // First call: query the required buffer size.
+    // SAFETY: `wide_path` is NUL-terminated; a null buffer with size 0 is the
+    // documented way to query the required length.
+    let needed = unsafe { GetLongPathNameW(PCWSTR(wide_path.as_ptr()), None) } as usize;
+    if needed == 0 {
+        return path.to_path_buf();
+    }
+    let mut buffer = vec![0u16; needed + 1];
+    // SAFETY: the slice carries its own length and is writable.
+    let length =
+        unsafe { GetLongPathNameW(PCWSTR(wide_path.as_ptr()), Some(&mut buffer)) } as usize;
+    if length == 0 || length >= buffer.len() {
+        return path.to_path_buf();
+    }
+    buffer.truncate(length);
+    PathBuf::from(super::from_wide(&buffer))
 }
 
 /// The NT name (`\Device\HarddiskVolumeN\...`) of the file that is mapped at

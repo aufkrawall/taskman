@@ -1566,10 +1566,13 @@ pub enum InfluenceReason {
     Unsigned,
     /// Module starts no threads (classic injected hook/overlay DLL).
     NoOriginThreads,
-    /// Loaded by another process (SetWindowsHookEx, CreateRemoteThread).
-    InjectedByProcess,
     /// Resides in a temp directory, AppData, Public, or similar.
     KnownSuspiciousPath,
+    /// In the app's directory but shadows a known system DLL name without
+    /// being Microsoft-signed (ReShade/Special K/ENB proxy DLL sideloading).
+    ProxyDllSideload,
+    /// Signed by a non-Microsoft publisher but residing under %SystemRoot%.
+    NonMicrosoftSystemDll,
 }
 
 /// Provenance classification of a loaded module.
