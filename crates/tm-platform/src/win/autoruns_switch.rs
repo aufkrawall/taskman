@@ -313,6 +313,398 @@ pub fn set_enabled(id: &str, enabled: bool) -> Result<()> {
     Ok(())
 }
 
+/// Permanently remove the autorun registration named by `id` (both active and
+/// any `AutorunsDisabled` backup). Refuses entries that are required for
+/// Windows/TaskMan, owned by Windows, unswitchable, packaged Store tasks, or
+/// Winsock namespace providers.
+pub fn delete(id: &str) -> Result<()> {
+    let target = Target::parse(id)
+        .ok_or_else(|| TmError::platform("autoruns", "this is not a known autorun entry"))?;
+    match target.switch() {
+        AutorunSwitch::WindowsOwned | AutorunSwitch::Unswitchable => {
+            return Err(TmError::platform(
+                "autoruns",
+                "this entry cannot be deleted",
+            ));
+        }
+        AutorunSwitch::Required => {
+            return Err(TmError::platform(
+                "autoruns",
+                "this entry is required and cannot be deleted",
+            ));
+        }
+        AutorunSwitch::Free | AutorunSwitch::Risky => {}
+    }
+    match &target {
+        Target::Logon(item) => startup::delete_startup_item(item)?,
+        Target::Service(name) => delete_service(name)?,
+        Target::Task(path) => {
+            scheduled_tasks::delete(path).map_err(failed("delete a scheduled task"))?;
+        }
+        Target::Place { place, name } => {
+            let part = match place.part {
+                PlacePart::Values | PlacePart::Named(_) => Part::Value,
+                PlacePart::Subkeys => Part::Subkey,
+            };
+            delete_part(place.hive.key(), &place.key, name, part)?;
+        }
+        Target::Image(name) => {
+            delete_part(LOCAL_MACHINE, IFEO_KEY, name, Part::Subkey)?;
+        }
+        Target::FailureCommand(service) => {
+            let key = format!(r"{SERVICES_KEY}\{service}");
+            delete_part(LOCAL_MACHINE, &key, "FailureCommand", Part::Value)?;
+        }
+        Target::Profile(index) => {
+            let profiles = profiles();
+            let profile = profiles
+                .get(*index)
+                .ok_or_else(|| TmError::platform("autoruns", "no such profile"))?;
+            delete_file(&profile.path)?;
+        }
+        Target::Item { list, item } => {
+            delete_from_list(LOCAL_MACHINE, list.key, list.value, item)
+                .map_err(failed("delete an autorun list item"))?;
+        }
+        Target::PendingRename { value, src, dst } => {
+            delete_pending_rename(LOCAL_MACHINE, SESSION_MANAGER, value, src, dst)
+                .map_err(failed("delete a pending boot file operation"))?;
+        }
+        Target::Namespace { .. } => {
+            return Err(TmError::platform(
+                "autoruns",
+                "Winsock namespace providers can only be disabled here, not deleted",
+            ));
+        }
+        Target::KnownDll | Target::WinsockProtocol => unreachable!("refused above"),
+    }
+    tracing::info!(id, "autorun entry deleted");
+    Ok(())
+}
+
+/// Remove a value or subkey from both `parent` and `parent\AutorunsDisabled`.
+fn delete_part(hive: &Key, parent: &str, name: &str, part: Part) -> Result<()> {
+    let off = format!(r"{parent}\{DISABLED}");
+    let mut removed = false;
+    for dir in [parent, off.as_str()] {
+        match part {
+            Part::Value => {
+                if let Ok(key) = open_writable(hive, dir)
+                    && key.get_value(name).is_ok()
+                {
+                    registry::remove_value(&key, name)
+                        .map_err(failed("delete an autorun value"))?;
+                    removed = true;
+                }
+            }
+            Part::Subkey => {
+                let sub = format!(r"{dir}\{name}");
+                if hive.open(&sub).is_ok() {
+                    remove_tree(hive, &sub).map_err(failed("delete an autorun key"))?;
+                    removed = true;
+                }
+            }
+        }
+    }
+    if !removed {
+        return Err(TmError::platform(
+            "autoruns",
+            "autorun entry no longer exists",
+        ));
+    }
+    Ok(())
+}
+
+/// Delete an autorun file from both its active path and `AutorunsDisabled`.
+fn delete_file(path: &Path) -> Result<()> {
+    let off = disabled_file(path);
+    let refused =
+        |error: std::io::Error| TmError::platform("delete an autorun file", error.to_string());
+    let mut removed = false;
+    for candidate in [path, off.as_path()] {
+        if candidate.is_file() {
+            std::fs::remove_file(candidate).map_err(refused)?;
+            removed = true;
+        }
+    }
+    if !removed {
+        return Err(refused(std::io::ErrorKind::NotFound.into()));
+    }
+    Ok(())
+}
+
+/// Remove `item` permanently from both the active list and `AutorunsDisabled`.
+fn delete_from_list(hive: &Key, key: &str, value: &str, item: &str) -> windows::core::Result<()> {
+    let off_path = format!(r"{key}\{DISABLED}");
+    let order_name = format!("{ORDER_PREFIX}{value}");
+    let mut removed = false;
+    if let Ok(on_key) = open_writable(hive, key)
+        && let Ok(mut on) = read_list(&on_key, value)
+        && let Some(at) = position(&on.items, item)
+    {
+        on.items.remove(at);
+        write_list(&on_key, value, &on)?;
+        removed = true;
+    }
+    if let Ok(off_key) = open_writable(hive, &off_path)
+        && let Ok(mut off) = read_list(&off_key, value)
+        && let Some(at) = position(&off.items, item)
+    {
+        off.items.remove(at);
+        if off.items.is_empty() {
+            registry::remove_value(&off_key, value)?;
+            let _ = registry::remove_value(&off_key, &order_name);
+        } else {
+            write_list(&off_key, value, &off)?;
+        }
+        removed = true;
+    }
+    if !removed {
+        return Err(windows::core::Error::from(
+            windows::Win32::Foundation::ERROR_FILE_NOT_FOUND.to_hresult(),
+        ));
+    }
+    Ok(())
+}
+
+/// Remove matching `(src, dst)` pairs permanently from both the active value
+/// and `AutorunsDisabled`.
+fn delete_pending_rename(
+    hive: &Key,
+    key: &str,
+    value: &str,
+    src: &str,
+    dst: &str,
+) -> windows::core::Result<()> {
+    let off_path = format!(r"{key}\{DISABLED}");
+    let order_name = format!("{ORDER_PREFIX}{value}");
+    let mut removed = false;
+    if let Ok(on_key) = open_writable(hive, key)
+        && let Ok(mut on) = read_pending_rename_pairs(&on_key, value)
+    {
+        let before = on.len();
+        on.retain(|pair| !pair_eq(pair, src, dst));
+        if on.len() != before {
+            write_pending_rename_pairs(&on_key, value, &on)?;
+            removed = true;
+        }
+    }
+    if let Ok(off_key) = open_writable(hive, &off_path)
+        && let Ok(mut off) = read_pending_rename_pairs(&off_key, value)
+    {
+        let before = off.len();
+        off.retain(|pair| !pair_eq(pair, src, dst));
+        if off.len() != before {
+            if off.is_empty() {
+                registry::remove_value(&off_key, value)?;
+                let _ = registry::remove_value(&off_key, &order_name);
+            } else {
+                write_pending_rename_pairs(&off_key, value, &off)?;
+            }
+            removed = true;
+        }
+    }
+    if !removed {
+        return Err(windows::core::Error::from(
+            windows::Win32::Foundation::ERROR_FILE_NOT_FOUND.to_hresult(),
+        ));
+    }
+    Ok(())
+}
+
+fn delete_service(name: &str) -> Result<()> {
+    let service = scm::Manager::connect(SC_MANAGER_CONNECT)
+        .and_then(|manager| manager.open(name, scm::SERVICE_DELETE))
+        .map_err(failed("open the service for deletion"))?;
+    service.delete().map_err(failed("delete the service"))
+}
+
+// ------------------------------------------------------------ jump to entry
+
+const REGEDIT_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Applets\Regedit";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum JumpTarget {
+    /// Full registry key path starting with `HKEY_*` (without `Computer\`).
+    Registry(String),
+    /// Local file or folder to reveal in Explorer.
+    File(String),
+    /// Scheduled task — opens Task Scheduler (`taskschd.msc`).
+    TaskScheduler,
+}
+
+fn hive_full_name(hive: Hive) -> &'static str {
+    match hive {
+        Hive::Machine => "HKEY_LOCAL_MACHINE",
+        Hive::User => "HKEY_CURRENT_USER",
+    }
+}
+
+/// Expand short hive prefixes (`HKLM\...`, `HKCU\...`, `HKCR\...`, `HKU\...`,
+/// `HKCC\...`) into the full `HKEY_*` names Regedit expects.
+fn expand_registry_location(location: &str) -> Option<String> {
+    let trimmed = location.trim();
+    if trimmed.contains("...") {
+        return None;
+    }
+    for (short, full) in [
+        (r"HKLM\", r"HKEY_LOCAL_MACHINE\"),
+        (r"HKCU\", r"HKEY_CURRENT_USER\"),
+        (r"HKCR\", r"HKEY_CLASSES_ROOT\"),
+        (r"HKU\", r"HKEY_USERS\"),
+        (r"HKCC\", r"HKEY_CURRENT_CONFIG\"),
+        (r"HKEY_LOCAL_MACHINE\", r"HKEY_LOCAL_MACHINE\"),
+        (r"HKEY_CURRENT_USER\", r"HKEY_CURRENT_USER\"),
+        (r"HKEY_CLASSES_ROOT\", r"HKEY_CLASSES_ROOT\"),
+        (r"HKEY_USERS\", r"HKEY_USERS\"),
+        (r"HKEY_CURRENT_CONFIG\", r"HKEY_CURRENT_CONFIG\"),
+    ] {
+        if trimmed.len() > short.len() && trimmed[..short.len()].eq_ignore_ascii_case(short) {
+            return Some(format!("{full}{}", &trimmed[short.len()..]));
+        }
+    }
+    None
+}
+
+/// Choose between the live key and its `AutorunsDisabled` sibling when the
+/// entry has been switched off.
+fn live_or_disabled_key(hive: &Key, parent: &str, name: &str, part: Part) -> String {
+    let off = format!(r"{parent}\{DISABLED}");
+    match part {
+        Part::Value => {
+            if !exists(hive, parent, name, Part::Value) && exists(hive, &off, name, Part::Value) {
+                off
+            } else {
+                parent.to_string()
+            }
+        }
+        Part::Subkey => {
+            let live = format!(r"{parent}\{name}");
+            let disabled = format!(r"{off}\{name}");
+            if hive.open(&live).is_ok() {
+                live
+            } else if hive.open(&disabled).is_ok() {
+                disabled
+            } else {
+                parent.to_string()
+            }
+        }
+    }
+}
+
+/// Resolve the registry key, file, or shell snap-in for "Jump to entry".
+pub(crate) fn jump_target(id: &str, location: &str) -> Option<JumpTarget> {
+    if let Some(target) = Target::parse(id) {
+        match target {
+            Target::Logon(item) => {
+                let (is_reg, path) = startup::jump_target(item)?;
+                return Some(if is_reg {
+                    JumpTarget::Registry(path)
+                } else {
+                    JumpTarget::File(path)
+                });
+            }
+            Target::Service(name) => {
+                let subkey = format!(r"{SERVICES_KEY}\{name}");
+                return LOCAL_MACHINE
+                    .open(&subkey)
+                    .ok()
+                    .map(|_| JumpTarget::Registry(format!(r"HKEY_LOCAL_MACHINE\{subkey}")));
+            }
+            Target::FailureCommand(service) => {
+                return Some(JumpTarget::Registry(format!(
+                    r"HKEY_LOCAL_MACHINE\{SERVICES_KEY}\{service}"
+                )));
+            }
+            Target::Task(_) => return Some(JumpTarget::TaskScheduler),
+            Target::Place { place, name } => {
+                let part = match place.part {
+                    PlacePart::Values | PlacePart::Named(_) => Part::Value,
+                    PlacePart::Subkeys => Part::Subkey,
+                };
+                let key = live_or_disabled_key(place.hive.key(), &place.key, name, part);
+                return Some(JumpTarget::Registry(format!(
+                    r"{}\{key}",
+                    hive_full_name(place.hive)
+                )));
+            }
+            Target::Item { list, .. } => {
+                return Some(JumpTarget::Registry(format!(
+                    r"HKEY_LOCAL_MACHINE\{}",
+                    list.key
+                )));
+            }
+            Target::PendingRename { .. } => {
+                return Some(JumpTarget::Registry(format!(
+                    r"HKEY_LOCAL_MACHINE\{SESSION_MANAGER}"
+                )));
+            }
+            Target::Image(name) => {
+                let key = live_or_disabled_key(LOCAL_MACHINE, IFEO_KEY, name, Part::Subkey);
+                return Some(JumpTarget::Registry(format!(r"HKEY_LOCAL_MACHINE\{key}")));
+            }
+            Target::Profile(index) => {
+                let profile = profiles().into_iter().nth(index)?;
+                let target = if profile.path.is_file() {
+                    profile.path
+                } else if profile.disabled_path().is_file() {
+                    profile.disabled_path()
+                } else {
+                    return None;
+                };
+                return Some(JumpTarget::File(target.to_string_lossy().to_string()));
+            }
+            Target::Namespace { key, entry } => {
+                return Some(JumpTarget::Registry(format!(
+                    r"HKEY_LOCAL_MACHINE\{key}\{entry}"
+                )));
+            }
+            Target::KnownDll => {
+                return Some(JumpTarget::Registry(format!(
+                    r"HKEY_LOCAL_MACHINE\{SESSION_MANAGER}\KnownDLLs"
+                )));
+            }
+            Target::WinsockProtocol => {}
+        }
+    }
+    if let Some(reg) = expand_registry_location(location) {
+        return Some(JumpTarget::Registry(reg));
+    }
+    None
+}
+
+/// Format a `LastKey` string for Regedit, preserving any localized root label
+/// (e.g. `Computer` / `Ordinateur`) already stored in `existing_last_key`.
+fn format_regedit_last_key(existing_last_key: Option<&str>, full_key: &str) -> String {
+    let root = existing_last_key
+        .and_then(|s| s.split_once('\\'))
+        .filter(|(prefix, rest)| !prefix.is_empty() && rest.starts_with("HKEY_"))
+        .map_or("Computer", |(prefix, _)| prefix);
+    format!(r"{root}\{full_key}")
+}
+
+/// Open the autorun registration's own location: Regedit positioned at its
+/// registry key, Explorer selecting its startup/profile file, or Task Scheduler.
+pub fn jump_to_entry(id: &str, location: &str) -> Result<()> {
+    let target = jump_target(id, location)
+        .ok_or_else(|| TmError::platform("autoruns", "this entry has no location to jump to"))?;
+    match target {
+        JumpTarget::Registry(full_key) => {
+            let regedit = registry::CURRENT_USER
+                .create(REGEDIT_KEY)
+                .map_err(failed("open Regedit settings"))?;
+            let existing = regedit.get_string("LastKey").ok();
+            let last_key = format_regedit_last_key(existing.as_deref(), &full_key);
+            regedit
+                .set_string("LastKey", &last_key)
+                .map_err(failed("set Regedit LastKey"))?;
+            super::process_ops::open_regedit()
+        }
+        JumpTarget::File(path) => super::process_ops::open_file_location(&path),
+        JumpTarget::TaskScheduler => super::process_ops::open_task_scheduler(),
+    }
+}
+
 /// Open an existing key for changes; unlike `create` it makes none.
 fn open_writable(hive: &Key, path: &str) -> windows::core::Result<Key> {
     hive.options().read().write().open(path)
@@ -1329,5 +1721,171 @@ mod tests {
         assert!(live.get_value(val).is_err(), "empty active value removed");
         change_pending_rename(CURRENT_USER, &key_path, val, &b.0, &b.1, true).unwrap();
         assert_eq!(read_pending_rename_pairs(&live, val).unwrap(), vec![b]);
+    }
+
+    #[test]
+    fn delete_refuses_protected_package_and_namespace_entries() {
+        assert!(delete("known_dlls:ntdll").is_err());
+        assert!(delete("service:RpcSs").is_err());
+        assert!(delete("service:TaskManCoreService").is_err());
+        assert!(delete("logon:package:Microsoft.WindowsTerminal_8wekyb3d8bbwe\\Start").is_err());
+        assert!(
+            delete(&format!(
+                "winsock:{WINSOCK_NAMESPACE_CATALOG64_KEY}\\000000000001"
+            ))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn delete_part_and_list_and_pending_rename_remove_live_and_disabled() {
+        let Some(scratch) = Scratch::new("delete_all") else {
+            return;
+        };
+        // Value + subkey (live and disabled).
+        let run = scratch.key("Run");
+        run.set_string("LiveVal", "a.exe").unwrap();
+        run.set_string("OffVal", "b.exe").unwrap();
+        let run_path = format!(r"{}\Run", scratch.0);
+        move_part(CURRENT_USER, &run_path, "OffVal", Part::Value, false).unwrap();
+        delete_part(CURRENT_USER, &run_path, "LiveVal", Part::Value).unwrap();
+        delete_part(CURRENT_USER, &run_path, "OffVal", Part::Value).unwrap();
+        assert!(!exists(CURRENT_USER, &run_path, "LiveVal", Part::Value));
+        assert!(!exists(
+            CURRENT_USER,
+            &format!(r"{run_path}\{DISABLED}"),
+            "OffVal",
+            Part::Value
+        ));
+
+        let sub = scratch.key(r"Addins\Foo");
+        sub.set_string("FriendlyName", "Foo").unwrap();
+        let addins_path = format!(r"{}\Addins", scratch.0);
+        move_part(CURRENT_USER, &addins_path, "Foo", Part::Subkey, false).unwrap();
+        delete_part(CURRENT_USER, &addins_path, "Foo", Part::Subkey).unwrap();
+        assert!(!scratch.has(&format!(r"Addins\{DISABLED}\Foo")));
+
+        // List item (live and disabled).
+        let lsa = scratch.key("Lsa");
+        let lsa_path = format!(r"{}\Lsa", scratch.0);
+        write_list(
+            &lsa,
+            "Packages",
+            &List {
+                ty: Type::MultiString,
+                items: vec!["one".into(), "two".into(), "three".into()],
+                trailing: false,
+            },
+        )
+        .unwrap();
+        change_list(CURRENT_USER, &lsa_path, "Packages", "two", false).unwrap();
+        delete_from_list(CURRENT_USER, &lsa_path, "Packages", "two").unwrap();
+        delete_from_list(CURRENT_USER, &lsa_path, "Packages", "one").unwrap();
+        assert_eq!(
+            list_items(CURRENT_USER, &lsa_path, "Packages"),
+            vec![("three".into(), true)]
+        );
+
+        // Pending rename (live and disabled).
+        let sm = scratch.key("SM");
+        let sm_path = format!(r"{}\SM", scratch.0);
+        let a = (r"\??\C:\a.dll".to_string(), String::new());
+        let b = (r"\??\C:\b.dll".to_string(), String::new());
+        write_pending_rename_pairs(&sm, "PendingFileRenameOperations", &[a.clone(), b.clone()])
+            .unwrap();
+        change_pending_rename(
+            CURRENT_USER,
+            &sm_path,
+            "PendingFileRenameOperations",
+            &b.0,
+            &b.1,
+            false,
+        )
+        .unwrap();
+        delete_pending_rename(
+            CURRENT_USER,
+            &sm_path,
+            "PendingFileRenameOperations",
+            &b.0,
+            &b.1,
+        )
+        .unwrap();
+        delete_pending_rename(
+            CURRENT_USER,
+            &sm_path,
+            "PendingFileRenameOperations",
+            &a.0,
+            &a.1,
+        )
+        .unwrap();
+        assert!(
+            pending_rename_items(CURRENT_USER, &sm_path, "PendingFileRenameOperations").is_empty()
+        );
+    }
+
+    #[test]
+    fn jump_target_resolves_registry_tasks_packages_and_localized_last_key() {
+        assert_eq!(
+            jump_target(
+                r"logon:reg:HKLM\Software\Wow6432Node\...\Run:Foo",
+                r"HKLM\Software\Wow6432Node\...\Run"
+            ),
+            Some(JumpTarget::Registry(
+                r"HKEY_LOCAL_MACHINE\Software\Wow6432Node\Microsoft\Windows\CurrentVersion\Run"
+                    .into()
+            ))
+        );
+        assert_eq!(
+            jump_target(
+                r"logon:package:Microsoft.WindowsTerminal_8wekyb3d8bbwe\StartTask",
+                r"HKCU\...\AppModel\SystemAppData"
+            ),
+            Some(JumpTarget::Registry(
+                r"HKEY_CURRENT_USER\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\SystemAppData\Microsoft.WindowsTerminal_8wekyb3d8bbwe\StartTask"
+                    .into()
+            ))
+        );
+        assert_eq!(
+            jump_target(
+                "scheduled_task:MyFolder\\MyTask",
+                r"C:\Windows\System32\Tasks\MyFolder"
+            ),
+            Some(JumpTarget::TaskScheduler)
+        );
+        assert_eq!(
+            jump_target(
+                &pending_rename_id("PendingFileRenameOperations", r"\??\C:\a.dll", ""),
+                r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\PendingFileRenameOperations"
+            ),
+            Some(JumpTarget::Registry(
+                r"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager".into()
+            ))
+        );
+        assert_eq!(
+            jump_target(
+                "known_dlls:ntdll",
+                r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs"
+            ),
+            Some(JumpTarget::Registry(
+                r"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs"
+                    .into()
+            ))
+        );
+        assert_eq!(
+            jump_target("wmi:root\\subscription:Foo", "root\\subscription"),
+            None
+        );
+
+        assert_eq!(
+            format_regedit_last_key(None, r"HKEY_LOCAL_MACHINE\SOFTWARE\Run"),
+            r"Computer\HKEY_LOCAL_MACHINE\SOFTWARE\Run"
+        );
+        assert_eq!(
+            format_regedit_last_key(
+                Some(r"Ordinateur\HKEY_CURRENT_USER\Software"),
+                r"HKEY_LOCAL_MACHINE\SOFTWARE\Run"
+            ),
+            r"Ordinateur\HKEY_LOCAL_MACHINE\SOFTWARE\Run"
+        );
     }
 }

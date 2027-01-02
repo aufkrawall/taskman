@@ -643,6 +643,15 @@ pub trait PlatformActions: Send + Sync {
     fn set_autorun_enabled(&self, _id: &str, _enabled: bool) -> Result<()> {
         Err(tm_core::TmError::Unsupported("autorun switch"))
     }
+    /// Permanently delete the autorun registration with this `AutorunEntry::id`.
+    fn delete_autorun(&self, _id: &str) -> Result<()> {
+        Err(tm_core::TmError::Unsupported("autorun delete"))
+    }
+    /// Open the autorun registration's own location (Regedit at its registry
+    /// key, Explorer at its folder/file, or Task Scheduler for tasks).
+    fn jump_to_autorun_entry(&self, _id: &str, _location: &str) -> Result<()> {
+        Err(tm_core::TmError::Unsupported("jump to autorun entry"))
+    }
 
     // ------------------------------------------------ users
     fn list_user_sessions(&self) -> Result<Vec<UserSession>> {

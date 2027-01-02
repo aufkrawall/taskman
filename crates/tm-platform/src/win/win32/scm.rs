@@ -29,6 +29,9 @@ impl Drop for Handle {
     }
 }
 
+/// Standard Win32 `DELETE` access right for `OpenServiceW` / `DeleteService`.
+pub const SERVICE_DELETE: u32 = 0x0001_0000;
+
 /// A connection to this machine's service manager.
 pub struct Manager(Handle);
 
@@ -244,6 +247,12 @@ impl Service {
     pub fn stop(&self, status: &mut SERVICE_STATUS) -> Result<()> {
         // SAFETY: the service handle is open and `status` a live output.
         unsafe { raw::ControlService(self.0.0, raw::SERVICE_CONTROL_STOP, status) }
+    }
+
+    /// Mark the service for deletion with the Service Control Manager.
+    pub fn delete(&self) -> Result<()> {
+        // SAFETY: the service handle is open with `DELETE` access.
+        unsafe { raw::DeleteService(self.0.0) }
     }
 }
 

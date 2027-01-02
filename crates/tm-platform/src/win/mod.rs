@@ -629,6 +629,12 @@ impl PlatformActions for WinActions {
     fn set_autorun_enabled(&self, id: &str, enabled: bool) -> Result<()> {
         autoruns_switch::set_enabled(id, enabled)
     }
+    fn delete_autorun(&self, id: &str) -> Result<()> {
+        autoruns_switch::delete(id)
+    }
+    fn jump_to_autorun_entry(&self, id: &str, location: &str) -> Result<()> {
+        autoruns_switch::jump_to_entry(id, location)
+    }
     fn set_startup_enabled(&self, item_id: &str, location: &str, enabled: bool) -> Result<()> {
         startup::set_startup_enabled(item_id, location, enabled)
     }

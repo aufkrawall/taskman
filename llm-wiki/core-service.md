@@ -40,7 +40,7 @@ contract.
 
 ## IPC and authorization
 
-- Protocol v20 uses `\\.\pipe\Taskman.Core.v1` with fixed 12-byte framed JSON.
+- Protocol v21 uses `\\.\pipe\Taskman.Core.v1` with fixed 12-byte framed JSON.
   Requests are capped at 64 KiB and responses at 512 KiB; unknown request
   fields are rejected. v12 makes the creation-time identity token explicit
   100-ns ticks; a GUI and service from different versions fail at the
@@ -322,6 +322,12 @@ It refuses protected processes before it asks for memory rights, and opens only 
 System32 or SysWOW64, because module paths come out of the target's own memory. The client
 (`influence_answer`) tries its own rights first and asks for what stayed incomplete; the handle
 audit goes to the service first.
+
+Protocol v21 adds `DeleteAutorun { id }` (`Reach::Machine`), permanently removing a machine-wide
+autorun registration (both active and `AutorunsDisabled` copies) using the same allowlisted
+`autoruns_switch::Target::parse` validation as `SetAutorunEnabled`. User-scoped entries are
+rejected by the broker and deleted directly in the GUI process; required Windows/TaskMan entries,
+KnownDLLs, packaged Store tasks, and Winsock catalog entries are refused.
 
 Constraints that keep it honest:
 

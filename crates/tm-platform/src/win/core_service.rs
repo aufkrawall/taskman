@@ -83,8 +83,10 @@ pub const SERVICE_LOG_FILE_PREFIX: &str = "taskman-service.log";
 // cannot deserialize. v19 adds `SetAutorunEnabled`, which switches one autorun
 // entry named by its id, and `ScheduledTasks`, the read of all tasks; an
 // ordinary token sees only some of them. v20 adds `ProcessInfluence`, the
-// checks of the Influences page that need the service's rights.
-pub const PROTOCOL_VERSION: u16 = 20;
+// checks of the Influences page that need the service's rights. v21 adds
+// `DeleteAutorun`, which permanently removes one machine-wide autorun entry
+// named by its id.
+pub const PROTOCOL_VERSION: u16 = 21;
 
 const PIPE_NAME: &str = r"\\.\pipe\Taskman.Core.v1";
 const FRAME_MAGIC: [u8; 4] = *b"TMB1";
@@ -265,6 +267,10 @@ enum BrokerRequest {
     SetAutorunEnabled {
         id: String,
         enabled: bool,
+    },
+    /// Permanently delete one machine-wide autorun registration named by its id.
+    DeleteAutorun {
+        id: String,
     },
     /// Read-only list of all scheduled tasks.
     ScheduledTasks,
@@ -1166,6 +1172,21 @@ impl PlatformActions for BrokeredActions {
             },
             || self.local.set_autorun_enabled(id, enabled),
         )
+    }
+
+    fn delete_autorun(&self, id: &str) -> Result<()> {
+        if !super::autoruns_switch::is_machine_wide(id) {
+            return self.local.delete_autorun(id);
+        }
+        self.unit_or_local(BrokerRequest::DeleteAutorun { id: id.to_string() }, || {
+            self.local.delete_autorun(id)
+        })
+    }
+
+    fn jump_to_autorun_entry(&self, id: &str, location: &str) -> Result<()> {
+        // Opens Regedit / Explorer / Task Scheduler in the user's desktop
+        // session — never through LocalSystem.
+        self.local.jump_to_autorun_entry(id, location)
     }
 
     fn set_startup_enabled(&self, item_id: &str, _location: &str, enabled: bool) -> Result<()> {
@@ -2266,6 +2287,7 @@ fn reach_of(request: &BrokerRequest) -> Reach {
         R::ControlUserSession { session_id, .. } => Reach::Session(session_id),
         R::ControlService { .. }
         | R::SetAutorunEnabled { .. }
+        | R::DeleteAutorun { .. }
         | R::SetTaskManagerReplacement { .. } => Reach::Machine,
         // A read, but one of every user's tasks with their command lines.
         R::ScheduledTasks => Reach::Machine,
@@ -3983,6 +4005,16 @@ fn dispatch(
                 ));
             }
             super::autoruns_switch::set_enabled(&id, enabled)?;
+            Ok(BrokerValue::Unit)
+        }
+        BrokerRequest::DeleteAutorun { id } => {
+            if !super::autoruns_switch::is_machine_wide(&id) {
+                return Err(TmError::platform(
+                    "broker autoruns",
+                    "this entry belongs to the user",
+                ));
+            }
+            super::autoruns_switch::delete(&id)?;
             Ok(BrokerValue::Unit)
         }
         BrokerRequest::ScheduledTasks => {
@@ -6767,6 +6799,11 @@ mod tests {
             };
             let answer = dispatch(&crate::win::WinActions, request, std::process::id());
             assert!(answer.is_err(), "{id}");
+
+            let delete_req = BrokerRequest::DeleteAutorun { id: id.into() };
+            assert_eq!(reach_of(&delete_req), Reach::Machine);
+            let del_answer = dispatch(&crate::win::WinActions, delete_req, std::process::id());
+            assert!(del_answer.is_err(), "delete {id}");
         }
     }
 

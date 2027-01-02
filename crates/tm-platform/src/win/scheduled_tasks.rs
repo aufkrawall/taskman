@@ -107,6 +107,21 @@ pub fn set_enabled(path: &str, enabled: bool) -> Result<()> {
     }
 }
 
+/// Permanently delete the task at `path` (without the leading backslash).
+pub fn delete(path: &str) -> Result<()> {
+    let service = connect()?;
+    let (folder_path, name) = match path.rsplit_once('\\') {
+        Some((folder, leaf)) => (format!("\\{folder}"), leaf),
+        None => ("\\".to_string(), path),
+    };
+    // SAFETY: live interfaces and valid BSTR arguments.
+    unsafe {
+        service
+            .GetFolder(&BSTR::from(folder_path))?
+            .DeleteTask(&BSTR::from(name), 0)
+    }
+}
+
 fn cut(text: &str) -> String {
     text.chars().take(MAX_TEXT).collect()
 }

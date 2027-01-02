@@ -203,6 +203,8 @@ pub struct State {
     changed: Arc<AtomicBool>,
     /// The entry whose disabling waits for a confirmation.
     pub pending_disable: Option<AutorunEntry>,
+    /// The entry whose permanent deletion waits for a confirmation.
+    pub pending_delete: Option<AutorunEntry>,
 }
 
 impl Default for State {
@@ -224,6 +226,7 @@ impl Default for State {
             view: ViewCache::default(),
             changed: Arc::default(),
             pending_disable: None,
+            pending_delete: None,
         }
     }
 }
@@ -804,6 +807,158 @@ pub fn disable_confirm_dialog(app: &mut TaskManApp, ctx: &egui::Context, pal: &t
     }
 }
 
+/// Why the entry cannot be permanently deleted, if it cannot.
+fn delete_refusal(entry: &AutorunEntry) -> Option<K> {
+    match entry.switch {
+        AutorunSwitch::Required => Some(K::AutorunsWhyRequired),
+        AutorunSwitch::WindowsOwned => Some(K::AutorunsWhyWindowsOwned),
+        AutorunSwitch::Unswitchable => Some(K::AutorunsWhyUnswitchable),
+        AutorunSwitch::Free | AutorunSwitch::Risky => {
+            if entry.id.starts_with("logon:package:") || entry.id.starts_with("winsock:") {
+                Some(K::AutorunsWhyCannotDelete)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Ask for confirmation before permanently deleting an autorun registration.
+fn request_delete(app: &mut TaskManApp, entry: &AutorunEntry) {
+    if !app.actions.capabilities().startup_toggle || delete_refusal(entry).is_some() {
+        return;
+    }
+    app.autoruns.pending_delete = Some(entry.clone());
+}
+
+/// Permanently delete an entry. Removes it optimistically from the cached list
+/// and re-scans once the write finishes (restoring the row on failure).
+fn delete_entry(app: &mut TaskManApp, ctx: &egui::Context, entry: &AutorunEntry) {
+    let id = entry.id.clone();
+    let name = entry.name.clone();
+    let actions = app.actions.clone();
+    let changed = app.autoruns.changed.clone();
+    let dispatched = app.run_action(
+        ctx,
+        move || format!("{name}: {}", i18n::tr(K::DeletedWord)),
+        move || {
+            let result = actions.delete_autorun(&id);
+            changed.store(true, Ordering::Release);
+            result
+        },
+    );
+    if dispatched {
+        if let Some(Ok(rows)) = &mut app.autoruns.rows {
+            Arc::make_mut(rows).retain(|e| e.id != entry.id);
+            app.autoruns.generation = app.autoruns.generation.wrapping_add(1);
+        }
+        if app.autoruns.selected.as_deref() == Some(entry.id.as_str()) {
+            app.autoruns.selected = None;
+        }
+    }
+}
+
+/// Confirmation dialog before permanently deleting an autorun registration.
+/// Cancel holds default keyboard focus.
+pub fn delete_confirm_dialog(app: &mut TaskManApp, ctx: &egui::Context, pal: &theme::Palette) {
+    let Some(entry) = app.autoruns.pending_delete.clone() else {
+        return;
+    };
+    let restore_id = egui::Id::unique("autoruns-delete-restore-focus");
+    let first_frame = ctx
+        .data(|d| d.get_temp::<Option<egui::Id>>(restore_id))
+        .is_none();
+    if first_frame {
+        let captured = crate::app_ui::capture_focus(ctx);
+        ctx.data_mut(|d| d.insert_temp(restore_id, captured));
+    }
+    let focus_id = egui::Id::unique("autoruns-delete-focus-primary");
+    let keys = crate::app_ui::consume_dialog_keys(ctx, true);
+    let mut focused = crate::app_ui::update_end_task_dialog_focus(
+        ctx.data(|d| d.get_temp(focus_id)).unwrap_or(false),
+        keys.tab,
+        keys.shift_tab,
+        keys.left,
+        keys.right,
+    );
+    let key_decision = crate::app_ui::dialog_key_decision(keys, focused, true);
+    let mut clicked = crate::app_ui::DialogButtonClick::None;
+    let mut open = true;
+    let body_key = if entry.switch == AutorunSwitch::Risky {
+        K::AutorunsDeleteRiskyConfirm
+    } else {
+        K::AutorunsDeleteConfirm
+    };
+    egui::Window::new(i18n::tr(K::AutorunsDeleteTitle))
+        .modal(true)
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .fixed_size(crate::app_ui::CONFIRM_DIALOG_SIZE)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, -40.0])
+        .show(ctx, |ui| {
+            ui.set_width(400.0);
+            ui.label(i18n::trf(body_key, &[&entry.name, &entry.location]));
+            ui.add_space(8.0);
+            clicked = crate::app_ui::dialog_button_row(
+                ui,
+                ctx,
+                pal,
+                i18n::tr(K::Cancel),
+                Some((i18n::tr(K::DeleteCmd), true)),
+                &mut focused,
+            );
+        });
+    ctx.data_mut(|d| d.insert_temp(focus_id, focused));
+    let cancel = !open
+        || matches!(key_decision, Some(crate::app_ui::DialogDecision::Safe))
+        || matches!(clicked, crate::app_ui::DialogButtonClick::Safe);
+    let confirm = matches!(key_decision, Some(crate::app_ui::DialogDecision::Primary))
+        || matches!(clicked, crate::app_ui::DialogButtonClick::Primary);
+    if cancel || confirm {
+        let saved = ctx
+            .data(|d| d.get_temp::<Option<egui::Id>>(restore_id))
+            .flatten();
+        crate::app_ui::restore_focus(ctx, saved);
+        ctx.data_mut(|d| d.remove_temp::<Option<egui::Id>>(restore_id));
+        ctx.data_mut(|d| d.remove_temp::<bool>(focus_id));
+        app.autoruns.pending_delete = None;
+    }
+    if confirm && !cancel {
+        delete_entry(app, ctx, &entry);
+    }
+}
+
+/// Whether "Jump to entry…" has a registry key, folder/file, or Task
+/// Scheduler destination for this entry.
+fn can_jump_to_entry(entry: &AutorunEntry) -> bool {
+    if entry.id.starts_with("wmi:") {
+        return false;
+    }
+    if entry.id.starts_with("scheduled_task:")
+        || entry.id.starts_with("profile:")
+        || entry.id.starts_with("logon:")
+    {
+        return true;
+    }
+    let loc = entry.location.trim();
+    loc.starts_with("HKLM\\")
+        || loc.starts_with("HKCU\\")
+        || loc.starts_with("HKCR\\")
+        || loc.starts_with("HKU\\")
+        || loc.starts_with("HKCC\\")
+}
+
+fn jump_to_entry(app: &mut TaskManApp, ctx: &egui::Context, entry: &AutorunEntry) {
+    if !can_jump_to_entry(entry) {
+        return;
+    }
+    let id = entry.id.clone();
+    let location = entry.location.clone();
+    let actions = app.actions.clone();
+    app.run_shell_action(ctx, move || actions.jump_to_autorun_entry(&id, &location));
+}
+
 fn header(app: &mut TaskManApp, ui: &mut egui::Ui, pal: &theme::Palette) {
     let selected = app.autoruns.rows.as_ref().and_then(|rows| {
         let id = app.autoruns.selected.as_deref()?;
@@ -814,6 +969,12 @@ fn header(app: &mut TaskManApp, ui: &mut egui::Ui, pal: &theme::Palette) {
             .as_ref()
             .is_some_and(|e| switch_refusal(e).is_none());
     let why = selected.as_ref().and_then(switch_refusal).map(i18n::tr);
+    let can_delete = app.actions.capabilities().startup_toggle
+        && selected
+            .as_ref()
+            .is_some_and(|e| delete_refusal(e).is_none());
+    let why_delete = selected.as_ref().and_then(delete_refusal).map(i18n::tr);
+    let can_jump = selected.as_ref().is_some_and(can_jump_to_entry);
     let has_path = selected.as_ref().is_some_and(|e| e.path.is_some());
     crate::app_ui::tab_header(
         app,
@@ -841,6 +1002,27 @@ fn header(app: &mut TaskManApp, ui: &mut egui::Ui, pal: &theme::Palette) {
                 {
                     toggle(app, ui.ctx(), entry);
                 }
+            }
+            if crate::app_ui::header_cmd_button_why(
+                ui,
+                pal,
+                Icon::Trash,
+                i18n::tr(K::DeleteCmd),
+                can_delete,
+                why_delete,
+            ) && let Some(entry) = &selected
+            {
+                request_delete(app, entry);
+            }
+            if crate::app_ui::header_cmd_button(
+                ui,
+                pal,
+                Icon::OpenExternal,
+                i18n::tr(K::JumpToEntry),
+                can_jump,
+            ) && let Some(entry) = &selected
+            {
+                jump_to_entry(app, ui.ctx(), entry);
             }
             if crate::app_ui::header_cmd_button(
                 ui,
@@ -1420,6 +1602,8 @@ fn group_row(
 /// What a click in an entry's context menu asks for.
 enum RowAction {
     Toggle,
+    Delete,
+    JumpToEntry(String, String),
     OpenLocation(String),
     Properties(String),
     Search(String),
@@ -1597,7 +1781,24 @@ fn entry_menu(ui: &mut egui::Ui, e: &AutorunEntry, can_toggle: bool) -> Option<R
     if let Some(why) = refusal {
         item.on_hover_text(i18n::tr(why));
     }
+    let del_refusal = delete_refusal(e);
+    let del_item = menu::item_enabled(
+        ui,
+        i18n::tr(K::DeleteCmd),
+        can_toggle && del_refusal.is_none(),
+    );
+    if del_item.clicked() {
+        action = Some(RowAction::Delete);
+    }
+    if let Some(why) = del_refusal {
+        del_item.on_hover_text(i18n::tr(why));
+    }
     menu::separator(ui);
+    let jump_resp = menu::item_enabled(ui, i18n::tr(K::JumpToEntry), can_jump_to_entry(e))
+        .on_hover_text(i18n::tr(K::JumpToEntryTip));
+    if jump_resp.clicked() {
+        action = Some(RowAction::JumpToEntry(e.id.clone(), e.location.clone()));
+    }
     let path = e.path.as_deref();
     if menu::item_enabled(ui, i18n::tr(K::OpenFileLocation), path.is_some()).clicked() {
         action = path.map(|p| RowAction::OpenLocation(p.to_owned()));
@@ -1960,15 +2161,36 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
     let row_h = app.row_height(TABLE_ID);
     let rows = &view.rows;
     keyboard(&mut app.autoruns, &ctx, rows, &entries, dialog_open, row_h);
-    let space = search::row_action_gate(&ctx, dialog_open)
+    let key_gate = search::row_action_gate(&ctx, dialog_open)
         && !tablekit::header_has_focus(&ctx, TABLE_ID)
-        && !ctx.any_popup_open()
-        && ctx.input(|i| !i.modifiers.any() && i.key_pressed(egui::Key::Space));
+        && !ctx.any_popup_open();
+    let space = key_gate && ctx.input(|i| !i.modifiers.any() && i.key_pressed(egui::Key::Space));
     if space
         && let Some(id) = app.autoruns.selected.as_deref()
         && let Some(entry) = entries.iter().find(|e| e.id == id)
     {
         toggle(app, &ctx, entry);
+    }
+    let delete_key =
+        key_gate && ctx.input(|i| !i.modifiers.any() && i.key_pressed(egui::Key::Delete));
+    if delete_key
+        && let Some(id) = app.autoruns.selected.as_deref()
+        && let Some(entry) = entries.iter().find(|e| e.id == id)
+    {
+        request_delete(app, entry);
+    }
+    let jump_key = key_gate
+        && ctx.input(|i| {
+            i.modifiers.command
+                && !i.modifiers.shift
+                && !i.modifiers.alt
+                && i.key_pressed(egui::Key::J)
+        });
+    if jump_key
+        && let Some(id) = app.autoruns.selected.as_deref()
+        && let Some(entry) = entries.iter().find(|e| e.id == id)
+    {
+        jump_to_entry(app, &ctx, entry);
     }
     let focus_row = tablekit::take_row_scroll(&ctx, TABLE_ID).and_then(|wanted| {
         rows.iter().position(|row| {
@@ -2092,6 +2314,10 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
         let actions = app.actions.clone();
         match action {
             RowAction::Toggle => toggle(app, &ctx, &entries[i]),
+            RowAction::Delete => request_delete(app, &entries[i]),
+            RowAction::JumpToEntry(id, location) => {
+                app.run_shell_action(&ctx, move || actions.jump_to_autorun_entry(&id, &location));
+            }
             RowAction::OpenLocation(path) => {
                 app.run_shell_action(&ctx, move || actions.open_file_location(&path));
             }

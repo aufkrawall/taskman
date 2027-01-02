@@ -2647,6 +2647,18 @@ pub fn open_url(url: &str) -> Result<()> {
     shell_execute(url, None, false)
 }
 
+/// Launch Registry Editor (`regedit.exe -m`) so it opens at `LastKey`.
+/// `-m` forces a fresh instance even when Regedit is already running, so the
+/// updated `LastKey` always takes effect.
+pub fn open_regedit() -> Result<()> {
+    shell_execute("regedit.exe", Some("-m"), false)
+}
+
+/// Launch the Windows Task Scheduler MMC snap-in (`taskschd.msc`).
+pub fn open_task_scheduler() -> Result<()> {
+    shell_execute("taskschd.msc", None, false)
+}
+
 /// Flags for `MINIDUMP_TYPE` matching the tiers offered by System Informer / Process Hacker:
 ///
 /// * Minimal: thread information and data segments (smallest dump).

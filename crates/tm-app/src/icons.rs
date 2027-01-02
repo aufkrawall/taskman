@@ -43,6 +43,8 @@ pub enum Icon {
     Hierarchy,
     /// Kernel drivers / hardware modules chip icon.
     Drivers,
+    /// Trash bin icon for permanent deletion actions.
+    Trash,
 }
 
 /// Draw an icon centered in `rect`, stroked with `color`.
@@ -368,6 +370,18 @@ pub fn draw(ui: &egui::Ui, icon: Icon, rect: Rect, color: Color32) {
                 line(p(-8.5, offset), p(-5.0, offset));
                 line(p(5.0, offset), p(8.5, offset));
             }
+        }
+        Icon::Trash => {
+            // Lid bar + handle, bin outline, and two inner vertical ribs.
+            line(p(-7.0, -5.0), p(7.0, -5.0));
+            line(p(-3.0, -5.0), p(-2.2, -7.5));
+            line(p(-2.2, -7.5), p(2.2, -7.5));
+            line(p(2.2, -7.5), p(3.0, -5.0));
+            line(p(-5.2, -5.0), p(-4.4, 7.2));
+            line(p(-4.4, 7.2), p(4.4, 7.2));
+            line(p(4.4, 7.2), p(5.2, -5.0));
+            line(p(-1.8, -2.0), p(-1.5, 4.5));
+            line(p(1.8, -2.0), p(1.5, 4.5));
         }
     }
 }

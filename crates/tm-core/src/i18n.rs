@@ -1282,6 +1282,26 @@ keys! {
         "\"{}\" wirklich deaktivieren? Ab dem nächsten Start können Geräte, das Netzwerk oder die Anmeldung ausfallen. Der Eintrag lässt sich hier wieder aktivieren, solange Windows startet.",
         "Really disable \"{}\"? Devices, the network or the sign-in may fail from the next start on. You can enable it here again as long as Windows starts."
     ],
+    DeleteCmd => ["Löschen", "Delete"],
+    DeletedWord => ["Gelöscht", "Deleted"],
+    AutorunsWhyCannotDelete => [
+        "Dieser Eintrag kann hier nur deaktiviert, nicht gelöscht werden",
+        "This entry can only be disabled here, not deleted"
+    ],
+    AutorunsDeleteTitle => ["Autorun-Eintrag löschen", "Delete autorun entry"],
+    AutorunsDeleteConfirm => [
+        "\"{}\" wirklich dauerhaft entfernen?\n\nSpeicherort: {}\n\nDie Autostart-Registrierung wird entfernt (die eigentliche Programmdatei bleibt erhalten). Dieser Vorgang lässt sich hier nicht rückgängig machen.",
+        "Really permanently delete \"{}\"?\n\nLocation: {}\n\nThis removes the autostart registration (the executable file itself is kept). This action cannot be undone here."
+    ],
+    AutorunsDeleteRiskyConfirm => [
+        "\"{}\" wirklich dauerhaft entfernen?\n\nSpeicherort: {}\n\nWarnung: Ab dem nächsten Start können Geräte, das Netzwerk oder die Anmeldung ausfallen. Dieser Vorgang lässt sich hier nicht rückgängig machen.",
+        "Really permanently delete \"{}\"?\n\nLocation: {}\n\nWarning: devices, the network or the sign-in may fail from the next start on. This action cannot be undone here."
+    ],
+    JumpToEntry => ["Zum Eintrag springen…", "Jump to entry…"],
+    JumpToEntryTip => [
+        "Öffnet den Registrierungsschlüssel in Regedit (bzw. den Ordner oder die Aufgabenplanung)",
+        "Opens the registry key in Regedit (or the folder / Task Scheduler)"
+    ],
     AutorunsAllCategories => ["Alle Kategorien", "All categories"],
     AutorunsCategoryLogon => ["Anmeldung (Run-Keys, Autostart-Ordner)", "Logon (Run keys, Startup folders)"],
     AutorunsCategoryWinlogon => ["Winlogon", "Winlogon"],

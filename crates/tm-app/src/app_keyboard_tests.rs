@@ -592,9 +592,12 @@ fn every_page_tabs_through_visible_stops_without_losing_focus() {
 /// Enter opens the entry's menu, whose first command switches a logon entry.
 #[test]
 fn the_advanced_startup_view_works_from_the_keyboard() {
-    /// [`FullActions`] that remembers what was switched.
+    /// [`FullActions`] that remembers what was switched or deleted.
     #[derive(Default)]
-    struct Switches(std::sync::Mutex<Vec<(String, bool)>>);
+    struct Switches {
+        toggled: std::sync::Mutex<Vec<(String, bool)>>,
+        deleted: std::sync::Mutex<Vec<String>>,
+    }
 
     impl PlatformActions for Switches {
         fn capabilities(&self) -> Capabilities {
@@ -609,7 +612,12 @@ fn the_advanced_startup_view_works_from_the_keyboard() {
         }
 
         fn set_autorun_enabled(&self, id: &str, enabled: bool) -> tm_core::error::Result<()> {
-            self.0.lock().unwrap().push((id.into(), enabled));
+            self.toggled.lock().unwrap().push((id.into(), enabled));
+            Ok(())
+        }
+
+        fn delete_autorun(&self, id: &str) -> tm_core::error::Result<()> {
+            self.deleted.lock().unwrap().push(id.into());
             Ok(())
         }
     }
@@ -651,7 +659,7 @@ fn the_advanced_startup_view_works_from_the_keyboard() {
     assert_eq!(harness.label(), i18n::tr(i18n::K::DisableCmd));
     harness.press(Key::Enter);
     harness.wait_for("the switched entry", |_| {
-        *switches.0.lock().unwrap() == [("logon:Alpha".to_string(), false)]
+        *switches.toggled.lock().unwrap() == [("logon:Alpha".to_string(), false)]
     });
 
     // Space is the checkbox. A driver asks first, and Cancel has the keyboard.
@@ -661,18 +669,33 @@ fn the_advanced_startup_view_works_from_the_keyboard() {
     assert!(harness.app.autoruns.pending_disable.is_some());
     harness.press(Key::Enter);
     assert!(harness.app.autoruns.pending_disable.is_none());
-    assert_eq!(switches.0.lock().unwrap().len(), 1, "cancelled");
+    assert_eq!(switches.toggled.lock().unwrap().len(), 1, "cancelled");
     harness.press(Key::Space);
     harness.press(Key::Tab);
     harness.press(Key::Enter);
     harness.wait_for("the confirmed driver", |_| {
-        switches.0.lock().unwrap().last() == Some(&("driver:Delta".to_string(), false))
+        switches.toggled.lock().unwrap().last() == Some(&("driver:Delta".to_string(), false))
     });
     harness.press(Key::Home);
     harness.press(Key::ArrowDown);
     assert_eq!(selected(&harness), "logon:Alpha");
     harness.press(Key::Space);
-    harness.wait_for("the checkbox", |_| switches.0.lock().unwrap().len() == 3);
+    harness.wait_for("the checkbox", |_| {
+        switches.toggled.lock().unwrap().len() == 3
+    });
+
+    // Delete always asks first, with Cancel holding the default focus.
+    harness.press(Key::Delete);
+    assert!(harness.app.autoruns.pending_delete.is_some());
+    harness.press(Key::Enter);
+    assert!(harness.app.autoruns.pending_delete.is_none());
+    assert!(switches.deleted.lock().unwrap().is_empty(), "cancelled");
+    harness.press(Key::Delete);
+    harness.press(Key::Tab);
+    harness.press(Key::Enter);
+    harness.wait_for("the deleted entry", |_| {
+        *switches.deleted.lock().unwrap() == ["logon:Alpha".to_string()]
+    });
 }
 
 /// The category strip is one Tab stop; the arrows choose the category.

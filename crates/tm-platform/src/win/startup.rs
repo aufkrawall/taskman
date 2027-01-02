@@ -402,6 +402,173 @@ pub fn set_startup_enabled(item_id: &str, _location: &str, enabled: bool) -> Res
     Err(TmError::platform("startup", "malformed item id"))
 }
 
+/// Permanently delete a registry Run-key entry or Startup-folder shortcut
+/// (removing both the active copy and any `AutorunsDisabled` backup, plus its
+/// `StartupApproved` state). Packaged Store app tasks cannot be deleted here.
+pub fn delete_startup_item(item_id: &str) -> Result<()> {
+    if let Some(rest) = item_id.strip_prefix("reg:") {
+        return delete_reg_startup(rest);
+    }
+    if let Some(rest) = item_id.strip_prefix("folder:") {
+        return delete_folder_startup(rest);
+    }
+    if item_id.starts_with("package:") {
+        return Err(TmError::platform(
+            "startup",
+            "packaged app startup tasks can only be disabled, not deleted",
+        ));
+    }
+    Err(TmError::platform("startup", "malformed item id"))
+}
+
+fn delete_reg_startup(rest: &str) -> Result<()> {
+    let Some((label, value_name)) = rest.split_once(':') else {
+        return Err(TmError::platform("startup", "malformed item id"));
+    };
+    let loc = LOCATIONS
+        .iter()
+        .find(|l| l.label == label)
+        .ok_or_else(|| TmError::platform("startup", "unknown location"))?;
+    let mut removed = false;
+    for path in [
+        loc.subkey.to_string(),
+        format!(r"{}\{DISABLED}", loc.subkey),
+    ] {
+        if let Ok(key) = loc.hive.options().read().write().open(&path)
+            && key.get_value(value_name).is_ok()
+        {
+            registry::remove_value(&key, value_name)
+                .map_err(|error| TmError::platform("RegDeleteValueW", error.to_string()))?;
+            removed = true;
+        }
+    }
+    let approved_path = format!(r"{APPROVED_KEY}\{}", loc.approved_subkey);
+    if let Ok(key) = loc.hive.options().read().write().open(&approved_path) {
+        let _ = registry::remove_value(&key, value_name);
+    }
+    if !removed {
+        return Err(TmError::platform(
+            "startup",
+            "startup entry no longer exists",
+        ));
+    }
+    tracing::info!(item = value_name, location = label, "startup item deleted");
+    Ok(())
+}
+
+fn delete_folder_startup(rest: &str) -> Result<()> {
+    let Some((scope_str, tail)) = rest.split_once(':') else {
+        return Err(TmError::platform("startup", "malformed folder id"));
+    };
+    let scope = match scope_str {
+        "user" => FolderScope::User,
+        "common" => FolderScope::Common,
+        _ => return Err(TmError::platform("startup", "unknown folder scope")),
+    };
+    let file_name = tail.rsplit('\\').next().unwrap_or_default();
+    if file_name.is_empty() || file_name == ".." || file_name.contains(['/', ':']) {
+        return Err(TmError::platform("startup", "folder id without file name"));
+    }
+    let folder = startup_folder(scope)
+        .ok_or_else(|| TmError::platform("startup", "startup folder unavailable"))?;
+    let live = std::path::Path::new(&folder).join(file_name);
+    let disabled = live.with_file_name(DISABLED).join(file_name);
+    let mut removed = false;
+    for path in [&live, &disabled] {
+        if path.is_file() {
+            std::fs::remove_file(path)
+                .map_err(|error| TmError::platform("delete startup file", error.to_string()))?;
+            removed = true;
+        }
+    }
+    let hive = match scope {
+        FolderScope::Common => LOCAL_MACHINE,
+        FolderScope::User => CURRENT_USER,
+    };
+    if let Ok(key) = hive
+        .options()
+        .read()
+        .write()
+        .open(format!(r"{APPROVED_KEY}\StartupFolder"))
+    {
+        let _ = registry::remove_value(&key, file_name);
+    }
+    if !removed {
+        return Err(TmError::platform(
+            "startup",
+            "startup file no longer exists",
+        ));
+    }
+    tracing::info!(file = file_name, scope = scope_str, "startup file deleted");
+    Ok(())
+}
+
+/// Resolve where a Logon startup item lives so "Jump to entry" can open
+/// Regedit or Explorer directly at it. Returns `(is_registry, path)`.
+pub(crate) fn jump_target(item_id: &str) -> Option<(bool, String)> {
+    if let Some(rest) = item_id.strip_prefix("reg:") {
+        let (label, value_name) = rest.split_once(':')?;
+        let loc = LOCATIONS.iter().find(|l| l.label == label)?;
+        let hive_name = if std::ptr::eq(loc.hive, CURRENT_USER) {
+            "HKEY_CURRENT_USER"
+        } else {
+            "HKEY_LOCAL_MACHINE"
+        };
+        let has_live = loc
+            .hive
+            .open(loc.subkey)
+            .and_then(|k| k.get_value(value_name))
+            .is_ok();
+        let disabled_subkey = format!(r"{}\{DISABLED}", loc.subkey);
+        let subkey = if !has_live
+            && loc
+                .hive
+                .open(&disabled_subkey)
+                .and_then(|k| k.get_value(value_name))
+                .is_ok()
+        {
+            disabled_subkey
+        } else {
+            loc.subkey.to_string()
+        };
+        return Some((true, format!(r"{hive_name}\{subkey}")));
+    }
+    if let Some(rest) = item_id.strip_prefix("folder:") {
+        let (scope_str, tail) = rest.split_once(':')?;
+        let scope = match scope_str {
+            "user" => FolderScope::User,
+            "common" => FolderScope::Common,
+            _ => return None,
+        };
+        let file_name = tail.rsplit('\\').next().unwrap_or_default();
+        if file_name.is_empty() || file_name == ".." || file_name.contains(['/', ':']) {
+            return None;
+        }
+        let folder = startup_folder(scope)?;
+        let live = std::path::Path::new(&folder).join(file_name);
+        let disabled = live.with_file_name(DISABLED).join(file_name);
+        let target = if live.is_file() {
+            live
+        } else if disabled.is_file() {
+            disabled
+        } else {
+            std::path::PathBuf::from(folder)
+        };
+        return Some((false, target.to_string_lossy().to_string()));
+    }
+    if let Some(rest) = item_id.strip_prefix("package:") {
+        let (family, task) = rest.split_once('\\')?;
+        if family.is_empty() || task.is_empty() || task.contains('\\') {
+            return None;
+        }
+        return Some((
+            true,
+            format!(r"HKEY_CURRENT_USER\{PACKAGES_KEY}\{family}\{task}"),
+        ));
+    }
+    None
+}
+
 fn set_reg_startup_enabled(rest: &str, enabled: bool) -> Result<()> {
     // rest = "<label>:<value-name>"; our labels contain no ':'.
     let Some((label, value_name)) = rest.split_once(':') else {
