@@ -197,6 +197,10 @@ what the user sees; permanently pinned or re-loaded modules stay.
 
 ## Process Properties → Influences (2027-01-02)
 
+- Anti-cheat software watches for programs that open a game for its memory or threads. The checks in
+  `influence_report::EXAMINING` therefore run once per click, never on the timer, on F5 or when the page opens
+  (`only_a_click_opens_the_process` pins it). A new check that opens a process belongs in that list. The Modules and
+  Threads pages still read on their own while they are open.
 - Every check returns `Result`, and `influence_report::build` files it as finding, clean or limited. Never map an
   error to an empty list; that was the cause of the false "nothing found" lines.
 - The code patch check compares with a `SEC_IMAGE` view of the file, not with the file's bytes: Windows relocates an

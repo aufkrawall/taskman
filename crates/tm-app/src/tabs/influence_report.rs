@@ -1,9 +1,9 @@
 //! Turns the raw facts of the Influences page into findings a person can judge:
 //! sorted by how much they say, with a sentence on what each one means.
 //!
-//! Pure: facts in, report out. A check ends in exactly one of three ways - a
-//! finding, clean, or not fully checked. The facts carry a refused query as an
-//! `Err`, so it cannot turn into "nothing found".
+//! Pure: facts in, report out. A check ends in exactly one of four ways - a
+//! finding, clean, not fully checked, or not run yet. The facts carry a refused
+//! query as an `Err`, so it cannot turn into "nothing found".
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
@@ -41,6 +41,9 @@ pub struct VulkanFacts {
 /// Everything one background pass collected.
 #[derive(Debug, Clone)]
 pub struct Facts {
+    /// Whether the user had the process examined. Until then the fields behind
+    /// [`EXAMINING`] mean nothing.
+    pub examined: bool,
     /// Full path of the executable, empty when unknown.
     pub exe_path: String,
     /// The runtime that explains generated code.
@@ -63,6 +66,37 @@ pub struct Facts {
     pub appcert: Check<Vec<String>>,
     pub silent_exit: Check<Option<SilentProcessExitInfo>>,
     pub compat: Check<Vec<AppCompatLayerInfo>>,
+}
+
+impl Facts {
+    /// Nothing looked at yet.
+    pub fn none() -> Self {
+        fn no<T>() -> Check<T> {
+            Err(String::new())
+        }
+        Self {
+            examined: false,
+            exe_path: String::new(),
+            jit: None,
+            parent: None,
+            own_modules: HashSet::new(),
+            modules: no(),
+            memory: no(),
+            threads: no(),
+            debugger: no(),
+            breakpoints: no(),
+            patches: no(),
+            handles: no(),
+            overlays: no(),
+            vulkan: no(),
+            environment: no(),
+            ifeo: no(),
+            appinit: no(),
+            appcert: no(),
+            silent_exit: no(),
+            compat: no(),
+        }
+    }
 }
 
 /// How much a finding says, most first.
@@ -108,6 +142,8 @@ pub struct Report {
     pub clean: Vec<&'static str>,
     /// Checks that could not run, or only in part, and why.
     pub limited: Vec<(&'static str, String)>,
+    /// Checks that wait for the user, see [`EXAMINING`].
+    pub waiting: Vec<&'static str>,
 }
 
 impl Report {
@@ -129,6 +165,7 @@ impl Report {
         match self.worst() {
             Some(Severity::High) => counted(K::InfluencesVerdictHigh, Severity::High),
             Some(Severity::Review) => counted(K::InfluencesVerdictReview, Severity::Review),
+            _ if !self.waiting.is_empty() => i18n::tr(K::InfluencesVerdictWaiting).to_string(),
             _ if !self.limited.is_empty() => i18n::tr(K::InfluencesVerdictLimited).to_string(),
             Some(Severity::Info) => counted(K::InfluencesVerdictInfo, Severity::Info),
             None => i18n::tr(K::InfluencesVerdictNone).to_string(),
@@ -164,10 +201,15 @@ impl Report {
                     .map(|(check, why)| format!("- {check}: {why}")),
             );
         }
-        if !self.clean.is_empty() {
-            lines.push(String::new());
-            lines.push(format!("## {}", i18n::tr(K::InfluencesGroupClean)));
-            lines.extend(self.clean.iter().map(|check| format!("- {check}")));
+        for (heading, checks) in [
+            (K::InfluencesGroupWaiting, &self.waiting),
+            (K::InfluencesGroupClean, &self.clean),
+        ] {
+            if !checks.is_empty() {
+                lines.push(String::new());
+                lines.push(format!("## {}", i18n::tr(heading)));
+                lines.extend(checks.iter().map(|check| format!("- {check}")));
+            }
         }
         lines.push(String::new());
         lines.join("\n")
@@ -181,8 +223,22 @@ pub const GROUPS: [(Severity, K); 3] = [
     (Severity::Info, K::InfluencesGroupInfo),
 ];
 
-/// Every check, in the order [`build`] runs them: what the page lists while the
-/// first answers are pending.
+/// The checks that open the process, or other programs, for their memory,
+/// modules, threads or handles. Anti-cheat software watches for that, so they
+/// run only when the user asks for them.
+pub const EXAMINING: [K; 9] = [
+    K::InfluencesCheckDebugger,
+    K::InfluencesCheckMemory,
+    K::InfluencesCheckThreads,
+    K::InfluencesCheckPatches,
+    K::InfluencesCheckBreakpoints,
+    K::InfluencesCheckHandles,
+    K::InfluencesCheckModules,
+    K::InfluencesCheckVulkan,
+    K::InfluencesCheckEnvironment,
+];
+
+/// Every check, in the order [`build`] runs them.
 pub const CHECKS: [K; 14] = [
     K::InfluencesCheckDebugger,
     K::InfluencesCheckMemory,
@@ -239,6 +295,7 @@ fn hex(value: u64) -> String {
 /// Collects findings and files every check under exactly one outcome.
 #[derive(Default)]
 struct Builder {
+    examined: bool,
     report: Report,
 }
 
@@ -251,8 +308,10 @@ impl Builder {
         facts: &Check<T>,
         build: impl FnOnce(&T, &mut Vec<Finding>) -> Vec<String>,
     ) {
+        let waits = !self.examined && EXAMINING.contains(&name);
         let name = i18n::tr(name);
         match facts {
+            _ if waits => self.report.waiting.push(name),
             Err(error) => self.report.limited.push((name, error.clone())),
             Ok(facts) => {
                 let mut found = Vec::new();
@@ -285,7 +344,10 @@ fn finding(
 }
 
 pub fn build(facts: &Facts) -> Report {
-    let mut builder = Builder::default();
+    let mut builder = Builder {
+        examined: facts.examined,
+        ..Default::default()
+    };
     builder.check(K::InfluencesCheckDebugger, &facts.debugger, debugger);
     builder.check(K::InfluencesCheckMemory, &facts.memory, |scan, found| {
         memory(facts, scan, found)
@@ -1047,6 +1109,7 @@ mod tests {
 
     fn quiet() -> Facts {
         Facts {
+            examined: true,
             exe_path: r"C:\Apps\App\app.exe".into(),
             jit: None,
             parent: None,
@@ -1129,6 +1192,25 @@ mod tests {
         assert_eq!(report.limited.len(), CHECKS.len());
         assert_eq!(report.verdict(), i18n::tr(K::InfluencesVerdictLimited));
         assert!(report.to_text("app").contains("access denied"));
+    }
+
+    /// What nobody looked at is neither clean nor refused, and the page does not
+    /// claim that there are no influences.
+    #[test]
+    fn checks_that_wait_for_the_user_are_reported_as_such() {
+        let report = build(&Facts {
+            examined: false,
+            ..quiet()
+        });
+        assert_eq!(report.waiting, EXAMINING.map(i18n::tr));
+        assert_eq!(report.clean.len(), CHECKS.len() - EXAMINING.len());
+        assert!(report.limited.is_empty() && report.findings.is_empty());
+        assert_eq!(report.verdict(), i18n::tr(K::InfluencesVerdictWaiting));
+        assert!(
+            report
+                .to_text("app")
+                .contains(i18n::tr(K::InfluencesGroupWaiting))
+        );
     }
 
     #[test]

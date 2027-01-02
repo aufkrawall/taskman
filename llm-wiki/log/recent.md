@@ -1,3 +1,8 @@
+## 2027-01-02 - Influences: the process is examined only on a click
+
+- Decision of the user, because of games with anti-cheat. The timer refreshes only registry, overlay windows and parent;
+  the examined facts stay as they were at the click. Not tested against any anti-cheat software.
+
 ## 2027-01-02 - Influences checks through the core service (protocol v20)
 
 - Cause: the page called the probes directly, so an unelevated GUI never used the running service. They now go through

@@ -1,10 +1,12 @@
 //! Process Properties → Influences: what acts on a process from outside.
 //!
 //! Windows only: the data sources (module provenance, IFEO, Authenticode
-//! signatures, handle tables) are Windows concepts. One background pass
-//! collects everything while the page is shown, at the app's update speed
-//! (frozen while paused; F5 refreshes on demand). `influence_report` turns it
-//! into findings, and this file draws them.
+//! signatures, handle tables) are Windows concepts. While the page is shown, a
+//! background pass reads what lies outside the process (registry, windows) at
+//! the app's update speed (frozen while paused; F5 refreshes on demand). Opening
+//! the process for its memory, modules or threads can look like a cheat to
+//! anti-cheat software, so that part runs once per click and never by itself.
+//! `influence_report` turns the facts into findings, and this file draws them.
 
 use eframe::egui;
 #[cfg(target_os = "windows")]
@@ -30,15 +32,14 @@ use tm_platform::win::{influence_probes as probes, process_influences as checks}
 use crate::app::{ProcessIdentity, TaskManApp};
 #[cfg(target_os = "windows")]
 use crate::tabs::influence_report::{
-    self, Action, CHECKS, Check, Facts, Finding, GROUPS, Report, Row, Severity, ThreadStarts,
-    VulkanFacts,
+    self, Action, CHECKS, Check, EXAMINING, Facts, Finding, GROUPS, Report, Row, Severity,
+    ThreadStarts, VulkanFacts,
 };
 #[cfg(target_os = "windows")]
 use crate::tabs::inspector::{self, Poll};
 use crate::theme;
 
-/// Fastest refresh; slower update speeds slow it down, Paused stops it. One
-/// pass costs about 0.15 s, most of it the system handle table.
+/// Fastest refresh; slower update speeds slow it down, Paused stops it.
 #[cfg(target_os = "windows")]
 const REFRESH_FLOOR: Duration = Duration::from_secs(5);
 
@@ -67,14 +68,26 @@ pub enum Jump {
 struct Page {
     /// Name and path, the first lines of the copied report.
     process: String,
-    parent: Option<InfluenceParentInfo>,
+    facts: Facts,
     /// The core service helped out, so elevation would add nothing.
     service: bool,
     report: Report,
 }
 
+/// The examination of the process, which only the user starts.
+#[cfg(target_os = "windows")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Examination {
+    #[default]
+    Idle,
+    Requested,
+    Running,
+}
+
 #[derive(Default)]
 pub struct State {
+    #[cfg(target_os = "windows")]
+    examination: Examination,
     #[cfg(target_os = "windows")]
     poll: Poll<Page>,
     #[cfg(target_os = "windows")]
@@ -85,7 +98,8 @@ pub struct State {
 }
 
 impl State {
-    /// F5: query again now, whatever the update speed.
+    /// F5: query again now, whatever the update speed. It does not examine the
+    /// process; that takes the button.
     pub fn request_refresh(&mut self) {
         #[cfg(target_os = "windows")]
         self.poll.request();
@@ -97,11 +111,25 @@ pub fn tick(_: &mut State, _: &TaskManApp, _: &egui::Context, _: &ProcessIdentit
 
 #[cfg(target_os = "windows")]
 pub fn tick(state: &mut State, app: &TaskManApp, ctx: &egui::Context, identity: &ProcessIdentity) {
+    // Asked first: a pass that ends after this line leaves its result for the
+    // next frame, and no pass starts from facts that are about to be replaced.
+    let idle = !state.poll.busy();
     if let Some(result) = state.poll.take() {
         inspector::merge(&mut state.page, &mut state.stale, result);
+        if state.examination == Examination::Running {
+            state.examination = Examination::Idle;
+        }
     }
     let every = inspector::page_interval(app.shared.settings.update_speed, REFRESH_FLOOR);
-    if state.poll.due(Instant::now(), every) {
+    if idle && state.poll.due(Instant::now(), every) {
+        let examine = state.examination == Examination::Requested;
+        if examine {
+            state.examination = Examination::Running;
+        }
+        let previous = match &state.page {
+            Some(Ok(page)) => page.facts.clone(),
+            _ => Facts::none(),
+        };
         let actions = app.actions.clone();
         let identity = identity.clone();
         let process = app.latest_snapshot().and_then(|snapshot| {
@@ -110,11 +138,11 @@ pub fn tick(state: &mut State, app: &TaskManApp, ctx: &egui::Context, identity: 
         });
         state.poll.start(ctx, "tm-influences", move || {
             let (name, path) = process.unwrap_or_default();
-            let facts = collect(&*actions, &identity, &name, path);
+            let facts = collect(&*actions, &identity, &name, path, previous, examine);
             Ok(Page {
                 process: format!("{name} (PID {})\n{}", identity.pid, facts.exe_path),
                 report: influence_report::build(&facts),
-                parent: facts.parent,
+                facts,
                 service: matches!(
                     actions.core_service_state(),
                     CoreServiceState::Running { .. }
@@ -148,26 +176,88 @@ macro_rules! probe {
     };
 }
 
+/// Refresh `previous`; with `examine`, open the process as well.
 #[cfg(target_os = "windows")]
 fn collect(
     actions: &dyn PlatformActions,
     identity: &ProcessIdentity,
     name: &str,
     exe_path: Option<PathBuf>,
+    previous: Facts,
+    examine: bool,
+) -> Facts {
+    let exe_path = exe_path.filter(|path| path.is_absolute()).map_or_else(
+        || previous.exe_path.clone(),
+        |path| path.to_string_lossy().into_owned(),
+    );
+    let facts = look_around(actions, identity, name, exe_path, previous);
+    if !examine {
+        return facts;
+    }
+    let path_known = !facts.exe_path.is_empty();
+    let facts = examine_process(actions, identity, facts);
+    if path_known || facts.exe_path.is_empty() {
+        return facts;
+    }
+    // The module list named the executable: now its registry entries are found.
+    look_around(actions, identity, name, facts.exe_path.clone(), facts)
+}
+
+/// The checks that need nothing from inside the process.
+#[cfg(target_os = "windows")]
+fn look_around(
+    actions: &dyn PlatformActions,
+    identity: &ProcessIdentity,
+    name: &str,
+    exe_path: String,
+    previous: Facts,
+) -> Facts {
+    let (pid, start) = (identity.pid, identity.start_epoch_s);
+    let known_path = (!exe_path.is_empty()).then_some(exe_path.as_str());
+    Facts {
+        parent: actions
+            .process_security_info_checked(pid, start)
+            .ok()
+            .and_then(|security| security.parent)
+            .map(|parent| InfluenceParentInfo {
+                pid: parent.pid,
+                name: parent.name.unwrap_or_default(),
+                path: parent.path,
+            }),
+        overlays: text(checks::scan_overlay_windows(pid)),
+        ifeo: text(checks::read_ifeo_entry(name, known_path)),
+        appinit: text(checks::read_appinit_config(
+            checks::is_wow64(pid).unwrap_or(false),
+        )),
+        appcert: text(checks::read_appcert_dlls()),
+        silent_exit: text(checks::read_silent_process_exit(name)),
+        compat: known_path
+            .ok_or_else(|| i18n::tr(K::InfluencesPathUnknown).to_string())
+            .and_then(|path| text(checks::read_appcompat_layers(path))),
+        exe_path,
+        ..previous
+    }
+}
+
+/// The checks that open the process for its memory, modules and threads.
+#[cfg(target_os = "windows")]
+fn examine_process(
+    actions: &dyn PlatformActions,
+    identity: &ProcessIdentity,
+    facts: Facts,
 ) -> Facts {
     let (pid, start) = (identity.pid, identity.start_epoch_s);
     let wow64 = checks::is_wow64(pid).unwrap_or(false);
     let threads = text(actions.list_process_threads(pid, start)).map(|list| list.threads);
     let modules = text(actions.list_process_modules(pid, start));
     // The loader lists the executable first.
-    let exe_path = exe_path
-        .or_else(|| {
-            let first = modules.as_ref().ok()?.first()?;
-            Some(PathBuf::from(&first.path))
-        })
-        .filter(|path| path.is_absolute())
-        .unwrap_or_default();
-    let exe_text = exe_path.to_string_lossy().into_owned();
+    let exe_text = match modules.as_ref().ok().and_then(|modules| modules.first()) {
+        Some(first) if facts.exe_path.is_empty() && Path::new(&first.path).is_absolute() => {
+            first.path.clone()
+        }
+        _ => facts.exe_path.clone(),
+    };
+    let exe_path = PathBuf::from(&exe_text);
     let known_path = || {
         if exe_text.is_empty() {
             Err(i18n::tr(K::InfluencesPathUnknown).to_string())
@@ -175,12 +265,7 @@ fn collect(
             Ok(())
         }
     };
-
-    let ifeo = text(checks::read_ifeo_entry(
-        name,
-        (!exe_text.is_empty()).then_some(exe_text.as_str()),
-    ));
-    let appinit = text(checks::read_appinit_config(wow64));
+    let (ifeo, appinit) = (&facts.ifeo, &facts.appinit);
 
     let (memory, thread_starts, modules) =
         scan_memory(actions, identity, modules, threads.as_ref());
@@ -240,19 +325,11 @@ fn collect(
     });
 
     Facts {
+        examined: true,
         jit: modules
             .as_ref()
             .ok()
             .and_then(|modules| probes::jit_runtime(modules, &exe_path)),
-        parent: actions
-            .process_security_info_checked(pid, start)
-            .ok()
-            .and_then(|security| security.parent)
-            .map(|parent| InfluenceParentInfo {
-                pid: parent.pid,
-                name: parent.name.unwrap_or_default(),
-                path: parent.path,
-            }),
         own_modules,
         modules: foreign,
         memory,
@@ -261,15 +338,10 @@ fn collect(
         breakpoints: probe!(actions, identity, Breakpoints),
         patches: probe!(actions, identity, CodePatches),
         handles: probe!(actions, identity, Handles),
-        overlays: text(checks::scan_overlay_windows(pid)),
         vulkan: listed.and_then(|modules| vulkan_layers(wow64, &modules)),
         environment: probe!(actions, identity, Environment),
-        ifeo,
-        appinit,
-        appcert: text(checks::read_appcert_dlls()),
-        silent_exit: text(checks::read_silent_process_exit(name)),
-        compat: known_path().and_then(|()| text(checks::read_appcompat_layers(&exe_text))),
         exe_path: exe_text,
+        ..facts
     }
 }
 
@@ -411,7 +483,9 @@ pub fn show(
 ) -> Option<Jump> {
     let page = match &state.page {
         None => {
-            pending(ui, pal);
+            if pending(ui, state.examination, pal) {
+                request_examination(ui, &mut state.examination, &mut state.poll);
+            }
             return None;
         }
         Some(Err(error)) => {
@@ -427,6 +501,10 @@ pub fn show(
     let mut action = None;
 
     verdict(app, ui, page, pal);
+    ui.add_space(8.0);
+    if examine_card(ui, page.facts.examined, state.examination, pal) {
+        request_examination(ui, &mut state.examination, &mut state.poll);
+    }
     for (severity, heading) in GROUPS {
         let findings: Vec<&Finding> = report
             .findings
@@ -479,7 +557,20 @@ pub fn show(
             }
         });
     }
-    if let Some(parent) = &page.parent {
+    if !report.waiting.is_empty() {
+        ui.add_space(8.0);
+        let title = format!(
+            "{} ({})",
+            i18n::tr(K::InfluencesGroupWaiting),
+            report.waiting.len()
+        );
+        group(ui, "waiting", &title, pal.text, |ui| {
+            for check in &report.waiting {
+                ui.label(*check);
+            }
+        });
+    }
+    if let Some(parent) = &page.facts.parent {
         ui.add_space(10.0);
         ui.separator();
         let mut row = Row {
@@ -541,7 +632,7 @@ fn verdict(app: &TaskManApp, ui: &mut egui::Ui, page: &Page, pal: &theme::Palett
     let report = &page.report;
     let color = match report.worst() {
         Some(severity @ (Severity::High | Severity::Review)) => severity_color(severity, pal),
-        _ if !report.limited.is_empty() => pal.text_dim,
+        _ if !report.limited.is_empty() || !report.waiting.is_empty() => pal.text_dim,
         _ => pal.ok_green,
     };
     card(ui, color, pal, |ui| {
@@ -572,10 +663,63 @@ fn verdict(app: &TaskManApp, ui: &mut egui::Ui, page: &Page, pal: &theme::Palett
     });
 }
 
-/// The page before its first answers: the same verdict card and every check by
-/// name, so that it opens at its full size instead of as a single line.
 #[cfg(target_os = "windows")]
-fn pending(ui: &mut egui::Ui, pal: &theme::Palette) {
+fn request_examination(ui: &egui::Ui, examination: &mut Examination, poll: &mut Poll<Page>) {
+    *examination = Examination::Requested;
+    poll.request();
+    ui.ctx().request_repaint();
+}
+
+/// What examining the process means, and the button for it. Returns whether the
+/// user asked for it. The button stays enabled and in its place while the
+/// examination runs, so that it keeps the keyboard focus.
+#[cfg(target_os = "windows")]
+fn examine_card(
+    ui: &mut egui::Ui,
+    examined: bool,
+    examination: Examination,
+    pal: &theme::Palette,
+) -> bool {
+    let running = examination != Examination::Idle;
+    let (title, text, button) = if examined {
+        (
+            K::InfluencesExamineDone,
+            K::InfluencesExamineDoneText,
+            K::InfluencesExamineAgain,
+        )
+    } else {
+        (
+            K::InfluencesExamineTitle,
+            K::InfluencesExamineText,
+            K::InfluencesExamineButton,
+        )
+    };
+    let title = if running {
+        K::InfluencesCollecting
+    } else {
+        title
+    };
+    let edge = if examined { pal.stroke } else { pal.accent };
+    let mut clicked = false;
+    card(ui, edge, pal, |ui| {
+        ui.add(egui::Label::new(egui::RichText::new(i18n::tr(title)).strong()).wrap());
+        ui.add(egui::Label::new(egui::RichText::new(i18n::tr(text)).color(pal.text_dim)).wrap());
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            clicked = ui.button(i18n::tr(button)).clicked() && !running;
+            if running {
+                ui.spinner();
+            }
+        });
+    });
+    clicked
+}
+
+/// The page before its first answers: the same cards and the running checks by
+/// name, so that it opens at its full size instead of as a single line. Returns
+/// whether the user asked for the examination.
+#[cfg(target_os = "windows")]
+fn pending(ui: &mut egui::Ui, examination: Examination, pal: &theme::Palette) -> bool {
     card(ui, pal.text_dim, pal, |ui| {
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
@@ -591,20 +735,26 @@ fn pending(ui: &mut egui::Ui, pal: &theme::Palette) {
         });
     });
     ui.add_space(8.0);
+    let clicked = examine_card(ui, false, examination, pal);
+    ui.add_space(8.0);
     ui.label(
         egui::RichText::new(format!(
             "{} ({})",
             i18n::tr(K::InfluencesGroupPending),
-            CHECKS.len()
+            CHECKS.len() - EXAMINING.len()
         ))
         .strong(),
     );
     for check in CHECKS {
+        if EXAMINING.contains(&check) {
+            continue;
+        }
         ui.add_space(4.0);
         card(ui, pal.stroke, pal, |ui| {
             ui.label(egui::RichText::new(i18n::tr(check)).color(pal.text_dim));
         });
     }
+    clicked
 }
 
 /// A surface with a coloured edge on the left.
@@ -793,7 +943,7 @@ mod tests {
             pid: std::process::id(),
             start_epoch_s: None,
         };
-        let facts = collect(&actions, &identity, "test.exe", None);
+        let facts = collect(&actions, &identity, "test.exe", None, Facts::none(), true);
         assert!(!facts.exe_path.is_empty(), "taken from the module list");
         let report = influence_report::build(&facts);
         for (check, result) in [
@@ -813,6 +963,89 @@ mod tests {
             "{:#?}",
             report.findings
         );
+    }
+
+    /// The automatic pass must not open the process: anti-cheat software takes
+    /// that for a cheat. It keeps what an earlier examination found.
+    #[test]
+    fn only_a_click_opens_the_process() {
+        struct HandsOff;
+        impl PlatformActions for HandsOff {
+            fn list_process_threads(
+                &self,
+                _: u32,
+                _: Option<i64>,
+            ) -> Result<tm_platform::actions::ProcessThreads, tm_core::TmError> {
+                panic!("opened the threads");
+            }
+            fn list_process_modules(
+                &self,
+                _: u32,
+                _: Option<i64>,
+            ) -> Result<Vec<ProcessModule>, tm_core::TmError> {
+                panic!("read the module list");
+            }
+            fn process_influence(
+                &self,
+                _: u32,
+                _: Option<i64>,
+                probe: InfluenceProbe,
+            ) -> Result<InfluenceAnswer, tm_core::TmError> {
+                panic!("ran {probe:?}");
+            }
+        }
+        let identity = ProcessIdentity {
+            pid: std::process::id(),
+            start_epoch_s: None,
+        };
+        let facts = collect(&HandsOff, &identity, "a.exe", None, Facts::none(), false);
+        let report = influence_report::build(&facts);
+        assert_eq!(report.waiting, EXAMINING.map(i18n::tr));
+
+        let examined = Facts {
+            examined: true,
+            memory: Ok(MemoryScan {
+                truncated: true,
+                ..Default::default()
+            }),
+            ..facts
+        };
+        let facts = collect(&HandsOff, &identity, "a.exe", None, examined, false);
+        assert!(facts.examined && facts.memory.is_ok_and(|scan| scan.truncated));
+    }
+
+    /// One press of the button is one examination, and the focus stays on it.
+    #[test]
+    fn the_examination_starts_from_the_keyboard() {
+        use egui::Key::{Enter, Tab};
+        let ctx = egui::Context::default();
+        let frame = |key: Option<egui::Key>, examined, examination| {
+            let input = egui::RawInput {
+                events: key
+                    .map(|key| egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    })
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            };
+            let mut clicked = false;
+            let output = ctx.run_ui(input, |ui| {
+                clicked = examine_card(ui, examined, examination, &theme::DARK);
+            });
+            output.drop_without_applying_deltas();
+            clicked
+        };
+        assert!(!frame(None, false, Examination::Idle));
+        assert!(!frame(Some(Tab), false, Examination::Idle));
+        assert!(frame(Some(Enter), false, Examination::Idle));
+        assert!(!frame(Some(Enter), false, Examination::Running));
+        assert!(!frame(None, true, Examination::Idle));
+        assert!(frame(Some(Enter), true, Examination::Idle));
     }
 
     #[test]

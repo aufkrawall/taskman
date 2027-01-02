@@ -25,6 +25,7 @@
 
 ### Changed
 
+- **Influences tab, examination on request (Windows):** The checks that open the process or other programs for memory, modules, threads or handles now run once per click on "Examine process" instead of every few seconds, because anti-cheat software can take them for a cheat. Registry entries and overlay windows are still checked automatically. Checks that have not run are listed as such and do not count as clean.
 - **Influences tab, new layout (Windows):** The tab opens with a verdict and sorts what it found by how much it says: strong signs, worth a look, usually harmless. Every finding explains what it means and offers the next step (show the module, open the file location, show the other process). Checks without a finding and checks that could not run are listed separately, known overlays are named, and the whole report can be copied. Raw mitigation values are gone from this tab; the Security tab shows them in words.
 
 ### Fixed
