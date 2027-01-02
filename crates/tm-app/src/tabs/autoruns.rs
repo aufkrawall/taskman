@@ -104,14 +104,22 @@ enum DisplayRow {
     },
     /// Index into the scan's `Vec<AutorunEntry>`.
     Entry(usize),
+    /// Blank one-row gap separating categories on the "Everything" view.
+    /// Non-interactive and skipped by selection and keyboard navigation.
+    Spacer,
 }
 
 impl DisplayRow {
+    fn is_selectable(&self) -> bool {
+        !matches!(self, Self::Spacer)
+    }
+
     /// What the page selects the row by.
     fn key<'a>(&'a self, entries: &'a [AutorunEntry]) -> &'a str {
         match self {
             Self::GroupHeader { key, .. } => key,
             Self::Entry(i) => &entries[*i].id,
+            Self::Spacer => "",
         }
     }
 
@@ -119,6 +127,7 @@ impl DisplayRow {
         match self {
             Self::GroupHeader { label, .. } => label,
             Self::Entry(i) => &entries[*i].name,
+            Self::Spacer => "",
         }
     }
 }
@@ -267,7 +276,7 @@ impl State {
         let model = build_display_model(&entries, q, &self.options(settings), &self.collapsed);
         let mut shown = model.rows.iter().filter_map(|row| match row {
             DisplayRow::Entry(i) => Some(entries[*i].id.as_str()),
-            DisplayRow::GroupHeader { .. } => None,
+            DisplayRow::GroupHeader { .. } | DisplayRow::Spacer => None,
         });
         let first = shown.clone().next();
         let current = self.selected.as_deref();
@@ -544,6 +553,9 @@ fn build_display_model(
                         .collect();
                     if members.is_empty() {
                         continue;
+                    }
+                    if !rows.is_empty() {
+                        rows.push(DisplayRow::Spacer);
                     }
                     let key = format!("cat:{}", cat.as_str());
                     let is_collapsed = collapsed.contains(&key);
@@ -1263,6 +1275,23 @@ fn filter_row(
     stops
 }
 
+/// Move a row index across `rows`, skipping non-selectable [`DisplayRow::Spacer`] gaps.
+fn moved_selectable_row(
+    rows: &[DisplayRow],
+    current: Option<usize>,
+    nav: search::ListNav,
+    page_rows: usize,
+) -> Option<usize> {
+    let selectable: Vec<usize> = rows
+        .iter()
+        .enumerate()
+        .filter_map(|(i, row)| row.is_selectable().then_some(i))
+        .collect();
+    let cur_pos = current.and_then(|c| selectable.iter().position(|&i| i == c));
+    let next_pos = search::moved_index(selectable.len(), cur_pos, nav, page_rows)?;
+    Some(selectable[next_pos])
+}
+
 /// Move the selection, or fold a group, with the keyboard.
 fn keyboard(
     state: &mut State,
@@ -1272,13 +1301,14 @@ fn keyboard(
     dialog_open: bool,
     row_h: f32,
 ) {
-    let current = state
-        .selected
-        .as_deref()
-        .and_then(|key| rows.iter().position(|row| row.key(entries) == key));
+    let current = state.selected.as_deref().and_then(|key| {
+        rows.iter()
+            .position(|row| row.is_selectable() && row.key(entries) == key)
+    });
     if let Some(typed) = search::list_type_ahead(ctx, TABLE_ID, dialog_open) {
         let candidates = rows
             .iter()
+            .filter(|row| row.is_selectable())
             .map(|row| (row.key(entries), row.name(entries)))
             .collect::<Vec<_>>();
         let selected = current.map(|i| rows[i].key(entries));
@@ -1293,7 +1323,7 @@ fn keyboard(
     if let Some(nav) = search::list_nav(ctx, dialog_open) {
         let page_rows = tablekit::page_rows(ctx, TABLE_ID, row_h)
             .unwrap_or_else(|| (ctx.content_rect().height() / row_h).floor().max(1.0) as usize);
-        if let Some(next) = search::moved_index(rows.len(), current, nav, page_rows) {
+        if let Some(next) = moved_selectable_row(rows, current, nav, page_rows) {
             state.select(ctx, rows[next].key(entries).to_owned());
         }
         return;
@@ -1303,7 +1333,7 @@ fn keyboard(
         let first = rows
             .iter()
             .find(|row| matches!(row, DisplayRow::Entry(_)))
-            .or(rows.first());
+            .or_else(|| rows.iter().find(|row| row.is_selectable()));
         if let Some(row) = first {
             state.select(ctx, row.key(entries).to_owned());
         }
@@ -1331,7 +1361,7 @@ fn keyboard(
                 state.select(ctx, group.key(entries).to_owned());
             }
         }
-        DisplayRow::Entry(_) => {}
+        DisplayRow::Entry(_) | DisplayRow::Spacer => {}
     }
 }
 
@@ -1881,7 +1911,7 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
         let model = build_display_model(&entries, &q, &opts, &app.autoruns.collapsed);
         let prefetch = crate::app::icon_prefetch_keys(model.rows.iter().map(|r| match r {
             DisplayRow::Entry(i) => entries[*i].path.as_deref(),
-            DisplayRow::GroupHeader { .. } => None,
+            DisplayRow::GroupHeader { .. } | DisplayRow::Spacer => None,
         }));
         app.autoruns.view = ViewCache {
             key: Some(key),
@@ -1941,8 +1971,9 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
         toggle(app, &ctx, entry);
     }
     let focus_row = tablekit::take_row_scroll(&ctx, TABLE_ID).and_then(|wanted| {
-        rows.iter()
-            .position(|row| tablekit::stable_key(row.key(&entries)) == wanted)
+        rows.iter().position(|row| {
+            row.is_selectable() && tablekit::stable_key(row.key(&entries)) == wanted
+        })
     });
 
     let detail_h = if app.autoruns.details_open {
@@ -1984,6 +2015,13 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
             |ui, table, _avail, _content_w, range| {
                 for index in range {
                     let row = &rows[index];
+                    if matches!(row, DisplayRow::Spacer) {
+                        ui.allocate_exact_size(
+                            egui::vec2(table.total_width(), row_h),
+                            egui::Sense::hover(),
+                        );
+                        continue;
+                    }
                     let key = row.key(&entries);
                     let selected = app.autoruns.selected.as_deref() == Some(key);
                     let DisplayRow::Entry(i) = row else {
@@ -2325,11 +2363,25 @@ mod tests {
                 category_label(AutorunCategory::Drivers),
             ]
         );
-        // Each header is followed by its entry row.
-        assert_eq!(model.rows.len(), 6);
+        // Each header is followed by its entry row, with a 1-row visual spacer
+        // separating adjacent categories (no spacer before the first).
+        assert_eq!(model.rows.len(), 8);
         assert!(matches!(model.rows[1], DisplayRow::Entry(_)));
+        assert_eq!(model.rows[2], DisplayRow::Spacer);
+        assert!(matches!(model.rows[3], DisplayRow::GroupHeader { .. }));
+        assert_eq!(model.rows[5], DisplayRow::Spacer);
         assert_eq!(model.visible, 3);
         assert_eq!(model.total, 3);
+
+        // Keyboard navigation glides straight across category spacers.
+        assert_eq!(
+            moved_selectable_row(&model.rows, Some(1), search::ListNav::Next, 10),
+            Some(3)
+        );
+        assert_eq!(
+            moved_selectable_row(&model.rows, Some(3), search::ListNav::Previous, 10),
+            Some(1)
+        );
     }
 
     #[test]

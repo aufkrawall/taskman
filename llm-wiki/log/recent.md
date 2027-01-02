@@ -1,3 +1,5 @@
+- **Autoruns "Everything" category spacing:** Added a non-selectable `DisplayRow::Spacer` row between adjacent categories in `build_display_model` under `CategoryFilter::All` (`autoruns.rs`), rendered as a blank `row_h` band without guides or hover highlight and skipped transparently by keyboard navigation (`moved_selectable_row`), type-ahead, and selection.
+
 ## 2027-01-02 - Autoruns: Hide Microsoft / Hide Windows leak audit & resolution fixes
 
 - Audited real host autoruns output with `hide_microsoft = true && hide_windows = true`: visible entries dropped from 212 (190 suspects) to 86 (third-party apps + a handful of orphaned/missing-file entries).

@@ -28,6 +28,7 @@
 
 ### Changed
 
+- **Advanced autoruns view, category spacing:** On the "Everything" view, a blank one-row gap now separates adjacent categories so groups read more cleanly; keyboard navigation skips the gaps automatically.
 - **Windows 11 Fluent search bar & taller title bar:** Raised the integrated title bar height to 48 px (matching Windows 11 Task Manager), reskinned the search bar to a 4 px rounded Fluent field with a translucent Mica fill and 2 px accent focus underline, and enabled dragging the window by press-dragging the search bar (staying on the default arrow cursor until the field is clicked to focus, and deferring focus until release so dragging never flashes the accent underline while keeping clicks to focus and text selection inside a focused query).
 - **Informational toast lifetime:** Routine confirmation and info toasts (such as "Copied", "Started …", "History cleared", or completed actions) now fade out automatically after 4 seconds instead of 30 seconds; warnings and errors still stay visible for 30 seconds.
 - **Influences tab, examination on request (Windows):** The checks that open the process or other programs for memory, modules, threads or handles now run once per click on "Examine process" instead of every few seconds, because anti-cheat software can take them for a cheat. Registry entries and overlay windows are still checked automatically. Checks that have not run are listed as such and do not count as clean.
