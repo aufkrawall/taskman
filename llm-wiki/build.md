@@ -372,13 +372,20 @@ does not run its tests or lints. Those run in the fork (`python scripts/check_fo
 CI).
 
 Until 0.1.44 the fork was vendored at `vendor/egui`. That needed upstream's Git LFS pointer files
-removed from the history, because GitHub rejects pushes with pointers it has no objects for. Do
-not vendor egui here again.
+removed from the history, because GitHub rejects pushes with pointers it has no objects for.
+Since 2027-01 the fork is vendored again, at `vendor/egui-clearcpu` (tag pinned in the root
+`Cargo.toml` `[patch.crates-io]`), as a tarball snapshot without the demo crates, so that builds
+work in write-sandboxed environments without network access to GitHub. The fork keeps its own
+gate, so the main gate stays member-scoped and never formats `vendor/`.
 
 ## Quality gate
 
 `python build.py --check` runs the full gate:
-- `cargo fmt --all -- --check`
+- `cargo fmt -- --check` — member-scoped on purpose: `--all` also formats local
+  path dependencies, which since the egui-clearcpu vendoring reaches into
+  `vendor/`, and the vendored forks are deliberately not formatted with this
+  toolchain (each has its own gate, see `check_fork`). The Linux CI job's
+  Formatting step uses the same member-scoped invocation.
 - `cargo clippy --workspace --all-targets --all-features -- -D warnings`
 - `cargo test --workspace --all-features`
 - `cargo check --workspace --target <non-host>` for `x86_64-unknown-linux-gnu`
@@ -511,8 +518,11 @@ wrong.
 
 ## CI
 
-`.github/workflows/ci.yml` runs one Windows job that executes
-`python build.py --check`; triggers are push to `main` and `pull_request`.
+`.github/workflows/ci.yml` runs on push to `main` and `pull_request`: a Windows job that
+executes `python build.py --check`, a Linux job (fmt, clippy, tests, packaging scripts, the
+glibc artifact) and an Arch container job that diffs `.SRCINFO` against makepkg. The Linux
+job's Formatting step is member-scoped like the gate above — `cargo fmt --all` would also
+format the vendored forks reached through path dependencies.
 The gate takes ~16 min on the runner. Pitfall observed 2026-09-08:
 feature-branch pushes produced 9–14 s "success" runs that validated
 nothing, while the corresponding main-push runs failed — bot-authored
@@ -520,6 +530,11 @@ cleanup commits (removed `Subtree::values`, unformatted merges) landed on
 main through that blind spot. Never treat a branch-only CI success as
 green; merge validation happens on the main push. `cargo fmt` output must
 be applied as-is (no rustfmt.toml; defaults, max 100).
+
+Platform `cfg` has the same blind spot in reverse: a binding that only the
+Windows arms of a match mutate is an `unused_mut` error in the Linux job's
+clippy (2027-01, `tabs/details.rs`), which the Windows gate cannot see — the
+Linux job exists to catch exactly this.
 
 **CI clippy is stable, the dev box is nightly, and their lint sets differ
 in both directions.** `dtolnay/rust-toolchain@stable` gave 1.98.0 on

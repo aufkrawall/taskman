@@ -118,7 +118,10 @@ readonly SERVICE_EXE=$REPO_ROOT/target/release/$SERVICE_BINARY
 
 # A glibc GUI is the whole point: a statically linked one silently cannot open
 # a window, and that is exactly the mistake this script must not repeat.
-if file "$GUI_EXE" 2>/dev/null | grep -q 'statically linked'; then
+# Process substitution, not a pipe: under `set -o pipefail` a `grep -q` that
+# exits on the first match can SIGPIPE `file`, and the pipeline would then
+# report failure despite the match (SC2337).
+if grep -q 'statically linked' < <(file "$GUI_EXE" 2>/dev/null); then
   die "$GUI_EXE is statically linked; this artifact would be headless"
 fi
 

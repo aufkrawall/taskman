@@ -50,7 +50,12 @@ jobs:
       - name: Install script-lint tooling
         run: sudo apt-get update && sudo apt-get install -y shellcheck dbus-daemon
       - name: Formatting
-        run: cargo fmt --all -- --check
+        # Member-scoped, like `build.py --check`: `--all` also formats local
+        # path dependencies, which since the egui-clearcpu vendoring reaches
+        # into vendor/ — and the vendored forks are deliberately not formatted
+        # with this toolchain (each has its own gate, see build.py's
+        # check_fork). All workspace members are still checked.
+        run: cargo fmt -- --check
       - name: Clippy (Linux code, warnings are errors)
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Tests (Linux-only modules included)

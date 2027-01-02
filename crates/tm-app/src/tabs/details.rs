@@ -6099,17 +6099,17 @@ pub fn process_properties_dialog(app: &mut TaskManApp, ctx: &egui::Context) {
         app.tab = crate::app::Tab::Services;
     }
 
-    let mut next_process = None;
-    match influence_jump {
+    let next_process = match influence_jump {
         #[cfg(target_os = "windows")]
         Some(crate::tabs::influences::Jump::Module(base)) => {
             dialog.modules.reveal(base);
             dialog.tab = ProcessPropertiesTab::Modules;
+            None
         }
         #[cfg(target_os = "windows")]
-        Some(crate::tabs::influences::Jump::Process(identity)) => next_process = Some(identity),
-        None => {}
-    }
+        Some(crate::tabs::influences::Jump::Process(identity)) => Some(identity),
+        None => None,
+    };
 
     if open && !close_clicked && !close_now && service_jump.is_none() {
         match next_process {
