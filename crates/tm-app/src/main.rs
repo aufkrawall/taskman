@@ -584,6 +584,11 @@ fn run_gui(mock: bool, args: &[String]) {
             // On Windows this makes D3D12 explicit and avoids loading the
             // Vulkan stack before the existing Glow fallback is considered.
             setup.instance_descriptor.backends = compiled_wgpu_backends();
+            setup
+                .instance_descriptor
+                .backend_options
+                .dx12
+                .presentation_system = dx12_presentation(tm_platform::supports_mica());
             // This is a 2D monitor, so prefer the low-power adapter by
             // default rather than waking a discrete GPU. WGPU_POWER_PREF
             // remains an opt-in override for diagnostics.
@@ -939,6 +944,20 @@ fn format_renderer_startup_error(
         )
     } else {
         base
+    }
+}
+
+/// How D3D12 puts frames on the window. A swap chain made for the window itself
+/// is always opaque and would hide Mica. One behind a DirectComposition visual
+/// keeps its alpha; eframe then also creates the window without the GDI bitmap
+/// that would cover the material. Without Mica the plain way is enough.
+#[cfg(feature = "wgpu")]
+fn dx12_presentation(mica: bool) -> eframe::wgpu::Dx12SwapchainKind {
+    use eframe::wgpu::Dx12SwapchainKind;
+    if mica {
+        Dx12SwapchainKind::DxgiFromVisual
+    } else {
+        Dx12SwapchainKind::DxgiFromHwnd
     }
 }
 
@@ -2541,6 +2560,16 @@ mod tests {
         assert_eq!(parse_size_arg("99999x99999"), Some([16384.0, 16384.0]));
         assert_eq!(parse_size_arg("900"), None);
         assert_eq!(parse_size_arg("x800"), None);
+    }
+
+    /// Regression: D3D12 kept wgpu's default, a swap chain made for the window,
+    /// which has no alpha. Mica never showed with that renderer.
+    #[cfg(feature = "wgpu")]
+    #[test]
+    fn d3d12_presents_through_a_visual_where_mica_exists() {
+        use eframe::wgpu::Dx12SwapchainKind;
+        assert_eq!(dx12_presentation(true), Dx12SwapchainKind::DxgiFromVisual);
+        assert_eq!(dx12_presentation(false), Dx12SwapchainKind::DxgiFromHwnd);
     }
 
     #[test]
