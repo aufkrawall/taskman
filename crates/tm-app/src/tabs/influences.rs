@@ -678,6 +678,18 @@ fn show_finding(
     });
 }
 
+/// egui's small button is exactly as high as its text, so that a "p" touches
+/// the edge. This one leaves room above and below.
+#[cfg(target_os = "windows")]
+fn small_button(ui: &mut egui::Ui, text: impl Into<String>) -> egui::Response {
+    let height = ui.text_style_height(&egui::TextStyle::Button) + 6.0;
+    ui.add(
+        egui::Button::new(text.into())
+            .small()
+            .min_size(egui::vec2(0.0, height)),
+    )
+}
+
 /// How much of a long finding is open.
 #[cfg(target_os = "windows")]
 #[derive(Clone, Copy)]
@@ -699,8 +711,8 @@ fn more_or_less(
     let hidden = total.saturating_sub(shown.rows);
     ui.horizontal(|ui| {
         let more = (hidden > 0)
-            .then(|| ui.small_button(i18n::trf(K::InfluencesMore, &[&hidden.to_string()])));
-        let less = (shown.rows > MAX_ROWS).then(|| ui.small_button(i18n::tr(K::InfluencesLess)));
+            .then(|| small_button(ui, i18n::trf(K::InfluencesMore, &[&hidden.to_string()])));
+        let less = (shown.rows > MAX_ROWS).then(|| small_button(ui, i18n::tr(K::InfluencesLess)));
         if shown.refocus
             && let Some(first) = more.as_ref().or(less.as_ref())
         {
@@ -753,7 +765,7 @@ fn show_row(ui: &mut egui::Ui, row: &Row, pal: &theme::Palette, action: &mut Opt
                 Action::ShowProcess { .. } => K::InfluencesActionProcess,
                 Action::OpenLocation(_) => K::OpenFileLocation,
             });
-            if ui.small_button(label).clicked() {
+            if small_button(ui, label).clicked() {
                 *action = Some(choice.clone());
             }
         }
@@ -875,6 +887,17 @@ mod tests {
             Some(Action::OpenLocation(r"C:\a.dll".into()))
         );
         assert_eq!(press(&[Tab, Enter]), None);
+    }
+
+    /// Regression: descenders touched the lower edge of the small buttons.
+    #[test]
+    fn small_buttons_leave_room_around_their_text() {
+        let output = egui::Context::default().run_ui(egui::RawInput::default(), |ui| {
+            let text = ui.text_style_height(&egui::TextStyle::Button);
+            let button = small_button(ui, "Open path").rect.height();
+            assert!(button >= text + 6.0, "{button} for a text of {text}");
+        });
+        output.drop_without_applying_deltas();
     }
 
     /// "And x more" opens the rest, and closes it again, without the mouse.
