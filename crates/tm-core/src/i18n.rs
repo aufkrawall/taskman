@@ -851,6 +851,10 @@ keys! {
     CoreTypeBoth => ["Beide (Standard)", "Both (default)"],
     CoreTypePerformance => ["Nur Performance-Kerne", "Performance cores only"],
     CoreTypeEfficiency => ["Nur Effizienz-Kerne", "Efficiency cores only"],
+    CoreTypeForceAll => [
+        "Alle Kerne erzwingen (kein EcoQoS)",
+        "Force all cores (no EcoQoS)"
+    ],
     SaveCoreTypeForProgram => [
         "Kerntyp für dieses Programm speichern",
         "Save core type for this program"

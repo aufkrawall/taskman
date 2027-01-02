@@ -2636,6 +2636,7 @@ pub(crate) fn core_type_submenu(
             (CoreTypePreference::Both, K::CoreTypeBoth),
             (CoreTypePreference::Performance, K::CoreTypePerformance),
             (CoreTypePreference::Efficiency, K::CoreTypeEfficiency),
+            (CoreTypePreference::ForceAll, K::CoreTypeForceAll),
         ] {
             if menu::check(ui, i18n::tr(key), current == Some(preference)).clicked() {
                 let targets = targets(app);

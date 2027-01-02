@@ -217,6 +217,10 @@ pub enum CoreTypePreference {
     Performance,
     /// E-cores only (every class below the highest).
     Efficiency,
+    /// Actively pin to all cores (P+E) and opt out of Windows power
+    /// throttling. Prevents Windows from relegating minimized/occluded
+    /// processes to E-cores.
+    ForceAll,
 }
 
 /// Optional policy applied whenever an executable starts. Rules are keyed by
@@ -2258,6 +2262,7 @@ details=name,true
             (CoreTypePreference::Both, r#""both""#),
             (CoreTypePreference::Performance, r#""performance""#),
             (CoreTypePreference::Efficiency, r#""efficiency""#),
+            (CoreTypePreference::ForceAll, r#""force_all""#),
         ] {
             let json = serde_json::to_string(&preference).unwrap();
             assert_eq!(json, expected);

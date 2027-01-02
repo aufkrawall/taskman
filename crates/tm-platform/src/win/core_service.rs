@@ -76,8 +76,11 @@ pub const SERVICE_LOG_FILE_PREFIX: &str = "taskman-service.log";
 // the Drivers tab's base-address column could only ever fill for an elevated
 // GUI. v17 adds `SetCoreType`/`GetCoreType`, the identity-bound per-process
 // core-type preference query and set, so an unelevated GUI can read and apply
-// P-core/E-core restrictions on hybrid CPUs through the broker.
-pub const PROTOCOL_VERSION: u16 = 17;
+// P-core/E-core restrictions on hybrid CPUs through the broker. v18 adds the
+// `ForceAll` preference value those two operations carry: it pins every core
+// and opts the target out of EcoQoS power throttling, which older brokers
+// cannot deserialize.
+pub const PROTOCOL_VERSION: u16 = 18;
 
 const PIPE_NAME: &str = r"\\.\pipe\Taskman.Core.v1";
 const FRAME_MAGIC: [u8; 4] = *b"TMB1";

@@ -1977,6 +1977,47 @@ pub fn set_core_type_preference_checked(
                 ));
             }
         }
+        CoreTypePreference::ForceAll => {
+            // CPU sets alone do NOT stop Windows 11 Thread Director from
+            // relegating a minimized/occluded process to the E-cores; the
+            // EcoQoS opt-out below is what actually prevents that.
+            let Some(groups) = super::cpu_info::hybrid_core_groups() else {
+                return Err(TmError::platform(
+                    "SetProcessDefaultCpuSets",
+                    "this CPU is not hybrid; it has no separate core types",
+                ));
+            };
+            let mut all_sets = groups.p_core_cpu_sets.clone();
+            all_sets.extend_from_slice(&groups.e_core_cpu_sets);
+            if !all_sets.is_empty() {
+                info::set_process_default_cpu_sets(process.raw(), &all_sets)
+                    .map_err(|e| TmError::platform("SetProcessDefaultCpuSets", e.to_string()))?;
+            }
+            // Restore the full system affinity mask in case an earlier
+            // application restricted it through the fallback path. The
+            // handle carries query access for exactly this comparison.
+            let mut process_mask: usize = 0;
+            let mut system_mask: usize = 0;
+            api::GetProcessAffinityMask(process.raw(), &mut process_mask, &mut system_mask)
+                .map_err(|e| TmError::platform("GetProcessAffinityMask", e.to_string()))?;
+            if process_mask != system_mask {
+                api::SetProcessAffinityMask(process.raw(), system_mask)
+                    .map_err(|e| TmError::platform("SetProcessAffinityMask", e.to_string()))?;
+            }
+            // Opt out of EcoQoS execution-speed throttling: ControlMask
+            // claims the control, StateMask 0 clears it.
+            use windows::Win32::System::Threading::{
+                PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+                PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling,
+            };
+            let state = PROCESS_POWER_THROTTLING_STATE {
+                Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+                StateMask: 0,
+            };
+            info::set_process_information(process.raw(), ProcessPowerThrottling, &state)
+                .map_err(|e| TmError::platform("SetProcessInformation(EcoQoS)", e.to_string()))?;
+        }
     }
     note_attrs_changed(pid);
     Ok(())
@@ -2002,6 +2043,37 @@ pub fn get_core_type_preference_checked(
     )?;
     let ids = info::process_default_cpu_sets(process.raw())
         .map_err(|e| TmError::platform("GetProcessDefaultCpuSets", e.to_string()))?;
+    let groups = super::cpu_info::hybrid_core_groups();
+    // ForceAll pins every core's CPU set explicitly, restores the full
+    // affinity mask and opts out of EcoQoS. The full CPU set list alone
+    // would classify as a custom restriction, so detect the combination
+    // first. The extra queries are best-effort: a failure must not break
+    // the plain tier classification below.
+    if !ids.is_empty()
+        && let Ok(state) = info::process_information(
+            process.raw(),
+            th::ProcessPowerThrottling,
+            th::PROCESS_POWER_THROTTLING_STATE {
+                Version: th::PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                ..Default::default()
+            },
+        )
+    {
+        let mut process_mask: usize = 0;
+        let mut system_mask: usize = 0;
+        if api::GetProcessAffinityMask(process.raw(), &mut process_mask, &mut system_mask).is_ok()
+            && is_force_all_state(
+                &ids,
+                process_mask as u64,
+                system_mask as u64,
+                groups,
+                state.ControlMask,
+                state.StateMask,
+            )
+        {
+            return Ok(Some(CoreTypePreference::ForceAll));
+        }
+    }
     // The affinity mask matters only when no CPU set defaults exist: the
     // fallback path restricts through it instead.
     let (affinity_mask, system_mask) = if ids.is_empty() {
@@ -2013,12 +2085,7 @@ pub fn get_core_type_preference_checked(
     } else {
         (0, 0)
     };
-    Ok(classify_core_type(
-        &ids,
-        affinity_mask,
-        system_mask,
-        super::cpu_info::hybrid_core_groups(),
-    ))
+    Ok(classify_core_type(&ids, affinity_mask, system_mask, groups))
 }
 
 /// Map a process's current restriction back to a core-type preference: its
@@ -2070,6 +2137,45 @@ pub(crate) fn classify_core_type(
         return Some(CoreTypePreference::Efficiency);
     }
     None
+}
+
+/// Detect the `ForceAll` state: every hybrid core's CPU set pinned
+/// explicitly, the full system affinity mask, and EcoQoS execution-speed
+/// throttling explicitly opted out. Pure so the mapping is unit-testable
+/// against simulated topologies.
+pub(crate) fn is_force_all_state(
+    cpu_set_ids: &[u32],
+    affinity_mask: u64,
+    system_mask: u64,
+    groups: Option<&super::cpu_info::HybridCoreGroups>,
+    control_mask: u32,
+    state_mask: u32,
+) -> bool {
+    let Some(groups) = groups else {
+        return false;
+    };
+    if affinity_mask != system_mask {
+        return false;
+    }
+    let flag = th::PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+    // Opted out means the execution-speed control is claimed (ControlMask)
+    // and cleared (StateMask). A process that never touched EcoQoS has a
+    // zero ControlMask and must not classify as ForceAll.
+    if control_mask & flag == 0 || state_mask & flag != 0 {
+        return false;
+    }
+    let mut all_sets = groups.p_core_cpu_sets.clone();
+    all_sets.extend_from_slice(&groups.e_core_cpu_sets);
+    if all_sets.is_empty() {
+        // This topology enumerated no CPU Set IDs, so the pin left no CPU
+        // set evidence; mask + EcoQoS opt-out alone is indistinguishable
+        // from a plain EcoQoS opt-out and stays unclassified.
+        return false;
+    }
+    let mut sorted = cpu_set_ids.to_vec();
+    sorted.sort_unstable();
+    all_sets.sort_unstable();
+    sorted == all_sets
 }
 
 /// Per-process token security facts (implement.md §12.2/§12.3):
@@ -3744,6 +3850,13 @@ mod tests {
         // A custom CPU set list matches no tier and stays unclassifiable.
         assert_eq!(classify_core_type(&[10, 20], 0xFF, 0xFF, some), None);
         assert_eq!(classify_core_type(&[99], 0xFF, 0xFF, some), None);
+        // The full P+E list is no tier either; get_core_type_preference_checked
+        // detects ForceAll (full list + full mask + EcoQoS opt-out) before
+        // this classification runs.
+        assert_eq!(
+            classify_core_type(&[10, 11, 12, 13, 20, 21], 0xFF, 0xFF, some),
+            None
+        );
     }
 
     #[test]
@@ -3789,5 +3902,38 @@ mod tests {
             classify_core_type(&[], 0b11_0000, 0xFF, some),
             Some(CoreTypePreference::Efficiency)
         );
+    }
+
+    #[test]
+    fn force_all_state_requires_the_full_combination() {
+        let groups = simulated_groups();
+        let some = Some(&groups);
+        let flag = th::PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+        // Every P+E CPU set, in any order.
+        let all_sets = [13, 10, 20, 11, 21, 12];
+        // All CPU sets + full mask + EcoQoS opted out: ForceAll.
+        assert!(is_force_all_state(&all_sets, 0xFF, 0xFF, some, flag, 0));
+        // No EcoQoS opt-out: a custom full-list restriction, not ForceAll.
+        assert!(!is_force_all_state(&all_sets, 0xFF, 0xFF, some, 0, 0));
+        // EcoQoS still enabled.
+        assert!(!is_force_all_state(&all_sets, 0xFF, 0xFF, some, flag, flag));
+        // Affinity mask still restricted.
+        assert!(!is_force_all_state(&all_sets, 0b1111, 0xFF, some, flag, 0));
+        // Incomplete CPU set list (P-cores only).
+        assert!(!is_force_all_state(&[10, 11, 12, 13], 0xFF, 0xFF, some, flag, 0));
+        // No hybrid topology known.
+        assert!(!is_force_all_state(&all_sets, 0xFF, 0xFF, None, flag, 0));
+        // A topology without CPU Set IDs leaves no evidence to detect.
+        let mut no_sets = simulated_groups();
+        no_sets.p_core_cpu_sets.clear();
+        no_sets.e_core_cpu_sets.clear();
+        assert!(!is_force_all_state(
+            &all_sets,
+            0xFF,
+            0xFF,
+            Some(&no_sets),
+            flag,
+            0
+        ));
     }
 }
