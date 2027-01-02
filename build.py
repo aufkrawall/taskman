@@ -125,13 +125,21 @@ if SANDBOX:
     # cannot resolve a single crate in offline mode, while the host's default
     # cargo home stays readable (and its package-cache lock usable) from
     # inside the sandbox. An explicit CARGO_HOME in the environment wins.
-    _sandbox_cargo_home = ROOT / "target" / "cargo-home"
-    _sandbox_registry = _sandbox_cargo_home / "registry"
-    if not os.environ.get("CARGO_HOME") and any(
-        (_sandbox_registry / sub).is_dir() and any((_sandbox_registry / sub).iterdir())
-        for sub in ("src", "cache")
-    ):
-        os.environ["CARGO_HOME"] = str(_sandbox_cargo_home)
+    # Prefer the host default when its cache is populated; fall back to the
+    # project-local registry (target/agch) when the host cache was deleted.
+    def _registry_has_content(home: Path) -> bool:
+        # cargo's offline resolution needs the .crate files in registry/cache,
+        # not just the extracted sources in registry/src.
+        cache = home / "registry" / "cache"
+        return cache.is_dir() and any(cache.iterdir())
+
+    if not os.environ.get("CARGO_HOME"):
+        _host_cargo = Path.home() / ".cargo"
+        _local_cargo = ROOT / "target" / "agch"
+        if _registry_has_content(_host_cargo):
+            pass  # host default works — leave CARGO_HOME unset
+        elif _registry_has_content(_local_cargo):
+            os.environ["CARGO_HOME"] = str(_local_cargo)
 
 
 def log(msg: str) -> None:
