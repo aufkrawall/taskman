@@ -204,12 +204,11 @@ what the user sees; permanently pinned or re-loaded modules stay.
   Modules the loader had to move are skipped and named. Only a fixed list of system DLLs is compared.
 - `NtQueryInformationProcess(ProcessBasicInformation)` gives a 64-bit caller the 64-bit PEB for WOW64 processes too.
 - Windows maps a few executable pages behind `SizeOfImage`. Match images by allocation base, not by range.
-- Without elevation the handle table has no object addresses. The audit then duplicates candidate handles, which works
-  for the user's own processes; the rest are counted as unchecked (20 on the development PC).
+- Without `SeDebugPrivilege` the handle table has no object addresses. The audit then duplicates candidate handles,
+  which works for the user's own processes; the rest are counted as unchecked. The core service sees the addresses.
 - Not covered: kernel callbacks, pending APCs, hooks in DLLs outside the list, handles to threads, window hooks that
   load no DLL, kernel drivers (they have their own tab). ARM64 has no hardware breakpoint or jump decoding.
-- Not exposed: the checks run in the GUI's token, not through the broker, so services and protected processes show as
-  not fully checked unless TaskMan is elevated.
+- Protected processes (PPL) are refused, with and without the service; the page names them as not fully checked.
 
 ## Process Properties list pages (2026-10-21)
 

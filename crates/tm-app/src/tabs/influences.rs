@@ -17,11 +17,13 @@ use tm_core::i18n::{self, K};
 #[cfg(target_os = "windows")]
 use tm_core::model::{InfluenceParentInfo, InjectedModuleInfo, MemoryScan, ModuleProvenance};
 #[cfg(target_os = "windows")]
-use tm_platform::actions::{PlatformActions, ProcessModule, ProcessThread};
+use tm_platform::actions::{CoreServiceState, PlatformActions, ProcessModule, ProcessThread};
 #[cfg(target_os = "windows")]
 use tm_platform::win::authenticode::{
     SignatureStatus, verify_file_signature, warm_signature_cache,
 };
+#[cfg(target_os = "windows")]
+use tm_platform::win::influence_probes::{InfluenceAnswer, InfluenceProbe};
 #[cfg(target_os = "windows")]
 use tm_platform::win::{influence_probes as probes, process_influences as checks};
 
@@ -61,6 +63,8 @@ struct Page {
     /// Name and path, the first lines of the copied report.
     process: String,
     parent: Option<InfluenceParentInfo>,
+    /// The core service helped out, so elevation would add nothing.
+    service: bool,
     report: Report,
 }
 
@@ -106,6 +110,10 @@ pub fn tick(state: &mut State, app: &TaskManApp, ctx: &egui::Context, identity: 
                 process: format!("{name} (PID {})\n{}", identity.pid, facts.exe_path),
                 report: influence_report::build(&facts),
                 parent: facts.parent,
+                service: matches!(
+                    actions.core_service_state(),
+                    CoreServiceState::Running { .. }
+                ),
             })
         });
     }
@@ -117,6 +125,22 @@ pub fn tick(state: &mut State, app: &TaskManApp, ctx: &egui::Context, identity: 
 #[cfg(target_os = "windows")]
 fn text<T>(result: Result<T, tm_core::TmError>) -> Check<T> {
     result.map_err(|error| error.to_string())
+}
+
+/// Ask for one check that may need the service, and unpack its answer.
+#[cfg(target_os = "windows")]
+macro_rules! probe {
+    ($actions:expr, $identity:expr, $kind:ident) => {
+        match $actions.process_influence(
+            $identity.pid,
+            $identity.start_epoch_s,
+            InfluenceProbe::$kind,
+        ) {
+            Ok(InfluenceAnswer::$kind(answer)) => Ok(answer),
+            Ok(_) => Err("unexpected answer".to_string()),
+            Err(error) => Err(error.to_string()),
+        }
+    };
 }
 
 #[cfg(target_os = "windows")]
@@ -228,18 +252,13 @@ fn collect(
         modules: foreign,
         memory,
         threads: thread_starts,
-        debugger: text(checks::detect_debugger(pid, start)),
-        breakpoints: threads
-            .as_ref()
-            .map(|threads| checks::hardware_breakpoints(threads))
-            .map_err(Clone::clone),
-        patches: listed
-            .clone()
-            .and_then(|modules| text(probes::scan_code_patches(pid, start, &modules))),
-        handles: text(probes::audit_process_handles(pid, start)),
+        debugger: probe!(actions, identity, Debugger),
+        breakpoints: probe!(actions, identity, Breakpoints),
+        patches: probe!(actions, identity, CodePatches),
+        handles: probe!(actions, identity, Handles),
         overlays: text(checks::scan_overlay_windows(pid)),
         vulkan: listed.and_then(|modules| vulkan_layers(wow64, &modules)),
-        environment: text(probes::loader_environment(pid, start)),
+        environment: probe!(actions, identity, Environment),
         ifeo,
         appinit,
         appcert: text(checks::read_appcert_dlls()),
@@ -265,10 +284,7 @@ fn scan_memory(
 ) {
     let (pid, start) = (identity.pid, identity.start_epoch_s);
     let scan = |modules: &Check<Vec<ProcessModule>>| {
-        let modules = modules
-            .as_ref()
-            .map_err(|error| i18n::trf(K::InfluencesModulesUnavailable, &[error]))?;
-        let memory = text(checks::scan_unbacked_memory(pid, start, modules)).map(|mut scan| {
+        let memory = probe!(actions, identity, Memory).map(|mut scan: MemoryScan| {
             // Windows maps its own files without loading them, for resources.
             scan.unlisted_images.retain(|image| {
                 image
@@ -278,13 +294,13 @@ fn scan_memory(
             });
             scan
         });
-        Ok::<_, String>((memory, thread_starts(threads, modules)))
+        let starts = match modules {
+            Ok(modules) => thread_starts(threads, modules),
+            Err(error) => Err(i18n::trf(K::InfluencesModulesUnavailable, &[error])),
+        };
+        (memory, starts)
     };
-    let answer = |result: Result<(Check<MemoryScan>, Check<ThreadStarts>), String>| match result {
-        Ok(answer) => answer,
-        Err(error) => (Err(error.clone()), Err(error)),
-    };
-    let (memory, starts) = answer(scan(&modules));
+    let (memory, starts) = scan(&modules);
     let suspicious = memory.as_ref().is_ok_and(|scan| {
         !scan.unlisted_images.is_empty()
             || scan
@@ -301,7 +317,7 @@ fn scan_memory(
     if fresh.is_err() {
         return (memory, starts, modules);
     }
-    let (memory, starts) = answer(scan(&fresh));
+    let (memory, starts) = scan(&fresh);
     (memory, starts, fresh)
 }
 
@@ -437,7 +453,7 @@ pub fn show(
             report.limited.len()
         );
         group(ui, "limited", &title, pal.warn_orange, |ui| {
-            if app.is_elevated == Some(false) {
+            if app.is_elevated == Some(false) && !page.service {
                 ui.label(egui::RichText::new(i18n::tr(K::InfluencesAdminHint)).color(pal.text_dim));
             }
             for (check, why) in &report.limited {
@@ -735,9 +751,8 @@ mod tests {
             start_epoch_s: None,
         };
         let refused = Err("denied".to_string());
-        let (memory, starts, _) = scan_memory(&actions, &identity, refused, Ok(&Vec::new()));
-        assert!(memory.is_err_and(|error| error.contains("denied")));
-        assert!(starts.is_err());
+        let (_, starts, _) = scan_memory(&actions, &identity, refused, Ok(&Vec::new()));
+        assert!(starts.is_err_and(|error| error.contains("denied")));
     }
 
     #[test]

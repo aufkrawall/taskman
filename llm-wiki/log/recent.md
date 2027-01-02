@@ -1,3 +1,10 @@
+## 2027-01-02 - Influences checks through the core service (protocol v20)
+
+- Cause: the page called the probes directly, so an unelevated GUI never used the running service. They now go through
+  `PlatformActions::process_influence`.
+- Tested: the combination of both answers, identity binding, caller reach, frame size. Not tested: the probes running
+  as LocalSystem in an installed service, which needs the new setup on a real machine.
+
 ## 2027-01-02 - Mica with D3D12, Influences loading state
 
 - wgpu's default `Dx12SwapchainKind::DxgiFromHwnd` offers only `CompositeAlphaMode::Opaque`, so

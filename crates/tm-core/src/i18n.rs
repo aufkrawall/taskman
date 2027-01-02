@@ -471,7 +471,7 @@ keys! {
     InfluencesGroupInfo => ["Meist harmlos", "Usually harmless"],
     InfluencesGroupLimited => ["Nicht vollständig geprüft", "Not fully checked"],
     InfluencesGroupClean => ["Geprüft, kein Befund", "Checked, nothing found"],
-    InfluencesAdminHint => ["Mit Administratorrechten kann TaskMan mehr prüfen.", "With administrator rights TaskMan can check more."],
+    InfluencesAdminHint => ["Mit dem Core-Dienst (Einstellungen) oder mit Administratorrechten kann TaskMan mehr prüfen.", "With the core service (Settings) or administrator rights TaskMan can check more."],
     InfluencesStartedBy => ["Gestartet von", "Started by"],
     InfluencesActionModule => ["In Module zeigen", "Show in Modules"],
     InfluencesActionProcess => ["Prozess anzeigen", "Show process"],

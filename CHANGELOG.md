@@ -28,6 +28,7 @@
 
 ### Fixed
 
+- **Influences tab, incomplete despite the core service (Windows):** The checks for memory access by other programs, code outside of modules, debuggers, hardware breakpoints, changed system DLLs and environment variables now use the core service where TaskMan's own rights are not enough, so services and elevated programs are covered too. The hint about administrator rights only appears without the service. Protected processes still cannot be looked into.
 - **Mica with the D3D12 renderer (Windows 11):** The Mica areas stayed solid when Direct3D 12 was selected, because its frames had no transparency. They now show the material as with the CPU renderer.
 - **Influences tab, collapsed while loading (Windows):** The tab opens at its full size again and lists the checks that are running, instead of a single line. The first results also arrive sooner, because signatures are verified in parallel.
 - **Influences tab claimed "nothing found" without looking (Windows):** When Windows refused the module list, debugger queries, debug registers, thread start addresses or registry values, the tab could still report no findings. These checks now appear as not fully checked, with the reason.

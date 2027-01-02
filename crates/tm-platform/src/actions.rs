@@ -796,6 +796,17 @@ pub trait PlatformActions: Send + Sync {
             "process security information",
         ))
     }
+    /// Run one check of the Influences page, through the service where this
+    /// process lacks the rights for a complete answer.
+    #[cfg(target_os = "windows")]
+    fn process_influence(
+        &self,
+        _pid: u32,
+        _expected_start_epoch_s: Option<i64>,
+        _probe: crate::win::influence_probes::InfluenceProbe,
+    ) -> Result<crate::win::influence_probes::InfluenceAnswer> {
+        Err(tm_core::TmError::Unsupported("influence checks"))
+    }
     /// Lazily inspect security/hardening evidence for one exact Linux process.
     #[cfg(target_os = "linux")]
     fn process_evidence_checked(

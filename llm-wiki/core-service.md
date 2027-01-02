@@ -40,7 +40,7 @@ contract.
 
 ## IPC and authorization
 
-- Protocol v19 uses `\\.\pipe\Taskman.Core.v1` with fixed 12-byte framed JSON.
+- Protocol v20 uses `\\.\pipe\Taskman.Core.v1` with fixed 12-byte framed JSON.
   Requests are capped at 64 KiB and responses at 512 KiB; unknown request
   fields are rejected. v12 makes the creation-time identity token explicit
   100-ns ticks; a GUI and service from different versions fail at the
@@ -308,6 +308,16 @@ that. The broker refuses entries of a user (`is_machine_wide` is false: for the 
 "the current user" is LocalSystem), what Windows cannot start without, and its own
 service. It needs no further privilege for this; KnownDLLs belongs to TrustedInstaller
 and stays read-only instead of giving the service `SeRestorePrivilege`.
+
+Protocol v20 adds the read `ProcessInfluence { pid, expected_start_epoch_s, probe }` for the
+Influences page (`influence_probes::run_probe`): handle audit, memory walk, debugger, hardware
+breakpoints, code patches, loader environment. It is `Reach::Process`, not `Harmless`, because it
+looks into memory and environment: a standard user gets it for their own processes only. Bounds:
+named loader variables only (never the whole block), 2048 memory findings, the encoded-size check.
+It refuses protected processes before it asks for memory rights, and opens only files directly in
+System32 or SysWOW64, because module paths come out of the target's own memory. The client
+(`influence_answer`) tries its own rights first and asks for what stayed incomplete; the handle
+audit goes to the service first.
 
 Constraints that keep it honest:
 

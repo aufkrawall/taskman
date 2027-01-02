@@ -989,7 +989,8 @@ pub fn scan_unbacked_memory(
     modules: &[ProcessModule],
 ) -> Result<MemoryScan, TmError> {
     /// So that a hostile address space cannot keep the scan busy.
-    const MAX_FINDINGS: usize = 4096;
+    /// As JSON they also have to fit into one answer of the core service.
+    const MAX_FINDINGS: usize = 2048;
     let _debug_priv = acquire_debug_privilege();
     let process = open_process_verified(
         pid,

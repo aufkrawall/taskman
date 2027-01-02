@@ -748,6 +748,14 @@ impl PlatformActions for WinActions {
     ) -> Result<ProcessSecurityInfo> {
         process_ops::process_security_info(pid, expected_start_epoch_s)
     }
+    fn process_influence(
+        &self,
+        pid: u32,
+        expected_start_epoch_s: Option<i64>,
+        probe: influence_probes::InfluenceProbe,
+    ) -> Result<influence_probes::InfluenceAnswer> {
+        influence_probes::run_probe(etw::TraceRole::App, pid, expected_start_epoch_s, probe)
+    }
     fn list_process_modules(
         &self,
         pid: u32,

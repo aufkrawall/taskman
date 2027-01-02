@@ -31,6 +31,7 @@ use windows::Win32::System::Threading::{PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITE
 use windows::core::{PCWSTR, PWSTR};
 
 use super::broker_caller::{Caller, Reach};
+use super::influence_probes::{InfluenceAnswer, InfluenceProbe};
 use super::win32::api::{
     GetCurrentProcess, GetFileInformationByHandle, GetNamedPipeClientProcessId,
     GetNamedPipeServerProcessId,
@@ -81,8 +82,9 @@ pub const SERVICE_LOG_FILE_PREFIX: &str = "taskman-service.log";
 // and opts the target out of EcoQoS power throttling, which older brokers
 // cannot deserialize. v19 adds `SetAutorunEnabled`, which switches one autorun
 // entry named by its id, and `ScheduledTasks`, the read of all tasks; an
-// ordinary token sees only some of them.
-pub const PROTOCOL_VERSION: u16 = 19;
+// ordinary token sees only some of them. v20 adds `ProcessInfluence`, the
+// checks of the Influences page that need the service's rights.
+pub const PROTOCOL_VERSION: u16 = 20;
 
 const PIPE_NAME: &str = r"\\.\pipe\Taskman.Core.v1";
 const FRAME_MAGIC: [u8; 4] = *b"TMB1";
@@ -241,6 +243,12 @@ enum BrokerRequest {
     ProcessFileIo {
         pid: u32,
         expected_start_epoch_s: Option<i64>,
+    },
+    /// Read-only, identity-bound: one check of the Influences page.
+    ProcessInfluence {
+        pid: u32,
+        expected_start_epoch_s: Option<i64>,
+        probe: InfluenceProbe,
     },
     UnloadModule {
         pid: u32,
@@ -414,6 +422,7 @@ enum BrokerValue {
     ProcessModuleCodeSamples(Option<ProcessModuleCodeWindow>),
     ProcessThreadDetails(Vec<ProcessThreadDetail>),
     ProcessFileIo(crate::actions::ProcessFileIoSnapshot),
+    ProcessInfluence(InfluenceAnswer),
     /// Answer to `KernelModuleBases`: the mapped kernel module map, as the
     /// LocalSystem service sees it.
     KernelModuleBases(Vec<super::drivers::LoadedKernelModule>),
@@ -1466,6 +1475,36 @@ impl PlatformActions for BrokeredActions {
         }
     }
 
+    fn process_influence(
+        &self,
+        pid: u32,
+        expected_start_epoch_s: Option<i64>,
+        probe: InfluenceProbe,
+    ) -> Result<InfluenceAnswer> {
+        let local = || {
+            self.local
+                .process_influence(pid, expected_start_epoch_s, probe)
+        };
+        let Some(start_epoch_s) = expected_start_epoch_s.filter(|value| *value > 0) else {
+            return local();
+        };
+        let service = || {
+            self.client.call(BrokerRequest::ProcessInfluence {
+                pid,
+                expected_start_epoch_s: Some(start_epoch_s),
+                probe,
+            })
+        };
+        let mut answer = influence_answer(probe, local, service)?;
+        if let InfluenceAnswer::Handles(audit) = &mut answer {
+            // The service does not know which TaskMan is asking.
+            audit
+                .holders
+                .retain(|holder| holder.pid != std::process::id());
+        }
+        Ok(answer)
+    }
+
     fn list_process_modules(
         &self,
         pid: u32,
@@ -2110,6 +2149,38 @@ fn broker_warning_allowed() -> bool {
     }
 }
 
+/// Combine the rights of this process and of the service for one check.
+///
+/// Most targets are the user's own, so this process tries first and the service
+/// answers what stayed incomplete. The handle table is the exception: without
+/// the service's rights it is never complete, and slow. A service that is absent
+/// or refuses leaves the local answer standing, gaps and all.
+fn influence_answer(
+    probe: InfluenceProbe,
+    local: impl Fn() -> Result<InfluenceAnswer>,
+    service: impl FnOnce() -> std::result::Result<BrokerValue, BrokerCallError>,
+) -> Result<InfluenceAnswer> {
+    let first = (probe != InfluenceProbe::Handles).then(&local);
+    if let Some(Ok(answer)) = &first
+        && answer.complete()
+    {
+        return Ok(answer.clone());
+    }
+    let refusal = match service() {
+        Ok(BrokerValue::ProcessInfluence(answer)) if answer.probe() == probe => return Ok(answer),
+        Ok(_) => Some("unexpected influence response type".to_string()),
+        Err(BrokerCallError::Rejected(detail)) => Some(detail),
+        Err(BrokerCallError::Unavailable(detail) | BrokerCallError::NoAnswer(detail)) => {
+            tracing::debug!(?probe, %detail, "service influence check unavailable");
+            None
+        }
+    };
+    first.unwrap_or_else(local).map_err(|error| match refusal {
+        Some(detail) => TmError::platform("core service", detail),
+        None => error,
+    })
+}
+
 /// What `request` changes. Everything it does not name is a read.
 fn reach_of(request: &BrokerRequest) -> Reach {
     use BrokerRequest as R;
@@ -2150,6 +2221,12 @@ fn reach_of(request: &BrokerRequest) -> Reach {
             ..
         }
         | R::UnloadModule {
+            pid,
+            expected_start_epoch_s: created,
+            ..
+        }
+        // A read, but one into the process's memory and environment.
+        | R::ProcessInfluence {
             pid,
             expected_start_epoch_s: created,
             ..
@@ -3678,6 +3755,31 @@ fn dispatch(
             }
             Ok(BrokerValue::ProcessThreadDetails(details))
         }
+        BrokerRequest::ProcessInfluence {
+            pid,
+            expected_start_epoch_s,
+            probe,
+        } => {
+            let Some(start_epoch_s) = expected_start_epoch_s.filter(|value| *value > 0) else {
+                return Err(TmError::platform(
+                    "broker influence check",
+                    "a valid sampled process creation time is required",
+                ));
+            };
+            let answer = super::influence_probes::run_probe(
+                super::etw::TraceRole::Service,
+                pid,
+                Some(start_epoch_s),
+                probe,
+            )?;
+            if serde_json::to_vec(&answer)?.len() > MAX_RESPONSE_BYTES.saturating_sub(1024) {
+                return Err(TmError::platform(
+                    "broker influence check",
+                    "the answer exceeds the bounded broker response limit",
+                ));
+            }
+            Ok(BrokerValue::ProcessInfluence(answer))
+        }
         BrokerRequest::ProcessFileIo {
             pid,
             expected_start_epoch_s,
@@ -4403,7 +4505,7 @@ pub(super) fn expected_installed_gui_path() -> Result<PathBuf> {
     Ok(install_dir()?.join(GUI_EXE_NAME))
 }
 
-fn expected_installed_service_path() -> Result<PathBuf> {
+pub(super) fn expected_installed_service_path() -> Result<PathBuf> {
     Ok(install_dir()?.join(SERVICE_EXE_NAME))
 }
 
@@ -6028,6 +6130,123 @@ mod tests {
         assert_eq!(window.attributed_samples, 40);
         assert_eq!(window.events_lost, Some(0));
         assert_eq!(window.modules[0].samples, 40);
+    }
+
+    #[test]
+    fn influence_checks_are_bound_to_a_process_and_its_owner() {
+        let request = |start| BrokerRequest::ProcessInfluence {
+            pid: 101,
+            expected_start_epoch_s: start,
+            probe: InfluenceProbe::CodePatches,
+        };
+        for start in [None, Some(0)] {
+            assert!(dispatch(&crate::win::WinActions, request(start), 500).is_err());
+        }
+        assert_eq!(
+            reach_of(&request(Some(202))),
+            Reach::Process {
+                pid: 101,
+                created: Some(202),
+                tree: false,
+            },
+            "a standard user gets no look into another user's process"
+        );
+        let encoded = serde_json::to_string(&request(Some(202))).unwrap();
+        assert_eq!(
+            encoded,
+            r#"{"operation":"process_influence","pid":101,"expected_start_epoch_s":202,"probe":"code_patches"}"#
+        );
+        let grown = encoded.replace('}', r#","extra":true}"#);
+        assert!(serde_json::from_str::<BrokerRequest>(&grown).is_err());
+    }
+
+    #[test]
+    fn the_largest_memory_scan_fits_the_frame_limit() {
+        use tm_core::model::{MemoryScan, UnbackedRegionInfo};
+        let region = UnbackedRegionInfo {
+            base_address: u64::MAX,
+            size_bytes: u64::MAX,
+            writable: false,
+            is_mapped: false,
+            has_pe_header: false,
+            inside_module: Some("a-rather-long-module-name.dll".into()),
+        };
+        let answer = InfluenceAnswer::Memory(MemoryScan {
+            regions: vec![region; 2048],
+            ..Default::default()
+        });
+        let response = BrokerResponse {
+            protocol_version: PROTOCOL_VERSION,
+            value: Ok(BrokerValue::ProcessInfluence(answer.clone())),
+        };
+        let encoded = serde_json::to_vec(&response).unwrap();
+        assert!(encoded.len() <= MAX_RESPONSE_BYTES, "{}", encoded.len());
+        let decoded: BrokerResponse = serde_json::from_slice(&encoded).unwrap();
+        assert!(matches!(
+            decoded.value,
+            Ok(BrokerValue::ProcessInfluence(found)) if found == answer
+        ));
+    }
+
+    /// Regression: with the service running, the Influences page still said
+    /// that handles of 21 programs could not be read.
+    #[test]
+    fn the_service_completes_what_the_users_rights_leave_open() {
+        use tm_core::model::{HandleAudit, HardwareBreakpoints};
+        let handles = |unchecked| {
+            InfluenceAnswer::Handles(HandleAudit {
+                holders: Vec::new(),
+                unchecked,
+            })
+        };
+        let threads = |unreadable| {
+            InfluenceAnswer::Breakpoints(HardwareBreakpoints {
+                threads: Vec::new(),
+                unreadable,
+            })
+        };
+        let denied = || Err(TmError::platform("local", "denied"));
+        let away = || Err(BrokerCallError::Unavailable("not installed".into()));
+
+        // The service answers the audit alone.
+        let answer = influence_answer(
+            InfluenceProbe::Handles,
+            || panic!("the slow local audit is not needed"),
+            || Ok(BrokerValue::ProcessInfluence(handles(0))),
+        );
+        assert_eq!(answer.unwrap(), handles(0));
+        // Without it, the local answer with its gaps.
+        let answer = influence_answer(InfluenceProbe::Handles, || Ok(handles(21)), away);
+        assert_eq!(answer.unwrap(), handles(21));
+
+        // Elsewhere a complete local answer never reaches the service.
+        let answer = influence_answer(
+            InfluenceProbe::Breakpoints,
+            || Ok(threads(0)),
+            || panic!("nothing left to ask"),
+        );
+        assert_eq!(answer.unwrap(), threads(0));
+        for local in [Ok(threads(3)), denied()] {
+            let local = || match &local {
+                Ok(answer) => Ok(answer.clone()),
+                Err(_) => denied(),
+            };
+            let answer = influence_answer(InfluenceProbe::Breakpoints, local, || {
+                Ok(BrokerValue::ProcessInfluence(threads(0)))
+            });
+            assert_eq!(answer.unwrap(), threads(0));
+        }
+        // A refusal explains a failure, but does not take an answer away.
+        let refused = || Err(BrokerCallError::Rejected("protected process".into()));
+        let answer = influence_answer(InfluenceProbe::Breakpoints, || Ok(threads(3)), refused);
+        assert_eq!(answer.unwrap(), threads(3));
+        let error = influence_answer(InfluenceProbe::Memory, denied, refused).unwrap_err();
+        assert!(error.to_string().contains("protected process"));
+        // An answer to another question is no answer.
+        let error = influence_answer(InfluenceProbe::Memory, denied, || {
+            Ok(BrokerValue::ProcessInfluence(handles(0)))
+        });
+        assert!(error.is_err());
     }
 
     /// Thread evidence is another read-only, exact-identity query. PID alone

@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 
 use tm_core::TmError;
 use tm_core::model::{
-    CodePatchInfo, CodePatchScan, HandleAudit, HandleHolderInfo, PatchTarget, VulkanLayerInfo,
+    CodePatchInfo, CodePatchScan, DebuggerInfo, HandleAudit, HandleHolderInfo, HardwareBreakpoints,
+    MemoryScan, PatchTarget, VulkanLayerInfo,
 };
 use windows::Wdk::System::Threading::{ProcessBasicInformation, ProcessWow64Information};
 use windows::Win32::Foundation::{DUPLICATE_HANDLE_OPTIONS, HANDLE};
@@ -18,12 +19,96 @@ use windows::Win32::System::Threading as th;
 use windows::Win32::System::Threading::PROCESS_BASIC_INFORMATION;
 
 use super::authenticode::{SignatureStatus, is_local_path, verify_file_signature};
-use super::process_influences::{is_under_system_root, registry_error, registry_missing};
-use super::process_ops::{acquire_debug_privilege, open_process_verified};
+use super::process_influences::{
+    self as checks, is_under_system_root, registry_error, registry_missing,
+};
+use super::process_ops::{
+    acquire_debug_privilege, open_process_verified, refuse_protected_process_for_invasive_op,
+};
 use super::win32::memory::{self, ImageView, PAGE_SIZE};
 use super::win32::registry::{self, CURRENT_USER, LOCAL_MACHINE};
 use super::win32::{RawWin32, api, handle, info};
 use crate::actions::ProcessModule;
+
+// --------------------------------------------------- checks the service can run
+
+/// The checks that need more rights than an ordinary GUI token may have. They
+/// take nothing but the process, so the core service can run them as they are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InfluenceProbe {
+    Handles,
+    Memory,
+    Debugger,
+    Breakpoints,
+    CodePatches,
+    Environment,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InfluenceAnswer {
+    Handles(HandleAudit),
+    Memory(MemoryScan),
+    Debugger(DebuggerInfo),
+    Breakpoints(HardwareBreakpoints),
+    CodePatches(CodePatchScan),
+    Environment(Vec<(String, String)>),
+}
+
+impl InfluenceAnswer {
+    pub fn probe(&self) -> InfluenceProbe {
+        match self {
+            Self::Handles(_) => InfluenceProbe::Handles,
+            Self::Memory(_) => InfluenceProbe::Memory,
+            Self::Debugger(_) => InfluenceProbe::Debugger,
+            Self::Breakpoints(_) => InfluenceProbe::Breakpoints,
+            Self::CodePatches(_) => InfluenceProbe::CodePatches,
+            Self::Environment(_) => InfluenceProbe::Environment,
+        }
+    }
+
+    /// No part of the answer is missing for want of rights.
+    pub fn complete(&self) -> bool {
+        match self {
+            Self::Handles(audit) => audit.unchecked == 0,
+            Self::Debugger(info) => info.peb_being_debugged.is_some(),
+            Self::Breakpoints(info) => info.unreadable == 0,
+            Self::Memory(_) | Self::CodePatches(_) | Self::Environment(_) => true,
+        }
+    }
+}
+
+/// Run one check with the rights of this process.
+pub(super) fn run_probe(
+    role: super::etw::TraceRole,
+    pid: u32,
+    start: Option<i64>,
+    probe: InfluenceProbe,
+) -> Result<InfluenceAnswer, TmError> {
+    // The audit looks at the handle table and never into the target.
+    if probe != InfluenceProbe::Handles {
+        refuse_protected_process_for_invasive_op(pid, start, "influence check")?;
+    }
+    let modules = || super::list_process_modules_with_fallback(role, pid, start);
+    Ok(match probe {
+        InfluenceProbe::Handles => InfluenceAnswer::Handles(audit_process_handles(pid, start)?),
+        InfluenceProbe::Memory => {
+            InfluenceAnswer::Memory(checks::scan_unbacked_memory(pid, start, &modules()?)?)
+        }
+        InfluenceProbe::Debugger => InfluenceAnswer::Debugger(checks::detect_debugger(pid, start)?),
+        InfluenceProbe::Breakpoints => {
+            let list = super::process_threads::list_process_threads(pid, start)?;
+            InfluenceAnswer::Breakpoints(checks::hardware_breakpoints(&list.threads))
+        }
+        InfluenceProbe::CodePatches => {
+            InfluenceAnswer::CodePatches(scan_code_patches(pid, start, &modules()?)?)
+        }
+        InfluenceProbe::Environment => {
+            InfluenceAnswer::Environment(loader_environment(pid, start)?)
+        }
+    })
+}
 
 // ------------------------------------------------------------------ runtimes
 
@@ -158,7 +243,15 @@ pub fn audit_process_handles(
     expected_start_epoch_s: Option<i64>,
 ) -> Result<HandleAudit, TmError> {
     let (access_by_pid, unchecked) = handles_to(pid, expected_start_epoch_s)?;
-    let own_image = std::env::current_exe().ok();
+    // TaskMan and its service look into processes for this very page.
+    let own_images: Vec<PathBuf> = [
+        std::env::current_exe().ok(),
+        super::core_service::expected_installed_gui_path().ok(),
+        super::core_service::expected_installed_service_path().ok(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
     let names: HashMap<u32, String> = handle::processes()
         .unwrap_or_default()
         .iter()
@@ -174,10 +267,9 @@ pub fn audit_process_handles(
         .filter_map(|(holder, access)| {
             let path = process_path(holder);
             if let Some(path) = path.as_deref() {
-                // TaskMan's service inspects processes for this very page.
-                let ours = own_image
-                    .as_deref()
-                    .is_some_and(|own| own.as_os_str().eq_ignore_ascii_case(path));
+                let ours = own_images
+                    .iter()
+                    .any(|own| own.as_os_str().eq_ignore_ascii_case(path));
                 if ours || is_windows_program(path) {
                     return None;
                 }
@@ -513,10 +605,23 @@ pub fn scan_code_patches(
             WATCHED_MODULES
                 .iter()
                 .any(|name| module.name.eq_ignore_ascii_case(name))
-                && is_under_system_root(Path::new(&module.path))
+                && in_system_directory(Path::new(&module.path))
         })
         .collect();
     scan_modules(pid, expected_start_epoch_s, &watched, modules)
+}
+
+/// Whether a file lies directly in System32 or SysWOW64. The path comes out of
+/// the target's own memory and the service opens it as LocalSystem, so nothing
+/// that merely starts with the Windows directory (`..`) will do.
+fn in_system_directory(path: &Path) -> bool {
+    let (Some(root), Some(dir)) = (std::env::var_os("SystemRoot"), path.parent()) else {
+        return false;
+    };
+    ["System32", "SysWOW64"].iter().any(|name| {
+        dir.as_os_str()
+            .eq_ignore_ascii_case(Path::new(&root).join(name))
+    })
 }
 
 fn scan_modules(
@@ -999,6 +1104,40 @@ mod tests {
         );
         assert_eq!(decode_jump(&[0x90, 0x90], at, true), None);
         assert_eq!(decode_jump(&[0xE9, 1], at, true), None, "cut short");
+    }
+
+    #[test]
+    fn only_files_right_in_the_system_directories_are_opened() {
+        let root = std::env::var("SystemRoot").expect("SystemRoot");
+        for (path, expected) in [
+            (r"system32\NTDLL.dll", true),
+            (r"SysWOW64\ntdll.dll", true),
+            (r"..\Users\Public\ntdll.dll", false),
+            (r"System32\..\Temp\ntdll.dll", false),
+            (r"Temp\ntdll.dll", false),
+        ] {
+            let path = format!(r"{root}\{path}");
+            assert_eq!(in_system_directory(Path::new(&path)), expected, "{path}");
+        }
+    }
+
+    /// Every check answers in its own kind, and refuses a recycled PID.
+    #[test]
+    fn probes_answer_in_kind_and_check_the_identity() {
+        use super::super::etw::TraceRole;
+        let pid = std::process::id();
+        for probe in [
+            InfluenceProbe::Memory,
+            InfluenceProbe::Debugger,
+            InfluenceProbe::Breakpoints,
+            InfluenceProbe::CodePatches,
+            InfluenceProbe::Environment,
+        ] {
+            let answer = run_probe(TraceRole::App, pid, None, probe).expect("own process");
+            assert_eq!(answer.probe(), probe);
+            assert!(run_probe(TraceRole::App, pid, Some(1), probe).is_err());
+        }
+        assert!(run_probe(TraceRole::App, pid, Some(1), InfluenceProbe::Handles).is_err());
     }
 
     #[test]
