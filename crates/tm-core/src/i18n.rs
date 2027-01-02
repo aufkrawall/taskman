@@ -476,6 +476,7 @@ keys! {
     InfluencesActionModule => ["In Module zeigen", "Show in Modules"],
     InfluencesActionProcess => ["Prozess anzeigen", "Show process"],
     InfluencesMore => ["… und {} weitere", "… and {} more"],
+    InfluencesLess => ["Weniger anzeigen", "Show less"],
     InfluencesLooksLike => ["vermutlich {}", "looks like {}"],
     InfluencesModulesUnavailable => ["Modulliste nicht verfügbar: {}", "Module list unavailable: {}"],
     InfluencesPathUnknown => ["Der Pfad der ausführbaren Datei ist unbekannt.", "The path of the executable is unknown."],

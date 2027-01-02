@@ -42,9 +42,14 @@ use crate::theme;
 #[cfg(target_os = "windows")]
 const REFRESH_FLOOR: Duration = Duration::from_secs(5);
 
-/// Evidence lines a finding shows; the copied report has all of them.
+/// Evidence lines a finding shows at first; the copied report has all of them.
 #[cfg(target_os = "windows")]
 const MAX_ROWS: usize = 12;
+
+/// How many lines "and x more" adds. A finding can have thousands, and every
+/// visible page draws all of its lines.
+#[cfg(target_os = "windows")]
+const MORE_ROWS: usize = 200;
 
 /// Where the user asked to go.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -652,20 +657,75 @@ fn show_finding(
     ui.add_space(4.0);
     ui.push_id(&finding.key, |ui| {
         card(ui, severity_color(finding.severity, pal), pal, |ui| {
-            ui.add(egui::Label::new(egui::RichText::new(&finding.title).strong()).wrap());
+            let title =
+                ui.add(egui::Label::new(egui::RichText::new(&finding.title).strong()).wrap());
             ui.add(egui::Label::new(egui::RichText::new(finding.text).color(pal.text_dim)).wrap());
             ui.add_space(2.0);
-            for (index, row) in finding.rows.iter().take(MAX_ROWS).enumerate() {
+            let id = ui.scope_id().with("shown-rows");
+            let shown = ui.data(|data| data.get_temp(id)).unwrap_or(Shown {
+                rows: MAX_ROWS,
+                refocus: false,
+            });
+            for (index, row) in finding.rows.iter().take(shown.rows).enumerate() {
                 ui.push_id(index, |ui| show_row(ui, row, pal, action));
             }
-            if let Some(more) = finding.rows.len().checked_sub(MAX_ROWS).filter(|n| *n > 0) {
-                ui.label(
-                    egui::RichText::new(i18n::trf(K::InfluencesMore, &[&more.to_string()]))
-                        .color(pal.text_dim),
-                );
+            if finding.rows.len() > MAX_ROWS
+                && let Some(shown) = more_or_less(ui, finding.rows.len(), shown, &title)
+            {
+                ui.data_mut(|data| data.insert_temp(id, shown));
             }
         });
     });
+}
+
+/// How much of a long finding is open.
+#[cfg(target_os = "windows")]
+#[derive(Clone, Copy)]
+struct Shown {
+    rows: usize,
+    /// The next frame gives the focus to the first button. Ids depend on the
+    /// widgets before them, so a button loses it when lines come or go.
+    refocus: bool,
+}
+
+/// The buttons under a shortened list. Returns what to show from now on.
+#[cfg(target_os = "windows")]
+fn more_or_less(
+    ui: &mut egui::Ui,
+    total: usize,
+    shown: Shown,
+    title: &egui::Response,
+) -> Option<Shown> {
+    let hidden = total.saturating_sub(shown.rows);
+    ui.horizontal(|ui| {
+        let more = (hidden > 0)
+            .then(|| ui.small_button(i18n::trf(K::InfluencesMore, &[&hidden.to_string()])));
+        let less = (shown.rows > MAX_ROWS).then(|| ui.small_button(i18n::tr(K::InfluencesLess)));
+        if shown.refocus
+            && let Some(first) = more.as_ref().or(less.as_ref())
+        {
+            first.request_focus();
+        }
+        if let Some(more) = more.filter(egui::Response::clicked) {
+            return Some(Shown {
+                rows: shown.rows + MORE_ROWS,
+                refocus: more.has_focus(),
+            });
+        }
+        if let Some(less) = less.filter(egui::Response::clicked) {
+            // The lines above go away; stay with the finding.
+            title.scroll_to_me(None);
+            return Some(Shown {
+                rows: MAX_ROWS,
+                refocus: less.has_focus(),
+            });
+        }
+        shown.refocus.then_some(Shown {
+            refocus: false,
+            ..shown
+        })
+    })
+    .inner
 }
 
 /// A value the keyboard cursor of the page can reach and copy.
@@ -815,5 +875,68 @@ mod tests {
             Some(Action::OpenLocation(r"C:\a.dll".into()))
         );
         assert_eq!(press(&[Tab, Enter]), None);
+    }
+
+    /// "And x more" opens the rest, and closes it again, without the mouse.
+    #[test]
+    fn a_long_finding_opens_and_closes_from_the_keyboard() {
+        use egui::Key::{Enter, Tab};
+        let ctx = egui::Context::default();
+        let finding = |rows: usize| Finding {
+            key: "threads".into(),
+            severity: Severity::Review,
+            title: "Threads".into(),
+            text: "What it means",
+            rows: (0..rows)
+                .map(|row| Row {
+                    label: String::new(),
+                    value: format!("row-{row}."),
+                    actions: Vec::new(),
+                })
+                .collect(),
+        };
+        let frame = |key: Option<egui::Key>, rows: usize| {
+            let input = egui::RawInput {
+                events: key
+                    .map(|key| egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    })
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            };
+            let finding = finding(rows);
+            let mut height = 0.0;
+            let output = ctx.run_ui(input, |ui| {
+                crate::tabs::details::begin_values(ui.ctx(), egui::Id::unique("influences-more"));
+                show_finding(ui, &finding, &theme::DARK, &mut None);
+                height = ui.min_rect().height();
+            });
+            output.drop_without_applying_deltas();
+            height
+        };
+        for rows in [MAX_ROWS + 5, MAX_ROWS + MORE_ROWS + 5] {
+            let short = frame(None, rows);
+            // All lines are one Tab stop; the button follows.
+            frame(Some(Tab), rows);
+            frame(Some(Tab), rows);
+            let mut last = short;
+            for _ in 0..(rows - MAX_ROWS).div_ceil(MORE_ROWS) {
+                frame(Some(Enter), rows);
+                let height = frame(None, rows);
+                assert!(height > last, "{rows} lines: nothing opened");
+                last = height;
+            }
+            // The button that opened the last lines now closes them.
+            frame(Some(Enter), rows);
+            assert_eq!(frame(None, rows), short, "{rows} lines");
+            frame(Some(Enter), rows);
+            assert!(frame(None, rows) > short, "the focus stayed on the button");
+            ctx.memory_mut(|memory| *memory = egui::Memory::default());
+        }
     }
 }
