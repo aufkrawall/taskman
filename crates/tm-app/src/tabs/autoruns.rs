@@ -3,27 +3,28 @@
 //! Explorer extensions, scheduled tasks, services, drivers, codecs, Winsock
 //! LSPs) plus the basic Run-key/Startup-folder entries.
 //!
-//! Sysinternals-Autoruns-style layout: a scrollable category tab strip
-//! (Everything + 14 categories with count badges) over a virtualized
-//! `tablekit` table with shell icons, signature color coding, a collapsible
-//! bottom detail panel and a status bar. Grouped mode shows collapsible
-//! group bands (by category on Everything, by location on a single-category
-//! tab); clicking a column header switches to flat sorted rows.
+//! Layout: a category strip, a row of filters, a virtualized `tablekit` table
+//! and a detail card for the selected entry. Grouped mode shows collapsible
+//! headings (categories on Everything, locations on a single category);
+//! clicking a column header switches to flat sorted rows.
 //!
-//! Shown inside the Startup tab when `settings.startup_advanced_view` is on;
-//! the basic view stays the default.
+//! The entries appear as soon as they are read; signatures, descriptions and
+//! publishers follow once the images are verified.
+//!
+//! Shown inside the Startup tab while `settings.startup_advanced_view` is on.
 
 use eframe::egui;
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tm_core::i18n::{self, K};
 use tm_core::model::{AutorunCategory, AutorunEntry};
 
 use crate::app::TaskManApp;
 use crate::icons::{self, Icon};
-use crate::search::Query;
+use crate::search::{self, Query};
 use crate::tabs::inspector::{self, Poll};
 use crate::theme;
 use crate::widgets::menu;
@@ -32,30 +33,21 @@ use crate::widgets::tablekit::{self, TmColumn, TmTable};
 /// Refresh at most this often; the registry scan is read-only but not free.
 const REFRESH_FLOOR: Duration = Duration::from_secs(30);
 
-/// The table id for persisted column widths and row virtualization.
-const TABLE_ID: &str = "autoruns";
+/// Must equal `Tab::Startup.key()`: the table takes keyboard focus under this
+/// id, and the shell sends focus to the tab's key.
+const TABLE_ID: &str = "startup";
 
-/// The columns' ids in their logical order.
-const COLUMN_IDS: [&str; 8] = [
-    "enabled",
-    "icon",
-    "entry",
-    "description",
-    "publisher",
-    "signature",
-    "path",
-    "location",
-];
+/// Where the column widths are stored: the basic view has `TABLE_ID`.
+const WIDTHS_ID: &str = "autoruns";
 
 /// Column indices in `columns()` order.
-const COL_ENABLED: usize = 0;
-const COL_ICON: usize = 1;
-const COL_ENTRY: usize = 2;
-const COL_DESCRIPTION: usize = 3;
-const COL_PUBLISHER: usize = 4;
-const COL_SIGNATURE: usize = 5;
-const COL_PATH: usize = 6;
-const COL_LOCATION: usize = 7;
+const COL_ENTRY: usize = 0;
+const COL_STATUS: usize = 1;
+const COL_DESCRIPTION: usize = 2;
+const COL_PUBLISHER: usize = 3;
+const COL_SIGNATURE: usize = 4;
+const COL_PATH: usize = 5;
+const COL_LOCATION: usize = 6;
 
 /// Category tabs in triage order (Sysinternals Autoruns order, not enum
 /// order): the categories a user triages first come first.
@@ -76,12 +68,17 @@ const TAB_ORDER: [AutorunCategory; 14] = [
     AutorunCategory::Winsock,
 ];
 
-/// Height of the category tab strip.
-const STRIP_H: f32 = 26.0;
-/// Height of the bottom detail panel when open.
-const DETAIL_H: f32 = 118.0;
-/// Height of the status bar.
-const STATUS_H: f32 = 24.0;
+/// Height of the category strip.
+const STRIP_H: f32 = 32.0;
+/// Height of a filter chip.
+const CHIP_H: f32 = 26.0;
+/// Height of the detail card, without the gaps around it.
+const DETAIL_H: f32 = 132.0;
+/// Left edge of the page's own controls, in line with the page title.
+const INSET: f32 = 10.0;
+/// Where a row's text starts, behind the chevron and icon columns. The same
+/// place as on the basic view and the Processes page.
+const TEXT_X: f32 = 56.0;
 
 /// Category filter for the tab strip: all categories or one specific one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -94,7 +91,7 @@ pub enum CategoryFilter {
 /// One row of the cached display model.
 #[derive(Debug, Clone, PartialEq)]
 enum DisplayRow {
-    /// Full-width collapsible group band (height == row_h so virtualization
+    /// Full-width collapsible heading (height == row_h so virtualization
     /// stays exact).
     GroupHeader {
         key: String,
@@ -104,6 +101,23 @@ enum DisplayRow {
     },
     /// Index into the scan's `Vec<AutorunEntry>`.
     Entry(usize),
+}
+
+impl DisplayRow {
+    /// What the page selects the row by.
+    fn key<'a>(&'a self, entries: &'a [AutorunEntry]) -> &'a str {
+        match self {
+            Self::GroupHeader { key, .. } => key,
+            Self::Entry(i) => &entries[*i].id,
+        }
+    }
+
+    fn name<'a>(&'a self, entries: &'a [AutorunEntry]) -> &'a str {
+        match self {
+            Self::GroupHeader { label, .. } => label,
+            Self::Entry(i) => &entries[*i].name,
+        }
+    }
 }
 
 /// The filter/sort inputs the display model is built from.
@@ -149,6 +163,8 @@ struct ViewCache {
     counts: [usize; 15],
     total: usize,
     visible: usize,
+    /// Some images are still to be read.
+    verifying: bool,
 }
 
 pub struct State {
@@ -156,6 +172,9 @@ pub struct State {
     rows: Option<Result<Arc<Vec<AutorunEntry>>, String>>,
     stale: Option<String>,
     filter: CategoryFilter,
+    /// Bring the active category into view on the next frame.
+    reveal_filter: bool,
+    /// [`DisplayRow::key`] of the selected row.
     selected: Option<String>,
     /// Collapsed group keys (`cat:<id>` / `loc:<location>`); all else expanded.
     collapsed: HashSet<String>,
@@ -168,6 +187,8 @@ pub struct State {
     /// Bumped when a finished scan is merged, invalidating the view cache.
     generation: u64,
     view: ViewCache,
+    /// Set by a finished enable/disable write: the list is read again.
+    changed: Arc<AtomicBool>,
 }
 
 impl Default for State {
@@ -177,6 +198,7 @@ impl Default for State {
             rows: None,
             stale: None,
             filter: CategoryFilter::All,
+            reveal_filter: false,
             selected: None,
             collapsed: HashSet::new(),
             collapse_gen: 0,
@@ -186,6 +208,7 @@ impl Default for State {
             details_open: true,
             generation: 0,
             view: ViewCache::default(),
+            changed: Arc::default(),
         }
     }
 }
@@ -200,6 +223,63 @@ impl State {
             self.collapsed.insert(key.to_string());
         }
         self.collapse_gen = self.collapse_gen.wrapping_add(1);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn selected_key(&self) -> Option<&str> {
+        self.selected.as_deref()
+    }
+
+    fn set_filter(&mut self, filter: CategoryFilter) {
+        self.filter = filter;
+        self.reveal_filter = true;
+    }
+
+    /// The selection moved without a click: scroll it into view.
+    fn select(&mut self, ctx: &egui::Context, key: String) {
+        tablekit::request_row_scroll(ctx, TABLE_ID, tablekit::stable_key(key.as_str()));
+        self.selected = Some(key);
+    }
+
+    pub fn scroll_to_selection(&self, ctx: &egui::Context) {
+        if let Some(key) = &self.selected {
+            tablekit::request_row_scroll(ctx, TABLE_ID, tablekit::stable_key(key.as_str()));
+        }
+    }
+
+    /// Enter in the global search: keep a selection that matches, otherwise
+    /// take the first entry the table shows for `q`.
+    pub fn commit_search(
+        &mut self,
+        ctx: &egui::Context,
+        q: &Query,
+        settings: &tm_core::settings::Settings,
+    ) {
+        let Some(Ok(entries)) = self.rows.clone() else {
+            return;
+        };
+        let model = build_display_model(&entries, q, &self.options(settings), &self.collapsed);
+        let mut shown = model.rows.iter().filter_map(|row| match row {
+            DisplayRow::Entry(i) => Some(entries[*i].id.as_str()),
+            DisplayRow::GroupHeader { .. } => None,
+        });
+        let first = shown.clone().next();
+        let current = self.selected.as_deref();
+        let key = shown.find(|id| Some(*id) == current).or(first);
+        if let Some(key) = key.map(str::to_owned) {
+            self.select(ctx, key);
+        }
+    }
+
+    fn options(&self, settings: &tm_core::settings::Settings) -> ViewOptions {
+        ViewOptions {
+            tab: self.filter,
+            hide_microsoft: settings.autoruns_hide_microsoft,
+            hide_windows: settings.autoruns_hide_windows,
+            unsigned_only: self.unsigned_only,
+            hide_disabled: self.hide_disabled,
+            sort: self.sort,
+        }
     }
 }
 
@@ -257,6 +337,7 @@ fn sig_label(signature: &str) -> &'static str {
         "Microsoft" => i18n::tr(K::SigMicrosoft),
         "Signed" => i18n::tr(K::SigSigned),
         "Unsigned" => i18n::tr(K::SigUnsigned),
+        AutorunEntry::SIGNATURE_PENDING => i18n::tr(K::SigPending),
         _ => i18n::tr(K::SigUnknown),
     }
 }
@@ -363,7 +444,7 @@ fn compare_entries(
     sort: tablekit::SortState,
 ) -> std::cmp::Ordering {
     let ord = match sort.column {
-        COL_ENABLED => a.enabled.cmp(&b.enabled),
+        COL_STATUS => a.enabled.cmp(&b.enabled),
         COL_ENTRY => tablekit::cmp_ignore_case(&a.name, &b.name),
         COL_DESCRIPTION => tablekit::cmp_ignore_case(
             a.description.as_deref().unwrap_or(""),
@@ -567,116 +648,1092 @@ fn export_csv(entries: &[AutorunEntry], rows: &[DisplayRow]) -> String {
 
 fn columns() -> Vec<TmColumn> {
     vec![
-        TmColumn::text(COLUMN_IDS[0], "", 40.0),
-        TmColumn::text(COLUMN_IDS[1], "", 40.0),
-        TmColumn::text(COLUMN_IDS[2], i18n::tr(K::AutorunsColEntry), 250.0),
-        TmColumn::text(COLUMN_IDS[3], i18n::tr(K::ColDescription), 210.0),
-        TmColumn::text(COLUMN_IDS[4], i18n::tr(K::ColPublisher), 170.0),
-        TmColumn::text(COLUMN_IDS[5], i18n::tr(K::ColSignature), 95.0),
-        TmColumn::text(COLUMN_IDS[6], i18n::tr(K::AutorunsColImagePath), 320.0),
-        TmColumn::text(COLUMN_IDS[7], i18n::tr(K::AutorunsColLocation), 240.0),
+        TmColumn::text("entry", i18n::tr(K::AutorunsColEntry), 300.0),
+        TmColumn::text("status", i18n::tr(K::ColStatus), 95.0),
+        TmColumn::text("description", i18n::tr(K::ColDescription), 230.0),
+        TmColumn::text("publisher", i18n::tr(K::ColPublisher), 170.0),
+        TmColumn::text("signature", i18n::tr(K::ColSignature), 110.0),
+        TmColumn::text("path", i18n::tr(K::AutorunsColImagePath), 320.0),
+        TmColumn::text("location", i18n::tr(K::AutorunsColLocation), 260.0),
     ]
 }
 
-/// Paint the entry-name cell: clipped single-line text, optionally indented
-/// (grouped mode) and struck through (disabled entries). Returns whether the
-/// text was clipped, for the hover tooltip.
-fn name_cell(
-    table: &TmTable,
-    ui: &egui::Ui,
-    row: egui::Rect,
-    text: &str,
-    color: egui::Color32,
-    strike: bool,
-    indent: f32,
-) -> bool {
-    let cell = table.col_rect(COL_ENTRY, row);
-    table.describe_cell(ui, COL_ENTRY, text);
-    let painter = ui.painter_at(cell);
-    let galley = painter.layout_no_wrap(
-        text.to_owned(),
-        egui::FontId::proportional(tablekit::FONT_ROW),
-        color,
-    );
-    let text_w = galley.size().x;
-    let x = cell.left() + 10.0 + indent;
-    let pos = egui::Align2::LEFT_CENTER
-        .anchor_size(egui::pos2(x, cell.center().y), galley.size())
-        .min;
-    painter.galley(pos, galley, color);
-    if strike {
-        let x1 = (x + text_w).min(cell.right() - 4.0);
-        if x1 > x {
-            painter.line_segment(
-                [
-                    egui::pos2(x, cell.center().y),
-                    egui::pos2(x1, cell.center().y),
-                ],
-                egui::Stroke::new(1.0, color),
-            );
-        }
-    }
-    text_w + 10.0 + indent > cell.width()
+fn status_label(enabled: bool) -> &'static str {
+    i18n::tr(if enabled {
+        K::EnabledWord
+    } else {
+        K::DisabledWord
+    })
 }
 
-/// One label/value row of the bottom detail panel.
-fn detail_row(ui: &mut egui::Ui, pal: &theme::Palette, label: &str, value: &str) {
-    ui.horizontal(|ui| {
-        ui.add_space(8.0);
-        ui.label(egui::RichText::new(label).color(pal.text_dim));
-        ui.add(egui::Label::new(value).wrap());
-    });
+/// The id of a logon entry in the basic startup list, which is what enabling
+/// and disabling works on. No other category has a switch.
+fn startup_item_id(entry: &AutorunEntry) -> Option<&str> {
+    (entry.category == AutorunCategory::Logon)
+        .then(|| entry.id.strip_prefix("logon:"))
+        .flatten()
 }
+
+/// Enable or disable a logon entry. The row follows at once; the list is read
+/// again when the write is done, which also takes back a failed one.
+fn set_enabled(app: &mut TaskManApp, ctx: &egui::Context, entry: &AutorunEntry, enabled: bool) {
+    let Some(item_id) = startup_item_id(entry).map(str::to_owned) else {
+        return;
+    };
+    let location = entry.location.clone();
+    let actions = app.actions.clone();
+    let changed = app.autoruns.changed.clone();
+    let dispatched = app.run_action(
+        ctx,
+        move || status_label(enabled).to_string(),
+        move || {
+            let result = actions.set_startup_enabled(&item_id, &location, enabled);
+            changed.store(true, Ordering::Release);
+            result
+        },
+    );
+    if dispatched
+        && let Some(Ok(rows)) = &mut app.autoruns.rows
+        && let Some(row) = Arc::make_mut(rows).iter_mut().find(|e| e.id == entry.id)
+    {
+        row.enabled = enabled;
+        app.autoruns.generation = app.autoruns.generation.wrapping_add(1);
+    }
+}
+
+fn header(app: &mut TaskManApp, ui: &mut egui::Ui, pal: &theme::Palette) {
+    let selected = app.autoruns.rows.as_ref().and_then(|rows| {
+        let id = app.autoruns.selected.as_deref()?;
+        rows.as_ref().ok()?.iter().find(|e| e.id == id).cloned()
+    });
+    let can_toggle = app.actions.capabilities().startup_toggle
+        && selected
+            .as_ref()
+            .is_some_and(|e| startup_item_id(e).is_some());
+    let why = selected
+        .as_ref()
+        .filter(|e| startup_item_id(e).is_none())
+        .map(|_| i18n::tr(K::AutorunsToggleLogonOnly));
+    let has_path = selected.as_ref().is_some_and(|e| e.path.is_some());
+    crate::app_ui::tab_header(
+        app,
+        ui,
+        pal,
+        |app, ui| {
+            if crate::app_ui::header_cmd_button(
+                ui,
+                pal,
+                Icon::Startup,
+                i18n::tr(K::AutorunsBasic),
+                true,
+            ) {
+                app.shared.settings.startup_advanced_view = false;
+                app.save_settings();
+            }
+            crate::app_ui::vsep(ui, pal);
+            for (icon, label, enable) in [
+                (Icon::Check, K::EnableCmd, true),
+                (Icon::SlashCircle, K::DisableCmd, false),
+            ] {
+                let usable = can_toggle && selected.as_ref().is_some_and(|e| e.enabled != enable);
+                if crate::app_ui::header_cmd_button_why(ui, pal, icon, i18n::tr(label), usable, why)
+                    && let Some(entry) = &selected
+                {
+                    set_enabled(app, ui.ctx(), entry, enable);
+                }
+            }
+            if crate::app_ui::header_cmd_button(
+                ui,
+                pal,
+                Icon::OpenExternal,
+                i18n::tr(K::OpenFileLocation),
+                has_path,
+            ) && let Some(path) = selected.as_ref().and_then(|e| e.path.clone())
+            {
+                let actions = app.actions.clone();
+                app.run_shell_action(ui.ctx(), move || actions.open_file_location(&path));
+            }
+        },
+        |app, ui| {
+            if menu::item(ui, i18n::tr(K::RefreshNow)).clicked() {
+                app.refresh_all();
+                ui.close();
+            }
+            if menu::item(ui, i18n::tr(K::AutorunsExport)).clicked() {
+                export_visible(app, ui.ctx());
+                ui.close();
+            }
+            crate::app_ui::row_spacing_menu(app, ui, TABLE_ID);
+        },
+    );
+}
+
+/// Put the shown rows on the clipboard as CSV.
+fn export_visible(app: &mut TaskManApp, ctx: &egui::Context) {
+    let Some(Ok(entries)) = &app.autoruns.rows else {
+        return;
+    };
+    let rows = &app.autoruns.view.rows;
+    // A rebuilt list can be one frame ahead of the rows that index it.
+    if app.autoruns.view.key.as_ref().map(|key| key.generation) != Some(app.autoruns.generation) {
+        return;
+    }
+    let count = rows
+        .iter()
+        .filter(|row| matches!(row, DisplayRow::Entry(_)))
+        .count();
+    ctx.copy_text(export_csv(entries, rows));
+    app.shared
+        .toast(i18n::trf(K::AutorunsExported, &[&count.to_string()]));
+}
+
+fn category_tab_id(filter: CategoryFilter) -> egui::Id {
+    let key = match filter {
+        CategoryFilter::All => "all",
+        CategoryFilter::One(category) => category.as_str(),
+    };
+    egui::Id::unique(("autoruns-category", key))
+}
+
+/// The category strip. One Tab stop: the active category, from which Left and
+/// Right go to its neighbours. Returns the page's stops.
+fn category_strip(
+    app: &mut TaskManApp,
+    ui: &mut egui::Ui,
+    pal: &theme::Palette,
+    counts: &[usize; 15],
+) -> Vec<egui::Response> {
+    let active = app.autoruns.filter;
+    let reveal = std::mem::take(&mut app.autoruns.reveal_filter);
+    let tabs: Vec<(CategoryFilter, &str, &str, usize)> = std::iter::once((
+        CategoryFilter::All,
+        i18n::tr(K::AutorunsTabEverything),
+        i18n::tr(K::AutorunsAllCategories),
+        counts[0],
+    ))
+    .chain(TAB_ORDER.iter().enumerate().map(|(i, cat)| {
+        (
+            CategoryFilter::One(*cat),
+            short_label(*cat),
+            category_label(*cat),
+            counts[1 + i],
+        )
+    }))
+    .collect();
+
+    const FONT: f32 = 13.0;
+    const COUNT_FONT: f32 = 11.0;
+    const PAD: f32 = 10.0;
+    const GAP: f32 = 6.0;
+    let widths: Vec<f32> = tabs
+        .iter()
+        .map(|(_, label, _, count)| {
+            tablekit::text_width(ui, label, FONT)
+                + GAP
+                + tablekit::text_width(ui, &count.to_string(), COUNT_FONT)
+                + 2.0 * PAD
+        })
+        .collect();
+    let more_w = 30.0;
+    let room = ui.available_width() - 2.0 * INSET;
+    let overflows = widths.iter().sum::<f32>() > room;
+
+    let mut stops = Vec::new();
+    let strip = ui
+        .horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            // The first label lines up with the page title, not its padding.
+            ui.add_space(INSET - PAD);
+            let strip_w = if overflows { room - more_w } else { room } + PAD;
+            ui.style_mut().always_scroll_the_only_direction = true;
+            egui::ScrollArea::horizontal()
+                .id_salt("autoruns-categories")
+                .max_width(strip_w.max(80.0))
+                .auto_shrink([!overflows, true])
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        for ((filter, label, full, count), width) in tabs.iter().zip(&widths) {
+                            let is_active = *filter == active;
+                            let (rect, _) = ui.allocate_exact_size(
+                                egui::vec2(*width, STRIP_H),
+                                egui::Sense::hover(),
+                            );
+                            let sense = if is_active {
+                                egui::Sense::click()
+                            } else {
+                                egui::Sense::CLICK
+                            };
+                            let resp = ui.interact(rect, category_tab_id(*filter), sense);
+                            resp.widget_info(|| {
+                                egui::WidgetInfo::selected(
+                                    egui::Role::Button,
+                                    true,
+                                    is_active,
+                                    *label,
+                                )
+                            });
+                            if resp.hovered() && !is_active {
+                                ui.painter().rect_filled(
+                                    rect.shrink2(egui::vec2(1.0, 3.0)),
+                                    4.0,
+                                    pal.card_bg_hover,
+                                );
+                            }
+                            // An empty category stays reachable, it only steps back.
+                            let color = if is_active {
+                                pal.text
+                            } else if *count > 0 {
+                                pal.text.gamma_multiply(0.82)
+                            } else {
+                                pal.text_dim.gamma_multiply(0.6)
+                            };
+                            let text = ui.painter().text(
+                                egui::pos2(rect.left() + PAD, rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                *label,
+                                egui::FontId::proportional(FONT),
+                                color,
+                            );
+                            ui.painter().text(
+                                egui::pos2(text.right() + GAP, rect.center().y + 0.5),
+                                egui::Align2::LEFT_CENTER,
+                                count.to_string(),
+                                egui::FontId::proportional(COUNT_FONT),
+                                if is_active {
+                                    pal.accent
+                                } else if *count > 0 {
+                                    pal.text_dim
+                                } else {
+                                    color
+                                },
+                            );
+                            if is_active {
+                                let bar = egui::Rect::from_min_max(
+                                    egui::pos2(rect.left() + PAD, rect.bottom() - 3.0),
+                                    egui::pos2(rect.right() - PAD, rect.bottom()),
+                                );
+                                ui.painter().rect_filled(bar, 1.5, pal.accent);
+                                if reveal {
+                                    ui.scroll_to_rect(rect.expand2(egui::vec2(24.0, 0.0)), None);
+                                }
+                            }
+                            let resp = if full == label {
+                                resp
+                            } else {
+                                resp.on_hover_text(*full)
+                            };
+                            if resp.clicked() && !is_active {
+                                app.autoruns.set_filter(*filter);
+                            }
+                            if is_active {
+                                stops.push(resp);
+                            }
+                        }
+                    });
+                });
+            if overflows {
+                let more = menu::menu_button(
+                    ui,
+                    egui::Button::new("")
+                        .frame(false)
+                        .min_size(egui::vec2(more_w, STRIP_H)),
+                    |ui| {
+                        ui.set_min_width(220.0);
+                        for (filter, label, _, count) in &tabs {
+                            let label = format!("{label} ({count})");
+                            if menu::check(ui, &label, *filter == active).clicked() {
+                                app.autoruns.set_filter(*filter);
+                                ui.close();
+                            }
+                        }
+                    },
+                );
+                more.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::Role::Button,
+                        true,
+                        i18n::tr(K::AutorunsAllCategories),
+                    )
+                });
+                if more.hovered() {
+                    ui.painter().rect_filled(
+                        more.rect.shrink2(egui::vec2(1.0, 3.0)),
+                        4.0,
+                        pal.card_bg_hover,
+                    );
+                }
+                icons::draw_at(
+                    ui,
+                    egui::Rect::from_center_size(more.rect.center(), egui::vec2(16.0, 16.0)),
+                    Icon::ChevronDown,
+                    pal.text_dim,
+                );
+                stops.push(more.on_hover_text(i18n::tr(K::AutorunsAllCategories)));
+            }
+        })
+        .response
+        .rect;
+    // The hairline the active bar sits on.
+    ui.painter().hline(
+        strip.left() + INSET..=ui.max_rect().right() - INSET,
+        strip.bottom() - 0.5,
+        egui::Stroke::new(1.0, pal.stroke),
+    );
+
+    if stops[0].has_focus() && !ui.ctx().any_popup_open() {
+        let step = ui.input(|i| {
+            if i.modifiers.any() {
+                0
+            } else {
+                i32::from(i.key_pressed(egui::Key::ArrowRight))
+                    - i32::from(i.key_pressed(egui::Key::ArrowLeft))
+            }
+        });
+        let at = tabs.iter().position(|(filter, ..)| *filter == active);
+        if step != 0
+            && let Some(at) = at
+            && let Some((next, ..)) = at
+                .checked_add_signed(step as isize)
+                .and_then(|next| tabs.get(next))
+        {
+            app.autoruns.set_filter(*next);
+            ui.ctx()
+                .memory_mut(|m| m.request_focus(category_tab_id(*next)));
+        }
+    }
+    stops
+}
+
+/// A rounded on/off filter.
+fn chip(
+    ui: &mut egui::Ui,
+    pal: &theme::Palette,
+    label: &str,
+    on: bool,
+    tip: Option<&str>,
+) -> egui::Response {
+    const FONT: f32 = 12.5;
+    const PAD: f32 = 11.0;
+    const MARK: f32 = 18.0;
+    let text_w = tablekit::text_width(ui, label, FONT);
+    let width = text_w + 2.0 * PAD + if on { MARK } else { 0.0 };
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, CHIP_H), egui::Sense::hover());
+    let resp = ui.interact(
+        rect,
+        egui::Id::unique(("autoruns-chip", label)),
+        egui::Sense::click(),
+    );
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, on, label));
+    let (fill, stroke) = match (on, resp.hovered()) {
+        (true, hovered) => (
+            pal.accent.gamma_multiply(if hovered { 0.28 } else { 0.18 }),
+            pal.accent.gamma_multiply(0.55),
+        ),
+        (false, true) => (pal.card_bg_hover, pal.stroke),
+        (false, false) => (pal.card_bg, pal.stroke),
+    };
+    ui.painter().rect(
+        rect,
+        CHIP_H * 0.5,
+        fill,
+        egui::Stroke::new(1.0, stroke),
+        egui::StrokeKind::Inside,
+    );
+    let mut x = rect.left() + PAD;
+    if on {
+        icons::draw_at(
+            ui,
+            egui::Rect::from_center_size(
+                egui::pos2(x + 5.0, rect.center().y),
+                egui::vec2(13.0, 13.0),
+            ),
+            Icon::Check,
+            pal.accent,
+        );
+        x += MARK;
+    }
+    ui.painter().text(
+        egui::pos2(x, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(FONT),
+        pal.text,
+    );
+    match tip {
+        Some(tip) => resp.on_hover_text(tip),
+        None => resp,
+    }
+}
+
+/// The filter row: what is hidden, how the rows are arranged, and how many are
+/// left. Returns the page's stops.
+fn filter_row(
+    app: &mut TaskManApp,
+    ui: &mut egui::Ui,
+    pal: &theme::Palette,
+    total: usize,
+    visible: usize,
+    verifying: bool,
+) -> Vec<egui::Response> {
+    let mut stops = Vec::new();
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+        ui.add_space(INSET);
+        let settings = &app.shared.settings;
+        let hide_microsoft = settings.autoruns_hide_microsoft;
+        let hide_windows = settings.autoruns_hide_windows;
+
+        let resp = chip(
+            ui,
+            pal,
+            i18n::tr(K::AutorunsHideMicrosoft),
+            hide_microsoft,
+            Some(i18n::tr(K::AutorunsHideMicrosoftTip)),
+        );
+        if resp.clicked() {
+            app.shared.settings.autoruns_hide_microsoft = !hide_microsoft;
+            app.save_settings();
+        }
+        stops.push(resp);
+
+        let resp = chip(
+            ui,
+            pal,
+            i18n::tr(K::AutorunsHideWindows),
+            hide_windows,
+            Some(i18n::tr(K::AutorunsHideWindowsTip)),
+        );
+        if resp.clicked() {
+            app.shared.settings.autoruns_hide_windows = !hide_windows;
+            app.save_settings();
+        }
+        stops.push(resp);
+
+        let state = &mut app.autoruns;
+        let resp = chip(
+            ui,
+            pal,
+            i18n::tr(K::AutorunsHideDisabled),
+            state.hide_disabled,
+            None,
+        );
+        state.hide_disabled ^= resp.clicked();
+        stops.push(resp);
+
+        let resp = chip(
+            ui,
+            pal,
+            i18n::tr(K::AutorunsUnsignedOnly),
+            state.unsigned_only,
+            None,
+        );
+        state.unsigned_only ^= resp.clicked();
+        stops.push(resp);
+
+        crate::app_ui::vsep(ui, pal);
+
+        let grouped = state.sort.is_none();
+        let resp = chip(ui, pal, i18n::tr(K::AutorunsGrouped), grouped, None);
+        if resp.clicked() {
+            state.sort = grouped.then(|| tablekit::SortState::new(COL_ENTRY, true));
+        }
+        stops.push(resp);
+
+        let resp = chip(
+            ui,
+            pal,
+            i18n::tr(K::AutorunsDetails),
+            state.details_open,
+            None,
+        );
+        state.details_open ^= resp.clicked();
+        stops.push(resp);
+
+        let counts = i18n::trf(
+            K::AutorunsStatusCounts,
+            &[&total.to_string(), &visible.to_string()],
+        );
+        let status = if verifying {
+            i18n::tr(K::AutorunsVerifying)
+        } else {
+            counts.as_str()
+        };
+        const FONT: f32 = 12.0;
+        let width = tablekit::text_width(ui, status, FONT) + if verifying { 22.0 } else { 0.0 };
+        // Where the chips leave no room the category counts have to do.
+        if ui.available_width() > width + INSET + 12.0 {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_space(INSET);
+                ui.label(egui::RichText::new(status).size(FONT).color(pal.text_dim));
+                if verifying {
+                    ui.add(egui::Spinner::new().size(12.0).color(pal.accent));
+                }
+            });
+        }
+    });
+    stops
+}
+
+/// Move the selection, or fold a group, with the keyboard.
+fn keyboard(
+    state: &mut State,
+    ctx: &egui::Context,
+    rows: &[DisplayRow],
+    entries: &[AutorunEntry],
+    dialog_open: bool,
+    row_h: f32,
+) {
+    let current = state
+        .selected
+        .as_deref()
+        .and_then(|key| rows.iter().position(|row| row.key(entries) == key));
+    if let Some(typed) = search::list_type_ahead(ctx, TABLE_ID, dialog_open) {
+        let candidates = rows
+            .iter()
+            .map(|row| (row.key(entries), row.name(entries)))
+            .collect::<Vec<_>>();
+        let selected = current.map(|i| rows[i].key(entries));
+        if let Some(key) = search::type_ahead_match(candidates, selected, &typed) {
+            state.select(ctx, key.to_owned());
+            return;
+        }
+    }
+    if !search::nav_gate(ctx, dialog_open) || tablekit::header_has_focus(ctx, TABLE_ID) {
+        return;
+    }
+    if let Some(nav) = search::list_nav(ctx, dialog_open) {
+        let page_rows = tablekit::page_rows(ctx, TABLE_ID, row_h)
+            .unwrap_or_else(|| (ctx.content_rect().height() / row_h).floor().max(1.0) as usize);
+        if let Some(next) = search::moved_index(rows.len(), current, nav, page_rows) {
+            state.select(ctx, rows[next].key(entries).to_owned());
+        }
+        return;
+    }
+    let Some(current) = current else {
+        // Focus without a selection shows nowhere: take the first entry.
+        let first = rows
+            .iter()
+            .find(|row| matches!(row, DisplayRow::Entry(_)))
+            .or(rows.first());
+        if let Some(row) = first {
+            state.select(ctx, row.key(entries).to_owned());
+        }
+        return;
+    };
+    let (left, right, enter) = ctx.input(|i| {
+        let plain = !i.modifiers.any();
+        (
+            plain && i.key_pressed(egui::Key::ArrowLeft),
+            plain && i.key_pressed(egui::Key::ArrowRight),
+            plain && i.key_pressed(egui::Key::Enter),
+        )
+    });
+    match &rows[current] {
+        DisplayRow::GroupHeader { key, collapsed, .. } => {
+            if enter || (left && !collapsed) || (right && *collapsed) {
+                state.toggle_collapsed(key);
+            }
+        }
+        DisplayRow::Entry(_) if left => {
+            let group = rows[..current]
+                .iter()
+                .rfind(|row| matches!(row, DisplayRow::GroupHeader { .. }));
+            if let Some(group) = group {
+                state.select(ctx, group.key(entries).to_owned());
+            }
+        }
+        DisplayRow::Entry(_) => {}
+    }
+}
+
+/// A heading on the window background, like the groups on the Processes page.
+/// Returns whether it was clicked.
+fn group_row(
+    ui: &mut egui::Ui,
+    pal: &theme::Palette,
+    table: &TmTable,
+    row: &DisplayRow,
+    index: usize,
+    selected: bool,
+) -> bool {
+    let DisplayRow::GroupHeader {
+        key,
+        label,
+        count,
+        collapsed,
+    } = row
+    else {
+        return false;
+    };
+    let (rect, resp) = table.row(ui, pal, selected, key);
+    table.describe_row(ui, &resp, label, index);
+    // A heading spans the columns: take their dividers out again.
+    let focused = ui.memory(|m| m.has_focus(search::content_focus_id(TABLE_ID)));
+    ui.painter()
+        .rect_filled(rect.with_min_x(rect.left() + 3.0), 0.0, pal.window_bg);
+    let fill = if selected {
+        Some(pal.accent.gamma_multiply(if focused { 0.24 } else { 0.10 }))
+    } else {
+        resp.hovered().then(|| tablekit::row_hover_fill(pal))
+    };
+    if let Some(fill) = fill {
+        ui.painter()
+            .rect_filled(rect.with_min_x(rect.left() + 3.0), 0.0, fill);
+    }
+    icons::draw_at(
+        ui,
+        egui::Rect::from_center_size(
+            egui::pos2(rect.left() + 14.0, rect.center().y),
+            egui::vec2(16.0, 16.0),
+        ),
+        if *collapsed {
+            Icon::ChevronRight
+        } else {
+            Icon::ChevronDown
+        },
+        pal.text_dim,
+    );
+    let font = theme::font_semibold_in(ui, tablekit::FONT_ROW + 0.5);
+    let text = ui.painter().text(
+        egui::pos2(rect.left() + 28.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        font,
+        pal.text,
+    );
+    ui.painter().text(
+        egui::pos2(text.right() + 7.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        count.to_string(),
+        egui::FontId::proportional(tablekit::FONT_ROW),
+        pal.text_dim,
+    );
+    resp.clicked()
+}
+
+/// What a click in an entry's context menu asks for.
+enum RowAction {
+    Enable(bool),
+    OpenLocation(String),
+    Properties(String),
+    Search(String),
+}
+
+/// One entry: icon, name and the text columns. Returns the row's response,
+/// with a tooltip where a cell is clipped.
+fn entry_row(
+    app: &TaskManApp,
+    ui: &mut egui::Ui,
+    pal: &theme::Palette,
+    table: &TmTable,
+    e: &AutorunEntry,
+    index: usize,
+    selected: bool,
+) -> egui::Response {
+    let dark = ui.visuals().dark_mode;
+    let (rect, resp) = table.row(ui, pal, selected, &e.id);
+    table.describe_row(ui, &resp, &e.name, index);
+
+    // Only what deserves a look is colored; the selection wins over it.
+    if e.signature == "Unsigned" && !selected {
+        let color = sig_color("Unsigned", pal, dark);
+        ui.painter()
+            .rect_filled(rect, 0.0, color.gamma_multiply(0.07));
+        ui.painter()
+            .rect_filled(rect.with_max_x(rect.left() + 3.0), 0.0, color);
+    }
+
+    let tex = table.row_icon(ui.ctx(), &app.shared.icons, &app.actions, e.path.as_deref());
+    table.icon_cell(ui, rect, tex.as_ref());
+
+    let dim = !e.enabled;
+    let name_cell = table.col_rect(COL_ENTRY, rect);
+    table.describe_cell(ui, COL_ENTRY, &e.name);
+    let name = ui.painter_at(name_cell).text(
+        egui::pos2(name_cell.left() + TEXT_X, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        &e.name,
+        egui::FontId::proportional(tablekit::FONT_ROW),
+        if dim { pal.text_dim } else { pal.text },
+    );
+    let name_clipped = name.right() > name_cell.right();
+
+    table.text_cell(ui, rect, COL_STATUS, status_label(e.enabled), pal, dim);
+    let description = e
+        .description
+        .as_deref()
+        .map_or(Cow::Borrowed("—"), sanitized);
+    let description_clipped = table.text_cell(
+        ui,
+        rect,
+        COL_DESCRIPTION,
+        &description,
+        pal,
+        dim || e.description.is_none(),
+    );
+    let publisher = e.publisher.as_deref().unwrap_or("—");
+    let publisher_clipped = table.text_cell(
+        ui,
+        rect,
+        COL_PUBLISHER,
+        publisher,
+        pal,
+        dim || e.publisher.is_none(),
+    );
+
+    let sig_cell = table.col_rect(COL_SIGNATURE, rect);
+    table.describe_cell(ui, COL_SIGNATURE, sig_label(&e.signature));
+    let painter = ui.painter_at(sig_cell);
+    painter.circle_filled(
+        egui::pos2(sig_cell.left() + 14.0, rect.center().y),
+        3.5,
+        sig_color(&e.signature, pal, dark),
+    );
+    painter.text(
+        egui::pos2(sig_cell.left() + 24.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        sig_label(&e.signature),
+        egui::FontId::proportional(tablekit::FONT_ROW),
+        if e.signature == "Unsigned" {
+            sig_color(&e.signature, pal, dark)
+        } else if dim || !matches!(e.signature.as_str(), "Microsoft" | "Signed") {
+            pal.text_dim
+        } else {
+            pal.text
+        },
+    );
+
+    let path = e.path.as_deref().or(e.command.as_deref()).unwrap_or("—");
+    let path_clipped = table.text_cell(ui, rect, COL_PATH, path, pal, true);
+    let location_clipped = table.text_cell(ui, rect, COL_LOCATION, &e.location, pal, true);
+
+    let pointer = ui.ctx().pointer_latest_pos();
+    let tip = [
+        (name_clipped, COL_ENTRY, e.name.as_str()),
+        (description_clipped, COL_DESCRIPTION, &*description),
+        (publisher_clipped, COL_PUBLISHER, publisher),
+        (path_clipped, COL_PATH, path),
+        (location_clipped, COL_LOCATION, e.location.as_str()),
+    ]
+    .into_iter()
+    .find(|(clipped, column, _)| {
+        *clipped && pointer.is_some_and(|p| table.col_rect(*column, rect).contains(p))
+    });
+    match tip {
+        Some((_, _, text)) => resp.on_hover_text(text),
+        None => resp,
+    }
+}
+
+fn entry_menu(ui: &mut egui::Ui, e: &AutorunEntry, can_toggle: bool) -> Option<RowAction> {
+    let mut action = None;
+    ui.set_min_width(180.0);
+    if startup_item_id(e).is_some() {
+        let label = i18n::tr(if e.enabled {
+            K::DisableCmd
+        } else {
+            K::EnableCmd
+        });
+        if menu::item_enabled(ui, label, can_toggle).clicked() {
+            action = Some(RowAction::Enable(!e.enabled));
+        }
+        menu::separator(ui);
+    }
+    let path = e.path.as_deref();
+    if menu::item_enabled(ui, i18n::tr(K::OpenFileLocation), path.is_some()).clicked() {
+        action = path.map(|p| RowAction::OpenLocation(p.to_owned()));
+    }
+    if menu::item_enabled(ui, i18n::tr(K::Properties), path.is_some()).clicked() {
+        action = path.map(|p| RowAction::Properties(p.to_owned()));
+    }
+    if menu::item(ui, i18n::tr(K::OnlineSearch)).clicked() {
+        action = Some(RowAction::Search(search::online_search_url(&e.name)));
+    }
+    if menu::item(ui, i18n::tr(K::Copy)).clicked() {
+        let line = [
+            e.name.as_str(),
+            e.publisher.as_deref().unwrap_or(""),
+            sig_label(&e.signature),
+            e.path.as_deref().or(e.command.as_deref()).unwrap_or("—"),
+            e.location.as_str(),
+        ]
+        .join("\t");
+        ui.ctx().copy_text(line);
+        ui.close();
+    }
+    if let Some(path) = path
+        && menu::item(ui, i18n::tr(K::CopyPath)).clicked()
+    {
+        ui.ctx().copy_text(path.to_owned());
+        ui.close();
+    }
+    if action.is_some() {
+        ui.close();
+    }
+    action
+}
+
+fn auto_fit(ui: &egui::Ui, table: &mut TmTable, rows: &[DisplayRow], entries: &[AutorunEntry]) {
+    let mut fit: Vec<f32> = table
+        .cols
+        .iter()
+        .map(|c| tablekit::text_width(ui, c.label, tablekit::FONT_HDR_LABEL) + 28.0)
+        .collect();
+    for row in rows {
+        let DisplayRow::Entry(i) = row else {
+            continue;
+        };
+        let e = &entries[*i];
+        let description = e
+            .description
+            .as_deref()
+            .map_or(Cow::Borrowed("—"), sanitized);
+        for (column, text, extra) in [
+            (COL_ENTRY, e.name.as_str(), TEXT_X + 12.0),
+            (COL_STATUS, status_label(e.enabled), 22.0),
+            (COL_DESCRIPTION, &*description, 22.0),
+            (COL_PUBLISHER, e.publisher.as_deref().unwrap_or("—"), 22.0),
+            (COL_SIGNATURE, sig_label(&e.signature), 36.0),
+            (
+                COL_PATH,
+                e.path.as_deref().or(e.command.as_deref()).unwrap_or("—"),
+                22.0,
+            ),
+            (COL_LOCATION, e.location.as_str(), 22.0),
+        ] {
+            fit[column] =
+                fit[column].max(tablekit::text_width(ui, text, tablekit::FONT_ROW) + extra);
+        }
+    }
+    table.apply_auto_fit(fit);
+}
+
+/// A small tinted label; returns its left edge, as they are laid out from the
+/// right.
+fn badge(
+    ui: &egui::Ui,
+    pal: &theme::Palette,
+    right_center: egui::Pos2,
+    text: &str,
+    color: egui::Color32,
+) -> f32 {
+    const FONT: f32 = 12.0;
+    let width = tablekit::text_width(ui, text, FONT) + 28.0;
+    let rect = egui::Rect::from_min_size(
+        egui::pos2(right_center.x - width, right_center.y - 11.0),
+        egui::vec2(width, 22.0),
+    );
+    ui.painter()
+        .rect_filled(rect, 11.0, color.gamma_multiply(0.14));
+    ui.painter()
+        .circle_filled(egui::pos2(rect.left() + 11.0, rect.center().y), 3.0, color);
+    ui.painter().text(
+        egui::pos2(rect.left() + 19.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        text,
+        egui::FontId::proportional(FONT),
+        pal.text,
+    );
+    rect.left()
+}
+
+/// The card with everything known about the selected entry.
+fn detail_card(
+    app: &TaskManApp,
+    ui: &mut egui::Ui,
+    pal: &theme::Palette,
+    entry: Option<&AutorunEntry>,
+) {
+    let (outer, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), DETAIL_H + 16.0),
+        egui::Sense::hover(),
+    );
+    let card = outer.shrink2(egui::vec2(INSET, 8.0));
+    ui.painter().rect(
+        card,
+        8.0,
+        pal.card_bg,
+        egui::Stroke::new(1.0, pal.stroke),
+        egui::StrokeKind::Inside,
+    );
+    let Some(e) = entry else {
+        ui.painter().text(
+            card.center(),
+            egui::Align2::CENTER_CENTER,
+            i18n::tr(K::AutorunsNoSelection),
+            egui::FontId::proportional(13.0),
+            pal.text_dim,
+        );
+        return;
+    };
+    let dark = ui.visuals().dark_mode;
+    let inner = card.shrink2(egui::vec2(14.0, 10.0));
+    let title_y = inner.top() + 13.0;
+
+    let right = badge(
+        ui,
+        pal,
+        egui::pos2(inner.right(), title_y),
+        sig_label(&e.signature),
+        sig_color(&e.signature, pal, dark),
+    );
+    let right = badge(
+        ui,
+        pal,
+        egui::pos2(right - 6.0, title_y),
+        status_label(e.enabled),
+        if e.enabled {
+            pal.ok_green
+        } else {
+            pal.text_dim
+        },
+    );
+
+    let icon = app
+        .shared
+        .icons
+        .icon_or_default(ui.ctx(), &app.actions, e.path.as_deref());
+    if let Some(tex) = icon {
+        ui.painter().image(
+            tex.id(),
+            egui::Rect::from_center_size(
+                egui::pos2(inner.left() + 12.0, title_y),
+                egui::vec2(24.0, 24.0),
+            ),
+            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+            egui::Color32::WHITE,
+        );
+    }
+    let title_rect = egui::Rect::from_min_max(
+        egui::pos2(inner.left() + 34.0, inner.top()),
+        egui::pos2((right - 12.0).max(inner.left() + 34.0), inner.top() + 26.0),
+    );
+    let font = theme::font_semibold_in(ui, 15.0);
+    let painter = ui.painter_at(title_rect);
+    let name = painter.text(
+        title_rect.left_center(),
+        egui::Align2::LEFT_CENTER,
+        &e.name,
+        font,
+        pal.text,
+    );
+    painter.text(
+        egui::pos2(name.right() + 10.0, title_y),
+        egui::Align2::LEFT_CENTER,
+        category_label(e.category),
+        egui::FontId::proportional(12.5),
+        pal.text_dim,
+    );
+
+    let labels = [
+        K::AutorunsPropDescription,
+        K::AutorunsPropPath,
+        K::PropCommand,
+        K::PropLocation,
+    ]
+    .map(i18n::tr);
+    let label_w = labels
+        .iter()
+        .map(|label| tablekit::text_width(ui, label, 12.5))
+        .fold(0.0, f32::max)
+        + 14.0;
+    let description = e
+        .description
+        .as_deref()
+        .map_or(Cow::Borrowed("—"), sanitized);
+    let values = [
+        &*description,
+        e.path.as_deref().unwrap_or("—"),
+        e.command.as_deref().unwrap_or("—"),
+        e.location.as_str(),
+    ];
+    const LINE_H: f32 = 20.0;
+    for (i, (label, value)) in labels.into_iter().zip(values).enumerate() {
+        let y = inner.top() + 32.0 + LINE_H * i as f32;
+        ui.painter().text(
+            egui::pos2(inner.left(), y + LINE_H * 0.5),
+            egui::Align2::LEFT_CENTER,
+            label,
+            egui::FontId::proportional(12.5),
+            pal.text_dim,
+        );
+        // Selectable; shows its full text on hover when it is cut off.
+        let rect = egui::Rect::from_min_max(
+            egui::pos2(inner.left() + label_w, y),
+            egui::pos2(inner.right(), y + LINE_H),
+        );
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            |ui| {
+                ui.add(egui::Label::new(egui::RichText::new(value).size(12.5)).truncate());
+            },
+        );
+    }
+}
+
+/// Collect a finished scan and start the next one when it is due.
+fn poll(state: &mut State, ctx: &egui::Context, app_actions: &Actions, every: Option<Duration>) {
+    if state.changed.swap(false, Ordering::AcqRel) {
+        state.request_refresh();
+    }
+    if let Some(result) = state.poll.take() {
+        inspector::merge(&mut state.rows, &mut state.stale, result.map(Arc::new));
+        state.generation = state.generation.wrapping_add(1);
+    }
+    if state.poll.due(Instant::now(), every) {
+        let actions = app_actions.clone();
+        // A list that is on screen stays there until the next one is complete.
+        let empty = !matches!(state.rows, Some(Ok(_)));
+        state.poll.start_staged(ctx, "tm-autoruns", move |early| {
+            actions
+                .list_autoruns(&mut |entries| {
+                    if empty {
+                        early(entries);
+                    }
+                })
+                .map_err(|e| e.to_string())
+        });
+    }
+}
+
+type Actions = Arc<dyn tm_platform::actions::PlatformActions>;
 
 pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
     let pal = theme::palette(ui);
     let ctx = ui.ctx().clone();
 
-    // Pick up a finished scan.
-    if let Some(res) = app.autoruns.poll.take() {
-        inspector::merge(
-            &mut app.autoruns.rows,
-            &mut app.autoruns.stale,
-            res.map(Arc::new),
-        );
-        app.autoruns.generation = app.autoruns.generation.wrapping_add(1);
-    }
-
-    // Start a new scan when due.
-    let now = Instant::now();
     let every = inspector::page_interval(app.shared.settings.update_speed, REFRESH_FLOOR);
-    if app.autoruns.poll.due(now, every) {
-        let actions = app.actions.clone();
-        app.autoruns.poll.start(&ctx, "tm-autoruns", move || {
-            actions.list_autoruns().map_err(|e| e.to_string())
-        });
-    }
+    let actions = app.actions.clone();
+    poll(&mut app.autoruns, &ctx, &actions, every);
+    header(app, ui, &pal);
 
     // The entries behind an Arc: cloning the handle is cheap, so the row
     // closures below borrow the entries without holding a borrow of `app`
     // across painting (selection, menus and shell actions need it).
     let entries: Arc<Vec<AutorunEntry>> = match &app.autoruns.rows {
-        None => {
-            ui.centered_and_justified(|ui| ui.label(i18n::tr(K::GatheringData)));
-            return;
-        }
-        Some(Err(err)) => {
-            let msg = i18n::trf(K::AutorunsUnavailable, &[err]);
-            ui.centered_and_justified(|ui| ui.colored_label(pal.heat_high, msg));
-            return;
-        }
         Some(Ok(entries)) => entries.clone(),
+        other => {
+            if ui.is_enabled() {
+                crate::app_ui::finish_page_controls(ui, app.tab, &[]);
+            }
+            match other {
+                Some(Err(err)) => {
+                    let msg = i18n::trf(K::AutorunsUnavailable, &[err]);
+                    ui.centered_and_justified(|ui| ui.colored_label(pal.heat_high, msg));
+                }
+                _ => {
+                    ui.centered_and_justified(|ui| ui.label(i18n::tr(K::GatheringData)));
+                }
+            }
+            return;
+        }
     };
 
     let q = Query::new(&app.search);
-    let opts = ViewOptions {
-        tab: app.autoruns.filter,
-        hide_microsoft: app.shared.settings.autoruns_hide_microsoft,
-        hide_windows: app.shared.settings.autoruns_hide_windows,
-        unsigned_only: app.autoruns.unsigned_only,
-        hide_disabled: app.autoruns.hide_disabled,
-        sort: app.autoruns.sort,
-    };
+    let opts = app.autoruns.options(&app.shared.settings);
     let key = ViewKey {
         generation: app.autoruns.generation,
         tab: opts.tab,
@@ -692,716 +1749,180 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
 
     // Rebuild the display model only when an input changed, and warm the
     // icons of the rows the rebuild produced (never per frame).
-    let mut prefetch: Vec<String> = Vec::new();
     if app.autoruns.view.key.as_ref() != Some(&key) {
         let model = build_display_model(&entries, &q, &opts, &app.autoruns.collapsed);
-        prefetch = crate::app::icon_prefetch_keys(model.rows.iter().map(|r| match r {
+        let prefetch = crate::app::icon_prefetch_keys(model.rows.iter().map(|r| match r {
             DisplayRow::Entry(i) => entries[*i].path.as_deref(),
             DisplayRow::GroupHeader { .. } => None,
         }));
-        app.autoruns.view.rows = model.rows;
-        app.autoruns.view.counts = model.counts;
-        app.autoruns.view.total = model.total;
-        app.autoruns.view.visible = model.visible;
-        app.autoruns.view.key = Some(key);
-    }
-    if !prefetch.is_empty() {
+        app.autoruns.view = ViewCache {
+            key: Some(key),
+            rows: model.rows,
+            counts: model.counts,
+            total: model.total,
+            visible: model.visible,
+            verifying: entries
+                .iter()
+                .any(|e| e.signature == AutorunEntry::SIGNATURE_PENDING),
+        };
         app.prefetch_icons(prefetch);
     }
+    // Out of `app` while the rows are drawn, which change it.
+    let view = std::mem::take(&mut app.autoruns.view);
 
-    let counts = app.autoruns.view.counts;
-    let active_tab = app.autoruns.filter;
-    let mut tabs: Vec<(CategoryFilter, &'static str, &'static str, usize)> = Vec::with_capacity(15);
-    tabs.push((
-        CategoryFilter::All,
-        i18n::tr(K::AutorunsTabEverything),
-        i18n::tr(K::AutorunsAllCategories),
-        counts[0],
+    let mut stops = category_strip(app, ui, &pal, &view.counts);
+    ui.add_space(8.0);
+    stops.extend(filter_row(
+        app,
+        ui,
+        &pal,
+        view.total,
+        view.visible,
+        view.verifying,
     ));
-    for (i, cat) in TAB_ORDER.iter().enumerate() {
-        tabs.push((
-            CategoryFilter::One(*cat),
-            short_label(*cat),
-            category_label(*cat),
-            counts[1 + i],
-        ));
+    ui.add_space(6.0);
+    if ui.is_enabled() {
+        crate::app_ui::finish_page_controls(ui, app.tab, &stops);
+        // The category strip keeps Left and Right for itself.
+        if stops[0].has_focus() {
+            ctx.memory_mut(|m| {
+                m.set_focus_lock_filter(
+                    stops[0].id,
+                    egui::EventFilter {
+                        tab: true,
+                        horizontal_arrows: true,
+                        ..Default::default()
+                    },
+                );
+            });
+        }
     }
 
-    // ---- category tab strip ----
-    let strip_x = egui::Id::unique("autoruns-strip-x");
-    let strip_rect = egui::Id::unique("autoruns-strip-rect");
-    let strip_target = egui::Id::unique("autoruns-strip-target");
-    let prev_x = ctx.data(|d| d.get_temp::<f32>(strip_x)).unwrap_or(0.0);
-    let prev_rect = ctx.data(|d| d.get_temp::<egui::Rect>(strip_rect));
-    let pending_x = ctx.data(|d| d.get_temp::<f32>(strip_target));
-    let strip_hovered = prev_rect.is_some_and(|r| ui.rect_contains_pointer(r));
-    let wheel = ui.input(|i| i.smooth_scroll_delta.y);
-    // Vertical wheel deltas over the strip scroll it horizontally.
-    let want_x = if strip_hovered && wheel != 0.0 {
-        (prev_x - wheel).max(0.0)
-    } else {
-        pending_x.unwrap_or(prev_x)
-    };
-
-    ui.horizontal(|ui| {
-        ui.add_space(4.0);
-        let button_w = 22.0;
-        let strip_w = (ui.available_width() - 3.0 * button_w - 12.0).max(80.0);
-        let out = egui::ScrollArea::horizontal()
-            .id_salt("autoruns-cat-tabs")
-            .max_width(strip_w)
-            .horizontal_scroll_offset(want_x)
-            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                    for (filter, short, full, count) in &tabs {
-                        let label = format!("{short} ({count})");
-                        let w = tablekit::text_width(ui, &label, 13.0) + 22.0;
-                        let (rect, resp) =
-                            ui.allocate_exact_size(egui::vec2(w, STRIP_H), egui::Sense::click());
-                        let is_active = active_tab == *filter;
-                        if resp.hovered() {
-                            ui.painter()
-                                .rect_filled(rect, 3.0, pal.accent.gamma_multiply(0.10));
-                        }
-                        // Zero-count tabs render dimmed but stay clickable.
-                        let color = if is_active || *count > 0 {
-                            pal.text
-                        } else {
-                            pal.text_dim
-                        };
-                        ui.painter().text(
-                            rect.center(),
-                            egui::Align2::CENTER_CENTER,
-                            &label,
-                            egui::FontId::proportional(13.0),
-                            color,
-                        );
-                        if is_active {
-                            // Win11 pivot indicator: 2 px accent bar below.
-                            let bar = egui::Rect::from_min_size(
-                                egui::pos2(rect.left() + 6.0, rect.bottom() - 2.0),
-                                egui::vec2((rect.width() - 12.0).max(0.0), 2.0),
-                            );
-                            ui.painter().rect_filled(bar, 1.0, pal.accent);
-                        }
-                        let resp = resp.on_hover_text(*full);
-                        if resp.clicked() {
-                            app.autoruns.filter = *filter;
-                        }
-                    }
-                });
-            });
-        let overflowing = out.content_size.x > out.inner_rect.width() + 1.0;
-        ctx.data_mut(|d| {
-            d.insert_temp(strip_x, out.state.clamped_offset().x);
-            d.insert_temp(strip_rect, out.inner_rect);
-            d.remove::<f32>(strip_target);
-        });
-        if (strip_hovered && wheel != 0.0) || pending_x.is_some() {
-            ctx.request_repaint();
-        }
-        // Stepper buttons, enabled only while the strip overflows.
-        let step = 160.0;
-        if ui
-            .add_enabled(
-                overflowing,
-                egui::Button::new("<").min_size(egui::vec2(button_w, STRIP_H)),
-            )
-            .clicked()
-        {
-            ctx.data_mut(|d| {
-                d.insert_temp(strip_target, (out.state.clamped_offset().x - step).max(0.0));
-            });
-            ctx.request_repaint();
-        }
-        if ui
-            .add_enabled(
-                overflowing,
-                egui::Button::new(">").min_size(egui::vec2(button_w, STRIP_H)),
-            )
-            .clicked()
-        {
-            ctx.data_mut(|d| {
-                d.insert_temp(strip_target, out.state.clamped_offset().x + step);
-            });
-            ctx.request_repaint();
-        }
-        // Overflow picker: every tab with its count, tick on the active one.
-        let resp = menu::menu_button(
-            ui,
-            egui::Button::new("▾").min_size(egui::vec2(button_w, STRIP_H)),
-            |ui| {
-                ui.set_min_width(220.0);
-                for (filter, short, _full, count) in &tabs {
-                    let label = format!("{short} ({count})");
-                    if menu::check(ui, &label, active_tab == *filter).clicked() {
-                        app.autoruns.filter = *filter;
-                        ui.close();
-                    }
-                }
-            },
-        );
-        resp.on_hover_text(i18n::tr(K::AutorunsAllCategories));
+    let dialog_open = app.modal_open();
+    let row_h = app.row_height(TABLE_ID);
+    let rows = &view.rows;
+    keyboard(&mut app.autoruns, &ctx, rows, &entries, dialog_open, row_h);
+    let focus_row = tablekit::take_row_scroll(&ctx, TABLE_ID).and_then(|wanted| {
+        rows.iter()
+            .position(|row| tablekit::stable_key(row.key(&entries)) == wanted)
     });
 
-    // ---- toolbar ----
-    ui.add_space(2.0);
-    ui.horizontal(|ui| {
-        ui.add_space(4.0);
-        if ui.small_button(i18n::tr(K::AutorunsRefresh)).clicked() {
-            app.autoruns.request_refresh();
-        }
-        if ui.small_button(i18n::tr(K::AutorunsExport)).clicked() {
-            // No save-dialog action exists on the platform layer; the export
-            // copies the visible rows as CSV to the clipboard instead.
-            let csv = export_csv(&entries, &app.autoruns.view.rows);
-            let n = app
-                .autoruns
-                .view
-                .rows
-                .iter()
-                .filter(|r| matches!(r, DisplayRow::Entry(_)))
-                .count();
-            ui.ctx().copy_text(csv);
-            app.shared
-                .toast(i18n::trf(K::AutorunsExported, &[&n.to_string()]));
-        }
-        ui.separator();
-        let unsigned = app.autoruns.unsigned_only;
-        if ui
-            .selectable_label(unsigned, i18n::tr(K::AutorunsUnsignedOnly))
-            .clicked()
-        {
-            app.autoruns.unsigned_only = !unsigned;
-        }
-        let hide_dis = app.autoruns.hide_disabled;
-        if ui
-            .selectable_label(hide_dis, i18n::tr(K::AutorunsHideDisabled))
-            .clicked()
-        {
-            app.autoruns.hide_disabled = !hide_dis;
-        }
-        let grouped = app.autoruns.sort.is_none();
-        if ui
-            .selectable_label(grouped, i18n::tr(K::AutorunsGrouped))
-            .clicked()
-        {
-            app.autoruns.sort = None;
-        }
-        ui.separator();
-        let mut hide_ms = app.shared.settings.autoruns_hide_microsoft;
-        if ui
-            .checkbox(&mut hide_ms, i18n::tr(K::AutorunsHideMicrosoft))
-            .changed()
-        {
-            app.shared.settings.autoruns_hide_microsoft = hide_ms;
-            app.save_settings();
-        }
-        let mut hide_win = app.shared.settings.autoruns_hide_windows;
-        if ui
-            .checkbox(&mut hide_win, i18n::tr(K::AutorunsHideWindows))
-            .changed()
-        {
-            app.shared.settings.autoruns_hide_windows = hide_win;
-            app.save_settings();
-        }
-    });
-    ui.add_space(2.0);
-    ui.separator();
-    ui.add_space(2.0);
-
-    // ---- table, detail panel, status bar ----
     let detail_h = if app.autoruns.details_open {
-        DETAIL_H
+        DETAIL_H + 16.0
     } else {
         0.0
     };
-    let table_h = (ui.available_height() - STATUS_H - detail_h).max(120.0);
-    // The row density setting is shared with the basic Startup view: the
-    // row-spacing menu in the tab header targets "startup".
-    let row_h = app.row_height("startup");
-    let size = egui::vec2(ui.available_width(), table_h);
+    let size = egui::vec2(
+        ui.available_width(),
+        (ui.available_height() - detail_h - ui.spacing().item_spacing.y).max(120.0),
+    );
+    let mut action: Option<(usize, RowAction)> = None;
     ui.allocate_ui_with_layout(size, egui::Layout::top_down(egui::Align::Min), |ui| {
         ui.set_min_size(size);
-        let mut table = app.make_table(TABLE_ID, columns()).with_row_height(row_h);
+        let mut table = TmTable::new(
+            TABLE_ID,
+            columns(),
+            app.shared.settings.col_widths.get(WIDTHS_ID),
+        )
+        .with_row_height(row_h);
         if tablekit::auto_fit_wanted(ui) {
-            let mut fit: Vec<f32> = table
-                .cols
-                .iter()
-                .map(|c| tablekit::text_width(ui, c.label, tablekit::FONT_HDR_LABEL) + 28.0)
-                .collect();
-            // The checkbox and icon columns stay narrow.
-            fit[COL_ENABLED] = 40.0;
-            fit[COL_ICON] = 40.0;
-            for row in &app.autoruns.view.rows {
-                let DisplayRow::Entry(i) = row else {
-                    continue;
-                };
-                let e = &entries[*i];
-                let desc = e
-                    .description
-                    .as_deref()
-                    .map(sanitized)
-                    .unwrap_or(Cow::Borrowed("—"));
-                let path_text = e.path.as_deref().or(e.command.as_deref()).unwrap_or("—");
-                let values = [
-                    e.name.as_str(),
-                    desc.as_ref(),
-                    e.publisher.as_deref().unwrap_or("—"),
-                    sig_label(&e.signature),
-                    path_text,
-                    e.location.as_str(),
-                ];
-                for (k, v) in values.iter().enumerate() {
-                    fit[COL_ENTRY + k] = fit[COL_ENTRY + k]
-                        .max(tablekit::text_width(ui, v, tablekit::FONT_ROW) + 22.0);
-                }
-            }
-            // The entry column also carries the checkbox, icon and indent.
-            fit[COL_ENTRY] += 46.0;
-            table.apply_auto_fit(fit);
+            auto_fit(ui, &mut table, rows, &entries);
         }
-
         let avail = tablekit::table_avail(ui);
-        let sort_arg = app.autoruns.sort.map(|s| (s.column, s.ascending));
-        let view_rows = &app.autoruns.view.rows;
-        let row_count = view_rows.len();
-        let filters_active = app.autoruns.unsigned_only
-            || app.autoruns.hide_disabled
-            || app.shared.settings.autoruns_hide_microsoft
-            || app.shared.settings.autoruns_hide_windows
-            || app.autoruns.filter != CategoryFilter::All;
-        let empty_msg =
-            (row_count == 0 && (!q.is_empty() || filters_active)).then_some(i18n::tr(K::NoMatches));
-
-        let mut toggle_group: Option<String> = None;
-        let mut open_loc: Option<String> = None;
-        let mut open_props: Option<String> = None;
-        let mut open_url: Option<String> = None;
-
+        let sort = app.autoruns.sort.map(|s| (s.column, s.ascending));
+        let can_toggle = app.actions.capabilities().startup_toggle;
         let clicked = tablekit::scrolled_rows(
             TABLE_ID,
             ui,
             &pal,
             &mut table,
             avail,
-            sort_arg,
+            sort,
             None,
-            row_count,
-            empty_msg,
-            None,
+            rows.len(),
+            rows.is_empty().then_some(i18n::tr(K::NoMatches)),
+            focus_row,
             None,
             |ui, table, _avail, _content_w, range| {
-                let dark = ui.visuals().dark_mode;
-                for ri in range {
-                    match &view_rows[ri] {
-                        DisplayRow::GroupHeader {
-                            key,
-                            label,
-                            count,
-                            collapsed,
-                        } => {
-                            let (rect, resp) = ui.allocate_exact_size(
-                                egui::vec2(table.total_width(), table.row_h),
-                                egui::Sense::click(),
-                            );
-                            ui.painter().rect_filled(rect, 0.0, pal.card_bg);
-                            if resp.hovered() {
-                                ui.painter().rect_filled(
-                                    rect,
-                                    0.0,
-                                    pal.accent.gamma_multiply(0.08),
-                                );
-                            }
-                            let chev = if *collapsed {
-                                Icon::ChevronRight
-                            } else {
-                                Icon::ChevronDown
-                            };
-                            icons::draw_at(
-                                ui,
-                                egui::Rect::from_center_size(
-                                    egui::pos2(rect.left() + 16.0, rect.center().y),
-                                    egui::vec2(16.0, 16.0),
-                                ),
-                                chev,
-                                pal.text_dim,
-                            );
-                            ui.painter().text(
-                                egui::pos2(rect.left() + 32.0, rect.center().y),
-                                egui::Align2::LEFT_CENTER,
-                                format!("{label} ({count})"),
-                                egui::FontId::proportional(tablekit::FONT_ROW),
-                                pal.text,
-                            );
-                            table.describe_row(ui, &resp, label, ri);
-                            if resp.clicked() {
-                                toggle_group = Some(key.clone());
-                            }
+                for index in range {
+                    let row = &rows[index];
+                    let key = row.key(&entries);
+                    let selected = app.autoruns.selected.as_deref() == Some(key);
+                    let DisplayRow::Entry(i) = row else {
+                        if group_row(ui, &pal, table, row, index, selected) {
+                            app.autoruns.toggle_collapsed(key);
+                            app.autoruns.selected = Some(key.to_owned());
                         }
-                        DisplayRow::Entry(i) => {
-                            let e = &entries[*i];
-                            let selected = app.autoruns.selected.as_deref() == Some(e.id.as_str());
-                            let (rect, resp) = table.row(ui, &pal, selected, &e.id);
-                            table.describe_row(ui, &resp, &e.name, ri);
-
-                            // Signature color coding: red tint + left danger
-                            // bar for unsigned, orange tint for third-party
-                            // signed. The selection fill wins over the tint.
-                            if !selected {
-                                match e.signature.as_str() {
-                                    "Unsigned" => {
-                                        ui.painter().rect_filled(
-                                            rect,
-                                            0.0,
-                                            egui::Color32::from_rgba_unmultiplied(190, 50, 50, 38),
-                                        );
-                                        let bar = egui::Rect::from_min_size(
-                                            rect.left_top(),
-                                            egui::vec2(3.0, rect.height()),
-                                        );
-                                        ui.painter().rect_filled(
-                                            bar,
-                                            0.0,
-                                            sig_color("Unsigned", &pal, dark),
-                                        );
-                                    }
-                                    "Signed" => {
-                                        ui.painter().rect_filled(
-                                            rect,
-                                            0.0,
-                                            egui::Color32::from_rgba_unmultiplied(230, 162, 60, 24),
-                                        );
-                                    }
-                                    _ => {}
-                                }
-                            }
-
-                            // Enabled checkbox (display only: no platform
-                            // action toggles arbitrary autoruns entries).
-                            let cb_cell = table.col_rect(COL_ENABLED, rect);
-                            let side = 14.0_f32.min(table.row_h - 6.0);
-                            let box_rect = egui::Rect::from_center_size(
-                                egui::pos2(cb_cell.center().x, rect.center().y),
-                                egui::vec2(side, side),
-                            );
-                            let box_color = if e.enabled { pal.accent } else { pal.text_dim };
-                            ui.painter().rect_stroke(
-                                box_rect,
-                                2.0,
-                                egui::Stroke::new(1.0, box_color),
-                                egui::StrokeKind::Inside,
-                            );
-                            if e.enabled {
-                                icons::draw_at(ui, box_rect.shrink(2.5), Icon::Check, box_color);
-                            }
-
-                            // Shell icon via the frame-memoized cache lookup.
-                            let icon_cell = table.col_rect(COL_ICON, rect);
-                            let tex = table.row_icon(
-                                ui.ctx(),
-                                &app.shared.icons,
-                                &app.actions,
-                                e.path.as_deref(),
-                            );
-                            if let Some(tex) = tex {
-                                let side = table.icon_side();
-                                let r = egui::Rect::from_center_size(
-                                    egui::pos2(icon_cell.center().x, rect.center().y),
-                                    egui::vec2(side, side),
-                                );
-                                ui.painter_at(icon_cell).image(
-                                    tex.id(),
-                                    r,
-                                    egui::Rect::from_min_max(
-                                        egui::pos2(0.0, 0.0),
-                                        egui::pos2(1.0, 1.0),
-                                    ),
-                                    egui::Color32::WHITE,
-                                );
-                            }
-
-                            // Entry name: indented under group headers,
-                            // struck through when disabled.
-                            let indent = if app.autoruns.sort.is_none() {
-                                12.0
-                            } else {
-                                0.0
-                            };
-                            let name_color = if e.enabled { pal.text } else { pal.text_dim };
-                            let name_trunc =
-                                name_cell(table, ui, rect, &e.name, name_color, !e.enabled, indent);
-
-                            let desc = e
-                                .description
-                                .as_deref()
-                                .map(sanitized)
-                                .unwrap_or(Cow::Borrowed("—"));
-                            let desc_trunc = table.text_cell(
-                                ui,
-                                rect,
-                                COL_DESCRIPTION,
-                                desc.as_ref(),
-                                &pal,
-                                e.description.is_none(),
-                            );
-                            let pub_trunc = table.text_cell(
-                                ui,
-                                rect,
-                                COL_PUBLISHER,
-                                e.publisher.as_deref().unwrap_or("—"),
-                                &pal,
-                                e.publisher.is_none(),
-                            );
-
-                            let sig_cell = table.col_rect(COL_SIGNATURE, rect);
-                            table.describe_cell(ui, COL_SIGNATURE, sig_label(&e.signature));
-                            ui.painter_at(sig_cell).text(
-                                egui::pos2(sig_cell.left() + 10.0, rect.center().y),
-                                egui::Align2::LEFT_CENTER,
-                                sig_label(&e.signature),
-                                egui::FontId::proportional(tablekit::FONT_ROW),
-                                sig_color(&e.signature, &pal, dark),
-                            );
-
-                            let (path_text, path_dim) = match (&e.path, &e.command) {
-                                (Some(p), _) => (p.as_str(), false),
-                                (None, Some(c)) => (c.as_str(), true),
-                                (None, None) => ("—", true),
-                            };
-                            let path_trunc =
-                                table.text_cell(ui, rect, COL_PATH, path_text, &pal, path_dim);
-                            let loc_trunc =
-                                table.text_cell(ui, rect, COL_LOCATION, &e.location, &pal, true);
-
-                            // Tooltips only on cells whose text is clipped.
-                            let pointer = ui.ctx().pointer_latest_pos();
-                            let over = |col: usize| {
-                                pointer.is_some_and(|p| table.col_rect(col, rect).contains(p))
-                            };
-                            let tip: Option<&str> = if name_trunc && over(COL_ENTRY) {
-                                Some(e.name.as_str())
-                            } else if desc_trunc && over(COL_DESCRIPTION) {
-                                Some(desc.as_ref())
-                            } else if pub_trunc && over(COL_PUBLISHER) {
-                                e.publisher.as_deref()
-                            } else if path_trunc && over(COL_PATH) {
-                                Some(path_text)
-                            } else if loc_trunc && over(COL_LOCATION) {
-                                Some(e.location.as_str())
-                            } else {
-                                None
-                            };
-                            let resp = match tip {
-                                Some(t) => resp.on_hover_text(t),
-                                None => resp,
-                            };
-
-                            if resp.clicked() || resp.secondary_clicked() {
-                                app.autoruns.selected = Some(e.id.clone());
-                            }
-
-                            let path = e.path.clone();
-                            let name = e.name.clone();
-                            let copy_line = format!(
-                                "{}\t{}\t{}\t{}\t{}",
-                                e.name,
-                                e.publisher.as_deref().unwrap_or(""),
-                                sig_label(&e.signature),
-                                path_text,
-                                e.location
-                            );
-                            menu::context_menu_kb(&resp, false, |ui| {
-                                ui.set_min_width(180.0);
-                                if menu::item_enabled(
-                                    ui,
-                                    i18n::tr(K::OpenFileLocation),
-                                    path.is_some(),
-                                )
-                                .clicked()
-                                    && let Some(p) = &path
-                                {
-                                    open_loc = Some(p.clone());
-                                    ui.close();
-                                }
-                                if menu::item_enabled(ui, i18n::tr(K::Properties), path.is_some())
-                                    .clicked()
-                                    && let Some(p) = &path
-                                {
-                                    open_props = Some(p.clone());
-                                    ui.close();
-                                }
-                                if menu::item(ui, i18n::tr(K::OnlineSearch)).clicked() {
-                                    open_url = Some(crate::search::online_search_url(&name));
-                                    ui.close();
-                                }
-                                if menu::item(ui, i18n::tr(K::Copy)).clicked() {
-                                    ui.ctx().copy_text(copy_line.clone());
-                                    ui.close();
-                                }
-                                if path.is_some() && menu::item(ui, i18n::tr(K::CopyPath)).clicked()
-                                {
-                                    ui.ctx().copy_text(path.clone().unwrap_or_default());
-                                    ui.close();
-                                }
-                            });
-                        }
+                        continue;
+                    };
+                    let e = &entries[*i];
+                    let resp = entry_row(app, ui, &pal, table, e, index, selected);
+                    if resp.clicked() || resp.secondary_clicked() {
+                        app.autoruns.selected = Some(key.to_owned());
                     }
+                    // Enter opens the same menu as the Menu key, like on the
+                    // basic view.
+                    let enter = search::row_action_gate(ui.ctx(), dialog_open)
+                        && !tablekit::header_has_focus(ui.ctx(), TABLE_ID)
+                        && ui.ctx().input(|i| i.key_pressed(egui::Key::Enter));
+                    let keyboard_open = selected
+                        && !dialog_open
+                        && (enter
+                            || (!ui.ctx().any_popup_open()
+                                && menu::keyboard_menu_requested(ui.ctx())))
+                        && (search::content_has_focus(ui.ctx())
+                            || ui.ctx().memory(|m| m.focused().is_none()));
+                    menu::context_menu_kb(&resp, keyboard_open, |ui| {
+                        if let Some(chosen) = entry_menu(ui, e, can_toggle) {
+                            action = Some((*i, chosen));
+                        }
+                    });
                 }
             },
         );
-
-        if let Some(col) = clicked {
-            // The icon column carries no sortable value.
-            if col != COL_ICON {
-                app.autoruns.sort = Some(match app.autoruns.sort {
-                    Some(s) => {
-                        let mut s = s;
-                        s.clicked(col, false);
-                        s
-                    }
-                    None => tablekit::SortState::new(col, true),
-                });
-            }
+        if let Some(column) = clicked {
+            app.autoruns.sort = Some(match app.autoruns.sort {
+                Some(mut sort) => {
+                    sort.clicked(column, false);
+                    sort
+                }
+                None => tablekit::SortState::new(column, true),
+            });
         }
-        if let Some(key) = toggle_group {
-            app.autoruns.toggle_collapsed(&key);
-        }
-        app.persist_table(&table);
-
-        if let Some(p) = open_loc {
-            let actions = app.actions.clone();
-            app.run_shell_action(ui.ctx(), move || actions.open_file_location(&p));
-        }
-        if let Some(p) = open_props {
-            let actions = app.actions.clone();
-            app.run_shell_action(ui.ctx(), move || actions.open_properties(&p));
-        }
-        if let Some(u) = open_url {
-            let actions = app.actions.clone();
-            app.run_shell_action(ui.ctx(), move || actions.open_url(&u));
+        if table.changed_this_frame() {
+            app.shared
+                .settings
+                .col_widths
+                .insert(WIDTHS_ID.to_string(), table.stored_widths());
+            app.save_settings();
         }
     });
 
-    // ---- bottom detail panel ----
     if app.autoruns.details_open {
-        let size = egui::vec2(ui.available_width(), DETAIL_H);
-        ui.allocate_ui_with_layout(size, egui::Layout::top_down(egui::Align::Min), |ui| {
-            ui.set_min_size(size);
-            let bg = ui.min_rect();
-            ui.painter().rect_filled(bg, 0.0, pal.card_bg);
-            ui.painter().line_segment(
-                [bg.left_top(), bg.right_top()],
-                egui::Stroke::new(1.0, pal.stroke),
-            );
-            ui.add_space(4.0);
-            let selected = app
-                .autoruns
-                .selected
-                .as_deref()
-                .and_then(|id| entries.iter().find(|e| e.id == id));
-            match selected {
-                None => {
-                    ui.horizontal(|ui| {
-                        ui.add_space(8.0);
-                        ui.label(
-                            egui::RichText::new(i18n::tr(K::AutorunsNoSelection))
-                                .color(pal.text_dim),
-                        );
-                    });
-                }
-                Some(e) => {
-                    ui.horizontal(|ui| {
-                        ui.add_space(8.0);
-                        ui.label(egui::RichText::new(&e.name).strong());
-                        ui.label(
-                            egui::RichText::new(format!("· {}", category_label(e.category)))
-                                .color(pal.text_dim),
-                        );
-                        ui.colored_label(
-                            sig_color(&e.signature, &pal, ui.visuals().dark_mode),
-                            sig_label(&e.signature),
-                        );
-                        ui.label(
-                            egui::RichText::new(if e.enabled {
-                                i18n::tr(K::EnabledWord)
-                            } else {
-                                i18n::tr(K::DisabledWord)
-                            })
-                            .color(pal.text_dim),
-                        );
-                    });
-                    egui::ScrollArea::vertical()
-                        .max_height(DETAIL_H - 32.0)
-                        .show(ui, |ui| {
-                            detail_row(
-                                ui,
-                                &pal,
-                                i18n::tr(K::AutorunsPropPath),
-                                e.path.as_deref().unwrap_or("—"),
-                            );
-                            detail_row(
-                                ui,
-                                &pal,
-                                i18n::tr(K::PropCommand),
-                                e.command.as_deref().unwrap_or("—"),
-                            );
-                            detail_row(ui, &pal, i18n::tr(K::PropLocation), &e.location);
-                            detail_row(
-                                ui,
-                                &pal,
-                                i18n::tr(K::AutorunsPropDescription),
-                                e.description.as_deref().unwrap_or("—"),
-                            );
-                        });
-                }
-            }
-        });
+        let selected = app
+            .autoruns
+            .selected
+            .as_deref()
+            .and_then(|id| entries.iter().find(|e| e.id == id));
+        detail_card(app, ui, &pal, selected);
     }
+    app.autoruns.view = view;
 
-    // ---- status bar ----
-    let total = app.autoruns.view.total;
-    let visible = app.autoruns.view.visible;
-    let size = egui::vec2(ui.available_width(), STATUS_H);
-    ui.allocate_ui_with_layout(
-        size,
-        egui::Layout::left_to_right(egui::Align::Center),
-        |ui| {
-            ui.set_min_size(size);
-            let bg = ui.min_rect();
-            ui.painter().line_segment(
-                [bg.left_top(), bg.right_top()],
-                egui::Stroke::new(1.0, pal.stroke),
-            );
-            ui.add_space(8.0);
-            ui.label(
-                egui::RichText::new(i18n::trf(
-                    K::AutorunsStatusCounts,
-                    &[&total.to_string(), &visible.to_string()],
-                ))
-                .size(11.5)
-                .color(pal.text_dim),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add_space(8.0);
-                let open = app.autoruns.details_open;
-                let label = format!(
-                    "{} {}",
-                    i18n::tr(K::AutorunsDetails),
-                    if open { "▼" } else { "▲" }
-                );
-                if ui.small_button(label).clicked() {
-                    app.autoruns.details_open = !open;
-                }
-                if app.autoruns.poll.busy() {
-                    ui.add_space(6.0);
-                    ui.add(egui::Spinner::new());
-                }
-            });
-        },
-    );
+    if let Some((i, action)) = action {
+        let actions = app.actions.clone();
+        match action {
+            RowAction::Enable(enabled) => set_enabled(app, &ctx, &entries[i], enabled),
+            RowAction::OpenLocation(path) => {
+                app.run_shell_action(&ctx, move || actions.open_file_location(&path));
+            }
+            RowAction::Properties(path) => {
+                app.run_shell_action(&ctx, move || actions.open_properties(&path));
+            }
+            RowAction::Search(url) => {
+                app.run_shell_action(&ctx, move || actions.open_url(&url));
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1599,9 +2120,19 @@ mod tests {
     }
 
     #[test]
-    fn the_column_ids_are_the_columns_in_order() {
-        let ids: Vec<&str> = columns().iter().map(|column| column.id).collect();
-        assert_eq!(ids, COLUMN_IDS);
+    fn the_table_answers_to_the_startup_tab() {
+        assert_eq!(TABLE_ID, crate::app::Tab::Startup.key());
+    }
+
+    /// Enabling and disabling goes through the basic view's own entry id, and
+    /// only a logon entry has one.
+    #[test]
+    fn only_logon_entries_can_be_switched() {
+        let mut run = entry(AutorunCategory::Logon, "run", "Signed", None);
+        run.id = "logon:reg:HKCU:App".to_string();
+        assert_eq!(startup_item_id(&run), Some("reg:HKCU:App"));
+        let service = entry(AutorunCategory::Services, "svc", "Signed", None);
+        assert_eq!(startup_item_id(&service), None);
     }
 
     #[test]
@@ -1697,7 +2228,7 @@ mod tests {
             entry(AutorunCategory::Logon, "Alpha", "Signed", None),
         ];
         let mut o = opts(CategoryFilter::All);
-        o.sort = Some(tablekit::SortState::new(2, true));
+        o.sort = Some(tablekit::SortState::new(COL_ENTRY, true));
         let model = build_display_model(&entries, &Query::new(""), &o, &HashSet::new());
         assert_eq!(model.rows.len(), 2);
         assert!(model.rows.iter().all(|r| matches!(r, DisplayRow::Entry(_))));
@@ -1707,7 +2238,7 @@ mod tests {
         assert_eq!(entries[first].name, "Alpha");
 
         // Descending reverses the order.
-        o.sort = Some(tablekit::SortState::new(2, false));
+        o.sort = Some(tablekit::SortState::new(COL_ENTRY, false));
         let model = build_display_model(&entries, &Query::new(""), &o, &HashSet::new());
         let DisplayRow::Entry(first) = model.rows[0] else {
             panic!("expected an entry row");

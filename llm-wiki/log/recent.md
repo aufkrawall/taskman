@@ -1,4 +1,32 @@
-## 2027-01-02 - Doubled caption buttons with Mica: three root causes, all fixed
+## 2027-01-02 - Mica window frame measured on screen; advanced autoruns default and staged
+
+- Measured with a small probe window (same styles, `WS_EX_NOREDIRECTIONBITMAP`, Mica, 150 % DPI) and real
+  screen pixels. Off-screen capture (`PrintWindow`) does not clip the frame and cannot show the defect, and
+  `DWMWA_EXTENDED_FRAME_BOUNDS` reports the right bounds either way.
+
+  | `WM_NCPAINT` | visible frame | native buttons behind the strip |
+  | --- | --- | --- |
+  | `return 0`, a clipped or an empty region | whole window rectangle (thick) | no |
+  | forwarded unmodified | client area | yes |
+  | forwarded unmodified, no `WS_SYSMENU` | client area | no |
+
+  The DWM margins (`-1`, `0`, 1 px, pixel-exact), the `WTA_NONCLIENT` flags, the `WM_NCACTIVATE` lParam and
+  `DwmEnableBlurBehindWindow` change neither column.
+- So `win/titlebar.rs` forwards `WM_NCPAINT` untouched and keeps `WS_SYSMENU` off while Mica is on
+  (`WM_STYLECHANGING`, because winit rewrites the whole style). Minimize, maximize, restore, close and Alt+F4
+  work without the style; the system menu does not, so the subclass shows it. Clearing the style only around
+  the forwarded message does not help. Not checked: the Snap Layouts flyout without `WS_SYSMENU`.
+- Advanced autoruns: `list_autoruns` hands out a preview before any image is read, then warms the signature and
+  version caches on up to 8 threads, then builds the complete list. `Poll::start_staged` carries the preview;
+  only an empty page shows it. Debug build, 1153 entries, 640 images: 4.8 s -> 0.24 s to the first rows, 1.4 s
+  to the complete list.
+- The advanced view now answers to the table id `startup` (the tab key), which is what routes keyboard focus;
+  its column widths stay under `autoruns`.
+- Open: unelevated, `System32\Tasks` cannot be read and the Tasks category shows 0 instead of "unavailable".
+
+## 2027-01-02 - Doubled caption buttons with Mica: three root causes
+
+- Superseded for `WM_NCPAINT` by the entry above: the clipped region caused the thick frame.
 
 - Root causes of native Min/Max/Close buttons doubling behind the egui-painted strip
   (`win/titlebar.rs`, `win/win32/window.rs`):

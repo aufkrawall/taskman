@@ -283,6 +283,14 @@ pub fn list_kernel_drivers() -> Result<KernelDriverList> {
     list_kernel_drivers_with_bases(None)
 }
 
+/// The driver list without opening a single driver file: description and
+/// publisher are empty and the signature is unknown.
+pub fn list_kernel_drivers_unprobed() -> Result<KernelDriverList> {
+    enumerate(None, |_| {
+        (String::new(), String::new(), DriverSignatureStatus::Unknown)
+    })
+}
+
 /// Enumerate every registered driver plus every loaded kernel module.
 ///
 /// `loaded` is a module list a privileged caller already read — the
@@ -293,6 +301,15 @@ pub fn list_kernel_drivers() -> Result<KernelDriverList> {
 /// `SystemModuleInformation` reports paths to everyone.
 pub fn list_kernel_drivers_with_bases(
     loaded: Option<&[LoadedKernelModule]>,
+) -> Result<KernelDriverList> {
+    enumerate(loaded, probe_meta)
+}
+
+/// See [`list_kernel_drivers_with_bases`]; `probe` reads one image file's
+/// description, publisher and signature.
+fn enumerate(
+    loaded: Option<&[LoadedKernelModule]>,
+    probe: impl Fn(&str) -> (String, String, DriverSignatureStatus),
 ) -> Result<KernelDriverList> {
     // The module map is the authority on whether addresses are real: a running
     // kernel is never mapped at 0, so an all-zero map is Windows withholding
@@ -347,7 +364,7 @@ pub fn list_kernel_drivers_with_bases(
                 registered.insert(key);
             }
 
-            let (description, publisher, signature) = probe_meta(&path);
+            let (description, publisher, signature) = probe(&path);
 
             let name = if !display_name.is_empty() {
                 display_name
@@ -377,7 +394,7 @@ pub fn list_kernel_drivers_with_bases(
         if registered.contains(&key) {
             continue;
         }
-        let (description, publisher, signature) = probe_meta(&path);
+        let (description, publisher, signature) = probe(&path);
         let is_core = is_core_module(&name);
         out.push(KernelDriver {
             name: name.clone(),

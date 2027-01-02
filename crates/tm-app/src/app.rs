@@ -3456,6 +3456,9 @@ impl TaskManApp {
                     );
                 }
             }
+            Tab::Startup if self.shared.settings.startup_advanced_view => {
+                self.autoruns.scroll_to_selection(ctx);
+            }
             Tab::Startup => {
                 if let Some(id) = &self.selected_startup_id {
                     crate::widgets::tablekit::request_row_scroll(
@@ -3577,6 +3580,9 @@ impl TaskManApp {
                     crate::widgets::tablekit::stable_key(&name),
                 );
                 self.services_selected_name = Some(name);
+            }
+            Tab::Startup if self.shared.settings.startup_advanced_view => {
+                self.autoruns.commit_search(ctx, &q, &self.shared.settings);
             }
             Tab::Startup => {
                 let guard = tm_core::sync::lock(&self.shared.startup_cache);
@@ -4019,9 +4025,8 @@ impl TaskManApp {
     /// them.
     ///
     /// With Mica active the caption colors are reset to DWM's default and
-    /// the DWM frame is extended by pixel-exact margins that reach only as
-    /// far as the configured Mica areas do, so the material shows behind
-    /// exactly those panels. Each configured Mica area paints transparent
+    /// the DWM frame covers the whole client area, so the material shows
+    /// behind every panel painted transparent. Each configured Mica area paints transparent
     /// only when `self.mica_active` holds — DWM accepted the backdrop AND
     /// the surface carries per-pixel alpha.
     fn sync_title_bar(

@@ -77,6 +77,43 @@ impl PlatformActions for FullActions {
             .collect())
     }
 
+    /// Two logon entries and one of each signature the page tells apart.
+    fn list_autoruns(
+        &self,
+        _preview: &mut dyn FnMut(Vec<tm_core::model::AutorunEntry>),
+    ) -> tm_core::error::Result<Vec<tm_core::model::AutorunEntry>> {
+        use tm_core::model::AutorunCategory as Category;
+        let entry = |id: &str, category, name: &str, signature: &str, enabled| {
+            tm_core::model::AutorunEntry {
+                id: id.into(),
+                category,
+                name: name.into(),
+                path: Some(format!("C:\\Apps\\{name}.exe")),
+                command: Some(format!("\"C:\\Apps\\{name}.exe\" /background")),
+                publisher: Some("Contoso Ltd.".into()),
+                signature: signature.into(),
+                enabled,
+                location: format!("HKLM\\{}", category.as_str()),
+                description: Some(format!("{name} helper")),
+            }
+        };
+        Ok(vec![
+            entry("logon:Alpha", Category::Logon, "Alpha", "Signed", true),
+            entry("logon:Beta", Category::Logon, "Beta", "Unsigned", false),
+            entry("service:Gamma", Category::Services, "Gamma", "Signed", true),
+            entry("driver:Delta", Category::Drivers, "Delta", "Unknown", true),
+        ])
+    }
+
+    fn set_startup_enabled(
+        &self,
+        _item_id: &str,
+        _location: &str,
+        _enabled: bool,
+    ) -> tm_core::error::Result<()> {
+        Ok(())
+    }
+
     fn list_user_sessions(&self) -> tm_core::error::Result<Vec<tm_core::model::UserSession>> {
         Ok(vec![tm_core::model::UserSession {
             id: 1,
@@ -238,7 +275,12 @@ struct Harness {
 }
 
 impl Harness {
+    /// Startup shows its advanced view, as on a first start on Windows.
     fn new(tab: Tab) -> Self {
+        Self::with_startup_view(tab, true)
+    }
+
+    fn with_startup_view(tab: Tab, advanced: bool) -> Self {
         tm_core::settings::set_default_path_override_for_tests(Some(
             std::env::temp_dir().join(format!("tm-keyboard-tests-{}", std::process::id())),
         ));
@@ -247,6 +289,7 @@ impl Harness {
         let settings = Settings {
             save_config: false,
             language: tm_core::i18n::LangChoice::En,
+            startup_advanced_view: advanced,
             ..Settings::default()
         };
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
@@ -516,10 +559,14 @@ impl Harness {
 
 #[test]
 fn every_page_tabs_through_visible_stops_without_losing_focus() {
-    for tab in Tab::ALL {
-        let mut forward = Harness::new(tab);
+    let pages = Tab::ALL
+        .map(|tab| (tab, true))
+        .into_iter()
+        .chain([(Tab::Startup, false)]);
+    for (tab, advanced) in pages {
+        let mut forward = Harness::with_startup_view(tab, advanced);
         let stops = forward.walk(tab.key(), Modifiers::NONE);
-        let mut reverse = Harness::new(tab);
+        let mut reverse = Harness::with_startup_view(tab, advanced);
         let back = reverse.walk(&format!("{} reversed", tab.key()), Modifiers::SHIFT);
         assert_eq!(
             stops.len(),
@@ -528,6 +575,97 @@ fn every_page_tabs_through_visible_stops_without_losing_focus() {
             tab.key()
         );
     }
+}
+
+/// The advanced Startup view took no list keys at all. Arrows walk entries and
+/// group headings, Left goes to the heading and folds it, Right unfolds it, and
+/// Enter opens the entry's menu, whose first command switches a logon entry.
+#[test]
+fn the_advanced_startup_view_works_from_the_keyboard() {
+    /// [`FullActions`] that remembers what was switched.
+    #[derive(Default)]
+    struct Switches(std::sync::Mutex<Vec<(String, bool)>>);
+
+    impl PlatformActions for Switches {
+        fn capabilities(&self) -> Capabilities {
+            FullActions.capabilities()
+        }
+
+        fn list_autoruns(
+            &self,
+            preview: &mut dyn FnMut(Vec<tm_core::model::AutorunEntry>),
+        ) -> tm_core::error::Result<Vec<tm_core::model::AutorunEntry>> {
+            FullActions.list_autoruns(preview)
+        }
+
+        fn set_startup_enabled(
+            &self,
+            item_id: &str,
+            _location: &str,
+            enabled: bool,
+        ) -> tm_core::error::Result<()> {
+            self.0.lock().unwrap().push((item_id.into(), enabled));
+            Ok(())
+        }
+    }
+
+    let mut harness = Harness::new(Tab::Startup);
+    let switches = Arc::new(Switches::default());
+    harness.app.actions = switches.clone();
+    let selected = |harness: &Harness| {
+        harness
+            .app
+            .autoruns
+            .selected_key()
+            .unwrap_or_default()
+            .to_owned()
+    };
+    assert_eq!(selected(&harness), "logon:Alpha");
+    harness.press(Key::ArrowDown);
+    assert_eq!(selected(&harness), "logon:Beta");
+    harness.press(Key::ArrowDown);
+    assert_eq!(selected(&harness), "cat:services");
+    harness.press(Key::ArrowDown);
+    assert_eq!(selected(&harness), "service:Gamma");
+
+    let gamma = |output: &egui::FullOutput| {
+        nodes(output)
+            .any(|node| node.role() == egui::accesskit::Role::Row && node.label() == Some("Gamma"))
+    };
+    harness.press(Key::ArrowLeft);
+    assert_eq!(selected(&harness), "cat:services");
+    let output = harness.press(Key::ArrowLeft);
+    assert!(!gamma(&output), "folded");
+    let output = harness.press(Key::ArrowRight);
+    assert!(gamma(&output), "unfolded");
+
+    harness.press(Key::Home);
+    harness.press(Key::ArrowDown);
+    assert_eq!(selected(&harness), "logon:Alpha");
+    harness.press(Key::Enter);
+    assert_eq!(harness.label(), i18n::tr(i18n::K::DisableCmd));
+    harness.press(Key::Enter);
+    harness.wait_for("the switched entry", |_| {
+        *switches.0.lock().unwrap() == [("Alpha".to_string(), false)]
+    });
+}
+
+/// The category strip is one Tab stop; the arrows choose the category.
+#[test]
+fn arrows_choose_the_startup_category() {
+    let mut harness = Harness::new(Tab::Startup);
+    assert!(harness.tab_to(i18n::tr(i18n::K::AutorunsTabEverything)));
+    harness.press(Key::ArrowRight);
+    assert_eq!(harness.label(), i18n::tr(i18n::K::AutorunsTabLogon));
+    let output = harness.settle();
+    let rows: Vec<_> = nodes(&output)
+        .filter(|node| node.role() == egui::accesskit::Role::Row)
+        .filter_map(|node| node.label())
+        .collect();
+    assert!(rows.contains(&"Alpha"), "{rows:?}");
+    assert!(!rows.contains(&"Gamma"), "{rows:?}");
+    harness.press(Key::ArrowLeft);
+    assert_eq!(harness.label(), i18n::tr(i18n::K::AutorunsTabEverything));
 }
 
 /// Regression: the sidebar read the header's first command after the frame had
@@ -1135,7 +1273,8 @@ fn a_dialog_opened_from_a_row_menu_stays_open() {
         (Tab::Startup, i18n::K::Properties),
     ];
     for (tab, entry) in cases {
-        let mut harness = Harness::new(tab);
+        // Only the basic startup list has a properties dialog of its own.
+        let mut harness = Harness::with_startup_view(tab, false);
         harness.press(Key::ArrowDown);
         harness.press_with(Key::F10, Modifiers::SHIFT);
         for _ in 0..30 {

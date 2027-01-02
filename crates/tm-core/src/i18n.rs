@@ -1162,8 +1162,21 @@ keys! {
         "Erweiterte Autostart-Ansicht nicht verfügbar: {}",
         "Advanced autoruns view unavailable: {}"
     ],
-    AutorunsHideMicrosoft => ["Microsoft-Einträge ausblenden", "Hide Microsoft entries"],
-    AutorunsHideWindows => ["Windows-Einträge ausblenden", "Hide Windows entries"],
+    AutorunsHideMicrosoft => ["Microsoft ausblenden", "Hide Microsoft"],
+    AutorunsHideWindows => ["Windows ausblenden", "Hide Windows"],
+    AutorunsHideMicrosoftTip => [
+        "Einträge mit gültiger Microsoft-Signatur ausblenden",
+        "Hide entries with a valid Microsoft signature"
+    ],
+    AutorunsHideWindowsTip => [
+        "Einträge ausblenden, deren Datei im Windows-Ordner liegt",
+        "Hide entries whose file is in the Windows folder"
+    ],
+    AutorunsVerifying => ["Signaturen werden geprüft…", "Verifying signatures…"],
+    AutorunsToggleLogonOnly => [
+        "Nur Anmeldung-Einträge lassen sich hier umschalten",
+        "Only logon entries can be switched here"
+    ],
     AutorunsAllCategories => ["Alle Kategorien", "All categories"],
     AutorunsCategoryLogon => ["Anmeldung (Run-Keys, Autostart-Ordner)", "Logon (Run keys, Startup folders)"],
     AutorunsCategoryWinlogon => ["Winlogon", "Winlogon"],
@@ -1220,8 +1233,7 @@ keys! {
     AutorunsColEntry => ["Autorun-Eintrag", "Autorun entry"],
     AutorunsColImagePath => ["Abbildpfad", "Image path"],
     AutorunsColLocation => ["Speicherort", "Location"],
-    AutorunsRefresh => ["Aktualisieren", "Refresh"],
-    AutorunsExport => ["Exportieren", "Export"],
+    AutorunsExport => ["Als CSV kopieren", "Copy as CSV"],
     AutorunsExported => [
         "{} Einträge als CSV in die Zwischenablage kopiert",
         "{} entries copied to the clipboard as CSV"
@@ -1694,6 +1706,7 @@ keys! {
     SigSigned => ["Signiert", "Signed"],
     SigUnsigned => ["Unsigniert", "Unsigned"],
     SigUnknown => ["Unbekannt", "Unknown"],
+    SigPending => ["Wird geprüft…", "Checking…"],
     SmartHeading => ["S.M.A.R.T.", "S.M.A.R.T."],
     KvSmartHealth => ["Zustand:", "Health status:"],
     SmartHealthGood => ["Gut ({} %)", "Good ({} %)"],

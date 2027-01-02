@@ -6,13 +6,14 @@
 //! supplies the `Logon` category.
 //!
 //! Every file access for metadata (version query AND signature verification)
-//! goes through [`probe_meta`], behind the same local-path guard as the driver
+//! goes through [`Probe::meta`], behind the same local-path guard as the driver
 //! list, so a UNC path in any of these keys can never trigger an SMB probe.
 //! Both components cache process-wide on their own ([`super::version`] by
 //! path, [`super::authenticode`] by path + file stamp), so repeated scans of
 //! an unchanged system perform no file I/O.
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tm_core::i18n::{self, K};
 use tm_core::model::{AutorunCategory, AutorunEntry};
@@ -119,21 +120,35 @@ fn signature_str(status: SignatureStatus) -> String {
     .to_string()
 }
 
-/// Version metadata and signature status for one image file.
-///
-/// Single choke point for reading autorun image files: every file access for
-/// this feature happens here, behind the same local-path guard as the driver
-/// list, so a UNC path can never trigger an SMB probe. The path itself stays
-/// visible in the UI; only metadata is withheld.
-fn probe_meta(path: &str) -> (Option<String>, Option<String>, String) {
-    if path.is_empty() || !authenticode::is_local_path(path) {
-        return (None, None, signature_str(SignatureStatus::Unknown));
+/// How a scan treats the image files behind the entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Probe {
+    /// Read no image file: entries carry [`AutorunEntry::SIGNATURE_PENDING`].
+    Skip,
+    /// Read version metadata and verify signatures (cached process-wide).
+    Images,
+}
+
+impl Probe {
+    /// Version metadata and signature status for one image file.
+    ///
+    /// Single choke point for reading autorun image files: every file access
+    /// for this feature happens here, behind the same local-path guard as the
+    /// driver list, so a UNC path can never trigger an SMB probe. The path
+    /// itself stays visible in the UI; only metadata is withheld.
+    fn meta(self, path: &str) -> (Option<String>, Option<String>, String) {
+        if path.is_empty() || !authenticode::is_local_path(path) {
+            return (None, None, signature_str(SignatureStatus::Unknown));
+        }
+        if self == Self::Skip {
+            return (None, None, AutorunEntry::SIGNATURE_PENDING.to_string());
+        }
+        let [description, publisher] = version::query(path);
+        let signature = signature_str(authenticode::verify_file_signature(path));
+        let description = (!description.is_empty()).then_some(description);
+        let publisher = (!publisher.is_empty()).then_some(publisher);
+        (description, publisher, signature)
     }
-    let [description, publisher] = version::query(path);
-    let signature = signature_str(authenticode::verify_file_signature(path));
-    let description = (!description.is_empty()).then_some(description);
-    let publisher = (!publisher.is_empty()).then_some(publisher);
-    (description, publisher, signature)
 }
 
 /// Expand `%VAR%` forms so version/signature lookup finds real files.
@@ -344,7 +359,7 @@ fn clsid_display_name(clsid: &str) -> Option<String> {
 
 /// Winlogon values: Userinit, Shell, Notify, GinaDLL, UIHost, System.
 /// Userinit and Shell can hold comma-separated lists.
-fn scan_winlogon(win_dir: &str, out: &mut Vec<AutorunEntry>) {
+fn scan_winlogon(win_dir: &str, probe: Probe, out: &mut Vec<AutorunEntry>) {
     let Ok(key) = LOCAL_MACHINE.open(WINLOGON_KEY) else {
         return;
     };
@@ -359,11 +374,10 @@ fn scan_winlogon(win_dir: &str, out: &mut Vec<AutorunEntry>) {
         };
         for item in split_list(&text) {
             let path = resolve_image_path(&item, win_dir);
-            let (description, publisher, signature) = path.as_deref().map(probe_meta).unwrap_or((
-                None,
-                None,
-                signature_str(SignatureStatus::Unknown),
-            ));
+            let (description, publisher, signature) = path
+                .as_deref()
+                .map(|p| probe.meta(p))
+                .unwrap_or((None, None, signature_str(SignatureStatus::Unknown)));
             out.push(AutorunEntry {
                 id: format!("winlogon:{WINLOGON_KEY}:{value_name}:{item}"),
                 category: AutorunCategory::Winlogon,
@@ -386,11 +400,10 @@ fn scan_winlogon(win_dir: &str, out: &mut Vec<AutorunEntry>) {
             continue;
         }
         let path = resolve_image_path(&text, win_dir);
-        let (description, publisher, signature) = path.as_deref().map(probe_meta).unwrap_or((
-            None,
-            None,
-            signature_str(SignatureStatus::Unknown),
-        ));
+        let (description, publisher, signature) = path
+            .as_deref()
+            .map(|p| probe.meta(p))
+            .unwrap_or((None, None, signature_str(SignatureStatus::Unknown)));
         out.push(AutorunEntry {
             id: format!("winlogon:{WINLOGON_KEY}:{value_name}"),
             category: AutorunCategory::Winlogon,
@@ -409,7 +422,7 @@ fn scan_winlogon(win_dir: &str, out: &mut Vec<AutorunEntry>) {
 /// IFEO: every subkey is an image name; the values that matter are `Debugger`
 /// (the classic hijack point), `GlobalFlag`, `VerifierDlls`, `MitigationOptions`
 /// and `UseFilter`. An entry with `Debugger` set is flagged in its description.
-fn scan_ifeo(win_dir: &str, out: &mut Vec<AutorunEntry>) {
+fn scan_ifeo(win_dir: &str, probe: Probe, out: &mut Vec<AutorunEntry>) {
     for exe_name in enum_subkeys_capped(LOCAL_MACHINE, IFEO_KEY, 1024) {
         let subkey = format!(r"{IFEO_KEY}\{exe_name}");
         let Ok(key) = LOCAL_MACHINE.open(&subkey) else {
@@ -422,11 +435,10 @@ fn scan_ifeo(win_dir: &str, out: &mut Vec<AutorunEntry>) {
             && !debugger.trim().is_empty()
         {
             let path = resolve_image_path(&debugger, win_dir);
-            let (description, publisher, signature) = path.as_deref().map(probe_meta).unwrap_or((
-                None,
-                None,
-                signature_str(SignatureStatus::Unknown),
-            ));
+            let (description, publisher, signature) = path
+                .as_deref()
+                .map(|p| probe.meta(p))
+                .unwrap_or((None, None, signature_str(SignatureStatus::Unknown)));
             out.push(AutorunEntry {
                 id: format!("ifeo:{subkey}:Debugger"),
                 category: AutorunCategory::IFEO,
@@ -452,7 +464,7 @@ fn scan_ifeo(win_dir: &str, out: &mut Vec<AutorunEntry>) {
                 let path = resolve_image_path(&dll, win_dir);
                 let (description, publisher, signature) = path
                     .as_deref()
-                    .map(probe_meta)
+                    .map(|p| probe.meta(p))
                     .unwrap_or((None, None, signature_str(SignatureStatus::Unknown)));
                 out.push(AutorunEntry {
                     id: format!("ifeo:{subkey}:VerifierDlls:{dll}"),
@@ -504,7 +516,7 @@ fn scan_ifeo(win_dir: &str, out: &mut Vec<AutorunEntry>) {
 
 /// AppInit DLLs: `AppInit_DLLs` (space/comma-separated) plus the
 /// `LoadAppInit_DLLs` and `RequireSignedAppInit_DLLs` DWORDs that gate them.
-fn scan_appinit(win_dir: &str, out: &mut Vec<AutorunEntry>) {
+fn scan_appinit(win_dir: &str, probe: Probe, out: &mut Vec<AutorunEntry>) {
     let Ok(key) = LOCAL_MACHINE.open(APPINIT_KEY) else {
         return;
     };
@@ -518,11 +530,10 @@ fn scan_appinit(win_dir: &str, out: &mut Vec<AutorunEntry>) {
     };
     for dll in split_list(&dlls) {
         let path = resolve_image_path(&dll, win_dir);
-        let (description, publisher, signature) = path.as_deref().map(probe_meta).unwrap_or((
-            None,
-            None,
-            signature_str(SignatureStatus::Unknown),
-        ));
+        let (description, publisher, signature) = path
+            .as_deref()
+            .map(|p| probe.meta(p))
+            .unwrap_or((None, None, signature_str(SignatureStatus::Unknown)));
         // Gate state overrides the file description: a disabled AppInit list
         // means none of these DLLs load regardless of what the file is.
         let desc = if !load_enabled {
@@ -552,7 +563,7 @@ fn scan_appinit(win_dir: &str, out: &mut Vec<AutorunEntry>) {
 /// directory is a classic persistence/hijack location. The `DllDirectory` and
 /// `DllDirectory32` values name search directories, not DLL mappings, and are
 /// skipped.
-fn scan_known_dlls(win_dir: &str, out: &mut Vec<AutorunEntry>) {
+fn scan_known_dlls(win_dir: &str, probe: Probe, out: &mut Vec<AutorunEntry>) {
     let system32 = format!(r"{win_dir}\System32\").to_ascii_lowercase();
     for (name, path_text) in enum_values(LOCAL_MACHINE, KNOWN_DLLS_KEY) {
         // DllDirectory/DllDirectory32 are search-path values, not DLL mappings.
@@ -567,11 +578,10 @@ fn scan_known_dlls(win_dir: &str, out: &mut Vec<AutorunEntry>) {
             } else {
                 resolve_image_path(&path_text, win_dir)
             };
-        let (description, publisher, signature) = path.as_deref().map(probe_meta).unwrap_or((
-            None,
-            None,
-            signature_str(SignatureStatus::Unknown),
-        ));
+        let (description, publisher, signature) = path
+            .as_deref()
+            .map(|p| probe.meta(p))
+            .unwrap_or((None, None, signature_str(SignatureStatus::Unknown)));
         // Check the resolved path, not the raw expanded value: Windows stores
         // bare names (kernel32.dll) that resolve into System32.
         let outside_system32 = path
@@ -603,7 +613,7 @@ fn scan_known_dlls(win_dir: &str, out: &mut Vec<AutorunEntry>) {
 
 /// LSA packages: Authentication Packages, Security Packages and Notification
 /// Packages are multi-string values listing DLLs loaded into the LSA process.
-fn scan_lsa(win_dir: &str, out: &mut Vec<AutorunEntry>) {
+fn scan_lsa(win_dir: &str, probe: Probe, out: &mut Vec<AutorunEntry>) {
     let Ok(key) = LOCAL_MACHINE.open(LSA_KEY) else {
         return;
     };
@@ -618,11 +628,10 @@ fn scan_lsa(win_dir: &str, out: &mut Vec<AutorunEntry>) {
                 continue;
             }
             let path = resolve_image_path(&package, win_dir);
-            let (description, publisher, signature) = path.as_deref().map(probe_meta).unwrap_or((
-                None,
-                None,
-                signature_str(SignatureStatus::Unknown),
-            ));
+            let (description, publisher, signature) = path
+                .as_deref()
+                .map(|p| probe.meta(p))
+                .unwrap_or((None, None, signature_str(SignatureStatus::Unknown)));
             out.push(AutorunEntry {
                 id: format!("lsa:{LSA_KEY}:{value_name}:{package}"),
                 category: AutorunCategory::Lsa,
@@ -643,7 +652,7 @@ fn scan_lsa(win_dir: &str, out: &mut Vec<AutorunEntry>) {
 /// order; each provider's DLL lives under
 /// `HKLM\SYSTEM\CurrentControlSet\Services\<provider>\NetworkProvider`
 /// (values `ProviderPath` and `Name`).
-fn scan_network_providers(win_dir: &str, out: &mut Vec<AutorunEntry>) {
+fn scan_network_providers(win_dir: &str, probe: Probe, out: &mut Vec<AutorunEntry>) {
     let Ok(key) = LOCAL_MACHINE.open(NETWORK_PROVIDER_ORDER_KEY) else {
         return;
     };
@@ -663,11 +672,10 @@ fn scan_network_providers(win_dir: &str, out: &mut Vec<AutorunEntry>) {
                 path = resolve_image_path(&dll, win_dir);
             }
         }
-        let (description, publisher, signature) = path.as_deref().map(probe_meta).unwrap_or((
-            None,
-            None,
-            signature_str(SignatureStatus::Unknown),
-        ));
+        let (description, publisher, signature) = path
+            .as_deref()
+            .map(|p| probe.meta(p))
+            .unwrap_or((None, None, signature_str(SignatureStatus::Unknown)));
         out.push(AutorunEntry {
             id: format!("network_provider:{NETWORK_PROVIDER_ORDER_KEY}:{provider}"),
             category: AutorunCategory::NetworkProviders,
@@ -685,7 +693,7 @@ fn scan_network_providers(win_dir: &str, out: &mut Vec<AutorunEntry>) {
 
 /// Print monitors and print providers: each subkey's `Driver` value names the
 /// DLL loaded into the print spooler.
-fn scan_print(win_dir: &str, out: &mut Vec<AutorunEntry>) {
+fn scan_print(win_dir: &str, probe: Probe, out: &mut Vec<AutorunEntry>) {
     for (base_key, kind) in [
         (PRINT_MONITORS_KEY, "Monitor"),
         (PRINT_PROVIDERS_KEY, "Provider"),
@@ -702,11 +710,10 @@ fn scan_print(win_dir: &str, out: &mut Vec<AutorunEntry>) {
                 continue;
             }
             let path = resolve_image_path(&driver, win_dir);
-            let (description, publisher, signature) = path.as_deref().map(probe_meta).unwrap_or((
-                None,
-                None,
-                signature_str(SignatureStatus::Unknown),
-            ));
+            let (description, publisher, signature) = path
+                .as_deref()
+                .map(|p| probe.meta(p))
+                .unwrap_or((None, None, signature_str(SignatureStatus::Unknown)));
             out.push(AutorunEntry {
                 id: format!("print:{subkey}:Driver"),
                 category: AutorunCategory::PrintMonitors,
@@ -726,11 +733,11 @@ fn scan_print(win_dir: &str, out: &mut Vec<AutorunEntry>) {
 /// Explorer shell extensions: ShellExecuteHooks values, ShellServiceObjects
 /// subkeys, and Browser Helper Objects. Each names a CLSID whose server DLL
 /// is resolved through `HKCR\CLSID\{clsid}\InProcServer32`.
-fn scan_explorer(win_dir: &str, out: &mut Vec<AutorunEntry>) {
+fn scan_explorer(win_dir: &str, probe: Probe, out: &mut Vec<AutorunEntry>) {
     // ShellExecuteHooks: values are CLSID -> description.
     for (clsid, description) in enum_values(LOCAL_MACHINE, SHELL_EXECUTE_HOOKS_KEY) {
         let path = resolve_clsid_path(&clsid, win_dir);
-        let (desc, publisher, signature) = path.as_deref().map(probe_meta).unwrap_or((
+        let (desc, publisher, signature) = path.as_deref().map(|p| probe.meta(p)).unwrap_or((
             None,
             None,
             signature_str(SignatureStatus::Unknown),
@@ -757,11 +764,10 @@ fn scan_explorer(win_dir: &str, out: &mut Vec<AutorunEntry>) {
     ] {
         for clsid in enum_subkeys(LOCAL_MACHINE, base_key) {
             let path = resolve_clsid_path(&clsid, win_dir);
-            let (description, publisher, signature) = path.as_deref().map(probe_meta).unwrap_or((
-                None,
-                None,
-                signature_str(SignatureStatus::Unknown),
-            ));
+            let (description, publisher, signature) = path
+                .as_deref()
+                .map(|p| probe.meta(p))
+                .unwrap_or((None, None, signature_str(SignatureStatus::Unknown)));
             let name = clsid_display_name(&clsid).unwrap_or_else(|| clsid.clone());
             out.push(AutorunEntry {
                 id: format!("explorer:{base_key}:{clsid}"),
@@ -795,7 +801,7 @@ fn read_binary(key: &Key, name: &str) -> Option<Vec<u8>> {
 /// `Triggers`, `Principals`, `Settings` (enabled state) and `Actions`
 /// (Exec/ComHandler). Parsing the files directly avoids the COM API's per-call
 /// overhead and works without initializing COM on the scanner thread.
-fn scan_scheduled_tasks(win_dir: &str, out: &mut Vec<AutorunEntry>) {
+fn scan_scheduled_tasks(win_dir: &str, probe: Probe, out: &mut Vec<AutorunEntry>) {
     let tasks_root = format!(r"{win_dir}\System32\Tasks");
     let root = std::path::Path::new(&tasks_root);
     if !root.is_dir() {
@@ -828,7 +834,7 @@ fn scan_scheduled_tasks(win_dir: &str, out: &mut Vec<AutorunEntry>) {
             if meta.len() > MAX_TASK_FILE_BYTES {
                 continue;
             }
-            if let Some(entry) = parse_task_xml(&path, &tasks_root, win_dir) {
+            if let Some(entry) = parse_task_xml(&path, &tasks_root, win_dir, probe) {
                 out.push(entry);
             }
         }
@@ -878,7 +884,12 @@ fn decode_task_xml(bytes: &[u8]) -> Option<String> {
 /// Returns `None` when the file is not a task definition or has no exec
 /// action. The task name is the file path relative to the Tasks root, with
 /// `\` separators, matching the Task Scheduler library tree.
-fn parse_task_xml(path: &std::path::Path, tasks_root: &str, win_dir: &str) -> Option<AutorunEntry> {
+fn parse_task_xml(
+    path: &std::path::Path,
+    tasks_root: &str,
+    win_dir: &str,
+    probe: Probe,
+) -> Option<AutorunEntry> {
     let bytes = std::fs::read(path).ok()?;
     let xml = decode_task_xml(&bytes)?;
     let doc = roxmltree::Document::parse(&xml).ok()?;
@@ -986,7 +997,7 @@ fn parse_task_xml(path: &std::path::Path, tasks_root: &str, win_dir: &str) -> Op
             // COM handler: resolve the CLSID's server DLL.
             let clsid = normalize_clsid(stripped);
             let resolved = resolve_clsid_path(&clsid, win_dir);
-            let (d, p, s) = resolved.as_deref().map(probe_meta).unwrap_or((
+            let (d, p, s) = resolved.as_deref().map(|p| probe.meta(p)).unwrap_or((
                 None,
                 None,
                 signature_str(SignatureStatus::Unknown),
@@ -994,7 +1005,7 @@ fn parse_task_xml(path: &std::path::Path, tasks_root: &str, win_dir: &str) -> Op
             (resolved, d, p, s)
         } else {
             let resolved = resolve_image_path(first_command, win_dir);
-            let (d, p, s) = resolved.as_deref().map(probe_meta).unwrap_or((
+            let (d, p, s) = resolved.as_deref().map(|p| probe.meta(p)).unwrap_or((
                 None,
                 None,
                 signature_str(SignatureStatus::Unknown),
@@ -1066,7 +1077,7 @@ fn parse_task_xml(path: &std::path::Path, tasks_root: &str, win_dir: &str) -> Op
 /// key under `HKLM\SYSTEM\CurrentControlSet\Services\<name>`, which avoids
 /// the SCM round-trip per service that [`super::services::list_services`]
 /// pays for its live status columns.
-fn scan_services(win_dir: &str, out: &mut Vec<AutorunEntry>) {
+fn scan_services(win_dir: &str, probe: Probe, out: &mut Vec<AutorunEntry>) {
     for service_name in enum_subkeys_capped(LOCAL_MACHINE, SERVICES_KEY, 2048) {
         let subkey = format!(r"{SERVICES_KEY}\{service_name}");
         let Ok(key) = LOCAL_MACHINE.open(&subkey) else {
@@ -1103,11 +1114,10 @@ fn scan_services(win_dir: &str, out: &mut Vec<AutorunEntry>) {
         } else {
             resolve_service_image_path(&image_path, win_dir)
         };
-        let (description, publisher, signature) = path.as_deref().map(probe_meta).unwrap_or((
-            None,
-            None,
-            signature_str(SignatureStatus::Unknown),
-        ));
+        let (description, publisher, signature) = path
+            .as_deref()
+            .map(|p| probe.meta(p))
+            .unwrap_or((None, None, signature_str(SignatureStatus::Unknown)));
 
         let mut desc_parts: Vec<String> = vec![i18n::trf(K::AutorunsDescStart, &[start_label])];
         if let Some(d) = description_text {
@@ -1180,8 +1190,12 @@ fn resolve_service_image_path(raw: &str, win_dir: &str) -> Option<String> {
 /// Each registered driver and each loaded kernel module becomes an entry.
 /// The enabled state comes from the raw `Start` DWORD in the driver's service
 /// key, since `startup_type` is a localized display string.
-fn scan_drivers(out: &mut Vec<AutorunEntry>) {
-    let Ok(list) = drivers::list_kernel_drivers() else {
+fn scan_drivers(probe: Probe, out: &mut Vec<AutorunEntry>) {
+    let list = match probe {
+        Probe::Skip => drivers::list_kernel_drivers_unprobed(),
+        Probe::Images => drivers::list_kernel_drivers(),
+    };
+    let Ok(list) = list else {
         return;
     };
     for driver in list.drivers {
@@ -1205,7 +1219,7 @@ fn scan_drivers(out: &mut Vec<AutorunEntry>) {
                 }),
             )
         } else {
-            let (d, p, s) = probe_meta(&driver.path);
+            let (d, p, s) = probe.meta(&driver.path);
             (
                 d.or(if driver.description.is_empty() {
                     None
@@ -1290,18 +1304,17 @@ fn scan_drivers(out: &mut Vec<AutorunEntry>) {
 /// Codecs: the Drivers32 registry values map codec/driver names to DLLs that
 /// load into media applications. Both the native and the Wow6432Node view are
 /// scanned; 32-bit codec DLLs on 64-bit Windows live under the Wow6432Node.
-fn scan_codecs(win_dir: &str, out: &mut Vec<AutorunEntry>) {
+fn scan_codecs(win_dir: &str, probe: Probe, out: &mut Vec<AutorunEntry>) {
     for (base_key, view) in [(DRIVERS32_KEY, "64-bit"), (DRIVERS32_WOW64_KEY, "32-bit")] {
         for (name, dll_text) in enum_values(LOCAL_MACHINE, base_key) {
             if dll_text.trim().is_empty() {
                 continue;
             }
             let path = resolve_image_path(&dll_text, win_dir);
-            let (description, publisher, signature) = path.as_deref().map(probe_meta).unwrap_or((
-                None,
-                None,
-                signature_str(SignatureStatus::Unknown),
-            ));
+            let (description, publisher, signature) = path
+                .as_deref()
+                .map(|p| probe.meta(p))
+                .unwrap_or((None, None, signature_str(SignatureStatus::Unknown)));
             out.push(AutorunEntry {
                 id: format!("codecs:{base_key}:{name}"),
                 category: AutorunCategory::Codecs,
@@ -1330,7 +1343,7 @@ fn scan_codecs(win_dir: &str, out: &mut Vec<AutorunEntry>) {
 /// catalog (`NameSpace_Catalog5`) instead stores plain named values on each
 /// numbered subkey: `LibraryPath` (REG_EXPAND_SZ/REG_SZ), `DisplayString`
 /// (REG_SZ) and `Enabled` (REG_DWORD).
-fn scan_winsock(win_dir: &str, out: &mut Vec<AutorunEntry>) {
+fn scan_winsock(win_dir: &str, probe: Probe, out: &mut Vec<AutorunEntry>) {
     for (base_key, kind, is_protocol) in [
         (WINSOCK_PROTOCOL_CATALOG_KEY, "Protocol", true),
         (WINSOCK_PROTOCOL_CATALOG64_KEY, "Protocol64", true),
@@ -1376,11 +1389,10 @@ fn scan_winsock(win_dir: &str, out: &mut Vec<AutorunEntry>) {
                     })
                 });
 
-            let (description, publisher, signature) = path.as_deref().map(probe_meta).unwrap_or((
-                None,
-                None,
-                signature_str(SignatureStatus::Unknown),
-            ));
+            let (description, publisher, signature) = path
+                .as_deref()
+                .map(|p| probe.meta(p))
+                .unwrap_or((None, None, signature_str(SignatureStatus::Unknown)));
 
             let display_name =
                 display_name.unwrap_or_else(|| format!("{kind} entry {subkey_name}"));
@@ -1539,7 +1551,7 @@ fn read_utf16_string(blob: &[u8], offset: usize, max_units: usize) -> Option<Str
 /// Additional Explorer shell extensions beyond the Phase 1 set: icon overlay
 /// handlers, and the per-target `shellex` handler keys (context menu, drag-drop,
 /// copy hook, property sheet, column handlers) under `SOFTWARE\Classes`.
-fn scan_explorer_extra(win_dir: &str, out: &mut Vec<AutorunEntry>) {
+fn scan_explorer_extra(win_dir: &str, probe: Probe, out: &mut Vec<AutorunEntry>) {
     // ShellIconOverlayIdentifiers: subkeys are CLSIDs (or names with a CLSID
     // in the default value). The overlay DLL loads into every Explorer window.
     for subkey_name in enum_subkeys(LOCAL_MACHINE, SHELL_ICON_OVERLAY_KEY) {
@@ -1556,11 +1568,10 @@ fn scan_explorer_extra(win_dir: &str, out: &mut Vec<AutorunEntry>) {
         };
         let clsid = normalize_clsid(&clsid);
         let path = resolve_clsid_path(&clsid, win_dir);
-        let (description, publisher, signature) = path.as_deref().map(probe_meta).unwrap_or((
-            None,
-            None,
-            signature_str(SignatureStatus::Unknown),
-        ));
+        let (description, publisher, signature) = path
+            .as_deref()
+            .map(|p| probe.meta(p))
+            .unwrap_or((None, None, signature_str(SignatureStatus::Unknown)));
         let name = clsid_display_name(&clsid).unwrap_or_else(|| subkey_name.clone());
         out.push(AutorunEntry {
             id: format!("explorer:{SHELL_ICON_OVERLAY_KEY}:{subkey_name}"),
@@ -1600,11 +1611,10 @@ fn scan_explorer_extra(win_dir: &str, out: &mut Vec<AutorunEntry>) {
                 continue;
             }
             let path = resolve_clsid_path(&clsid, win_dir);
-            let (description, publisher, signature) = path.as_deref().map(probe_meta).unwrap_or((
-                None,
-                None,
-                signature_str(SignatureStatus::Unknown),
-            ));
+            let (description, publisher, signature) = path
+                .as_deref()
+                .map(|p| probe.meta(p))
+                .unwrap_or((None, None, signature_str(SignatureStatus::Unknown)));
             let name = clsid_display_name(&clsid).unwrap_or_else(|| clsid.clone());
             out.push(AutorunEntry {
                 id: format!("explorer:{base_key}:{subkey_name}"),
@@ -1627,18 +1637,68 @@ fn scan_explorer_extra(win_dir: &str, out: &mut Vec<AutorunEntry>) {
 /// Scan every autostart extensibility point and return all entries, sorted by
 /// category then name. The `Logon` category comes from the existing
 /// Run-key/Startup-folder scan.
-pub fn list_autoruns() -> Vec<AutorunEntry> {
+///
+/// Reading the entries takes a fraction of a second, verifying the several
+/// hundred images behind them takes seconds on a cold cache. `preview` gets
+/// the entries before any image is read; then the images are verified on a few
+/// threads, and the complete list is built from the warm caches.
+pub fn list_autoruns(preview: &mut dyn FnMut(Vec<AutorunEntry>)) -> Vec<AutorunEntry> {
+    let entries = scan(Probe::Skip);
+    let images = pending_images(&entries);
+    preview(entries);
+    warm_image_caches(&images);
+    scan(Probe::Images)
+}
+
+/// The distinct image files the entries still wait for.
+fn pending_images(entries: &[AutorunEntry]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    entries
+        .iter()
+        .filter(|entry| entry.signature == AutorunEntry::SIGNATURE_PENDING)
+        .filter_map(|entry| entry.path.as_ref())
+        .filter(|path| seen.insert(path.to_ascii_lowercase()))
+        .cloned()
+        .collect()
+}
+
+/// Read every image once, so that the scan after it finds all metadata cached.
+fn warm_image_caches(images: &[String]) {
+    // Half the processors, so that a page being opened does not make the rest
+    // of the desktop stutter.
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get() / 2)
+        .clamp(1, 8);
+    let next = AtomicUsize::new(0);
+    let work = || {
+        while let Some(path) = images.get(next.fetch_add(1, Ordering::Relaxed)) {
+            let _ = Probe::Images.meta(path);
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..threads {
+            // Without the thread the others do its share.
+            let _ = std::thread::Builder::new()
+                .name("tm-autoruns-sig".into())
+                .spawn_scoped(scope, work);
+        }
+        work();
+    });
+}
+
+fn scan(probe: Probe) -> Vec<AutorunEntry> {
     let win_dir = windows_dir();
     let mut out = Vec::new();
 
     // Logon: reuse the existing Run-key + Startup-folder scan.
     for item in startup::list_startup() {
         let path = startup::command_target(&item.command);
-        let (description, publisher, signature) = path.as_deref().map(probe_meta).unwrap_or((
-            None,
-            item.publisher.clone(),
-            signature_str(SignatureStatus::Unknown),
-        ));
+        let (description, publisher, signature) =
+            path.as_deref().map(|p| probe.meta(p)).unwrap_or((
+                None,
+                item.publisher.clone(),
+                signature_str(SignatureStatus::Unknown),
+            ));
         out.push(AutorunEntry {
             id: format!("logon:{}", item.id),
             category: AutorunCategory::Logon,
@@ -1653,20 +1713,20 @@ pub fn list_autoruns() -> Vec<AutorunEntry> {
         });
     }
 
-    scan_winlogon(&win_dir, &mut out);
-    scan_ifeo(&win_dir, &mut out);
-    scan_appinit(&win_dir, &mut out);
-    scan_known_dlls(&win_dir, &mut out);
-    scan_lsa(&win_dir, &mut out);
-    scan_network_providers(&win_dir, &mut out);
-    scan_print(&win_dir, &mut out);
-    scan_explorer(&win_dir, &mut out);
-    scan_explorer_extra(&win_dir, &mut out);
-    scan_scheduled_tasks(&win_dir, &mut out);
-    scan_services(&win_dir, &mut out);
-    scan_drivers(&mut out);
-    scan_codecs(&win_dir, &mut out);
-    scan_winsock(&win_dir, &mut out);
+    scan_winlogon(&win_dir, probe, &mut out);
+    scan_ifeo(&win_dir, probe, &mut out);
+    scan_appinit(&win_dir, probe, &mut out);
+    scan_known_dlls(&win_dir, probe, &mut out);
+    scan_lsa(&win_dir, probe, &mut out);
+    scan_network_providers(&win_dir, probe, &mut out);
+    scan_print(&win_dir, probe, &mut out);
+    scan_explorer(&win_dir, probe, &mut out);
+    scan_explorer_extra(&win_dir, probe, &mut out);
+    scan_scheduled_tasks(&win_dir, probe, &mut out);
+    scan_services(&win_dir, probe, &mut out);
+    scan_drivers(probe, &mut out);
+    scan_codecs(&win_dir, probe, &mut out);
+    scan_winsock(&win_dir, probe, &mut out);
 
     // Deduplicate by id (a value reachable through two scan paths must not
     // appear twice) and sort by category order, then name.
@@ -1806,7 +1866,7 @@ mod tests {
         let tasks_root = dir.to_string_lossy().to_string();
         let win_dir = windows_dir();
 
-        let entry = parse_task_xml(&task_path, &tasks_root, &win_dir);
+        let entry = parse_task_xml(&task_path, &tasks_root, &win_dir, Probe::Images);
         assert!(entry.is_some(), "task XML should parse");
         let entry = entry.unwrap();
         assert_eq!(entry.category, AutorunCategory::ScheduledTasks);
@@ -1845,7 +1905,8 @@ mod tests {
         let tasks_root = dir.to_string_lossy().to_string();
         let win_dir = windows_dir();
 
-        let entry = parse_task_xml(&task_path, &tasks_root, &win_dir).expect("should parse");
+        let entry =
+            parse_task_xml(&task_path, &tasks_root, &win_dir, Probe::Images).expect("should parse");
         assert!(!entry.enabled, "Enabled=false must map to enabled=false");
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -1859,7 +1920,7 @@ mod tests {
         std::fs::write(&task_path, "<Configuration><Data/></Configuration>").expect("write");
         let tasks_root = dir.to_string_lossy().to_string();
         let win_dir = windows_dir();
-        assert!(parse_task_xml(&task_path, &tasks_root, &win_dir).is_none());
+        assert!(parse_task_xml(&task_path, &tasks_root, &win_dir, Probe::Images).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1884,7 +1945,8 @@ mod tests {
         let tasks_root = dir.to_string_lossy().to_string();
         let win_dir = windows_dir();
 
-        let entry = parse_task_xml(&task_path, &tasks_root, &win_dir).expect("should parse");
+        let entry =
+            parse_task_xml(&task_path, &tasks_root, &win_dir, Probe::Images).expect("should parse");
         // The first action is the primary command.
         assert_eq!(entry.command.as_deref(), Some(r"C:\first.exe"));
         // The second action is surfaced in the description.
@@ -2037,7 +2099,7 @@ mod tests {
     #[ignore = "live Windows registry scan"]
     fn live_scan_returns_entries_within_budget() {
         let start = std::time::Instant::now();
-        let entries = list_autoruns();
+        let entries = list_autoruns(&mut |_| {});
         let elapsed = start.elapsed();
         assert!(
             elapsed < std::time::Duration::from_secs(10),
@@ -2072,5 +2134,65 @@ mod tests {
                 .any(|e| e.category == AutorunCategory::Drivers),
             "no Drivers entries"
         );
+    }
+
+    /// Regression: the page stayed empty until the last of several hundred
+    /// signatures was verified. The preview has every entry of the complete
+    /// list, and none of it has waited for an image.
+    #[test]
+    fn the_preview_lists_the_entries_before_any_image_is_verified() {
+        let mut previews = Vec::new();
+        let complete = list_autoruns(&mut |entries| previews.push(entries));
+        assert_eq!(previews.len(), 1);
+        let preview = &previews[0];
+
+        let verified = ["Microsoft", "Signed", "Unsigned"];
+        assert!(!preview.is_empty());
+        for entry in preview {
+            assert!(
+                !verified.contains(&entry.signature.as_str()),
+                "{} was verified before the preview",
+                entry.id
+            );
+        }
+        assert!(
+            complete
+                .iter()
+                .all(|entry| entry.signature != AutorunEntry::SIGNATURE_PENDING)
+        );
+        assert!(complete.iter().any(|entry| entry.signature == "Microsoft"));
+
+        // Services and drivers come and go while the test runs; Winlogon and
+        // KnownDLLs do not.
+        let stable = |list: &[AutorunEntry]| -> Vec<String> {
+            list.iter()
+                .filter(|entry| {
+                    matches!(
+                        entry.category,
+                        AutorunCategory::Winlogon | AutorunCategory::KnownDLLs
+                    )
+                })
+                .map(|entry| entry.id.clone())
+                .collect()
+        };
+        assert_eq!(stable(preview), stable(&complete));
+    }
+
+    #[test]
+    fn an_image_behind_several_entries_is_read_once() {
+        let entry = |path: Option<&str>, signature: &str| AutorunEntry {
+            path: path.map(str::to_string),
+            signature: signature.to_string(),
+            ..Default::default()
+        };
+        let pending = AutorunEntry::SIGNATURE_PENDING;
+        let images = pending_images(&[
+            entry(Some(r"C:\Windows\svchost.exe"), pending),
+            entry(Some(r"c:\windows\SVCHOST.EXE"), pending),
+            entry(Some(r"C:\b.dll"), pending),
+            entry(Some(r"\\server\share\c.dll"), "Unknown"),
+            entry(None, "Unknown"),
+        ]);
+        assert_eq!(images, [r"C:\Windows\svchost.exe", r"C:\b.dll"]);
     }
 }

@@ -1483,7 +1483,8 @@ impl AutorunCategory {
 ///
 /// `signature` is the `SignatureStatus` discriminant as a string
 /// (`"Microsoft"`/`"Signed"`/`"Unsigned"`/`"Unknown"`); the platform layer
-/// resolves it through `authenticode::verify_file_signature`.
+/// resolves it through `authenticode::verify_file_signature`. Until that is
+/// done it is [`AutorunEntry::SIGNATURE_PENDING`].
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AutorunEntry {
     /// Stable id within its location, e.g. `ifeo:HKLM\...\IEFO\app.exe:Debugger`.
@@ -1501,6 +1502,12 @@ pub struct AutorunEntry {
     /// Registry key or file path the entry was read from.
     pub location: String,
     pub description: Option<String>,
+}
+
+impl AutorunEntry {
+    /// `signature` of an entry whose image has not been read yet. Different
+    /// from `"Unknown"`, which is the result of a check.
+    pub const SIGNATURE_PENDING: &str = "Pending";
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]

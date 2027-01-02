@@ -632,7 +632,11 @@ pub trait PlatformActions: Send + Sync {
     /// Advanced autoruns: every autostart extensibility point (Winlogon, IFEO,
     /// AppInit DLLs, KnownDLLs, LSA, network providers, print monitors,
     /// Explorer extensions) plus the basic Run-key/Startup-folder entries.
-    fn list_autoruns(&self) -> Result<Vec<tm_core::model::AutorunEntry>> {
+    /// `preview` gets the entries early, before their images are verified.
+    fn list_autoruns(
+        &self,
+        _preview: &mut dyn FnMut(Vec<tm_core::model::AutorunEntry>),
+    ) -> Result<Vec<tm_core::model::AutorunEntry>> {
         Err(tm_core::TmError::Unsupported("advanced autoruns"))
     }
 

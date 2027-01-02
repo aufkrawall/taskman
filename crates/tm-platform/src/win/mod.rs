@@ -612,8 +612,11 @@ impl PlatformActions for WinActions {
     fn list_startup(&self) -> Result<Vec<StartupItem>> {
         Ok(startup::list_startup())
     }
-    fn list_autoruns(&self) -> Result<Vec<AutorunEntry>> {
-        Ok(autoruns::list_autoruns())
+    fn list_autoruns(
+        &self,
+        preview: &mut dyn FnMut(Vec<AutorunEntry>),
+    ) -> Result<Vec<AutorunEntry>> {
+        Ok(autoruns::list_autoruns(preview))
     }
     fn set_startup_enabled(&self, item_id: &str, location: &str, enabled: bool) -> Result<()> {
         startup::set_startup_enabled(item_id, location, enabled)

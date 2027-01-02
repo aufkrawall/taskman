@@ -470,7 +470,8 @@ impl Default for Settings {
             taskbar_color_mode: TaskbarColorMode::Auto,
             taskbar_custom_color: [255, 255, 255],
             file_io_tracking: FileIoTrackingMode::default(),
-            startup_advanced_view: false,
+            // The autoruns scanner exists on Windows only.
+            startup_advanced_view: cfg!(target_os = "windows"),
             autoruns_hide_microsoft: true,
             autoruns_hide_windows: true,
             mica_titlebar: true,
@@ -2161,6 +2162,29 @@ whatever=yes
         assert!(!s.save_config);
         assert!(s.always_on_top);
         assert_eq!(s.window_size, [640.0, 480.0]);
+    }
+
+    /// The first start shows the advanced Startup view; after that the view
+    /// used last comes back.
+    #[test]
+    fn the_startup_view_starts_advanced_and_keeps_the_last_choice() {
+        let defaults = Settings::default();
+        assert_eq!(defaults.startup_advanced_view, cfg!(target_os = "windows"));
+        assert_eq!(
+            Settings::from_ini_text("").startup_advanced_view,
+            defaults.startup_advanced_view
+        );
+        for advanced in [false, true] {
+            let saved = Settings {
+                startup_advanced_view: advanced,
+                ..Settings::default()
+            }
+            .to_ini_text();
+            assert_eq!(
+                Settings::from_ini_text(&saved).startup_advanced_view,
+                advanced
+            );
+        }
     }
 
     #[test]

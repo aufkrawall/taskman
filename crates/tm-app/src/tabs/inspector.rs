@@ -131,6 +131,18 @@ impl<T: Send + 'static> Poll<T> {
         name: &'static str,
         job: impl FnOnce() -> Result<T, String> + Send + 'static,
     ) {
+        self.start_staged(ctx, name, |_| job());
+    }
+
+    /// [`Poll::start`] for a job that has something to show before it is done:
+    /// what it hands to its argument is picked up like a result, while the
+    /// query stays busy.
+    pub fn start_staged(
+        &mut self,
+        ctx: &egui::Context,
+        name: &'static str,
+        job: impl FnOnce(&dyn Fn(T)) -> Result<T, String> + Send + 'static,
+    ) {
         if !self.in_flight.begin() {
             return;
         }
@@ -141,7 +153,10 @@ impl<T: Send + 'static> Poll<T> {
         let spawned = std::thread::Builder::new()
             .name(name.into())
             .spawn(move || {
-                let result = job();
+                let result = job(&|early| {
+                    *tm_core::sync::lock(&slot) = Some(Ok(early));
+                    wake.request_repaint();
+                });
                 *tm_core::sync::lock(&slot) = Some(result);
                 in_flight.end();
                 wake.request_repaint();
@@ -173,6 +188,32 @@ mod tests {
         assert!(poll.due(now + Duration::from_secs(1), Some(Duration::from_secs(1))));
         assert!(poll.in_flight.begin());
         assert!(!poll.due(now + Duration::from_secs(5), Some(Duration::from_secs(1))));
+    }
+
+    #[test]
+    fn a_staged_query_delivers_its_early_result_while_it_is_busy() {
+        let ctx = egui::Context::default();
+        let mut poll = Poll::<u8>::default();
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        poll.start_staged(&ctx, "tm-staged-test", move |early| {
+            early(1);
+            let _ = wait.recv();
+            Ok(2)
+        });
+        let next = |poll: &Poll<u8>| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                if let Some(result) = poll.take() {
+                    return result;
+                }
+                assert!(Instant::now() < deadline, "no result");
+                std::thread::yield_now();
+            }
+        };
+        assert_eq!(next(&poll), Ok(1));
+        assert!(poll.busy());
+        release.send(()).unwrap();
+        assert_eq!(next(&poll), Ok(2));
     }
 
     #[test]

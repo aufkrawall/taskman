@@ -175,7 +175,7 @@ platform boundary (`tm-core` ← `tm-platform` ← `tm-app` / `tm-service`), and
     `authenticode.rs` (offline Authenticode verification — embedded + Security
     Catalog, `WinVerifyTrust`/`CryptCATAdmin*` — with a process-wide path+mtime
     cache; public API `verify_file_signature(path) -> SignatureStatus` and
-    `is_local_path(path)`, shared by drivers and the upcoming autoruns scanner
+    `is_local_path(path)`, shared by drivers and the autoruns scanner
     and process influence detection),
     `window_chrome.rs` (DWM caption colour / dark mode / backdrop / cloaking,
     `force_foreground` (never merges input queues; safe from any thread) and
