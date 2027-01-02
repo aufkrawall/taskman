@@ -1437,6 +1437,12 @@ pub enum AutorunCategory {
     Codecs,
     /// Winsock layered service providers (Protocol_Catalog9/NameSpace_Catalog5).
     Winsock,
+    /// Programs the session manager runs before any service.
+    BootExecute,
+    /// Permanent WMI event consumers.
+    Wmi,
+    /// Office add-ins.
+    Office,
 }
 
 impl AutorunCategory {
@@ -1457,11 +1463,14 @@ impl AutorunCategory {
             AutorunCategory::Drivers => "drivers",
             AutorunCategory::Codecs => "codecs",
             AutorunCategory::Winsock => "winsock",
+            AutorunCategory::BootExecute => "boot_execute",
+            AutorunCategory::Wmi => "wmi",
+            AutorunCategory::Office => "office",
         }
     }
 
     /// All categories in display order.
-    pub const ALL: [AutorunCategory; 14] = [
+    pub const ALL: [AutorunCategory; 17] = [
         AutorunCategory::Logon,
         AutorunCategory::Winlogon,
         AutorunCategory::IFEO,
@@ -1476,7 +1485,27 @@ impl AutorunCategory {
         AutorunCategory::Drivers,
         AutorunCategory::Codecs,
         AutorunCategory::Winsock,
+        AutorunCategory::BootExecute,
+        AutorunCategory::Wmi,
+        AutorunCategory::Office,
     ];
+}
+
+/// Whether an autorun entry can be switched off and on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AutorunSwitch {
+    #[default]
+    Free,
+    /// Switching it off can stop devices, the network or the sign-in.
+    Risky,
+    /// Windows does not start, or TaskMan does not work, without it: it can be
+    /// switched on only.
+    Required,
+    /// Windows protects the list against changes by anybody.
+    WindowsOwned,
+    /// There is nothing to switch.
+    Unswitchable,
 }
 
 /// One autostart extensibility-point entry in the advanced autoruns view.
@@ -1502,6 +1531,8 @@ pub struct AutorunEntry {
     /// Registry key or file path the entry was read from.
     pub location: String,
     pub description: Option<String>,
+    #[serde(default)]
+    pub switch: AutorunSwitch,
 }
 
 impl AutorunEntry {

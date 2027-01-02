@@ -215,6 +215,27 @@ impl Service {
         Ok(*buf.record(0).expect("sized for this structure"))
     }
 
+    /// Change when the service starts and nothing else.
+    pub fn set_start_type(&self, start: u32) -> Result<()> {
+        // SAFETY: the service handle is open and every pointer is absent,
+        // which leaves its field as it is.
+        unsafe {
+            raw::ChangeServiceConfigW(
+                self.0.0,
+                ENUM_SERVICE_TYPE(raw::SERVICE_NO_CHANGE),
+                raw::SERVICE_START_TYPE(start),
+                raw::SERVICE_ERROR(raw::SERVICE_NO_CHANGE),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                None,
+                PCWSTR::null(),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                PCWSTR::null(),
+            )
+        }
+    }
+
     pub fn start(&self) -> Result<()> {
         // SAFETY: the service handle is open and there are no arguments.
         unsafe { raw::StartServiceW(self.0.0, None) }

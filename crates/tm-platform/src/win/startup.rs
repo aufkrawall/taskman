@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use tm_core::error::{Result, TmError};
 use tm_core::model::{StartupImpact, StartupItem};
 
+use super::autoruns_switch::{DISABLED, move_file, move_value};
 use super::win32::registry::{self, CURRENT_USER, Key, LOCAL_MACHINE, Type};
 
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -48,8 +49,18 @@ pub fn list_startup() -> Vec<StartupItem> {
             loc.hive,
             &format!(r"{APPROVED_KEY}\{}", loc.approved_subkey),
         );
-        for (name, command) in values {
-            let enabled = approval_says_enabled(approved.get(&name).map(Vec::as_slice));
+        // What Sysinternals Autoruns switched off is in a subkey.
+        let moved: Vec<_> = read_registry_values(loc.hive, &format!(r"{}\{DISABLED}", loc.subkey))
+            .into_iter()
+            .filter(|(name, _)| {
+                !values
+                    .iter()
+                    .any(|(live, _)| live.eq_ignore_ascii_case(name))
+            })
+            .collect();
+        let values = values.into_iter().map(|value| (value, true));
+        for ((name, command), live) in values.chain(moved.into_iter().map(|value| (value, false))) {
+            let enabled = live && approval_says_enabled(approved.get(&name).map(Vec::as_slice));
             let publisher = resolve_publisher(&command);
             out.push(StartupItem {
                 id: format!("reg:{}:{}", loc.label, name),
@@ -75,22 +86,8 @@ pub fn list_startup() -> Vec<StartupItem> {
     // FULL StartupApproved\StartupFolder subkey — passing just "StartupFolder"
     // would open a nonexistent key next to Explorer's, silently reporting
     // disabled items as enabled.
-    for (scope, dir_path) in [
-        (
-            FolderScope::User,
-            std::env::var("APPDATA")
-                .map(|a| format!(r"{a}\Microsoft\Windows\Start Menu\Programs\Startup"))
-                .ok(),
-        ),
-        (
-            FolderScope::Common,
-            std::env::var("PROGRAMDATA")
-                .map(|p| format!(r"{p}\Microsoft\Windows\Start Menu\Programs\StartUp"))
-                .ok(),
-        ),
-    ] {
-        let Some(dir_path) = dir_path else { continue };
-        let Ok(entries) = std::fs::read_dir(&dir_path) else {
+    for scope in [FolderScope::User, FolderScope::Common] {
+        let Some(dir_path) = startup_folder(scope) else {
             continue;
         };
         let hive = match scope {
@@ -98,7 +95,21 @@ pub fn list_startup() -> Vec<StartupItem> {
             FolderScope::User => CURRENT_USER,
         };
         let approved = read_registry_binary(hive, &format!(r"{APPROVED_KEY}\StartupFolder"));
-        for e in entries.flatten() {
+        let files = |dir: &str| {
+            std::fs::read_dir(dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .collect::<Vec<_>>()
+        };
+        let live = files(&dir_path);
+        // What Sysinternals Autoruns switched off is in a subfolder.
+        let moved: Vec<_> = files(&format!(r"{dir_path}\{DISABLED}"))
+            .into_iter()
+            .filter(|e| !live.iter().any(|l| l.file_name() == e.file_name()))
+            .collect();
+        let live = live.into_iter().map(|e| (e, true));
+        for (e, live) in live.chain(moved.into_iter().map(|e| (e, false))) {
             let file_name = e.file_name().to_string_lossy().to_string();
             if !file_name.to_ascii_lowercase().ends_with(".lnk")
                 && !file_name.to_ascii_lowercase().ends_with(".url")
@@ -106,7 +117,8 @@ pub fn list_startup() -> Vec<StartupItem> {
             {
                 continue;
             }
-            let enabled = approval_says_enabled(approved.get(&file_name).map(Vec::as_slice));
+            let enabled =
+                live && approval_says_enabled(approved.get(&file_name).map(Vec::as_slice));
             // Stable structured identity: scope is encoded explicitly instead
             // of guessed from path substrings like "ProgramData".
             out.push(StartupItem {
@@ -129,8 +141,119 @@ pub fn list_startup() -> Vec<StartupItem> {
         }
     }
 
+    out.extend(package_tasks());
     out.sort_by_key(|a| a.name.to_lowercase());
     out
+}
+
+/// The startup tasks of packaged apps, which Windows keeps for each user.
+const PACKAGES_KEY: &str = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\SystemAppData";
+
+/// `Windows.ApplicationModel.StartupTaskState`.
+mod task_state {
+    pub const DISABLED_BY_USER: u32 = 1;
+    pub const ENABLED: u32 = 2;
+    pub const DISABLED_BY_POLICY: u32 = 3;
+    pub const ENABLED_BY_POLICY: u32 = 4;
+}
+
+fn package_tasks() -> Vec<StartupItem> {
+    let keys = |path: &str| -> Vec<String> {
+        CURRENT_USER
+            .open(path)
+            .and_then(|key| Ok(key.keys()?.take(MAX_PACKAGES).collect()))
+            .unwrap_or_default()
+    };
+    let mut out = Vec::new();
+    for family in keys(PACKAGES_KEY) {
+        for task in keys(&format!(r"{PACKAGES_KEY}\{family}")) {
+            let path = format!(r"{PACKAGES_KEY}\{family}\{task}");
+            // Other data of the app has no state.
+            let Some(state) = registry::dword(CURRENT_USER, &path, "State") else {
+                continue;
+            };
+            let enabled = matches!(state, task_state::ENABLED | task_state::ENABLED_BY_POLICY);
+            // The family name is the package's name and a hash of its publisher.
+            let name = family
+                .rsplit_once('_')
+                .map_or(family.as_str(), |(name, _)| name);
+            out.push(StartupItem {
+                id: format!(r"package:{family}\{task}"),
+                name: name.to_string(),
+                command: format!("{family}!{task}"),
+                location: r"HKCU\...\AppModel\SystemAppData".to_string(),
+                publisher: None,
+                enabled,
+                impact: if enabled {
+                    StartupImpact::Unknown
+                } else {
+                    StartupImpact::None
+                },
+            });
+        }
+    }
+    out
+}
+
+fn set_package_enabled(rest: &str, enabled: bool) -> Result<()> {
+    let malformed = || TmError::platform("startup", "malformed package id");
+    let (family, task) = rest.split_once('\\').ok_or_else(malformed)?;
+    if family.is_empty() || task.is_empty() || task.contains('\\') {
+        return Err(malformed());
+    }
+    let failed = |error: windows::core::Error| TmError::platform("startup task", error.to_string());
+    let key = CURRENT_USER
+        .options()
+        .read()
+        .write()
+        .open(format!(r"{PACKAGES_KEY}\{family}\{task}"))
+        .map_err(failed)?;
+    let state = key.get_u32("State").map_err(failed)?;
+    if matches!(
+        state,
+        task_state::DISABLED_BY_POLICY | task_state::ENABLED_BY_POLICY
+    ) {
+        return Err(TmError::platform(
+            "startup task",
+            "a policy of your organization decides this",
+        ));
+    }
+    let state = if enabled {
+        task_state::ENABLED
+    } else {
+        task_state::DISABLED_BY_USER
+    };
+    key.set_u32("State", state).map_err(failed)?;
+    if enabled {
+        let _ = key.set_u32("UserEnabledStartupOnce", 1);
+    }
+    Ok(())
+}
+
+fn startup_folder(scope: FolderScope) -> Option<String> {
+    let base = std::env::var(match scope {
+        FolderScope::User => "APPDATA",
+        FolderScope::Common => "PROGRAMDATA",
+    })
+    .ok()?;
+    Some(format!(
+        r"{base}\Microsoft\Windows\Start Menu\Programs\Startup"
+    ))
+}
+
+/// Whether the item starts for every user, so that switching it needs rights
+/// over the machine.
+pub(super) fn is_machine_item(item_id: &str) -> bool {
+    if let Some(rest) = item_id.strip_prefix("reg:") {
+        return LOCATIONS
+            .iter()
+            .find(|loc| {
+                rest.split_once(':')
+                    .is_some_and(|(label, _)| label == loc.label)
+            })
+            .is_none_or(|loc| loc.label.starts_with("HKLM"));
+    }
+    !item_id.starts_with("folder:user:") && !item_id.starts_with("package:")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -165,6 +288,9 @@ pub fn set_startup_enabled(item_id: &str, _location: &str, enabled: bool) -> Res
     if let Some(rest) = item_id.strip_prefix("folder:") {
         return set_folder_startup_enabled(rest, enabled);
     }
+    if let Some(rest) = item_id.strip_prefix("package:") {
+        return set_package_enabled(rest, enabled);
+    }
     Err(TmError::platform("startup", "malformed item id"))
 }
 
@@ -179,6 +305,18 @@ fn set_reg_startup_enabled(rest: &str, enabled: bool) -> Result<()> {
         .find(|l| l.label == label)
         .ok_or_else(|| TmError::platform("startup", "unknown location"))?;
 
+    let moved = format!(r"{}\{DISABLED}", loc.subkey);
+    let has = |path: &str| {
+        let value = loc
+            .hive
+            .open(path)
+            .and_then(|key| key.get_value(value_name));
+        value.is_ok()
+    };
+    if enabled && !has(loc.subkey) && has(&moved) {
+        move_value(loc.hive, &moved, loc.subkey, value_name)
+            .map_err(|error| TmError::platform("startup", error.to_string()))?;
+    }
     let subkey = format!(r"{APPROVED_KEY}\{}", loc.approved_subkey);
     set_approval(loc.hive, &subkey, value_name, enabled)?;
     tracing::info!(item = value_name, enabled, "startup item toggled");
@@ -215,8 +353,15 @@ fn set_folder_startup_enabled(rest: &str, enabled: bool) -> Result<()> {
         _ => return Err(TmError::platform("startup", "unknown folder scope")),
     };
     let file_name = tail.rsplit('\\').next().unwrap_or_default();
-    if file_name.is_empty() {
+    // The name becomes part of a path again.
+    if file_name.is_empty() || file_name == ".." || file_name.contains(['/', ':']) {
         return Err(TmError::platform("startup", "folder id without file name"));
+    }
+    if enabled && let Some(folder) = startup_folder(scope) {
+        let file = std::path::Path::new(&folder).join(file_name);
+        if !file.exists() && file.with_file_name(DISABLED).join(file_name).is_file() {
+            move_file(&file, true)?;
+        }
     }
     let hive = match scope {
         FolderScope::Common => LOCAL_MACHINE,
@@ -320,6 +465,8 @@ fn expand_env_vars_impl(s: &str) -> String {
 
 /// More values than this in one key are not startup entries.
 const MAX_VALUES: usize = 200;
+/// More packages, or subkeys of one, than this are not looked at.
+const MAX_PACKAGES: usize = 2048;
 
 fn read_registry_values(hive: &Key, subkey: &str) -> Vec<(String, String)> {
     let Ok(key) = hive.open(subkey) else {

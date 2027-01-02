@@ -337,6 +337,11 @@ pub(crate) fn resource_candidates(package_name: &str, reference: &str) -> Vec<St
     out
 }
 
+/// The text a reference like `@file.dll,-100` stands for.
+pub(super) fn indirect_text(source: &str) -> Option<String> {
+    load_indirect(source)
+}
+
 fn load_indirect(source: &str) -> Option<String> {
     let source = HSTRING::from(source);
     let mut buffer = vec![0u16; 512];

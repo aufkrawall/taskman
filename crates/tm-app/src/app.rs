@@ -3160,6 +3160,9 @@ impl eframe::App for TaskManApp {
         if self.pending_service_control.is_some() {
             crate::tabs::services::control_confirm_dialog(self, &ctx, &pal);
         }
+        if self.autoruns.pending_disable.is_some() {
+            crate::tabs::autoruns::disable_confirm_dialog(self, &ctx, &pal);
+        }
         if self.pending_app_history_clear {
             crate::tabs::app_history::clear_history_dialog(self, &ctx, &pal);
         }
@@ -3425,6 +3428,7 @@ impl TaskManApp {
             || self.affinity_dialog.is_some()
             || self.pending_session_logoff.is_some()
             || self.pending_service_control.is_some()
+            || self.autoruns.pending_disable.is_some()
             || self.pending_app_history_clear
             || self.pending_process_end.is_some()
             || self.pending_uac_virtualization.is_some()

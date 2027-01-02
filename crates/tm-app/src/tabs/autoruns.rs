@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tm_core::i18n::{self, K};
-use tm_core::model::{AutorunCategory, AutorunEntry};
+use tm_core::model::{AutorunCategory, AutorunEntry, AutorunSwitch};
 
 use crate::app::TaskManApp;
 use crate::icons::{self, Icon};
@@ -51,13 +51,15 @@ const COL_LOCATION: usize = 6;
 
 /// Category tabs in triage order (Sysinternals Autoruns order, not enum
 /// order): the categories a user triages first come first.
-const TAB_ORDER: [AutorunCategory; 14] = [
+const TAB_ORDER: [AutorunCategory; 17] = [
     AutorunCategory::Logon,
     AutorunCategory::Explorer,
     AutorunCategory::ScheduledTasks,
     AutorunCategory::Services,
     AutorunCategory::Drivers,
+    AutorunCategory::Office,
     AutorunCategory::Winlogon,
+    AutorunCategory::BootExecute,
     AutorunCategory::IFEO,
     AutorunCategory::AppInitDLLs,
     AutorunCategory::KnownDLLs,
@@ -66,6 +68,7 @@ const TAB_ORDER: [AutorunCategory; 14] = [
     AutorunCategory::PrintMonitors,
     AutorunCategory::Codecs,
     AutorunCategory::Winsock,
+    AutorunCategory::Wmi,
 ];
 
 /// Height of the category strip.
@@ -136,7 +139,7 @@ struct ViewOptions {
 struct DisplayModel {
     rows: Vec<DisplayRow>,
     /// `[0]` = Everything, `[1 + i]` = `TAB_ORDER[i]`.
-    counts: [usize; 15],
+    counts: [usize; TAB_ORDER.len() + 1],
     total: usize,
     visible: usize,
 }
@@ -160,7 +163,7 @@ struct ViewKey {
 struct ViewCache {
     key: Option<ViewKey>,
     rows: Vec<DisplayRow>,
-    counts: [usize; 15],
+    counts: [usize; TAB_ORDER.len() + 1],
     total: usize,
     visible: usize,
     /// Some images are still to be read.
@@ -189,6 +192,8 @@ pub struct State {
     view: ViewCache,
     /// Set by a finished enable/disable write: the list is read again.
     changed: Arc<AtomicBool>,
+    /// The entry whose disabling waits for a confirmation.
+    pub pending_disable: Option<AutorunEntry>,
 }
 
 impl Default for State {
@@ -209,6 +214,7 @@ impl Default for State {
             generation: 0,
             view: ViewCache::default(),
             changed: Arc::default(),
+            pending_disable: None,
         }
     }
 }
@@ -300,6 +306,9 @@ fn category_label_key(category: AutorunCategory) -> K {
         AutorunCategory::Drivers => K::AutorunsCategoryDrivers,
         AutorunCategory::Codecs => K::AutorunsCategoryCodecs,
         AutorunCategory::Winsock => K::AutorunsCategoryWinsock,
+        AutorunCategory::BootExecute => K::AutorunsCategoryBootExecute,
+        AutorunCategory::Wmi => K::AutorunsCategoryWmi,
+        AutorunCategory::Office => K::AutorunsCategoryOffice,
     }
 }
 
@@ -324,6 +333,9 @@ fn short_label_key(category: AutorunCategory) -> K {
         AutorunCategory::Drivers => K::AutorunsTabDrivers,
         AutorunCategory::Codecs => K::AutorunsTabCodecs,
         AutorunCategory::Winsock => K::AutorunsTabWinsock,
+        AutorunCategory::BootExecute => K::AutorunsTabBootExecute,
+        AutorunCategory::Wmi => K::AutorunsTabWmi,
+        AutorunCategory::Office => K::AutorunsTabOffice,
     }
 }
 
@@ -478,7 +490,7 @@ fn build_display_model(
 ) -> DisplayModel {
     // Per-tab counts under the non-category filters (search, chips, persisted
     // checkboxes): the badges stay meaningful whatever tab is active.
-    let mut counts = [0usize; 15];
+    let mut counts = [0usize; TAB_ORDER.len() + 1];
     for e in entries {
         if !entry_visible(
             e,
@@ -666,28 +678,41 @@ fn status_label(enabled: bool) -> &'static str {
     })
 }
 
-/// The id of a logon entry in the basic startup list, which is what enabling
-/// and disabling works on. No other category has a switch.
-fn startup_item_id(entry: &AutorunEntry) -> Option<&str> {
-    (entry.category == AutorunCategory::Logon)
-        .then(|| entry.id.strip_prefix("logon:"))
-        .flatten()
+/// Why the entry cannot be switched to the other state, if it cannot.
+fn switch_refusal(entry: &AutorunEntry) -> Option<K> {
+    match entry.switch {
+        AutorunSwitch::Free | AutorunSwitch::Risky => None,
+        AutorunSwitch::Required => entry.enabled.then_some(K::AutorunsWhyRequired),
+        AutorunSwitch::WindowsOwned => Some(K::AutorunsWhyWindowsOwned),
+        AutorunSwitch::Unswitchable => Some(K::AutorunsWhyUnswitchable),
+    }
 }
 
-/// Enable or disable a logon entry. The row follows at once; the list is read
-/// again when the write is done, which also takes back a failed one.
-fn set_enabled(app: &mut TaskManApp, ctx: &egui::Context, entry: &AutorunEntry, enabled: bool) {
-    let Some(item_id) = startup_item_id(entry).map(str::to_owned) else {
+/// Switch an entry to its other state, after a question where that can break
+/// something.
+fn toggle(app: &mut TaskManApp, ctx: &egui::Context, entry: &AutorunEntry) {
+    if !app.actions.capabilities().startup_toggle || switch_refusal(entry).is_some() {
         return;
-    };
-    let location = entry.location.clone();
+    }
+    if entry.enabled && entry.switch == AutorunSwitch::Risky {
+        app.autoruns.pending_disable = Some(entry.clone());
+    } else {
+        set_enabled(app, ctx, entry, !entry.enabled);
+    }
+}
+
+/// Enable or disable an entry. The row follows at once; the list is read again
+/// when the write is done, which also takes back a failed one.
+fn set_enabled(app: &mut TaskManApp, ctx: &egui::Context, entry: &AutorunEntry, enabled: bool) {
+    let id = entry.id.clone();
+    let name = entry.name.clone();
     let actions = app.actions.clone();
     let changed = app.autoruns.changed.clone();
     let dispatched = app.run_action(
         ctx,
-        move || status_label(enabled).to_string(),
+        move || format!("{name}: {}", status_label(enabled)),
         move || {
-            let result = actions.set_startup_enabled(&item_id, &location, enabled);
+            let result = actions.set_autorun_enabled(&id, enabled);
             changed.store(true, Ordering::Release);
             result
         },
@@ -701,6 +726,72 @@ fn set_enabled(app: &mut TaskManApp, ctx: &egui::Context, entry: &AutorunEntry, 
     }
 }
 
+/// The question before something is disabled that may be needed. The safe
+/// answer has the keyboard.
+pub fn disable_confirm_dialog(app: &mut TaskManApp, ctx: &egui::Context, pal: &theme::Palette) {
+    let Some(entry) = app.autoruns.pending_disable.clone() else {
+        return;
+    };
+    let restore_id = egui::Id::unique("autoruns-confirm-restore-focus");
+    let first_frame = ctx
+        .data(|d| d.get_temp::<Option<egui::Id>>(restore_id))
+        .is_none();
+    if first_frame {
+        let captured = crate::app_ui::capture_focus(ctx);
+        ctx.data_mut(|d| d.insert_temp(restore_id, captured));
+    }
+    let focus_id = egui::Id::unique("autoruns-confirm-focus-primary");
+    let keys = crate::app_ui::consume_dialog_keys(ctx, true);
+    let mut focused = crate::app_ui::update_end_task_dialog_focus(
+        ctx.data(|d| d.get_temp(focus_id)).unwrap_or(false),
+        keys.tab,
+        keys.shift_tab,
+        keys.left,
+        keys.right,
+    );
+    let key_decision = crate::app_ui::dialog_key_decision(keys, focused, true);
+    let mut clicked = crate::app_ui::DialogButtonClick::None;
+    let mut open = true;
+    egui::Window::new(i18n::tr(K::AutorunsRiskyTitle))
+        .modal(true)
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .fixed_size(crate::app_ui::CONFIRM_DIALOG_SIZE)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, -40.0])
+        .show(ctx, |ui| {
+            ui.set_width(400.0);
+            ui.label(i18n::trf(K::AutorunsRiskyConfirm, &[&entry.name]));
+            ui.add_space(8.0);
+            clicked = crate::app_ui::dialog_button_row(
+                ui,
+                ctx,
+                pal,
+                i18n::tr(K::Cancel),
+                Some((i18n::tr(K::DisableCmd), true)),
+                &mut focused,
+            );
+        });
+    ctx.data_mut(|d| d.insert_temp(focus_id, focused));
+    let cancel = !open
+        || matches!(key_decision, Some(crate::app_ui::DialogDecision::Safe))
+        || matches!(clicked, crate::app_ui::DialogButtonClick::Safe);
+    let confirm = matches!(key_decision, Some(crate::app_ui::DialogDecision::Primary))
+        || matches!(clicked, crate::app_ui::DialogButtonClick::Primary);
+    if cancel || confirm {
+        let saved = ctx
+            .data(|d| d.get_temp::<Option<egui::Id>>(restore_id))
+            .flatten();
+        crate::app_ui::restore_focus(ctx, saved);
+        ctx.data_mut(|d| d.remove_temp::<Option<egui::Id>>(restore_id));
+        ctx.data_mut(|d| d.remove_temp::<bool>(focus_id));
+        app.autoruns.pending_disable = None;
+    }
+    if confirm && !cancel {
+        set_enabled(app, ctx, &entry, false);
+    }
+}
+
 fn header(app: &mut TaskManApp, ui: &mut egui::Ui, pal: &theme::Palette) {
     let selected = app.autoruns.rows.as_ref().and_then(|rows| {
         let id = app.autoruns.selected.as_deref()?;
@@ -709,11 +800,8 @@ fn header(app: &mut TaskManApp, ui: &mut egui::Ui, pal: &theme::Palette) {
     let can_toggle = app.actions.capabilities().startup_toggle
         && selected
             .as_ref()
-            .is_some_and(|e| startup_item_id(e).is_some());
-    let why = selected
-        .as_ref()
-        .filter(|e| startup_item_id(e).is_none())
-        .map(|_| i18n::tr(K::AutorunsToggleLogonOnly));
+            .is_some_and(|e| switch_refusal(e).is_none());
+    let why = selected.as_ref().and_then(switch_refusal).map(i18n::tr);
     let has_path = selected.as_ref().is_some_and(|e| e.path.is_some());
     crate::app_ui::tab_header(
         app,
@@ -739,7 +827,7 @@ fn header(app: &mut TaskManApp, ui: &mut egui::Ui, pal: &theme::Palette) {
                 if crate::app_ui::header_cmd_button_why(ui, pal, icon, i18n::tr(label), usable, why)
                     && let Some(entry) = &selected
                 {
-                    set_enabled(app, ui.ctx(), entry, enable);
+                    toggle(app, ui.ctx(), entry);
                 }
             }
             if crate::app_ui::header_cmd_button(
@@ -801,7 +889,7 @@ fn category_strip(
     app: &mut TaskManApp,
     ui: &mut egui::Ui,
     pal: &theme::Palette,
-    counts: &[usize; 15],
+    counts: &[usize; TAB_ORDER.len() + 1],
 ) -> Vec<egui::Response> {
     let active = app.autoruns.filter;
     let reveal = std::mem::take(&mut app.autoruns.reveal_filter);
@@ -1314,14 +1402,55 @@ fn group_row(
 
 /// What a click in an entry's context menu asks for.
 enum RowAction {
-    Enable(bool),
+    Toggle,
     OpenLocation(String),
     Properties(String),
     Search(String),
 }
 
+/// The checkbox of an entry, where a group has its chevron. Not a Tab stop of
+/// its own: Space switches the selected entry. Returns whether it was clicked.
+fn entry_checkbox(
+    ui: &mut egui::Ui,
+    pal: &theme::Palette,
+    table: &TmTable,
+    rect: egui::Rect,
+    e: &AutorunEntry,
+    can_toggle: bool,
+) -> bool {
+    let refusal = switch_refusal(e);
+    let usable = can_toggle && refusal.is_none();
+    let center = egui::pos2(rect.left() + 17.0, rect.center().y);
+    let cell = egui::Rect::from_center_size(center, egui::vec2(24.0, rect.height()))
+        .intersect(table.col_rect(COL_ENTRY, rect));
+    let sense = if usable {
+        egui::Sense::CLICK
+    } else {
+        egui::Sense::hover()
+    };
+    let resp = ui.interact(cell, egui::Id::unique(("autoruns-check", &e.id)), sense);
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::CheckBox, usable, e.enabled, &e.name)
+    });
+    crate::widgets::controls::paint_checkbox(
+        &ui.painter_at(cell),
+        egui::Rect::from_center_size(center, egui::vec2(16.0, 16.0)),
+        e.enabled,
+        usable,
+        resp.hovered(),
+        resp.is_pointer_button_down_on(),
+        pal,
+    );
+    let clicked = usable && resp.clicked();
+    if let Some(why) = refusal {
+        resp.on_hover_text(i18n::tr(why));
+    }
+    clicked
+}
+
 /// One entry: icon, name and the text columns. Returns the row's response,
-/// with a tooltip where a cell is clipped.
+/// with a tooltip where a cell is clipped, and whether its checkbox was
+/// clicked.
 fn entry_row(
     app: &TaskManApp,
     ui: &mut egui::Ui,
@@ -1330,7 +1459,7 @@ fn entry_row(
     e: &AutorunEntry,
     index: usize,
     selected: bool,
-) -> egui::Response {
+) -> (egui::Response, bool) {
     let dark = ui.visuals().dark_mode;
     let (rect, resp) = table.row(ui, pal, selected, &e.id);
     table.describe_row(ui, &resp, &e.name, index);
@@ -1346,6 +1475,14 @@ fn entry_row(
 
     let tex = table.row_icon(ui.ctx(), &app.shared.icons, &app.actions, e.path.as_deref());
     table.icon_cell(ui, rect, tex.as_ref());
+    let checked = entry_checkbox(
+        ui,
+        pal,
+        table,
+        rect,
+        e,
+        app.actions.capabilities().startup_toggle,
+    );
 
     let dim = !e.enabled;
     let name_cell = table.col_rect(COL_ENTRY, rect);
@@ -1420,26 +1557,30 @@ fn entry_row(
     .find(|(clipped, column, _)| {
         *clipped && pointer.is_some_and(|p| table.col_rect(*column, rect).contains(p))
     });
-    match tip {
+    let resp = match tip {
         Some((_, _, text)) => resp.on_hover_text(text),
         None => resp,
-    }
+    };
+    (resp, checked)
 }
 
 fn entry_menu(ui: &mut egui::Ui, e: &AutorunEntry, can_toggle: bool) -> Option<RowAction> {
     let mut action = None;
     ui.set_min_width(180.0);
-    if startup_item_id(e).is_some() {
-        let label = i18n::tr(if e.enabled {
-            K::DisableCmd
-        } else {
-            K::EnableCmd
-        });
-        if menu::item_enabled(ui, label, can_toggle).clicked() {
-            action = Some(RowAction::Enable(!e.enabled));
-        }
-        menu::separator(ui);
+    let label = i18n::tr(if e.enabled {
+        K::DisableCmd
+    } else {
+        K::EnableCmd
+    });
+    let refusal = switch_refusal(e);
+    let item = menu::item_enabled(ui, label, can_toggle && refusal.is_none());
+    if item.clicked() {
+        action = Some(RowAction::Toggle);
     }
+    if let Some(why) = refusal {
+        item.on_hover_text(i18n::tr(why));
+    }
+    menu::separator(ui);
     let path = e.path.as_deref();
     if menu::item_enabled(ui, i18n::tr(K::OpenFileLocation), path.is_some()).clicked() {
         action = path.map(|p| RowAction::OpenLocation(p.to_owned()));
@@ -1802,6 +1943,16 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
     let row_h = app.row_height(TABLE_ID);
     let rows = &view.rows;
     keyboard(&mut app.autoruns, &ctx, rows, &entries, dialog_open, row_h);
+    let space = search::row_action_gate(&ctx, dialog_open)
+        && !tablekit::header_has_focus(&ctx, TABLE_ID)
+        && !ctx.any_popup_open()
+        && ctx.input(|i| !i.modifiers.any() && i.key_pressed(egui::Key::Space));
+    if space
+        && let Some(id) = app.autoruns.selected.as_deref()
+        && let Some(entry) = entries.iter().find(|e| e.id == id)
+    {
+        toggle(app, &ctx, entry);
+    }
     let focus_row = tablekit::take_row_scroll(&ctx, TABLE_ID).and_then(|wanted| {
         rows.iter()
             .position(|row| tablekit::stable_key(row.key(&entries)) == wanted)
@@ -1856,7 +2007,11 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
                         continue;
                     };
                     let e = &entries[*i];
-                    let resp = entry_row(app, ui, &pal, table, e, index, selected);
+                    let (resp, checked) = entry_row(app, ui, &pal, table, e, index, selected);
+                    if checked {
+                        app.autoruns.selected = Some(key.to_owned());
+                        action = Some((*i, RowAction::Toggle));
+                    }
                     if resp.clicked() || resp.secondary_clicked() {
                         app.autoruns.selected = Some(key.to_owned());
                     }
@@ -1911,7 +2066,7 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
     if let Some((i, action)) = action {
         let actions = app.actions.clone();
         match action {
-            RowAction::Enable(enabled) => set_enabled(app, &ctx, &entries[i], enabled),
+            RowAction::Toggle => toggle(app, &ctx, &entries[i]),
             RowAction::OpenLocation(path) => {
                 app.run_shell_action(&ctx, move || actions.open_file_location(&path));
             }
@@ -1946,6 +2101,7 @@ mod tests {
             enabled: true,
             location: "test".to_string(),
             description: None,
+            switch: AutorunSwitch::Free,
         }
     }
 
@@ -2124,15 +2280,32 @@ mod tests {
         assert_eq!(TABLE_ID, crate::app::Tab::Startup.key());
     }
 
-    /// Enabling and disabling goes through the basic view's own entry id, and
-    /// only a logon entry has one.
+    /// What Windows needs can be switched on, never off; where there is no
+    /// switch, the page says why.
     #[test]
-    fn only_logon_entries_can_be_switched() {
-        let mut run = entry(AutorunCategory::Logon, "run", "Signed", None);
-        run.id = "logon:reg:HKCU:App".to_string();
-        assert_eq!(startup_item_id(&run), Some("reg:HKCU:App"));
-        let service = entry(AutorunCategory::Services, "svc", "Signed", None);
-        assert_eq!(startup_item_id(&service), None);
+    fn a_checkbox_that_cannot_work_has_a_reason() {
+        let mut e = entry(AutorunCategory::Services, "svc", "Signed", None);
+        for (switch, on, off) in [
+            (AutorunSwitch::Free, None, None),
+            (AutorunSwitch::Risky, None, None),
+            (AutorunSwitch::Required, Some(K::AutorunsWhyRequired), None),
+            (
+                AutorunSwitch::WindowsOwned,
+                Some(K::AutorunsWhyWindowsOwned),
+                Some(K::AutorunsWhyWindowsOwned),
+            ),
+            (
+                AutorunSwitch::Unswitchable,
+                Some(K::AutorunsWhyUnswitchable),
+                Some(K::AutorunsWhyUnswitchable),
+            ),
+        ] {
+            e.switch = switch;
+            e.enabled = true;
+            assert_eq!(switch_refusal(&e), on);
+            e.enabled = false;
+            assert_eq!(switch_refusal(&e), off);
+        }
     }
 
     #[test]

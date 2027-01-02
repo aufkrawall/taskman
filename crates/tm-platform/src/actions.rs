@@ -639,6 +639,10 @@ pub trait PlatformActions: Send + Sync {
     ) -> Result<Vec<tm_core::model::AutorunEntry>> {
         Err(tm_core::TmError::Unsupported("advanced autoruns"))
     }
+    /// Switch the entry with this `AutorunEntry::id` off or on.
+    fn set_autorun_enabled(&self, _id: &str, _enabled: bool) -> Result<()> {
+        Err(tm_core::TmError::Unsupported("autorun switch"))
+    }
 
     // ------------------------------------------------ users
     fn list_user_sessions(&self) -> Result<Vec<UserSession>> {

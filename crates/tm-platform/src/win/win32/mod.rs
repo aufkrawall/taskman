@@ -43,6 +43,8 @@ pub mod registry;
 pub mod scm;
 pub mod security;
 pub mod window;
+pub mod winsock;
+pub mod wmi;
 
 pub use buffer::{AlignedBuf, Pod};
 pub use handle::{OwnedHandle, RawWin32};

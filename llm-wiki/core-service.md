@@ -1,6 +1,6 @@
 # Protected Core Service
 
-Last cross-checked: 2026-12-27
+Last cross-checked: 2027-01-02
 
 Primary sources:
 
@@ -40,7 +40,7 @@ contract.
 
 ## IPC and authorization
 
-- Protocol v16 uses `\\.\pipe\Taskman.Core.v1` with fixed 12-byte framed JSON.
+- Protocol v19 uses `\\.\pipe\Taskman.Core.v1` with fixed 12-byte framed JSON.
   Requests are capped at 64 KiB and responses at 512 KiB; unknown request
   fields are rejected. v12 makes the creation-time identity token explicit
   100-ns ticks; a GUI and service from different versions fail at the
@@ -299,6 +299,15 @@ based on:
   paths, content, or command lines. Read-only endpoints can change nothing;
   each still has its own exact-identity and bounded-payload contract rather
   than becoming a generic cross-session query.
+
+Protocol v19 adds `SetAutorunEnabled { id, enabled }` and the read `ScheduledTasks`
+(both `Reach::Machine`). The id names an entry, never a registry path to write to:
+`autoruns_switch::Target::parse` accepts only the keys of the tables in
+`autoruns_places.rs` and a few fixed forms, and `ids_reach_only_scanned_places` pins
+that. The broker refuses entries of a user (`is_machine_wide` is false: for the service
+"the current user" is LocalSystem), what Windows cannot start without, and its own
+service. It needs no further privilege for this; KnownDLLs belongs to TrustedInstaller
+and stays read-only instead of giving the service `SeRestorePrivilege`.
 
 Constraints that keep it honest:
 

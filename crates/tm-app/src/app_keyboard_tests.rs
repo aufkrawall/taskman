@@ -95,6 +95,10 @@ impl PlatformActions for FullActions {
                 enabled,
                 location: format!("HKLM\\{}", category.as_str()),
                 description: Some(format!("{name} helper")),
+                switch: match category {
+                    Category::Drivers => tm_core::model::AutorunSwitch::Risky,
+                    _ => tm_core::model::AutorunSwitch::Free,
+                },
             }
         };
         Ok(vec![
@@ -598,13 +602,8 @@ fn the_advanced_startup_view_works_from_the_keyboard() {
             FullActions.list_autoruns(preview)
         }
 
-        fn set_startup_enabled(
-            &self,
-            item_id: &str,
-            _location: &str,
-            enabled: bool,
-        ) -> tm_core::error::Result<()> {
-            self.0.lock().unwrap().push((item_id.into(), enabled));
+        fn set_autorun_enabled(&self, id: &str, enabled: bool) -> tm_core::error::Result<()> {
+            self.0.lock().unwrap().push((id.into(), enabled));
             Ok(())
         }
     }
@@ -646,8 +645,28 @@ fn the_advanced_startup_view_works_from_the_keyboard() {
     assert_eq!(harness.label(), i18n::tr(i18n::K::DisableCmd));
     harness.press(Key::Enter);
     harness.wait_for("the switched entry", |_| {
-        *switches.0.lock().unwrap() == [("Alpha".to_string(), false)]
+        *switches.0.lock().unwrap() == [("logon:Alpha".to_string(), false)]
     });
+
+    // Space is the checkbox. A driver asks first, and Cancel has the keyboard.
+    harness.press(Key::End);
+    assert_eq!(selected(&harness), "driver:Delta");
+    harness.press(Key::Space);
+    assert!(harness.app.autoruns.pending_disable.is_some());
+    harness.press(Key::Enter);
+    assert!(harness.app.autoruns.pending_disable.is_none());
+    assert_eq!(switches.0.lock().unwrap().len(), 1, "cancelled");
+    harness.press(Key::Space);
+    harness.press(Key::Tab);
+    harness.press(Key::Enter);
+    harness.wait_for("the confirmed driver", |_| {
+        switches.0.lock().unwrap().last() == Some(&("driver:Delta".to_string(), false))
+    });
+    harness.press(Key::Home);
+    harness.press(Key::ArrowDown);
+    assert_eq!(selected(&harness), "logon:Alpha");
+    harness.press(Key::Space);
+    harness.wait_for("the checkbox", |_| switches.0.lock().unwrap().len() == 3);
 }
 
 /// The category strip is one Tab stop; the arrows choose the category.

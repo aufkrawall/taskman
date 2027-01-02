@@ -1173,9 +1173,22 @@ keys! {
         "Hide entries whose file is in the Windows folder"
     ],
     AutorunsVerifying => ["Signaturen werden geprüft…", "Verifying signatures…"],
-    AutorunsToggleLogonOnly => [
-        "Nur Anmeldung-Einträge lassen sich hier umschalten",
-        "Only logon entries can be switched here"
+    AutorunsWhyRequired => [
+        "Ohne diesen Eintrag startet Windows nicht, ist keine Anmeldung möglich oder funktioniert TaskMan nicht",
+        "Windows cannot start or sign you in, or TaskMan cannot work, without this entry"
+    ],
+    AutorunsWhyWindowsOwned => [
+        "Windows schützt diese Liste vor Änderungen",
+        "Windows protects this list against changes"
+    ],
+    AutorunsWhyUnswitchable => [
+        "Für diesen Eintrag hat Windows keinen Schalter",
+        "Windows has no switch for this entry"
+    ],
+    AutorunsRiskyTitle => ["Autorun-Eintrag deaktivieren", "Disable autorun entry"],
+    AutorunsRiskyConfirm => [
+        "\"{}\" wirklich deaktivieren? Ab dem nächsten Start können Geräte, das Netzwerk oder die Anmeldung ausfallen. Der Eintrag lässt sich hier wieder aktivieren, solange Windows startet.",
+        "Really disable \"{}\"? Devices, the network or the sign-in may fail from the next start on. You can enable it here again as long as Windows starts."
     ],
     AutorunsAllCategories => ["Alle Kategorien", "All categories"],
     AutorunsCategoryLogon => ["Anmeldung (Run-Keys, Autostart-Ordner)", "Logon (Run keys, Startup folders)"],
@@ -1192,6 +1205,9 @@ keys! {
     AutorunsCategoryDrivers => ["Treiber", "Drivers"],
     AutorunsCategoryCodecs => ["Codecs", "Codecs"],
     AutorunsCategoryWinsock => ["Winsock-Anbieter (LSP)", "Winsock providers (LSP)"],
+    AutorunsCategoryBootExecute => ["Programme beim Systemstart (BootExecute)", "Boot execute"],
+    AutorunsCategoryWmi => ["WMI-Ereignisse", "WMI event consumers"],
+    AutorunsCategoryOffice => ["Office-Add-ins", "Office add-ins"],
     ColCategory => ["Kategorie", "Category"],
     AutorunsDescIfeoDebugger => [
         "IFEO-Debugger-Hijack: Dieser Befehl wird anstelle des Programms ausgeführt",
@@ -1230,6 +1246,9 @@ keys! {
     AutorunsTabPrint => ["Druck", "Print"],
     AutorunsTabCodecs => ["Codecs", "Codecs"],
     AutorunsTabWinsock => ["Winsock", "Winsock"],
+    AutorunsTabBootExecute => ["Boot", "Boot"],
+    AutorunsTabWmi => ["WMI", "WMI"],
+    AutorunsTabOffice => ["Office", "Office"],
     AutorunsColEntry => ["Autorun-Eintrag", "Autorun entry"],
     AutorunsColImagePath => ["Abbildpfad", "Image path"],
     AutorunsColLocation => ["Speicherort", "Location"],

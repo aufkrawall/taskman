@@ -2,6 +2,8 @@
 
 pub mod authenticode;
 pub mod autoruns;
+mod autoruns_places;
+pub mod autoruns_switch;
 mod autostart;
 mod broker_caller;
 pub mod core_service;
@@ -121,6 +123,7 @@ pub use process_ops::{
     acquire_debug_privilege, command_line_of, resolve_parent_process_info,
 };
 mod sampler;
+mod scheduled_tasks;
 mod services;
 mod startup;
 pub use startup::command_target as startup_command_target;
@@ -616,7 +619,14 @@ impl PlatformActions for WinActions {
         &self,
         preview: &mut dyn FnMut(Vec<AutorunEntry>),
     ) -> Result<Vec<AutorunEntry>> {
-        Ok(autoruns::list_autoruns(preview))
+        let tasks = scheduled_tasks::list().unwrap_or_else(|error| {
+            tracing::warn!(%error, "the scheduled tasks cannot be listed");
+            Vec::new()
+        });
+        Ok(autoruns::list_autoruns(&tasks, preview))
+    }
+    fn set_autorun_enabled(&self, id: &str, enabled: bool) -> Result<()> {
+        autoruns_switch::set_enabled(id, enabled)
     }
     fn set_startup_enabled(&self, item_id: &str, location: &str, enabled: bool) -> Result<()> {
         startup::set_startup_enabled(item_id, location, enabled)

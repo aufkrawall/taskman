@@ -26,6 +26,71 @@ pub fn checkbox(
     checkbox_enabled(ui, checked, text, true, pal)
 }
 
+/// The box of a checkbox without its text or focus ring.
+pub fn paint_checkbox(
+    p: &egui::Painter,
+    box_rect: Rect,
+    checked: bool,
+    enabled: bool,
+    hovered: bool,
+    pressed: bool,
+    pal: &Palette,
+) {
+    let (fill, border) = if checked {
+        if pressed {
+            (pal.accent.gamma_multiply(0.75), Stroke::NONE)
+        } else if hovered {
+            // Checked hover: deepen/brighten the accent toward the text
+            // color — never a white flood (which glared in dark mode).
+            (blend(pal.accent, pal.text, 0.12), Stroke::NONE)
+        } else {
+            (pal.accent, Stroke::NONE)
+        }
+    } else if pressed {
+        (
+            Color32::from_rgba_premultiplied(0, 0, 0, 20),
+            Stroke::new(1.0, pal.text_dim),
+        )
+    } else if hovered {
+        // Win11-style hover: accent border over a faint tint of the local
+        // card background — reads correctly on dark AND light surfaces.
+        (
+            blend(pal.card_bg, pal.accent, 0.10),
+            Stroke::new(1.0, pal.accent),
+        )
+    } else {
+        (
+            Color32::from_rgba_premultiplied(0, 0, 0, 12),
+            Stroke::new(1.0, pal.text_dim),
+        )
+    };
+    let fill = if enabled {
+        fill
+    } else {
+        Color32::from_rgba_premultiplied(0, 0, 0, 8)
+    };
+
+    let radius = CornerRadius::same(4);
+    p.rect_filled(box_rect, radius, fill);
+    if border != Stroke::NONE {
+        p.rect_stroke(box_rect, radius, border, egui::StrokeKind::Inside);
+    }
+    if checked {
+        // Check mark, white on accent (dim when disabled).
+        let c = box_rect.center();
+        let s = 4.5f32;
+        let a = Pos2::new(c.x - s, c.y + 0.5);
+        let b = Pos2::new(c.x - s * 0.25, c.y + s * 0.75);
+        let d = Pos2::new(c.x + s, c.y - s * 0.75);
+        let color = if enabled {
+            pal.accent_text
+        } else {
+            pal.text_dim
+        };
+        p.add(egui::Shape::line(vec![a, b, d], Stroke::new(2.0, color)));
+    }
+}
+
 /// Disabled variant (grayed out, not clickable).
 pub fn checkbox_enabled(
     ui: &mut egui::Ui,
@@ -75,46 +140,16 @@ pub fn checkbox_enabled(
     let focused = enabled && resp.has_focus();
     let pressed = enabled && resp.is_pointer_button_down_on();
 
-    let (fill, border) = if *checked {
-        if pressed {
-            (pal.accent.gamma_multiply(0.75), Stroke::NONE)
-        } else if hovered {
-            // Checked hover: deepen/brighten the accent toward the text
-            // color — never a white flood (which glared in dark mode).
-            (blend(pal.accent, pal.text, 0.12), Stroke::NONE)
-        } else {
-            (pal.accent, Stroke::NONE)
-        }
-    } else if pressed {
-        (
-            Color32::from_rgba_premultiplied(0, 0, 0, 20),
-            Stroke::new(1.0, pal.text_dim),
-        )
-    } else if hovered {
-        // Win11-style hover: accent border over a faint tint of the local
-        // card background — reads correctly on dark AND light surfaces.
-        (
-            blend(pal.card_bg, pal.accent, 0.10),
-            Stroke::new(1.0, pal.accent),
-        )
-    } else {
-        (
-            Color32::from_rgba_premultiplied(0, 0, 0, 12),
-            Stroke::new(1.0, pal.text_dim),
-        )
-    };
-    let fill = if enabled {
-        fill
-    } else {
-        Color32::from_rgba_premultiplied(0, 0, 0, 8)
-    };
-
-    let radius = CornerRadius::same(4);
+    paint_checkbox(
+        ui.painter(),
+        box_rect,
+        *checked,
+        enabled,
+        hovered,
+        pressed,
+        pal,
+    );
     let p = ui.painter();
-    p.rect_filled(box_rect, radius, fill);
-    if border != Stroke::NONE {
-        p.rect_stroke(box_rect, radius, border, egui::StrokeKind::Inside);
-    }
     if focused {
         // Keyboard focus must be visible even for this hand-painted control;
         // egui cannot supply its normal checkbox focus ring for us.
@@ -124,21 +159,6 @@ pub fn checkbox_enabled(
             Stroke::new(1.5, pal.accent),
             egui::StrokeKind::Outside,
         );
-    }
-
-    if *checked {
-        // Check mark, white on accent (dim when disabled).
-        let c = box_rect.center();
-        let s = 4.5f32;
-        let a = Pos2::new(c.x - s, c.y + 0.5);
-        let b = Pos2::new(c.x - s * 0.25, c.y + s * 0.75);
-        let d = Pos2::new(c.x + s, c.y - s * 0.75);
-        let color = if enabled {
-            pal.accent_text
-        } else {
-            pal.text_dim
-        };
-        p.add(egui::Shape::line(vec![a, b, d], Stroke::new(2.0, color)));
     }
 
     if let Some(galley) = label_galley {

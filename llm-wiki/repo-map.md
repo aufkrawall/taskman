@@ -172,6 +172,9 @@ platform boundary (`tm-core` ← `tm-platform` ← `tm-app` / `tm-service`), and
     case),
     `titlebar.rs` (the title bar the app draws itself: hit tests, caption hover,
     maximized client area), `drivers.rs` (kernel driver list),
+    `autoruns.rs` (advanced Startup view: scanner), `autoruns_places.rs` (its table of
+    registry places), `autoruns_switch.rs` (entries off and on),
+    `scheduled_tasks.rs` (Task Scheduler interface),
     `authenticode.rs` (offline Authenticode verification — embedded + Security
     Catalog, `WinVerifyTrust`/`CryptCATAdmin*` — with a process-wide path+mtime
     cache; public API `verify_file_signature(path) -> SignatureStatus` and

@@ -79,8 +79,10 @@ pub const SERVICE_LOG_FILE_PREFIX: &str = "taskman-service.log";
 // P-core/E-core restrictions on hybrid CPUs through the broker. v18 adds the
 // `ForceAll` preference value those two operations carry: it pins every core
 // and opts the target out of EcoQoS power throttling, which older brokers
-// cannot deserialize.
-pub const PROTOCOL_VERSION: u16 = 18;
+// cannot deserialize. v19 adds `SetAutorunEnabled`, which switches one autorun
+// entry named by its id, and `ScheduledTasks`, the read of all tasks; an
+// ordinary token sees only some of them.
+pub const PROTOCOL_VERSION: u16 = 19;
 
 const PIPE_NAME: &str = r"\\.\pipe\Taskman.Core.v1";
 const FRAME_MAGIC: [u8; 4] = *b"TMB1";
@@ -250,6 +252,14 @@ enum BrokerRequest {
         name: String,
         action: ServiceAction,
     },
+    /// Switch one autorun entry off or on. The id has to name an entry in one
+    /// of the places the scanner reads; see `autoruns_switch`.
+    SetAutorunEnabled {
+        id: String,
+        enabled: bool,
+    },
+    /// Read-only list of all scheduled tasks.
+    ScheduledTasks,
     ControlUserSession {
         session_id: u32,
         action: UserSessionAction,
@@ -407,6 +417,7 @@ enum BrokerValue {
     /// Answer to `KernelModuleBases`: the mapped kernel module map, as the
     /// LocalSystem service sees it.
     KernelModuleBases(Vec<super::drivers::LoadedKernelModule>),
+    ScheduledTasks(Vec<super::scheduled_tasks::TaskDefinition>),
     /// Result of `UnloadModule`. `released` is retained only for compatibility
     /// with the earlier v2 wire shape; it now means successful remote
     /// FreeLibrary calls, not an observable loader-reference count. `verified`
@@ -1123,11 +1134,32 @@ impl PlatformActions for BrokeredActions {
         &self,
         preview: &mut dyn FnMut(Vec<tm_core::model::AutorunEntry>),
     ) -> Result<Vec<tm_core::model::AutorunEntry>> {
-        self.local.list_autoruns(preview)
+        // Any failure leaves the tasks this window may see by itself.
+        let tasks = match self.client.call(BrokerRequest::ScheduledTasks) {
+            Ok(BrokerValue::ScheduledTasks(tasks)) => tasks,
+            _ => super::scheduled_tasks::list().unwrap_or_else(|error| {
+                tracing::warn!(%error, "the scheduled tasks cannot be listed");
+                Vec::new()
+            }),
+        };
+        Ok(super::autoruns::list_autoruns(&tasks, preview))
     }
 
-    fn set_startup_enabled(&self, item_id: &str, location: &str, enabled: bool) -> Result<()> {
-        self.local.set_startup_enabled(item_id, location, enabled)
+    fn set_autorun_enabled(&self, id: &str, enabled: bool) -> Result<()> {
+        if !super::autoruns_switch::is_machine_wide(id) {
+            return self.local.set_autorun_enabled(id, enabled);
+        }
+        self.unit_or_local(
+            BrokerRequest::SetAutorunEnabled {
+                id: id.to_string(),
+                enabled,
+            },
+            || self.local.set_autorun_enabled(id, enabled),
+        )
+    }
+
+    fn set_startup_enabled(&self, item_id: &str, _location: &str, enabled: bool) -> Result<()> {
+        self.set_autorun_enabled(&format!("logon:{item_id}"), enabled)
     }
 
     fn list_user_sessions(&self) -> Result<Vec<tm_core::model::UserSession>> {
@@ -2127,7 +2159,11 @@ fn reach_of(request: &BrokerRequest) -> Reach {
             tree: false,
         },
         R::ControlUserSession { session_id, .. } => Reach::Session(session_id),
-        R::ControlService { .. } | R::SetTaskManagerReplacement { .. } => Reach::Machine,
+        R::ControlService { .. }
+        | R::SetAutorunEnabled { .. }
+        | R::SetTaskManagerReplacement { .. } => Reach::Machine,
+        // A read, but one of every user's tasks with their command lines.
+        R::ScheduledTasks => Reach::Machine,
         // A read, but one Windows itself reserves for administrators: it undoes
         // the kernel's address randomization.
         R::KernelModuleBases => Reach::Machine,
@@ -3807,6 +3843,28 @@ fn dispatch(
             }
             actions.control_service(&name, action)?;
             Ok(BrokerValue::Unit)
+        }
+        BrokerRequest::SetAutorunEnabled { id, enabled } => {
+            // The current user of this process is LocalSystem, not the caller.
+            if !super::autoruns_switch::is_machine_wide(&id) {
+                return Err(TmError::platform(
+                    "broker autoruns",
+                    "this entry belongs to the user",
+                ));
+            }
+            super::autoruns_switch::set_enabled(&id, enabled)?;
+            Ok(BrokerValue::Unit)
+        }
+        BrokerRequest::ScheduledTasks => {
+            let tasks = super::scheduled_tasks::list()
+                .map_err(|error| TmError::platform("broker tasks", error.to_string()))?;
+            if serde_json::to_vec(&tasks)?.len() > MAX_RESPONSE_BYTES.saturating_sub(1024) {
+                return Err(TmError::platform(
+                    "broker tasks",
+                    "the task list exceeds the bounded broker response limit",
+                ));
+            }
+            Ok(BrokerValue::ScheduledTasks(tasks))
         }
         BrokerRequest::ControlUserSession { session_id, action } => {
             if session_id == 0 {
@@ -6422,6 +6480,24 @@ mod tests {
         }
     }
 
+    /// The service switches neither its own user's entries, nor what Windows
+    /// cannot do without, nor anything that is no entry.
+    #[test]
+    fn the_broker_refuses_autoruns_it_must_not_switch() {
+        for id in [
+            r"logon:reg:HKCU\Software\Microsoft\Windows\CurrentVersion\Run:App",
+            "service:RpcSs",
+            r"place:HKLM\SYSTEM\CurrentControlSet\Control\Lsa:x",
+        ] {
+            let request = BrokerRequest::SetAutorunEnabled {
+                id: id.into(),
+                enabled: false,
+            };
+            let answer = dispatch(&crate::win::WinActions, request, std::process::id());
+            assert!(answer.is_err(), "{id}");
+        }
+    }
+
     #[test]
     fn a_standard_users_refusal_leaves_their_own_rights_to_try() {
         let refused = |detail: &str| BrokerCallError::from_refusal(detail.into());
@@ -6439,6 +6515,12 @@ mod tests {
         };
         assert_eq!(reach_of(&service), Reach::Machine);
         assert_eq!(reach_of(&BrokerRequest::KernelModuleBases), Reach::Machine);
+        assert_eq!(reach_of(&BrokerRequest::ScheduledTasks), Reach::Machine);
+        let autorun = BrokerRequest::SetAutorunEnabled {
+            id: "service:Spooler".into(),
+            enabled: false,
+        };
+        assert_eq!(reach_of(&autorun), Reach::Machine);
         assert_eq!(reach_of(&BrokerRequest::Ping), Reach::Harmless);
     }
 

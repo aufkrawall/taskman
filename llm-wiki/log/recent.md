@@ -1,3 +1,19 @@
+## 2027-01-02 - Every autorun entry switchable, more start locations
+
+- `autoruns_places.rs` is the one table for the scanner and the switch. A new registry place is one line there;
+  entries with a form of their own (services, tasks, IFEO, Winsock, WMI, profiles, policy scripts) have a `Target`.
+- Off state as Sysinternals Autoruns keeps it, checked against what it left on the development PC: values and subkeys
+  in `<key>\AutorunsDisabled`, IFEO moves the whole image key, services keep the old start type in the DWORD
+  `AutorunsDisabled`. That it stores list items in a value of the same name there is from memory, not checked.
+  `TaskManOrder.<value>` beside it is ours: it puts list items back in their place.
+- Credential providers and time providers use the flag Windows itself reads (`Disabled`, `Enabled`).
+- Tasks come from `ITaskService` (213 tasks in 0.15 s). The files below `System32\Tasks` are not readable without
+  elevation, which was the empty Tasks category. Through the service the list has every user's tasks.
+- Left out: WMI consumers and policy scripts are listed but have no switch; browser extensions, `exefile`/`htmlfile`
+  handlers and service triggers are not listed.
+- Tested: round trips on scratch keys below HKCU and a real scheduled task. Not tested: a real service, driver, LSA or
+  namespace entry through the installed broker.
+
 ## 2027-01-02 - Mica window frame measured on screen; advanced autoruns default and staged
 
 - Measured with a small probe window (same styles, `WS_EX_NOREDIRECTIONBITMAP`, Mica, 150 % DPI) and real
@@ -22,7 +38,7 @@
   to the complete list.
 - The advanced view now answers to the table id `startup` (the tab key), which is what routes keyboard focus;
   its column widths stay under `autoruns`.
-- Open: unelevated, `System32\Tasks` cannot be read and the Tasks category shows 0 instead of "unavailable".
+- Resolved later that day (entry above): unelevated, the Tasks category showed 0.
 
 ## 2027-01-02 - Doubled caption buttons with Mica: three root causes
 
