@@ -14,7 +14,7 @@ use tm_core::i18n::{self, K};
 use tm_core::model::{
     DumpType, PriorityClass, ProcStatus, ProcessEntry, UacVirtualization, is_plausible_parent,
 };
-use tm_core::settings::{ChildPriorityPolicy, CoreTypePreference};
+use tm_core::settings::{ChildCoreTypePolicy, ChildPriorityPolicy, CoreTypePreference};
 
 use crate::app::TaskManApp;
 use crate::icons::Icon;
@@ -2533,6 +2533,27 @@ fn update_saved_child_priority(
     app.save_settings();
 }
 
+fn update_saved_child_core_type(
+    app: &mut TaskManApp,
+    key: &str,
+    policy: Option<ChildCoreTypePolicy>,
+) {
+    let empty = {
+        let rule = app
+            .shared
+            .settings
+            .process_rules
+            .entry(key.to_string())
+            .or_default();
+        rule.child_core_type = policy;
+        rule.is_empty()
+    };
+    if empty {
+        app.shared.settings.process_rules.remove(key);
+    }
+    app.save_settings();
+}
+
 fn update_saved_affinity(app: &mut TaskManApp, key: &str, affinity_mask: Option<u64>) {
     let empty = {
         let rule = app
@@ -2666,6 +2687,10 @@ pub(crate) fn core_type_submenu(
             {
                 update_saved_core_type(app, rule_key, save_core_type.then_some(current).flatten());
             }
+            if let Some(rule_key) = rule_key.as_deref() {
+                menu::separator(ui);
+                child_core_type_submenu(app, ui, rule_key);
+            }
         }
     });
 }
@@ -2707,6 +2732,48 @@ fn child_priority_submenu(app: &mut TaskManApp, ui: &mut egui::Ui, rule_key: &st
         menu::separator(ui);
         if menu::check(ui, i18n::tr(K::ChildPriorityNone), current.is_none()).clicked() {
             update_saved_child_priority(app, rule_key, None);
+            ui.close();
+        }
+    });
+}
+
+/// The Child-core-type submenu of the Processor-cores menu: which core type
+/// future children of this program get. Mirrors [`child_priority_submenu`].
+fn child_core_type_submenu(app: &mut TaskManApp, ui: &mut egui::Ui, rule_key: &str) {
+    menu::submenu(ui, i18n::tr(K::ChildProcessCoreType), |ui| {
+        let current = app
+            .shared
+            .settings
+            .process_rules
+            .get(rule_key)
+            .and_then(|rule| rule.child_core_type);
+        for (policy, key) in [
+            (ChildCoreTypePolicy::Inherit, K::ChildCoreTypeInherit),
+            (ChildCoreTypePolicy::NoInherit, K::ChildCoreTypeReset),
+        ] {
+            if menu::check(ui, i18n::tr(key), current == Some(policy)).clicked() {
+                let next = (current != Some(policy)).then_some(policy);
+                update_saved_child_core_type(app, rule_key, next);
+                ui.close();
+            }
+        }
+        menu::submenu(ui, i18n::tr(K::ChildCoreTypeOverride), |ui| {
+            for (preference, key) in [
+                (CoreTypePreference::Both, K::CoreTypeBoth),
+                (CoreTypePreference::Performance, K::CoreTypePerformance),
+                (CoreTypePreference::Efficiency, K::CoreTypeEfficiency),
+                (CoreTypePreference::ForceAll, K::CoreTypeForceAll),
+            ] {
+                let policy = ChildCoreTypePolicy::Override(preference);
+                if menu::check(ui, i18n::tr(key), current == Some(policy)).clicked() {
+                    update_saved_child_core_type(app, rule_key, Some(policy));
+                    ui.close();
+                }
+            }
+        });
+        menu::separator(ui);
+        if menu::check(ui, i18n::tr(K::ChildCoreTypeNone), current.is_none()).clicked() {
+            update_saved_child_core_type(app, rule_key, None);
             ui.close();
         }
     });

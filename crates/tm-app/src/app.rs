@@ -24,7 +24,8 @@ use tm_core::engine::EngineHandle;
 use tm_core::i18n::{self, K};
 use tm_core::model::{PriorityClass, Snapshot};
 use tm_core::settings::{
-    ChildPriorityPolicy, CoreTypePreference, ProcessRule, Settings, SettingsWriter,
+    ChildCoreTypePolicy, ChildPriorityPolicy, CoreTypePreference, ProcessRule, Settings,
+    SettingsWriter,
 };
 use tm_platform::actions::PlatformActions;
 
@@ -378,6 +379,56 @@ fn resolve_automatic_priority(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RuntimeChildCoreTypeRule {
+    policy: ChildCoreTypePolicy,
+    parent_core_type: Option<CoreTypePreference>,
+}
+
+impl RuntimeChildCoreTypeRule {
+    fn core_type(self) -> Option<CoreTypePreference> {
+        match self.policy {
+            ChildCoreTypePolicy::Inherit => self.parent_core_type,
+            ChildCoreTypePolicy::NoInherit => Some(CoreTypePreference::Both),
+            ChildCoreTypePolicy::Override(preference) => Some(preference),
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct CoreTypeResolution {
+    core_type: Option<CoreTypePreference>,
+    from_child_policy: bool,
+}
+
+/// Core-type analog of [`resolve_automatic_priority`]: a manual choice beats
+/// everything, the child's own saved core type beats the parent's policy,
+/// and the parent's `child_core_type` policy applies only when neither
+/// exists. Direct parent only — never transitive.
+fn resolve_automatic_core_type(
+    own_core_type: Option<CoreTypePreference>,
+    manually_overridden: bool,
+    parent_rule: Option<RuntimeChildCoreTypeRule>,
+) -> CoreTypeResolution {
+    if manually_overridden {
+        return CoreTypeResolution::default();
+    }
+    if let Some(core_type) = own_core_type {
+        return CoreTypeResolution {
+            core_type: Some(core_type),
+            from_child_policy: false,
+        };
+    }
+    let Some(parent_rule) = parent_rule else {
+        return CoreTypeResolution::default();
+    };
+    let core_type = parent_rule.core_type();
+    CoreTypeResolution {
+        core_type,
+        from_child_policy: core_type.is_some(),
+    }
+}
+
 struct ProcessRuleResult {
     identity: ProcessIdentity,
     error: Option<String>,
@@ -591,6 +642,18 @@ pub struct TaskManApp {
     child_priority_seen: HashSet<ProcessIdentity>,
     /// Parent-derived priorities in a failed dispatch that may be retried.
     child_policy_retries: HashSet<ProcessIdentity>,
+    /// Child core-type policies of the parents in the current snapshot,
+    /// keyed by the parent's exact identity rather than a reusable PID.
+    runtime_child_core_type: HashMap<ProcessIdentity, RuntimeChildCoreTypeRule>,
+    /// Explicit core-type choices always beat automatic rules for that
+    /// process generation. The value also supplies an unsaved parent core
+    /// type to `ChildCoreTypePolicy::Inherit`.
+    manual_core_type_overrides: HashMap<ProcessIdentity, CoreTypePreference>,
+    /// Identities already evaluated for a parent core-type policy, so a
+    /// policy edit stays limited to future children.
+    child_core_type_seen: HashSet<ProcessIdentity>,
+    /// Parent-derived core types in a failed dispatch that may be retried.
+    child_core_type_retries: HashSet<ProcessIdentity>,
     /// Last known core-type preference per exact process identity: what a
     /// menu click or a saved rule applied, or what an on-open query read
     /// back. Pruned every snapshot like the rule sets above.
@@ -1435,6 +1498,10 @@ impl TaskManApp {
             manual_priority_overrides: HashMap::new(),
             child_priority_seen: HashSet::new(),
             child_policy_retries: HashSet::new(),
+            runtime_child_core_type: HashMap::new(),
+            manual_core_type_overrides: HashMap::new(),
+            child_core_type_seen: HashSet::new(),
+            child_core_type_retries: HashSet::new(),
             core_type_state: HashMap::new(),
             core_type_queried: HashSet::new(),
             core_type_results: Arc::new(Mutex::new(Vec::new())),
@@ -1697,6 +1764,12 @@ impl TaskManApp {
             .retain(|identity| live.contains(identity));
         self.child_policy_retries
             .retain(|identity| live.contains(identity));
+        self.manual_core_type_overrides
+            .retain(|identity, _| live.contains(identity));
+        self.child_core_type_seen
+            .retain(|identity| live.contains(identity));
+        self.child_core_type_retries
+            .retain(|identity| live.contains(identity));
         self.core_type_state
             .retain(|identity, _| live.contains(identity));
         self.core_type_queried
@@ -1725,6 +1798,7 @@ impl TaskManApp {
             } else {
                 self.process_rule_failures.remove(&result.identity);
                 self.child_policy_retries.remove(&result.identity);
+                self.child_core_type_retries.remove(&result.identity);
                 if let Some(core_type) = result.core_type {
                     self.core_type_state
                         .insert(result.identity.clone(), core_type);
@@ -1734,6 +1808,7 @@ impl TaskManApp {
         }
 
         let mut active_child_rules = HashMap::new();
+        let mut active_child_core_type_rules = HashMap::new();
         for parent in &snapshot.processes {
             if parent.pid == std::process::id() {
                 continue;
@@ -1746,27 +1821,41 @@ impl TaskManApp {
             let Some(rule) = self.shared.settings.process_rules.get(&key) else {
                 continue;
             };
-            let Some(policy) = rule.child_priority else {
-                continue;
-            };
             let identity = ProcessIdentity {
                 pid: parent.pid,
                 start_epoch_s: Some(start_epoch_s),
             };
-            let parent_priority = self
-                .manual_priority_overrides
-                .get(&identity)
-                .copied()
-                .or(rule.priority);
-            active_child_rules.insert(
-                identity,
-                RuntimeChildRule {
-                    policy,
-                    parent_priority,
-                },
-            );
+            if let Some(policy) = rule.child_priority {
+                let parent_priority = self
+                    .manual_priority_overrides
+                    .get(&identity)
+                    .copied()
+                    .or(rule.priority);
+                active_child_rules.insert(
+                    identity.clone(),
+                    RuntimeChildRule {
+                        policy,
+                        parent_priority,
+                    },
+                );
+            }
+            if let Some(policy) = rule.child_core_type {
+                let parent_core_type = self
+                    .manual_core_type_overrides
+                    .get(&identity)
+                    .copied()
+                    .or(rule.core_type);
+                active_child_core_type_rules.insert(
+                    identity,
+                    RuntimeChildCoreTypeRule {
+                        policy,
+                        parent_core_type,
+                    },
+                );
+            }
         }
         self.runtime_child_priority = active_child_rules;
+        self.runtime_child_core_type = active_child_core_type_rules;
 
         let mut pending = Vec::new();
         for process in &snapshot.processes {
@@ -1825,6 +1914,24 @@ impl TaskManApp {
             } else {
                 None
             };
+            let first_seen_core_type = !self.child_core_type_seen.contains(&identity);
+            let retry_child_core_type = self.child_core_type_retries.contains(&identity);
+            let parent_core_type_rule = if first_seen_core_type || retry_child_core_type {
+                process.ppid.and_then(|ppid| {
+                    let parent_identity = identities_by_pid.get(&ppid)?;
+                    // A recycled PPID must not match: the parent must have
+                    // started no later than the child.
+                    if !tm_core::model::parent_start_is_plausible(
+                        parent_identity.start_epoch_s,
+                        Some(start_epoch_s),
+                    ) {
+                        return None;
+                    }
+                    self.runtime_child_core_type.get(parent_identity).copied()
+                })
+            } else {
+                None
+            };
             // Missing parent metadata must not make a child permanently miss
             // a policy that was already saved for that parent image.
             let wait_for_parent = process
@@ -1835,25 +1942,37 @@ impl TaskManApp {
                 self.manual_priority_overrides.contains_key(&identity),
                 parent_rule,
             );
+            let core_type_resolution = resolve_automatic_core_type(
+                own_rule.as_ref().and_then(|rule| rule.core_type),
+                self.manual_core_type_overrides.contains_key(&identity),
+                parent_core_type_rule,
+            );
             let effective_rule = ProcessRule {
                 priority: resolution.priority,
                 affinity_mask: own_rule.as_ref().and_then(|rule| rule.affinity_mask),
                 child_priority: None,
+                child_core_type: None,
                 // A saved core type only means something on a hybrid CPU;
                 // on a uniform machine applying it would fail every tick.
                 core_type: if snapshot.cpu.is_hybrid {
-                    own_rule.as_ref().and_then(|rule| rule.core_type)
+                    core_type_resolution.core_type
                 } else {
                     None
                 },
             };
             if !wait_for_parent {
                 self.child_priority_seen.insert(identity.clone());
+                self.child_core_type_seen.insert(identity.clone());
             }
             if resolution.from_child_policy {
                 self.child_policy_retries.insert(identity.clone());
             } else {
                 self.child_policy_retries.remove(&identity);
+            }
+            if core_type_resolution.from_child_policy {
+                self.child_core_type_retries.insert(identity.clone());
+            } else {
+                self.child_core_type_retries.remove(&identity);
             }
             if !effective_rule.is_empty() {
                 pending.push((identity, effective_rule));
@@ -1953,6 +2072,9 @@ impl TaskManApp {
     ) {
         for identity in targets {
             self.core_type_state.insert(identity.clone(), preference);
+            self.manual_core_type_overrides
+                .insert(identity.clone(), preference);
+            self.child_core_type_retries.remove(identity);
         }
     }
 
@@ -4394,6 +4516,86 @@ mod tests {
                 from_child_policy: true,
             },
             "reset to Normal is active even without a parent override"
+        );
+    }
+
+    #[test]
+    fn child_core_type_policy_actively_resolves_the_requested_preference() {
+        let parent = |policy, parent_core_type| {
+            Some(RuntimeChildCoreTypeRule {
+                policy,
+                parent_core_type,
+            })
+        };
+        let inherit = parent(
+            ChildCoreTypePolicy::Inherit,
+            Some(CoreTypePreference::Performance),
+        );
+        let reset = parent(
+            ChildCoreTypePolicy::NoInherit,
+            Some(CoreTypePreference::Performance),
+        );
+        let override_e = parent(
+            ChildCoreTypePolicy::Override(CoreTypePreference::Efficiency),
+            Some(CoreTypePreference::Performance),
+        );
+        assert_eq!(
+            resolve_automatic_core_type(None, false, inherit),
+            CoreTypeResolution {
+                core_type: Some(CoreTypePreference::Performance),
+                from_child_policy: true,
+            }
+        );
+        assert_eq!(
+            resolve_automatic_core_type(None, false, reset),
+            CoreTypeResolution {
+                core_type: Some(CoreTypePreference::Both),
+                from_child_policy: true,
+            },
+            "reset to Both is active even without a parent core type"
+        );
+        assert_eq!(
+            resolve_automatic_core_type(None, false, override_e),
+            CoreTypeResolution {
+                core_type: Some(CoreTypePreference::Efficiency),
+                from_child_policy: true,
+            }
+        );
+    }
+
+    #[test]
+    fn targeted_child_core_type_overrides_beat_the_parent_policy() {
+        let parent = Some(RuntimeChildCoreTypeRule {
+            policy: ChildCoreTypePolicy::Override(CoreTypePreference::Efficiency),
+            parent_core_type: Some(CoreTypePreference::Performance),
+        });
+        assert_eq!(
+            resolve_automatic_core_type(Some(CoreTypePreference::Performance), false, parent),
+            CoreTypeResolution {
+                core_type: Some(CoreTypePreference::Performance),
+                from_child_policy: false,
+            },
+            "the child's own saved core type beats the parent policy"
+        );
+        assert_eq!(
+            resolve_automatic_core_type(Some(CoreTypePreference::Performance), true, parent),
+            CoreTypeResolution::default(),
+            "a direct manual choice also suppresses a queued saved rule"
+        );
+    }
+
+    #[test]
+    fn child_core_type_inherit_without_parent_type_dispatches_nothing() {
+        assert_eq!(
+            resolve_automatic_core_type(
+                None,
+                false,
+                Some(RuntimeChildCoreTypeRule {
+                    policy: ChildCoreTypePolicy::Inherit,
+                    parent_core_type: None,
+                }),
+            ),
+            CoreTypeResolution::default()
         );
     }
 

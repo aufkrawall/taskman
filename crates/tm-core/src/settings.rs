@@ -223,6 +223,18 @@ pub enum CoreTypePreference {
     ForceAll,
 }
 
+/// Core-type policy applied to future children of an executable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "mode", content = "core_type")]
+pub enum ChildCoreTypePolicy {
+    /// Apply the parent's effective core type to future children.
+    Inherit,
+    /// Reset future children to Both (unrestricted).
+    NoInherit,
+    /// Force future children to a specific core type.
+    Override(CoreTypePreference),
+}
+
 /// Optional policy applied whenever an executable starts. Rules are keyed by
 /// normalized full image path, never by PID or bare file name, so unrelated
 /// programs cannot accidentally inherit each other's scheduling policy.
@@ -234,6 +246,8 @@ pub struct ProcessRule {
     pub child_priority: Option<ChildPriorityPolicy>,
     #[serde(default)]
     pub core_type: Option<CoreTypePreference>,
+    #[serde(default)]
+    pub child_core_type: Option<ChildCoreTypePolicy>,
 }
 
 impl ProcessRule {
@@ -242,6 +256,7 @@ impl ProcessRule {
             && self.affinity_mask.is_none()
             && self.child_priority.is_none()
             && self.core_type.is_none()
+            && self.child_core_type.is_none()
     }
 }
 
@@ -1839,6 +1854,9 @@ text_smoothing=banana
                 affinity_mask: Some(0x35),
                 child_priority: Some(ChildPriorityPolicy::Override(PriorityClass::Low)),
                 core_type: Some(CoreTypePreference::Performance),
+                child_core_type: Some(ChildCoreTypePolicy::Override(
+                    CoreTypePreference::Efficiency,
+                )),
             },
         );
 
@@ -2298,6 +2316,29 @@ details=name,true
     }
 
     #[test]
+    fn child_core_type_policy_serialization_round_trips() {
+        for (policy, expected) in [
+            (ChildCoreTypePolicy::Inherit, r#"{"mode":"inherit"}"#),
+            (ChildCoreTypePolicy::NoInherit, r#"{"mode":"no_inherit"}"#),
+            (
+                ChildCoreTypePolicy::Override(CoreTypePreference::Performance),
+                r#"{"mode":"override","core_type":"performance"}"#,
+            ),
+            (
+                ChildCoreTypePolicy::Override(CoreTypePreference::ForceAll),
+                r#"{"mode":"override","core_type":"force_all"}"#,
+            ),
+        ] {
+            let json = serde_json::to_string(&policy).unwrap();
+            assert_eq!(json, expected);
+            assert_eq!(
+                serde_json::from_str::<ChildCoreTypePolicy>(&json).unwrap(),
+                policy
+            );
+        }
+    }
+
+    #[test]
     fn core_type_preference_serialization_round_trips() {
         for (preference, expected) in [
             (CoreTypePreference::Both, r#""both""#),
@@ -2334,10 +2375,15 @@ details=name,true
         rule.core_type = Some(CoreTypePreference::Efficiency);
         assert!(!rule.is_empty());
 
+        rule.core_type = None;
+        rule.child_core_type = Some(ChildCoreTypePolicy::Inherit);
+        assert!(!rule.is_empty());
+
         let legacy: ProcessRule =
             serde_json::from_str(r#"{"priority":"High","affinity_mask":3}"#).unwrap();
         assert_eq!(legacy.child_priority, None);
         assert_eq!(legacy.core_type, None);
+        assert_eq!(legacy.child_core_type, None);
     }
 
     #[test]

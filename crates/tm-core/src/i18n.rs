@@ -838,6 +838,17 @@ keys! {
     ChildPriorityReset => ["Auf Normal zurücksetzen", "Reset to Normal"],
     ChildPriorityOverride => ["Festlegen auf…", "Override to…"],
     ChildPriorityNone => ["Keine Unterprozess-Richtlinie", "No child policy"],
+    ChildProcessCoreType => ["Unterprozess-Kerntyp", "Child process core type"],
+    ChildCoreTypeInherit => [
+        "Kerntyp des übergeordneten Prozesses erben",
+        "Inherit parent core type"
+    ],
+    ChildCoreTypeReset => ["Auf Beide zurücksetzen", "Reset to Both"],
+    ChildCoreTypeOverride => ["Festlegen auf…", "Override to…"],
+    ChildCoreTypeNone => [
+        "Keine Unterprozess-Kerntyp-Richtlinie",
+        "No child core type policy"
+    ],
     SetAffinity => ["Affinität festlegen…", "Set affinity…"],
     SaveAffinityForProgram => [
         "Affinität für dieses Programm speichern",
