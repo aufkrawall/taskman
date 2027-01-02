@@ -5920,7 +5920,8 @@ pub fn process_properties_dialog(app: &mut TaskManApp, ctx: &egui::Context) {
                     egui::ScrollArea::vertical()
                         .max_height(body_height)
                         .max_width(body_width)
-                        .auto_shrink([false, true])
+                        // Its content comes and goes with the results.
+                        .auto_shrink([false, dialog.tab != ProcessPropertiesTab::Influences])
                         .show(ui, |ui| {
                             begin_values(ctx, egui::Id::unique(("properties", dialog.tab as u8)));
                             match dialog.tab {

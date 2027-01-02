@@ -796,9 +796,53 @@ pub fn verify_file_signature(path: &str) -> SignatureStatus {
     status
 }
 
+/// Verify many files at once, so that [`verify_file_signature`] finds them in
+/// the cache. A program easily loads hundreds of DLLs, and the first check of
+/// each one reads the whole file.
+pub fn warm_signature_cache(paths: &[&str]) {
+    for_each_in_parallel(paths, |path| {
+        verify_file_signature(path);
+    });
+}
+
+/// Run `work` for every item on several threads, and return when all are done.
+pub(super) fn for_each_in_parallel<T: Sync>(items: &[T], work: impl Fn(&T) + Sync) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    // Half the processors, so that a page being opened does not make the rest
+    // of the desktop stutter.
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get() / 2)
+        .clamp(1, 8);
+    let next = AtomicUsize::new(0);
+    let drain = || {
+        while let Some(item) = items.get(next.fetch_add(1, Ordering::Relaxed)) {
+            work(item);
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..threads {
+            // Without the thread the others do its share.
+            let _ = std::thread::Builder::new()
+                .name("tm-signatures".into())
+                .spawn_scoped(scope, drain);
+        }
+        drain();
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parallel_work_visits_every_item_once() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let items: Vec<AtomicU32> = (0..500).map(|_| AtomicU32::new(0)).collect();
+        for_each_in_parallel(&items, |item| {
+            item.fetch_add(1, Ordering::Relaxed);
+        });
+        assert!(items.iter().all(|item| item.load(Ordering::Relaxed) == 1));
+    }
 
     #[test]
     fn classifies_signature_outcomes() {

@@ -181,6 +181,25 @@ pub const GROUPS: [(Severity, K); 3] = [
     (Severity::Info, K::InfluencesGroupInfo),
 ];
 
+/// Every check, in the order [`build`] runs them: what the page lists while the
+/// first answers are pending.
+pub const CHECKS: [K; 14] = [
+    K::InfluencesCheckDebugger,
+    K::InfluencesCheckMemory,
+    K::InfluencesCheckThreads,
+    K::InfluencesCheckPatches,
+    K::InfluencesCheckBreakpoints,
+    K::InfluencesCheckHandles,
+    K::InfluencesCheckModules,
+    K::InfluencesCheckOverlays,
+    K::InfluencesCheckVulkan,
+    K::InfluencesCheckEnvironment,
+    K::InfluencesCheckIfeo,
+    K::InfluencesCheckGlobalDlls,
+    K::InfluencesCheckSilentExit,
+    K::InfluencesCheckCompat,
+];
+
 fn row(label: impl Into<String>, value: impl Into<String>) -> Row {
     Row {
         label: label.into(),
@@ -1053,8 +1072,6 @@ mod tests {
         }
     }
 
-    const CHECKS: usize = 14;
-
     fn severity_of(report: &Report, key: &str) -> Option<Severity> {
         report
             .findings
@@ -1078,7 +1095,7 @@ mod tests {
     fn a_quiet_process_is_clean_in_every_check() {
         let report = build(&quiet());
         assert!(report.findings.is_empty() && report.limited.is_empty());
-        assert_eq!(report.clean.len(), CHECKS);
+        assert_eq!(report.clean, CHECKS.map(i18n::tr));
         assert_eq!(report.verdict(), i18n::tr(K::InfluencesVerdictNone));
     }
 
@@ -1109,7 +1126,7 @@ mod tests {
         };
         let report = build(&facts);
         assert!(report.clean.is_empty() && report.findings.is_empty());
-        assert_eq!(report.limited.len(), CHECKS);
+        assert_eq!(report.limited.len(), CHECKS.len());
         assert_eq!(report.verdict(), i18n::tr(K::InfluencesVerdictLimited));
         assert!(report.to_text("app").contains("access denied"));
     }
@@ -1141,7 +1158,7 @@ mod tests {
         };
         let report = build(&facts);
         assert_eq!(report.limited.len(), 5);
-        assert_eq!(report.clean.len(), CHECKS - 5);
+        assert_eq!(report.clean.len(), CHECKS.len() - 5);
     }
 
     #[test]

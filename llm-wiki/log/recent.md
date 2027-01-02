@@ -1,3 +1,13 @@
+## 2027-01-02 - Mica with D3D12, Influences loading state
+
+- wgpu's default `Dx12SwapchainKind::DxgiFromHwnd` offers only `CompositeAlphaMode::Opaque`, so
+  `frame.info().transparent_surface` was false and the Mica gate stayed shut. `main.rs::dx12_presentation` picks
+  `DxgiFromVisual` where Mica exists; eframe then also creates the window without a redirection bitmap.
+- Checked with a probe window on an RTX 5070: hwnd = opaque, visual = premultiplied and DWM accepts the backdrop. Not
+  checked: the look on screen, frame latency and Independent Flip with the visual.
+- Influences: `pending` draws the verdict card and every check by name; the page does not shrink to its content.
+  `authenticode::warm_signature_cache` is the parallel loop that autoruns had.
+
 ## 2027-01-02 - Influences tab: findings instead of raw sections
 
 - Audit result: `trf` only knows `{}`, and four strings used `{:#x}`; a test now rejects format specs in any key.

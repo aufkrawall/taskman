@@ -28,6 +28,8 @@
 
 ### Fixed
 
+- **Mica with the D3D12 renderer (Windows 11):** The Mica areas stayed solid when Direct3D 12 was selected, because its frames had no transparency. They now show the material as with the CPU renderer.
+- **Influences tab, collapsed while loading (Windows):** The tab opens at its full size again and lists the checks that are running, instead of a single line. The first results also arrive sooner, because signatures are verified in parallel.
 - **Influences tab claimed "nothing found" without looking (Windows):** When Windows refused the module list, debugger queries, debug registers, thread start addresses or registry values, the tab could still report no findings. These checks now appear as not fully checked, with the reason.
 - **Influences tab, unreadable values (Windows):** Thread start addresses, memory ranges and SilentProcessExit values showed the text `{:#x}` or the wrong number.
 - **Influences tab, false alarms (Windows):** Generated code of .NET, Java and browsers, .NET native images, Microsoft framework packages, DLLs in sibling folders of `bin\x64` or `Binaries\Win64`, and the Visual C++ runtime in System32 are no longer shown as suspicious. An unconfirmed signature is no longer called "unsigned".

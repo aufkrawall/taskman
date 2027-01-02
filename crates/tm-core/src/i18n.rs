@@ -464,6 +464,7 @@ keys! {
     InfluencesVerdictLimited => ["Nichts gefunden, aber nicht alles war prüfbar", "Nothing found, but not everything could be checked"],
     InfluencesVerdictCounts => ["Prüfungen ohne Befund: {} · unvollständig: {}", "Checks without findings: {} · incomplete: {}"],
     InfluencesCollecting => ["Prozess wird untersucht …", "Examining the process …"],
+    InfluencesGroupPending => ["Wird geprüft", "Being checked"],
     InfluencesCopyReport => ["Bericht kopieren", "Copy report"],
     InfluencesGroupHigh => ["Deutliche Anzeichen für einen Eingriff", "Strong signs of interference"],
     InfluencesGroupReview => ["Prüfenswert", "Worth a look"],

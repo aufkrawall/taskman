@@ -15,7 +15,6 @@
 //! an unchanged system perform no file I/O.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tm_core::i18n::{self, K};
 use tm_core::model::{AutorunCategory, AutorunEntry, AutorunSwitch};
@@ -1477,25 +1476,8 @@ fn pending_images(entries: &[AutorunEntry]) -> Vec<String> {
 
 /// Read every image once, so that the scan after it finds all metadata cached.
 fn warm_image_caches(images: &[String]) {
-    // Half the processors, so that a page being opened does not make the rest
-    // of the desktop stutter.
-    let threads = std::thread::available_parallelism()
-        .map_or(1, |n| n.get() / 2)
-        .clamp(1, 8);
-    let next = AtomicUsize::new(0);
-    let work = || {
-        while let Some(path) = images.get(next.fetch_add(1, Ordering::Relaxed)) {
-            let _ = Probe::Images.meta(path);
-        }
-    };
-    std::thread::scope(|scope| {
-        for _ in 1..threads {
-            // Without the thread the others do its share.
-            let _ = std::thread::Builder::new()
-                .name("tm-autoruns-sig".into())
-                .spawn_scoped(scope, work);
-        }
-        work();
+    super::authenticode::for_each_in_parallel(images, |path| {
+        let _ = Probe::Images.meta(path);
     });
 }
 

@@ -19,14 +19,17 @@ use tm_core::model::{InfluenceParentInfo, InjectedModuleInfo, MemoryScan, Module
 #[cfg(target_os = "windows")]
 use tm_platform::actions::{PlatformActions, ProcessModule, ProcessThread};
 #[cfg(target_os = "windows")]
-use tm_platform::win::authenticode::{SignatureStatus, verify_file_signature};
+use tm_platform::win::authenticode::{
+    SignatureStatus, verify_file_signature, warm_signature_cache,
+};
 #[cfg(target_os = "windows")]
 use tm_platform::win::{influence_probes as probes, process_influences as checks};
 
 use crate::app::{ProcessIdentity, TaskManApp};
 #[cfg(target_os = "windows")]
 use crate::tabs::influence_report::{
-    self, Action, Check, Facts, Finding, GROUPS, Report, Row, Severity, ThreadStarts, VulkanFacts,
+    self, Action, CHECKS, Check, Facts, Finding, GROUPS, Report, Row, Severity, ThreadStarts,
+    VulkanFacts,
 };
 #[cfg(target_os = "windows")]
 use crate::tabs::inspector::{self, Poll};
@@ -172,6 +175,8 @@ fn collect(
             .and_then(|entry| entry.as_ref()?.verifier_dlls.as_deref())
             .map(checks::split_verifier_dlls)
             .unwrap_or_default();
+        let paths: Vec<&str> = modules.iter().map(|module| module.path.as_str()).collect();
+        warm_signature_cache(&paths);
         let mut foreign = Vec::new();
         for module in modules {
             let signature = verify_file_signature(&module.path);
@@ -385,10 +390,7 @@ pub fn show(
 ) -> Option<Jump> {
     let page = match &state.page {
         None => {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(i18n::tr(K::InfluencesCollecting));
-            });
+            pending(ui, pal);
             return None;
         }
         Some(Err(error)) => {
@@ -547,6 +549,41 @@ fn verdict(app: &TaskManApp, ui: &mut egui::Ui, page: &Page, pal: &theme::Palett
             });
         });
     });
+}
+
+/// The page before its first answers: the same verdict card and every check by
+/// name, so that it opens at its full size instead of as a single line.
+#[cfg(target_os = "windows")]
+fn pending(ui: &mut egui::Ui, pal: &theme::Palette) {
+    card(ui, pal.text_dim, pal, |ui| {
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(
+                    egui::RichText::new(i18n::tr(K::InfluencesCollecting))
+                        .font(theme::font_semibold_in(ui, 15.0)),
+                );
+                ui.spinner();
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_enabled(false, egui::Button::new(i18n::tr(K::InfluencesCopyReport)));
+            });
+        });
+    });
+    ui.add_space(8.0);
+    ui.label(
+        egui::RichText::new(format!(
+            "{} ({})",
+            i18n::tr(K::InfluencesGroupPending),
+            CHECKS.len()
+        ))
+        .strong(),
+    );
+    for check in CHECKS {
+        ui.add_space(4.0);
+        card(ui, pal.stroke, pal, |ui| {
+            ui.label(egui::RichText::new(i18n::tr(check)).color(pal.text_dim));
+        });
+    }
 }
 
 /// A surface with a coloured edge on the left.
