@@ -4,7 +4,7 @@ use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CombineRgn, CreateRectRgn, DIB_RGB_COLORS,
     DeleteDC, DeleteObject, GDI_REGION_TYPE, GetBitmapBits, GetDIBits, GetObjectW, HBITMAP, HDC,
-    HRGN, RGN_COPY, RGN_DIFF, RGN_ERROR, SetWindowRgn,
+    HRGN, RGN_DIFF, SetWindowRgn,
 };
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfoExW, HICON, ICONINFOEXW};
 
@@ -175,32 +175,6 @@ impl Region {
         (!region.is_invalid()).then_some(Self(region))
     }
 
-    /// A copy of a region this value does not own — the update region a
-    /// `WM_NCPAINT` carries in `wParam`, which Windows deletes itself. The
-    /// source is only read during the call and stays the caller's.
-    pub fn copy_of(source: HRGN) -> Option<Self> {
-        // An empty rectangle to copy into.
-        // SAFETY: takes four numbers.
-        let region = unsafe { CreateRectRgn(0, 0, 0, 0) };
-        if region.is_invalid() {
-            return None;
-        }
-        // SAFETY: both regions are alive for the call; `RGN_COPY` ignores
-        // the second source and overwrites the empty rectangle.
-        let kind = unsafe { CombineRgn(Some(region), Some(source), None, RGN_COPY) };
-        if kind == RGN_ERROR {
-            // SAFETY: created above and owned by this call alone.
-            let _ = unsafe { DeleteObject(region.into()) };
-            return None;
-        }
-        Some(Self(region))
-    }
-
-    /// The raw handle, still owned by this value.
-    pub fn raw(&self) -> HRGN {
-        self.0
-    }
-
     /// Cut `other` out. The kind of region that remains — `NULLREGION`
     /// when nothing is left.
     pub fn subtract(&self, other: &Self) -> GDI_REGION_TYPE {
@@ -266,36 +240,4 @@ mod tests {
         assert_eq!((width, height, pixels.len()), (40, 8, 40 * 8 * 4));
     }
 
-    /// A `WM_NCPAINT` update region belongs to Windows, so a clip works on
-    /// a copy: the copy must carry the source's pixels, and cutting the
-    /// source's own rectangle out of it must leave nothing.
-    #[test]
-    fn a_copied_region_carries_the_sources_area() {
-        use windows::Win32::Graphics::Gdi::NULLREGION;
-
-        let rect = RECT {
-            left: 0,
-            top: 0,
-            right: 10,
-            bottom: 10,
-        };
-        let source = Region::rectangle(rect).expect("source");
-
-        let copy = Region::copy_of(source.raw()).expect("copy");
-        let same = Region::rectangle(rect).expect("same");
-        assert_eq!(copy.subtract(&same), NULLREGION);
-
-        // A copy cut by a disjoint rectangle stays non-empty: it really
-        // carried the source's area instead of starting out empty.
-        let copy = Region::copy_of(source.raw()).expect("copy");
-        let disjoint = Region::rectangle(RECT {
-            left: 20,
-            top: 20,
-            right: 30,
-            bottom: 30,
-        })
-        .expect("disjoint");
-        let kind = copy.subtract(&disjoint);
-        assert!(kind != NULLREGION && kind != RGN_ERROR);
-    }
 }

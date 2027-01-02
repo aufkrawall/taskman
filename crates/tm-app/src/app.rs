@@ -503,11 +503,6 @@ pub struct TaskManApp {
     /// recomposes the window frame — so it is only written when the theme
     /// actually changes.
     title_bar_applied: Option<([u8; 3], bool, bool)>,
-    /// DWM frame margins last pushed, in physical pixels (`(left, top)`).
-    /// Pixel-exact per configured Mica area, so unlike the caption key above
-    /// they depend on the scale factor and the sidebar width: recomputed every
-    /// frame, but only written when the values change.
-    mica_margins_applied: Option<(i32, i32)>,
     /// Whether Mica actually took effect on the last apply: DWM accepted the
     /// backdrop AND the presentation path carries per-pixel alpha
     /// (DirectComposition). Only then may the configured Mica areas paint
@@ -1456,7 +1451,6 @@ impl TaskManApp {
             selection: crate::selection::Selection::default(),
             select_all_requested: false,
             title_bar_applied: None,
-            mica_margins_applied: None,
             mica_active: false,
             #[cfg(target_os = "windows")]
             native_topmost_applied: None,
@@ -2919,13 +2913,15 @@ impl eframe::App for TaskManApp {
     /// paints `Color32::TRANSPARENT`, which is a no-op in source-over, so
     /// the CLEAR itself has to carry alpha=0. Every other panel paints
     /// opaque and covers its area, so a fully transparent clear only ever
-    /// shows in the title bar strip. Without Mica the default clear applies.
+    /// shows in the title bar strip. Without Mica the clear must be fully
+    /// opaque: a partial alpha on the premultiplied surface composites as
+    /// semi-transparent against whatever is behind the window.
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         if self.mica_active {
             return [0.0, 0.0, 0.0, 0.0];
         }
-        // The eframe default: a dark gray with slight transparency.
-        egui::Color32::from_rgba_unmultiplied(12, 12, 12, 180).to_normalized_gamma_f32()
+        // Opaque dark gray: alpha must be 1.0 on the premultiplied surface.
+        egui::Color32::from_rgba_unmultiplied(12, 12, 12, 255).to_normalized_gamma_f32()
     }
 
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
@@ -4041,10 +4037,6 @@ impl TaskManApp {
         // configured, not on which one — the per-area painting reads the
         // settings live every frame.
         let any_mica = settings.mica_titlebar || settings.mica_topbar || settings.mica_sidebar;
-        let mica_titlebar = settings.mica_titlebar;
-        let mica_topbar = settings.mica_topbar;
-        let mica_sidebar = settings.mica_sidebar;
-        let sidebar_collapsed = settings.sidebar_collapsed;
         if self.title_bar_applied != Some((caption, dark, any_mica)) {
             #[cfg(target_os = "windows")]
             {
@@ -4091,35 +4083,6 @@ impl TaskManApp {
                 self.mica_active = false;
             }
             self.title_bar_applied = Some((caption, dark, any_mica));
-        }
-
-        // Pixel-exact DWM frame margins for the Mica areas: the frame reaches
-        // only as far as the configured transparent areas do — the title/top
-        // bar height at the top edge, the sidebar width at the left edge — and
-        // shrinks back to the 1 px top edge otherwise, which keeps the rounded
-        // corners, drop shadow and border. Recomputed every frame because the
-        // scale factor, the sidebar collapse state and the configured areas
-        // are not part of the title-bar key above; pushed to DWM only when the
-        // pixel values actually change (each call recomposes the frame).
-        let ppp = ctx.pixels_per_point();
-        let top_px = if self.mica_active && (mica_titlebar || mica_topbar) {
-            (crate::app_ui::TITLEBAR_H * ppp).ceil() as i32
-        } else {
-            1
-        };
-        let sidebar_w = if sidebar_collapsed {
-            crate::app_ui::SIDEBAR_W_COLLAPSED
-        } else {
-            crate::app_ui::SIDEBAR_W
-        };
-        let left_px = if self.mica_active && mica_sidebar {
-            (sidebar_w * ppp).ceil() as i32
-        } else {
-            0
-        };
-        if self.mica_margins_applied != Some((left_px, top_px)) {
-            tm_platform::set_mica_frame_margins(left_px, top_px);
-            self.mica_margins_applied = Some((left_px, top_px));
         }
     }
 

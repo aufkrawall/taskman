@@ -51,11 +51,10 @@ pub struct TitleBar {
     ///
     /// What this can and cannot do is worth being exact about. DWM composes
     /// the material BEHIND the window and it shows through wherever the
-    /// window is transparent. While Mica is active the caller extends the DWM
-    /// frame by pixel-exact margins (`set_mica_frame_margins`) that reach only
-    /// as far as the configured areas do, so the material sits behind exactly
-    /// those panels: each opaque egui panel occludes it, each transparent one
-    /// reveals it.
+    /// window is transparent. While Mica is active the DWM frame is extended
+    /// over the whole client area (sheet of glass, `MARGINS{-1,-1,-1,-1}`)
+    /// so the material sits behind every panel: each opaque egui panel
+    /// occludes it, each transparent one reveals it.
     ///
     /// When Mica is active ([`apply`] returns `true`), the caption colours
     /// are reset to `DWMWA_COLOR_DEFAULT` so DWM draws the material instead
@@ -97,10 +96,10 @@ fn set_attr<T: Pod>(hwnd: HWND, attr: DWMWINDOWATTRIBUTE, value: &T) -> bool {
 /// before 22621) — in all those cases the caption color applies as before and
 /// the caller must paint the Mica areas opaque.
 ///
-/// While Mica is active the DWM frame is extended by pixel-exact margins so
-/// the material shows through the configured transparent panels; the caller
-/// sets those margins through `set_mica_frame_margins` (a no-op until the
-/// integrated title bar is installed), not this function.
+/// While Mica is active the DWM frame is extended over the whole client area
+/// (sheet of glass) so the material shows through the transparent panels;
+/// this function sets that extension through `set_mica_frame_extension` (a
+/// no-op until the integrated title bar is installed).
 pub fn apply(hwnd: isize, look: TitleBar) -> bool {
     let hwnd = HWND(hwnd as *mut std::ffi::c_void);
 
@@ -142,10 +141,12 @@ pub fn apply(hwnd: isize, look: TitleBar) -> bool {
         set_attr(hwnd, DWMWA_BORDER_COLOR, &colorref(look.border));
     }
 
-    // The DWM frame extension is NOT done here: the caller sets pixel-exact
-    // margins through `tm_platform::set_mica_frame_margins`, reaching only as
-    // far as the configured Mica areas do. A sheet of glass over the whole
-    // client area is what cost the window its rounded corners and frame.
+    // Sheet-of-glass frame extension: MARGINS{-1,-1,-1,-1} while Mica is
+    // active, 1 px top edge otherwise. Combined with DWMWCP_ROUND (above)
+    // and WM_NCPAINT returning 0 in the title bar subclass, this is the
+    // Microsoft-documented pattern that keeps rounded corners, shadow and
+    // border without doubled caption buttons.
+    crate::win::titlebar::set_mica_frame_extension(mica_active);
 
     mica_active
 }
