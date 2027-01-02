@@ -57,11 +57,15 @@ contract.
 - The broker gets the kernel-reported client PID, resolves its executable, and
   requires the protected installed GUI path. The client likewise gets the
   kernel-reported server PID and requires the protected installed service
-  path. Resolving the server image needs PROCESS_QUERY_LIMITED_INFORMATION on
-  a LocalSystem process, which non-elevated GUI tokens are denied, so the
-  client falls back to the SCM view: the pipe server PID must be the PID the
-  SCM reports for `TaskmanCore` and the configured image (quotes stripped;
-  windows-service keeps them) must be the protected path.
+  path. Resolving the server image via `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)`
+  is denied to non-elevated GUI tokens on a LocalSystem process, so the client
+  first resolves the server PID via handle-free
+  `NtQuerySystemInformation(SystemProcessIdInformation)` (`image_path::of_pid`,
+  checking for a translated DOS drive prefix to avoid four synchronous SCM RPCs
+  on every pipe call), and falls back to the SCM view only when the kernel query
+  cannot yield a DOS path: the pipe server PID must be the PID the SCM reports
+  for `TaskmanCore` and the configured image (quotes stripped; windows-service
+  keeps them) must be the protected path.
   `live_service_identity_verifies_without_elevation` covers this against a
   running service and self-skips when the pipe is unreachable.
 - The worker then identifies the account from the token the kernel attached to

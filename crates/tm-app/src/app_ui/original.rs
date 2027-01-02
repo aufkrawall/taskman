@@ -95,14 +95,11 @@ pub fn top_search_panel(app: &mut TaskManApp, ui_root: &mut egui::Ui, pal: &Pale
     let v_margin = if integrated { 0 } else { 6 };
 
     // When Mica is active the strip paints transparent so the DWM material
-    // shows through — but only when the title bar or the top bar is one of
-    // the configured Mica areas. `app.mica_active` is only true when DWM
-    // accepted the backdrop AND the surface carries per-pixel alpha
-    // (DirectComposition) — painting transparent without both would show
-    // solid black.
-    let strip_fill = if app.mica_active
-        && (app.shared.settings.mica_titlebar || app.shared.settings.mica_topbar)
-    {
+    // shows through — but only when the title bar is a configured Mica area.
+    // `app.mica_active` is only true when DWM accepted the backdrop AND the
+    // surface carries per-pixel alpha (DirectComposition) — painting
+    // transparent without both would show solid black.
+    let strip_fill = if app.mica_active && app.shared.settings.mica_titlebar {
         egui::Color32::TRANSPARENT
     } else {
         pal.window_bg
@@ -286,17 +283,7 @@ pub fn top_search_panel(app: &mut TaskManApp, ui_root: &mut egui::Ui, pal: &Pale
                 return;
             }
 
-            // The search box stays an opaque card unless the top bar is a
-            // configured Mica area. With the title bar strip transparent
-            // beneath it (the default), a transparent box lets the material
-            // show through the entire top bar; the stroke keeps the field's
-            // outline readable over the material.
-            let box_fill = if app.mica_active && app.shared.settings.mica_topbar {
-                egui::Color32::TRANSPARENT
-            } else {
-                pal.card_bg
-            };
-            ui.painter().rect_filled(box_rect, 16.0, box_fill);
+            ui.painter().rect_filled(box_rect, 16.0, pal.card_bg);
             ui.painter().rect_stroke(
                 box_rect,
                 16.0,
@@ -1732,6 +1719,60 @@ pub fn settings_dialog(app: &mut TaskManApp, ctx: &egui::Context, _pal: &theme::
                 anchor.request_focus();
             }
 
+            ui.add_space(6.0);
+            ui.label(i18n::tr(K::AccentColorLabel));
+            ui.horizontal_wrapped(|ui| {
+                for (mode, key) in [
+                    (tm_core::settings::AccentColorMode::System, K::ThemeSystem),
+                    (
+                        tm_core::settings::AccentColorMode::Custom,
+                        K::AccentColorCustom,
+                    ),
+                ] {
+                    if ui
+                        .selectable_label(
+                            app.shared.settings.accent_color_mode == mode,
+                            i18n::tr(key),
+                        )
+                        .clicked()
+                    {
+                        app.shared.settings.accent_color_mode = mode;
+                        app.sync_accent_color(ctx);
+                        app.save_settings();
+                    }
+                }
+                if app.shared.settings.accent_color_mode
+                    == tm_core::settings::AccentColorMode::Custom
+                {
+                    let mut rgb = app.shared.settings.accent_custom_color;
+                    let well = ui.color_edit_button_srgb(&mut rgb);
+                    if well.changed() {
+                        app.shared.settings.accent_custom_color = rgb;
+                        app.sync_accent_color(ctx);
+                        app.save_settings();
+                    }
+                    // egui's color button shows no focus of its own.
+                    if well.has_focus() {
+                        focus_ring(ui, well.rect.expand(3.0), 4.0, _pal);
+                    }
+                    return_focus_after_popup(ui.ctx(), &well);
+                    if app.shared.settings.accent_custom_color
+                        != tm_core::settings::DEFAULT_ACCENT_COLOR
+                        && ui.button(i18n::tr(K::AccentColorReset)).clicked()
+                    {
+                        app.shared.settings.accent_custom_color =
+                            tm_core::settings::DEFAULT_ACCENT_COLOR;
+                        app.sync_accent_color(ctx);
+                        app.save_settings();
+                    }
+                }
+            });
+            ui.label(
+                egui::RichText::new(i18n::tr(K::AccentColorHint))
+                    .size(11.5)
+                    .color(_pal.text_dim),
+            );
+
             // Windows 11 only: the Mica material on the configurable areas.
             // Hidden on older Windows and non-Windows hosts where it could
             // never apply.
@@ -1744,19 +1785,29 @@ pub fn settings_dialog(app: &mut TaskManApp, ctx: &egui::Context, _pal: &theme::
                     app.shared.settings.mica_titlebar = mica;
                     app.save_settings();
                 }
-                let mut topbar = app.shared.settings.mica_topbar;
-                let resp = ui.checkbox(&mut topbar, i18n::tr(K::MicaTopbarLabel));
-                if resp.changed() {
-                    app.shared.settings.mica_topbar = topbar;
-                    app.save_settings();
-                }
                 let mut sidebar_mica = app.shared.settings.mica_sidebar;
                 let resp = ui.checkbox(&mut sidebar_mica, i18n::tr(K::MicaSidebarLabel));
                 if resp.changed() {
                     app.shared.settings.mica_sidebar = sidebar_mica;
                     app.save_settings();
                 }
-                ui.label(i18n::tr(K::MicaTitlebarHint));
+                let mut header_mica = app.shared.settings.mica_header;
+                let resp = ui.checkbox(&mut header_mica, i18n::tr(K::MicaHeaderLabel));
+                if resp.changed() {
+                    app.shared.settings.mica_header = header_mica;
+                    app.save_settings();
+                }
+                let mut content_mica = app.shared.settings.mica_content;
+                let resp = ui.checkbox(&mut content_mica, i18n::tr(K::MicaContentLabel));
+                if resp.changed() {
+                    app.shared.settings.mica_content = content_mica;
+                    app.save_settings();
+                }
+                ui.label(
+                    egui::RichText::new(i18n::tr(K::MicaTitlebarHint))
+                        .size(11.5)
+                        .color(_pal.text_dim),
+                );
             }
 
             ui.add_space(10.0);
@@ -3279,7 +3330,7 @@ pub fn draw_toasts_queue(toasts_queue: &crate::app::ToastQueue, ctx: &egui::Cont
                                 ui.painter().rect_stroke(
                                     btn_rect,
                                     3.0,
-                                    Stroke::new(1.5, theme::LIGHT.accent),
+                                    Stroke::new(1.5, theme::palette_for(false).accent),
                                     egui::StrokeKind::Inside,
                                 );
                             }
@@ -3353,7 +3404,7 @@ fn clear_all_button(ctx: &egui::Context, y_offset: f32, stops: &mut Vec<egui::Id
                         ui.painter().rect_stroke(
                             clear.rect.expand(3.0),
                             3.0,
-                            Stroke::new(1.5, theme::LIGHT.accent),
+                            Stroke::new(1.5, theme::palette_for(false).accent),
                             egui::StrokeKind::Inside,
                         );
                     }
@@ -3396,7 +3447,6 @@ fn focus_content_after_key_press(ctx: &egui::Context, button: &egui::Response) {
 /// Hand the focus back to `opener` once the popup it opened is gone: egui
 /// drops the focus on the Escape that closes one. For egui's own popups; the
 /// menus in `widgets::menu` do this themselves.
-#[cfg(target_os = "windows")]
 fn return_focus_after_popup(ctx: &egui::Context, opener: &egui::Response) {
     let key = opener.id.with("tm-popup-open");
     if egui::Popup::is_any_open(ctx) {

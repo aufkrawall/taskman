@@ -457,7 +457,7 @@ impl Harness {
         // Toasts are black cards on both themes and ring in the light accent.
         let accents = [
             crate::theme::palette_ctx(&self.ctx).accent,
-            crate::theme::LIGHT.accent,
+            crate::theme::palette_for(false).accent,
         ];
         fn walk(shape: &egui::Shape, hit: &mut dyn FnMut(&egui::epaint::RectShape)) {
             match shape {
@@ -841,7 +841,9 @@ fn a_popup_in_a_dialog_keeps_its_own_keys() {
     harness.app.shared.settings.taskbar_color_mode = tm_core::settings::TaskbarColorMode::Custom;
     harness.app.show_settings = true;
     harness.settle();
-    assert!(harness.tab_to(i18n::tr(i18n::K::TaskbarColorCustom)));
+    assert!(harness.tab_to(i18n::tr(i18n::K::TaskbarColorAuto)));
+    harness.press(Key::Tab);
+    assert_eq!(harness.label(), i18n::tr(i18n::K::TaskbarColorCustom));
     harness.press(Key::Tab);
     let well = harness.focused();
     harness.press(Key::Enter);

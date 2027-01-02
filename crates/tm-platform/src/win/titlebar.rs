@@ -65,7 +65,7 @@ use crate::win::win32::window::{
     change_style, has_auto_hide_bar, post, run_system_menu, suppress_nonclient_caption_drawing,
     system_menu, taskbar_auto_hides, track_mouse_leave,
 };
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST;
@@ -79,11 +79,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HTLEFT, HTMAXBUTTON, HTMINBUTTON, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, NCCALCSIZE_PARAMS,
     SC_KEYMENU, SM_CXFRAME, SM_CXPADDEDBORDER, SM_CYFRAME, SPI_SETWORKAREA, STYLESTRUCT,
     SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, TPM_RIGHTBUTTON, WM_ACTIVATE, WM_CLOSE, WM_DISPLAYCHANGE, WM_EXITSIZEMOVE,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOVE, WM_NCACTIVATE, WM_NCCALCSIZE,
-    WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP,
-    WM_NCMOUSEHOVER, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_NCRBUTTONUP, WM_SETTINGCHANGE,
-    WM_SHOWWINDOW, WM_SIZE, WM_STYLECHANGING, WM_SYSCOMMAND, WS_SYSMENU,
+    SWP_NOZORDER, TPM_RIGHTBUTTON, WM_ACTIVATE, WM_CLOSE, WM_DISPLAYCHANGE,
+    WM_DWMCOLORIZATIONCOLORCHANGED, WM_EXITSIZEMOVE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOVE, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST,
+    WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSEHOVER, WM_NCMOUSELEAVE,
+    WM_NCMOUSEMOVE, WM_NCRBUTTONUP, WM_SETTINGCHANGE, WM_SHOWWINDOW, WM_SIZE, WM_STYLECHANGING,
+    WM_SYSCOMMAND, WS_SYSMENU,
 };
 
 const SUBCLASS_ID: usize = 0x544D_5442; // "TMTB"
@@ -196,6 +197,23 @@ impl State {
 }
 
 static INSTALLED: AtomicBool = AtomicBool::new(false);
+
+/// Bumped whenever Windows broadcasts a colorization or personalization change
+/// (`WM_DWMCOLORIZATIONCOLORCHANGED` / `WM_SETTINGCHANGE`), so the app can
+/// re-read the system accent color without polling the registry every frame.
+static SYSTEM_ACCENT_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+pub fn system_accent_generation() -> u64 {
+    SYSTEM_ACCENT_GENERATION.load(Ordering::Acquire)
+}
+
+fn note_system_accent_change() {
+    SYSTEM_ACCENT_GENERATION.fetch_add(1, Ordering::AcqRel);
+    let wake = tm_core::sync::lock(&STATE).wake.clone();
+    if let Some(wake) = wake {
+        wake();
+    }
+}
 static STATE: Mutex<State> = Mutex::new(State::new());
 
 #[repr(C)]
@@ -792,10 +810,21 @@ unsafe extern "system" fn titlebar_subclass_proc(
             let hit = client_hit(&layout, &overlays, client_points(client, scale), [lx, ly]);
             return LRESULT(hit as isize);
         }
-        WM_DISPLAYCHANGE | WM_SETTINGCHANGE
-            if (msg == WM_DISPLAYCHANGE || wparam.0 as u32 == SPI_SETWORKAREA.0)
-                && IsZoomed(hwnd).as_bool() =>
-        {
+        WM_DWMCOLORIZATIONCOLORCHANGED => {
+            note_system_accent_change();
+        }
+        WM_SETTINGCHANGE => {
+            // Accent color, transparency effects, or immersive theme settings
+            // broadcast `WM_SETTINGCHANGE` (e.g. "ImmersiveColorSet").
+            note_system_accent_change();
+            if wparam.0 as u32 == SPI_SETWORKAREA.0 && IsZoomed(hwnd).as_bool() {
+                // SAFETY: as above.
+                let result = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+                recalculate_frame(hwnd);
+                return result;
+            }
+        }
+        WM_DISPLAYCHANGE if IsZoomed(hwnd).as_bool() => {
             // The taskbar may have started or stopped hiding itself, or moved
             // to another edge, without the window changing its size.
             // SAFETY: as above.
@@ -933,14 +962,17 @@ unsafe extern "system" fn titlebar_subclass_proc(
                 let mut state = tm_core::sync::lock(&STATE);
                 std::mem::take(&mut state.pressed)
             };
-            if btn != 0 || pressed != 0 {
+            if pressed != 0 {
                 if btn != 0 && btn == pressed {
                     execute_caption_button(hwnd, btn);
                     refresh_hover(hwnd);
                 }
                 // The press this release belongs to was swallowed at
                 // button-down, so egui never saw it and must not see the
-                // release either.
+                // release either. When `pressed == 0`, the press belonged to
+                // the client (for example, dragging a scrollbar up over the
+                // caption buttons), so the release MUST fall through to winit
+                // or mouse capture and scrolling stay stuck.
                 return LRESULT(0);
             }
         }
@@ -1392,5 +1424,135 @@ mod tests {
         );
         let point = POINT { x: 80, y: 80 };
         assert!(!window_is_exposed_at(back.hwnd(), point));
+    }
+
+    /// Regression: dragging a client control (such as the right-edge
+    /// scrollbar) up onto the Close/Minimize/Maximize caption buttons and
+    /// releasing there used to swallow `WM_LBUTTONUP` because `btn != 0` even
+    /// though `pressed == 0`, leaving winit's mouse capture and egui's scroll
+    /// drag permanently stuck.
+    #[test]
+    fn client_drag_released_over_caption_button_reaches_underlying_proc() {
+        use crate::win::win32::window::{OwnedWindow, WindowSpec};
+        use std::sync::atomic::AtomicUsize;
+        use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WS_OVERLAPPEDWINDOW};
+
+        static LBUTTONUP_COUNT: AtomicUsize = AtomicUsize::new(0);
+        static CLOSE_COUNT: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "system" fn below(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+            _id: usize,
+            _data: usize,
+        ) -> LRESULT {
+            if msg == WM_LBUTTONUP {
+                LBUTTONUP_COUNT.fetch_add(1, Ordering::SeqCst);
+            } else if msg == WM_CLOSE {
+                CLOSE_COUNT.fetch_add(1, Ordering::SeqCst);
+                return LRESULT(0);
+            }
+            // SAFETY: the message goes on exactly as it arrived.
+            unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+        }
+
+        let _serial = STATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let window = OwnedWindow::create(&WindowSpec {
+            class: "STATIC",
+            style: WS_OVERLAPPEDWINDOW,
+            place: [0, 0, 400, 200],
+            ..Default::default()
+        })
+        .expect("test window");
+        let hwnd = window.hwnd();
+        // SAFETY: static subclass installed below the titlebar subclass.
+        assert!(unsafe { SetWindowSubclass(hwnd, Some(below), 2, 0) }.as_bool());
+        install(hwnd.0 as isize, Arc::new(|| {}));
+        update_layout(TitlebarLayout {
+            bar_height: 50.0,
+            ppp: 1.0,
+            search_rect: None,
+            min_btn: Some([300.0, 20.0, 330.0, 50.0]),
+            max_btn: Some([330.0, 20.0, 360.0, 50.0]),
+            close_btn: Some([360.0, 20.0, 390.0, 50.0]),
+        });
+        update_overlays(Vec::new());
+
+        let pt = |x: i32, y: i32| LPARAM(((y << 16) | (x & 0xFFFF)) as isize);
+        LBUTTONUP_COUNT.store(0, Ordering::SeqCst);
+        CLOSE_COUNT.store(0, Ordering::SeqCst);
+
+        // Press in the client area (scrollbar), release over the Close button.
+        // SAFETY: valid test window handle and client coordinates.
+        unsafe {
+            SendMessageW(hwnd, WM_LBUTTONDOWN, Some(WPARAM(0)), Some(pt(375, 120)));
+            SendMessageW(hwnd, WM_LBUTTONUP, Some(WPARAM(0)), Some(pt(375, 35)));
+        }
+        assert_eq!(
+            LBUTTONUP_COUNT.load(Ordering::SeqCst),
+            1,
+            "client drag released over Close must reach winit/egui"
+        );
+        assert_eq!(
+            CLOSE_COUNT.load(Ordering::SeqCst),
+            0,
+            "releasing a client drag over Close must not close the window"
+        );
+
+        // Press on Minimize, release in the client area: swallowed, since
+        // button-down was swallowed too.
+        // SAFETY: valid test window handle and client coordinates.
+        unsafe {
+            SendMessageW(hwnd, WM_LBUTTONDOWN, Some(WPARAM(0)), Some(pt(315, 35)));
+            SendMessageW(hwnd, WM_LBUTTONUP, Some(WPARAM(0)), Some(pt(100, 120)));
+        }
+        assert_eq!(
+            LBUTTONUP_COUNT.load(Ordering::SeqCst),
+            1,
+            "abandoned caption-button press must still swallow its release"
+        );
+
+        // SAFETY: removes what was added above, on the same thread.
+        let _ = unsafe { RemoveWindowSubclass(hwnd, Some(below), 2) };
+    }
+
+    #[test]
+    fn dwm_colorization_change_bumps_accent_generation_and_wakes() {
+        use crate::win::win32::window::{OwnedWindow, WindowSpec};
+        use std::sync::atomic::AtomicUsize;
+        use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WS_OVERLAPPEDWINDOW};
+
+        let _serial = STATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let window = OwnedWindow::create(&WindowSpec {
+            class: "STATIC",
+            style: WS_OVERLAPPEDWINDOW,
+            place: [0, 0, 400, 200],
+            ..Default::default()
+        })
+        .expect("test window");
+        let hwnd = window.hwnd();
+        let wakes = Arc::new(AtomicUsize::new(0));
+        install(
+            hwnd.0 as isize,
+            Arc::new({
+                let wakes = wakes.clone();
+                move || {
+                    wakes.fetch_add(1, Ordering::SeqCst);
+                }
+            }),
+        );
+        let before = system_accent_generation();
+        // SAFETY: valid test window handle.
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_DWMCOLORIZATIONCOLORCHANGED,
+                Some(WPARAM(0)),
+                Some(LPARAM(0)),
+            );
+        }
+        assert!(system_accent_generation() > before);
+        assert!(wakes.load(Ordering::SeqCst) >= 1);
     }
 }

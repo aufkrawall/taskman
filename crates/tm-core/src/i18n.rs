@@ -1060,14 +1060,22 @@ keys! {
         "Sub-pixel rendering (ClearType/LCD) is used when the display and platform support it; otherwise text is grayscale anti-aliased."
     ],
     MicaTitlebarLabel => ["Mica-Titelleiste", "Mica title bar"],
-    MicaTopbarLabel => [
-        "Mica-obere Leiste (inkl. Suche)",
-        "Mica top bar (incl. search)"
-    ],
     MicaSidebarLabel => ["Mica-Seitenleiste", "Mica sidebar"],
+    MicaHeaderLabel => [
+        "Mica-Seitenkopf (Aktionsleiste)",
+        "Mica page header (command bar)"
+    ],
+    MicaContentLabel => ["Mica-Inhaltsbereich", "Mica content area"],
     MicaTitlebarHint => [
         "Zeigt den Windows-11-Mica-Effekt in den ausgewählten Bereichen. Erfordert Windows 11 (22621+) und aktivierte Transparenzeffekte.",
         "Shows the Windows 11 Mica material in the selected areas. Requires Windows 11 (22621+) and enabled Transparency effects."
+    ],
+    AccentColorLabel => ["Akzentfarbe:", "Accent color:"],
+    AccentColorCustom => ["Benutzerdefiniert", "Custom"],
+    AccentColorReset => ["Standardblau", "Default blue"],
+    AccentColorHint => [
+        "Färbt Hervorhebungen und die Auslastungszellen in den Tabellen (wie im Windows-11-Task-Manager).",
+        "Colors highlights and the usage heat-map cells in tables (matching Windows 11 Task Manager)."
     ],
     CpuPerProcessUnavailable => [
         "Für diesen Prozess ließ sich im Messfenster kein CPU-Anteil ermitteln.",

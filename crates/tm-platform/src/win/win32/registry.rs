@@ -60,6 +60,12 @@ pub fn qword(root: &Key, path: &str, name: &str) -> Option<u64> {
     Some(u64::from_le_bytes(bytes.try_into().ok()?))
 }
 
+/// A `REG_BINARY` value, or `None` for any other type and when it is missing.
+pub fn bytes(root: &Key, path: &str, name: &str) -> Option<Vec<u8>> {
+    let value = root.open(path).ok()?.get_value(name).ok()?;
+    (value.ty() == Type::Bytes).then(|| value.to_vec())
+}
+
 /// Delete a value. One that does not exist is already deleted.
 pub fn remove_value(key: &Key, name: &str) -> Result<()> {
     match key.remove_value(name) {

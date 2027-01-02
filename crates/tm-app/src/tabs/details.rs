@@ -6171,7 +6171,7 @@ pub fn affinity_dialog(app: &mut TaskManApp, ctx: &egui::Context, pal: &theme::P
                     if *mask == 0 {
                         ui.label(
                             egui::RichText::new(i18n::tr(K::AffinityWarn))
-                                .color(theme::DARK.heat_high),
+                                .color(theme::palette(ui).heat_high),
                         );
                     }
                 }

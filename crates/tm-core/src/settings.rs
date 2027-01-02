@@ -79,6 +79,21 @@ pub enum ThemeMode {
     Dark,
 }
 
+/// Built-in default accent color (Windows 11 default blue `#0078D4`).
+pub const DEFAULT_ACCENT_COLOR: [u8; 3] = [0x00, 0x78, 0xd4];
+
+/// Accent color source for UI highlights and table usage heat-map cells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum AccentColorMode {
+    /// Mirror Windows 11 Task Manager: follow the OS accent color when
+    /// available, falling back to [`DEFAULT_ACCENT_COLOR`].
+    #[default]
+    System,
+    /// Use [`Settings::accent_custom_color`] instead of the OS accent color.
+    Custom,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UpdateSpeed {
     /// 500 ms
@@ -410,12 +425,22 @@ pub struct Settings {
     /// solid caption colour. Requires Windows 11 22621+ and the user's
     /// "Transparency effects" setting; ignored elsewhere. Default on.
     pub mica_titlebar: bool,
-    /// Windows 11: extend the Mica material to the entire top bar area,
-    /// including the search strip. Default off.
-    pub mica_topbar: bool,
     /// Windows 11: extend the Mica material to the left navigation sidebar.
     /// Default off.
     pub mica_sidebar: bool,
+    /// Windows 11: extend the Mica material to the per-tab page header
+    /// (title and command bar) directly below the title bar. Default off.
+    pub mica_header: bool,
+    /// Windows 11: extend the Mica material to the main content area below
+    /// the page header (tables and performance page background). Default off.
+    pub mica_content: bool,
+    /// Whether UI accents and heat-map cells follow the OS accent color
+    /// (`System`, mirroring Windows 11 Task Manager) or use
+    /// [`Self::accent_custom_color`] (`Custom`).
+    pub accent_color_mode: AccentColorMode,
+    /// Custom sRGB accent color when `accent_color_mode == Custom`. Defaults
+    /// to [`DEFAULT_ACCENT_COLOR`] (`#0078D4`).
+    pub accent_custom_color: [u8; 3],
 }
 
 impl Default for Settings {
@@ -475,8 +500,11 @@ impl Default for Settings {
             autoruns_hide_microsoft: true,
             autoruns_hide_windows: true,
             mica_titlebar: true,
-            mica_topbar: false,
             mica_sidebar: false,
+            mica_header: false,
+            mica_content: false,
+            accent_color_mode: AccentColorMode::default(),
+            accent_custom_color: DEFAULT_ACCENT_COLOR,
         }
     }
 }
@@ -742,6 +770,22 @@ impl ThemeMode {
             "system" => Some(Self::System),
             "light" | "hell" => Some(Self::Light),
             "dark" | "dunkel" => Some(Self::Dark),
+            _ => None,
+        }
+    }
+}
+
+impl AccentColorMode {
+    fn as_cfg(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Custom => "custom",
+        }
+    }
+    fn from_cfg(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "system" | "auto" => Some(Self::System),
+            "custom" | "benutzerdefiniert" => Some(Self::Custom),
             _ => None,
         }
     }
@@ -1118,8 +1162,17 @@ impl Settings {
         );
         s.autoruns_hide_windows = b("general", "autoruns_hide_windows", s.autoruns_hide_windows);
         s.mica_titlebar = b("general", "mica_titlebar", s.mica_titlebar);
-        s.mica_topbar = b("general", "mica_topbar", s.mica_topbar);
         s.mica_sidebar = b("general", "mica_sidebar", s.mica_sidebar);
+        s.mica_header = b("general", "mica_header", s.mica_header);
+        s.mica_content = b("general", "mica_content", s.mica_content);
+        if let Some(v) =
+            get("general", "accent_color_mode").and_then(|v| AccentColorMode::from_cfg(v))
+        {
+            s.accent_color_mode = v;
+        }
+        if let Some(rgb) = get("general", "accent_custom_color").and_then(|v| parse_hex_rgb(v)) {
+            s.accent_custom_color = rgb;
+        }
         if let Some(v) = get("general", "text_smoothing").and_then(|v| TextSmoothing::from_cfg(v)) {
             s.text_smoothing = v;
         }
@@ -1389,8 +1442,17 @@ impl Settings {
                 self.autoruns_hide_windows.to_string(),
             ),
             ("mica_titlebar", self.mica_titlebar.to_string()),
-            ("mica_topbar", self.mica_topbar.to_string()),
             ("mica_sidebar", self.mica_sidebar.to_string()),
+            ("mica_header", self.mica_header.to_string()),
+            ("mica_content", self.mica_content.to_string()),
+            (
+                "accent_color_mode",
+                self.accent_color_mode.as_cfg().to_string(),
+            ),
+            (
+                "accent_custom_color",
+                write_hex_rgb(self.accent_custom_color),
+            ),
             ("text_smoothing", self.text_smoothing.as_cfg().to_string()),
             ("render_mode", self.render_mode.as_cfg().to_string()),
             (
@@ -2212,29 +2274,62 @@ whatever=yes
     fn mica_areas_default_off_and_round_trip() {
         // The extended Mica areas are opt-in; only the title bar defaults on.
         let defaults = Settings::default();
-        assert!(!defaults.mica_topbar);
         assert!(!defaults.mica_sidebar);
-        // Absent keys keep the defaults.
-        let s = Settings::from_ini_text("[general]\nalways_on_top=1\n");
-        assert!(!s.mica_topbar);
+        assert!(!defaults.mica_header);
+        assert!(!defaults.mica_content);
+        // Absent keys keep the defaults, and legacy `mica_topbar` is ignored.
+        let s = Settings::from_ini_text("[general]\nalways_on_top=1\nmica_topbar=true\n");
         assert!(!s.mica_sidebar);
+        assert!(!s.mica_header);
+        assert!(!s.mica_content);
         // Each area parses independently and survives a save/load round trip.
-        let s = Settings::from_ini_text("[general]\nmica_topbar=on\nmica_sidebar=off\n");
-        assert!(s.mica_topbar);
+        let s = Settings::from_ini_text(
+            "[general]\nmica_sidebar=off\nmica_header=on\nmica_content=off\n",
+        );
         assert!(!s.mica_sidebar);
+        assert!(s.mica_header);
+        assert!(!s.mica_content);
         let text = s.to_ini_text();
-        assert!(text.contains("mica_topbar=true"), "saved: {text}");
         assert!(text.contains("mica_sidebar=false"), "saved: {text}");
+        assert!(text.contains("mica_header=true"), "saved: {text}");
+        assert!(text.contains("mica_content=false"), "saved: {text}");
         let reloaded = Settings::from_ini_text(&text);
-        assert!(reloaded.mica_topbar);
         assert!(!reloaded.mica_sidebar);
-        // The reverse combination round-trips too.
-        let s = Settings::from_ini_text("[general]\nmica_topbar=off\nmica_sidebar=on\n");
-        assert!(!s.mica_topbar);
-        assert!(s.mica_sidebar);
+        assert!(reloaded.mica_header);
+        assert!(!reloaded.mica_content);
+        // Another combination round-trips too.
+        let s = Settings::from_ini_text(
+            "[general]\nmica_sidebar=on\nmica_header=off\nmica_content=on\n",
+        );
         let reloaded = Settings::from_ini_text(&s.to_ini_text());
-        assert!(!reloaded.mica_topbar);
         assert!(reloaded.mica_sidebar);
+        assert!(!reloaded.mica_header);
+        assert!(reloaded.mica_content);
+    }
+
+    #[test]
+    fn accent_color_settings_default_and_round_trip() {
+        let defaults = Settings::default();
+        assert_eq!(defaults.accent_color_mode, AccentColorMode::System);
+        assert_eq!(defaults.accent_custom_color, DEFAULT_ACCENT_COLOR);
+
+        let custom = Settings {
+            accent_color_mode: AccentColorMode::Custom,
+            accent_custom_color: [0x88, 0x17, 0x98],
+            ..Settings::default()
+        };
+        let ini = custom.to_ini_text();
+        assert!(ini.contains("accent_color_mode=custom"), "saved: {ini}");
+        assert!(ini.contains("accent_custom_color=#881798"), "saved: {ini}");
+        let reloaded = Settings::from_ini_text(&ini);
+        assert_eq!(reloaded.accent_color_mode, AccentColorMode::Custom);
+        assert_eq!(reloaded.accent_custom_color, [0x88, 0x17, 0x98]);
+
+        let invalid = Settings::from_ini_text(
+            "[general]\naccent_color_mode=bogus\naccent_custom_color=nope\n",
+        );
+        assert_eq!(invalid.accent_color_mode, AccentColorMode::System);
+        assert_eq!(invalid.accent_custom_color, DEFAULT_ACCENT_COLOR);
     }
 
     #[test]

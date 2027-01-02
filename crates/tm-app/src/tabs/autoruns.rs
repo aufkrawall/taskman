@@ -1354,21 +1354,8 @@ fn group_row(
     else {
         return false;
     };
-    let (rect, resp) = table.row(ui, pal, selected, key);
+    let (rect, resp) = table.row_without_guides(ui, pal, selected, key);
     table.describe_row(ui, &resp, label, index);
-    // A heading spans the columns: take their dividers out again.
-    let focused = ui.memory(|m| m.has_focus(search::content_focus_id(TABLE_ID)));
-    ui.painter()
-        .rect_filled(rect.with_min_x(rect.left() + 3.0), 0.0, pal.window_bg);
-    let fill = if selected {
-        Some(pal.accent.gamma_multiply(if focused { 0.24 } else { 0.10 }))
-    } else {
-        resp.hovered().then(|| tablekit::row_hover_fill(pal))
-    };
-    if let Some(fill) = fill {
-        ui.painter()
-            .rect_filled(rect.with_min_x(rect.left() + 3.0), 0.0, fill);
-    }
     icons::draw_at(
         ui,
         egui::Rect::from_center_size(

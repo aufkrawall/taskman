@@ -727,6 +727,17 @@ fn run_gui(mock: bool, args: &[String]) {
                 tm_platform::text_rendering::query(creation_hwnd),
             );
             StartupTrace::mark("subpixel_capability_resolved");
+            // Publish the configured accent color before visuals are installed
+            // so frame 1 already uses the user's or Windows' accent palette.
+            let (accent_base, accent_light2) = match app_settings.accent_color_mode {
+                tm_core::settings::AccentColorMode::System => tm_platform::system_accent_color()
+                    .map(|a| (a.base, a.light2))
+                    .unwrap_or((tm_core::settings::DEFAULT_ACCENT_COLOR, None)),
+                tm_core::settings::AccentColorMode::Custom => {
+                    (app_settings.accent_custom_color, None)
+                }
+            };
+            theme::set_accent_color(accent_base, accent_light2);
             theme::apply_startup(&cc.egui_ctx);
             // Cloak the window and colour the native caption BEFORE the desktop
             // can compose it, so the first surface the user can see is the
@@ -754,8 +765,9 @@ fn run_gui(mock: bool, args: &[String]) {
                 // `ui` — one frame too late to be there when the window is
                 // first composed.
                 let any_mica = app_settings.mica_titlebar
-                    || app_settings.mica_topbar
-                    || app_settings.mica_sidebar;
+                    || app_settings.mica_sidebar
+                    || app_settings.mica_header
+                    || app_settings.mica_content;
                 tm_platform::apply_title_bar(
                     hwnd,
                     background,

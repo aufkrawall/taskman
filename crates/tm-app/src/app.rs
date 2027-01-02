@@ -508,6 +508,10 @@ pub struct TaskManApp {
     /// (DirectComposition). Only then may the configured Mica areas paint
     /// transparent; otherwise transparent pixels would show as solid black.
     pub(crate) mica_active: bool,
+    /// Last applied `(accent_color_mode, accent_custom_color, system_accent_generation)`
+    /// so we only re-read the OS accent color when the setting or OS broadcast
+    /// actually changes.
+    accent_applied: Option<(tm_core::settings::AccentColorMode, [u8; 3], u64)>,
     /// Native Win32 strict-topmost state last applied to the root HWND.
     #[cfg(target_os = "windows")]
     native_topmost_applied: Option<bool>,
@@ -1452,6 +1456,7 @@ impl TaskManApp {
             select_all_requested: false,
             title_bar_applied: None,
             mica_active: false,
+            accent_applied: None,
             #[cfg(target_os = "windows")]
             native_topmost_applied: None,
             startup_always_on_top,
@@ -3047,6 +3052,7 @@ impl eframe::App for TaskManApp {
         {
             ctx.input_mut(|i| i.focused = true);
         }
+        self.sync_accent_color(&ctx);
         crate::theme::ensure_visuals(&ctx);
         crate::fonts::poll_async_apply(&ctx);
 
@@ -3106,8 +3112,21 @@ impl eframe::App for TaskManApp {
         crate::app_ui::sidebar(self, ui, &pal);
 
         // ------------------------------------------------ main content
+        let tab_draws_header = self.latest_snapshot().is_some()
+            || !matches!(
+                self.tab,
+                Tab::Processes | Tab::Performance | Tab::Users | Tab::Details
+            );
+        let central_fill = if self.mica_active
+            && (self.shared.settings.mica_content
+                || (self.shared.settings.mica_header && tab_draws_header))
+        {
+            egui::Color32::TRANSPARENT
+        } else {
+            pal.window_bg
+        };
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(pal.window_bg))
+            .frame(egui::Frame::NONE.fill(central_fill))
             .show(ui, |ui| {
                 match self.tab {
                     Tab::Processes => crate::tabs::processes::show(self, ui),
@@ -4033,6 +4052,42 @@ impl TaskManApp {
     /// behind every panel painted transparent. Each configured Mica area paints transparent
     /// only when `self.mica_active` holds — DWM accepted the backdrop AND
     /// the surface carries per-pixel alpha.
+    /// Keep the active accent palette synchronized with the user's setting and
+    /// live Windows colorization broadcasts. Cheap to call every frame: only
+    /// queries the registry when the setting or Windows broadcast generation
+    /// changed.
+    pub fn sync_accent_color(&mut self, ctx: &egui::Context) {
+        let mode = self.shared.settings.accent_color_mode;
+        let custom = self.shared.settings.accent_custom_color;
+        let generation = tm_platform::system_accent_generation();
+        let key = (mode, custom, generation);
+        if self.accent_applied == Some(key) {
+            return;
+        }
+        self.accent_applied = Some(key);
+        let (base, light2) = match mode {
+            tm_core::settings::AccentColorMode::System => {
+                // Unit tests share the process-global theme state across
+                // parallel harnesses and must not depend on the host machine's
+                // personal Windows accent color.
+                #[cfg(test)]
+                {
+                    (tm_core::settings::DEFAULT_ACCENT_COLOR, None)
+                }
+                #[cfg(not(test))]
+                {
+                    tm_platform::system_accent_color()
+                        .map(|a| (a.base, a.light2))
+                        .unwrap_or((tm_core::settings::DEFAULT_ACCENT_COLOR, None))
+                }
+            }
+            tm_core::settings::AccentColorMode::Custom => (custom, None),
+        };
+        if crate::theme::set_accent_color(base, light2) {
+            ctx.request_repaint();
+        }
+    }
+
     fn sync_title_bar(
         &mut self,
         ctx: &egui::Context,
@@ -4045,7 +4100,10 @@ impl TaskManApp {
         // The DWM backdrop depends only on WHETHER any Mica area is
         // configured, not on which one — the per-area painting reads the
         // settings live every frame.
-        let any_mica = settings.mica_titlebar || settings.mica_topbar || settings.mica_sidebar;
+        let any_mica = settings.mica_titlebar
+            || settings.mica_sidebar
+            || settings.mica_header
+            || settings.mica_content;
         if self.title_bar_applied != Some((caption, dark, any_mica)) {
             #[cfg(target_os = "windows")]
             {

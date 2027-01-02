@@ -442,6 +442,7 @@ impl Drop for UiaScanner {
 }
 
 pub(super) fn uia_worker_main(state: Arc<(Mutex<UiaShared>, Condvar)>) {
+    crate::win::prioritize_current_thread();
     let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     // SAFETY: `session` holds the only interfaces of this thread. It is declared
     // after the guard and therefore dropped before it.

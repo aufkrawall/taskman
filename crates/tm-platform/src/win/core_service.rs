@@ -828,6 +828,7 @@ impl TelemetryBroker {
         std::thread::Builder::new()
             .name("tm-broker-telemetry".into())
             .spawn(move || {
+                super::prioritize_current_thread();
                 while let Ok((request, reply)) = rx.recv() {
                     let result = handler(request);
                     worker_busy.store(false, Ordering::Release);
@@ -878,10 +879,10 @@ impl TelemetryBroker {
 }
 
 /// Bounded deadline for sampler-tick telemetry calls to the LocalSystem broker.
-/// Local named-pipe round-trips finish in <2 ms when healthy; keeping this
-/// tight ensures a starved broker under heavy memory/CPU load cannot stall the
-/// sampling engine for seconds at a time.
-const TELEMETRY_BROKER_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+/// Local named-pipe round-trips finish in <2 ms when healthy; 750 ms keeps a
+/// wedged broker from parking the sampling engine while surviving brief CPU
+/// bursts (compiles, shaders) without falsely flashing unavailable cells.
+const TELEMETRY_BROKER_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(750);
 
 fn telemetry_broker_call(
     request: BrokerRequest,
@@ -1996,16 +1997,29 @@ fn server_pid(pipe: &File) -> std::result::Result<u32, BrokerCallError> {
     Ok(pid)
 }
 
+/// Whether `path` was translated to a DOS drive path (e.g. `C:\...`) rather
+/// than left as a raw NT device path (`\Device\HarddiskVolume...`).
+fn has_dos_drive_prefix(path: &Path) -> bool {
+    matches!(
+        path.components().next(),
+        Some(std::path::Component::Prefix(prefix))
+            if matches!(
+                prefix.kind(),
+                std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)
+            )
+    )
+}
+
 /// Verify the connected pipe server is the protected service process.
 ///
-/// The direct image-path check opens the LocalSystem service process with
-/// PROCESS_QUERY_LIMITED_INFORMATION, which a non-elevated GUI token is
-/// denied — that must degrade, not fail the handshake. On denial the SCM
-/// view is used instead: the pipe server PID must be the PID the SCM
-/// reports for our service, and the service's configured image must be the
-/// protected install path. Both are readable by ordinary users, and
-/// registering a service under our name requires administrator rights, so
-/// an impostor cannot satisfy the pairing without already being admin.
+/// The handle-based image-path check opens the LocalSystem service process
+/// with PROCESS_QUERY_LIMITED_INFORMATION, which a non-elevated GUI token is
+/// denied. Before falling back to SCM RPCs (four synchronous calls to
+/// `services.exe` that routinely stall past the telemetry deadline under high
+/// CPU load), query the kernel directly via handle-free
+/// `NtQuerySystemInformation(SystemProcessIdInformation)`. Only if that cannot
+/// produce a DOS path do we fall back to the SCM view (service PID + protected
+/// configured binary).
 fn verify_pipe_server(
     server_pid: u32,
     expected: &Path,
@@ -2013,6 +2027,11 @@ fn verify_pipe_server(
     match process_image_path(server_pid) {
         Ok(server_path) => return Ok(paths_match(&server_path, expected)),
         Err(BrokerCallError::Rejected(detail)) => {
+            if let Some(server_path) = super::image_path::of_pid(server_pid)
+                && has_dos_drive_prefix(&server_path)
+            {
+                return Ok(paths_match(&server_path, expected));
+            }
             tracing::debug!(
                 server_pid,
                 %detail,
@@ -4011,6 +4030,7 @@ pub fn run_broker(
     }
 
     BROKER_STOPPING.store(false, std::sync::atomic::Ordering::Release);
+    super::prioritize_current_thread();
     let _trace_cleanup = TraceCleanup;
     let manifest = Arc::new(load_manifest()?);
     let policy = load_service_policy();
@@ -5891,6 +5911,30 @@ mod tests {
             verified,
             "pipe server {server_pid} is not the registered service"
         );
+        // The handle-free kernel query must resolve the live service directly
+        // to its DOS path without requiring SCM RPCs on every pipe call.
+        let kernel_path =
+            crate::win::image_path::of_pid(server_pid).expect("kernel image path for live service");
+        assert!(
+            has_dos_drive_prefix(&kernel_path),
+            "expected DOS drive path, got {}",
+            kernel_path.display()
+        );
+        assert!(paths_match(&kernel_path, &expected));
+    }
+
+    #[test]
+    fn has_dos_drive_prefix_distinguishes_dos_and_nt_device_paths() {
+        assert!(has_dos_drive_prefix(Path::new(
+            r"C:\Program Files\TaskMan\taskman-service.exe"
+        )));
+        assert!(has_dos_drive_prefix(Path::new(
+            r"\\?\C:\Program Files\TaskMan\taskman-service.exe"
+        )));
+        assert!(!has_dos_drive_prefix(Path::new(
+            r"\Device\HarddiskVolume3\Program Files\TaskMan\taskman-service.exe"
+        )));
+        assert!(!has_dos_drive_prefix(Path::new("taskman-service.exe")));
     }
 
     #[test]

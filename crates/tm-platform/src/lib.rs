@@ -159,6 +159,44 @@ pub fn supports_mica() -> bool {
     false
 }
 
+/// System accent color reported by the host OS (currently Windows).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SystemAccent {
+    /// Base accent RGB (used directly in Light mode and to derive heat tints).
+    pub base: [u8; 3],
+    /// Optional OS-supplied lightened dark-mode accent (`AccentLight2` on
+    /// Windows 11).
+    pub light2: Option<[u8; 3]>,
+}
+
+/// Read the OS accent color when available (Windows). Returns `None` on
+/// non-Windows hosts or when the system value cannot be read.
+#[cfg(target_os = "windows")]
+pub fn system_accent_color() -> Option<SystemAccent> {
+    let a = win::window_chrome::system_accent_color()?;
+    Some(SystemAccent {
+        base: a.base,
+        light2: a.light2,
+    })
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn system_accent_color() -> Option<SystemAccent> {
+    None
+}
+
+/// Monotonic counter bumped whenever Windows notifies the window of a
+/// colorization or personalization change. Always `0` on non-Windows hosts.
+#[cfg(target_os = "windows")]
+pub fn system_accent_generation() -> u64 {
+    win::titlebar::system_accent_generation()
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn system_accent_generation() -> u64 {
+    0
+}
+
 /// Which caption button the pointer is currently hovering over in the
 /// integrated Windows 11 title bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

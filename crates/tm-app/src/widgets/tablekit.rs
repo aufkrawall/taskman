@@ -1481,6 +1481,30 @@ impl TmTable {
         selected: bool,
         key: impl std::hash::Hash + std::fmt::Debug,
     ) -> (Rect, egui::Response) {
+        self.row_inner(ui, pal, selected, key, true)
+    }
+
+    /// Like [`Self::row`], without column divider lines — for group heading
+    /// rows that span all columns (keeps transparent Mica backgrounds clean
+    /// without overpainting an opaque patch over dividers).
+    pub fn row_without_guides(
+        &self,
+        ui: &mut egui::Ui,
+        pal: &Palette,
+        selected: bool,
+        key: impl std::hash::Hash + std::fmt::Debug,
+    ) -> (Rect, egui::Response) {
+        self.row_inner(ui, pal, selected, key, false)
+    }
+
+    fn row_inner(
+        &self,
+        ui: &mut egui::Ui,
+        pal: &Palette,
+        selected: bool,
+        key: impl std::hash::Hash + std::fmt::Debug,
+        draw_guides: bool,
+    ) -> (Rect, egui::Response) {
         let total_w = self.total_width();
         let (rect, _) = ui.allocate_exact_size(egui::vec2(total_w, self.row_h), Sense::hover());
         let resp = ui.interact(
@@ -1548,18 +1572,20 @@ impl TmTable {
         // dividers read as 2 px smudges instead of crisp lines (the rule the
         // chart hairlines follow). The guard only keeps a degenerate scale
         // from producing a non-finite coordinate.
-        let ppp = ui.ctx().pixels_per_point();
-        let ppp = if ppp > 0.0 { ppp } else { 1.0 };
-        let guide_end = self
-            .heat_from
-            .unwrap_or(self.cols.len())
-            .min(self.cols.len());
-        for i in 1..guide_end {
-            let x = self.boundary_x(rect, i).round_to_pixel_center(ppp);
-            painter.line_segment(
-                [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
-                Stroke::new(guide_width(ppp), pal.stroke.gamma_multiply(0.72)),
-            );
+        if draw_guides {
+            let ppp = ui.ctx().pixels_per_point();
+            let ppp = if ppp > 0.0 { ppp } else { 1.0 };
+            let guide_end = self
+                .heat_from
+                .unwrap_or(self.cols.len())
+                .min(self.cols.len());
+            for i in 1..guide_end {
+                let x = self.boundary_x(rect, i).round_to_pixel_center(ppp);
+                painter.line_segment(
+                    [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
+                    Stroke::new(guide_width(ppp), pal.stroke.gamma_multiply(0.72)),
+                );
+            }
         }
         (rect, resp)
     }

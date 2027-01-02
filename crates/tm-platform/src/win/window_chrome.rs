@@ -46,8 +46,8 @@ pub struct TitleBar {
     pub dark: bool,
     /// Ask DWM for the Windows 11 Mica material behind the window, honoring
     /// the user's "Transparency effects" setting. The caller passes the OR of
-    /// all configured Mica areas (title bar, top bar, sidebar), already gated
-    /// on the presentation path carrying per-pixel alpha.
+    /// all configured Mica areas (title bar, sidebar, page header, content
+    /// area), already gated on the presentation path carrying per-pixel alpha.
     ///
     /// What this can and cannot do is worth being exact about. DWM composes
     /// the material BEHIND the window and it shows through wherever the
@@ -984,6 +984,62 @@ pub fn transparency_effects_enabled() -> bool {
     .is_none_or(|value| value != 0)
 }
 
+/// Windows system accent color read from the current user's personalization
+/// settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SystemAccent {
+    /// Base accent RGB (the color shown in Windows Settings -> Colors and used
+    /// in Light mode).
+    pub base: [u8; 3],
+    /// Windows' pre-computed `AccentLight2` shade (used in Dark mode), present
+    /// when `Explorer\Accent\AccentPalette` matches `base`.
+    pub light2: Option<[u8; 3]>,
+}
+
+/// Parse `DWM\AccentColor` (0xAABBGGRR), fallback `DWM\ColorizationColor`
+/// (0xAARRGGBB), and `Explorer\Accent\AccentPalette` (8 RGBA slots where slot
+/// 1 is `AccentLight2` and slot 3 is the base `Accent`) into a [`SystemAccent`].
+fn parse_system_accent(
+    dwm_accent: Option<u32>,
+    dwm_colorization: Option<u32>,
+    palette: Option<&[u8]>,
+) -> Option<SystemAccent> {
+    let palette_slot = |idx: usize| -> Option<[u8; 3]> {
+        let off = idx * 4;
+        let bytes = palette?;
+        (bytes.len() >= off + 3).then(|| [bytes[off], bytes[off + 1], bytes[off + 2]])
+    };
+    let palette_base = palette_slot(3);
+    let base = dwm_accent
+        .map(|raw| [raw as u8, (raw >> 8) as u8, (raw >> 16) as u8])
+        .or(palette_base)
+        .or_else(|| dwm_colorization.map(|raw| [(raw >> 16) as u8, (raw >> 8) as u8, raw as u8]))?;
+    // Only trust `AccentPalette`'s `AccentLight2` slot when the palette's own
+    // base slot matches the active DWM accent color (guards against stale
+    // palette entries during color transitions or third-party theme writes).
+    let light2 = if palette_base == Some(base) {
+        palette_slot(1)
+    } else {
+        None
+    };
+    Some(SystemAccent { base, light2 })
+}
+
+/// Read the current Windows accent color from the user's registry hive.
+/// Returns `None` if no accent color value is present or readable.
+pub fn system_accent_color() -> Option<SystemAccent> {
+    use super::win32::registry;
+    let dwm = r"Software\Microsoft\Windows\DWM";
+    let accent = registry::dword(registry::CURRENT_USER, dwm, "AccentColor");
+    let colorization = registry::dword(registry::CURRENT_USER, dwm, "ColorizationColor");
+    let palette = registry::bytes(
+        registry::CURRENT_USER,
+        r"Software\Microsoft\Windows\CurrentVersion\Explorer\Accent",
+        "AccentPalette",
+    );
+    parse_system_accent(accent, colorization, palette.as_deref())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -998,6 +1054,41 @@ mod tests {
         assert_eq!(colorref([0x00, 0xff, 0x00]).0, 0x0000_ff00);
         assert_eq!(colorref([0x00, 0x00, 0xff]).0, 0x00ff_0000);
         assert_eq!(colorref([0x19, 0x1a, 0x1b]).0, 0x001b_1a19);
+    }
+
+    #[test]
+    fn parse_system_accent_decodes_abgr_argb_and_palette() {
+        // Default Windows 11 blue: DWM AccentColor = 0xFFD47800 (ABGR) -> #0078D4.
+        let mut palette = [0u8; 32];
+        // Slot 1 = AccentLight2 (#4CC2FF)
+        palette[4..7].copy_from_slice(&[0x4c, 0xc2, 0xff]);
+        // Slot 3 = Accent (#0078D4)
+        palette[12..15].copy_from_slice(&[0x00, 0x78, 0xd4]);
+        assert_eq!(
+            parse_system_accent(Some(0xFF_D4_78_00), None, Some(&palette)),
+            Some(SystemAccent {
+                base: [0x00, 0x78, 0xd4],
+                light2: Some([0x4c, 0xc2, 0xff]),
+            })
+        );
+        // Stale palette whose slot 3 disagrees with DWM AccentColor must not
+        // supply a mismatched light2 shade.
+        assert_eq!(
+            parse_system_accent(Some(0xFF_23_11_E8), None, Some(&palette)),
+            Some(SystemAccent {
+                base: [0xe8, 0x11, 0x23],
+                light2: None,
+            })
+        );
+        // Fallback to ColorizationColor (ARGB: 0xC4_10_89_3E -> #10893E).
+        assert_eq!(
+            parse_system_accent(None, Some(0xC4_10_89_3E), None),
+            Some(SystemAccent {
+                base: [0x10, 0x89, 0x3e],
+                light2: None,
+            })
+        );
+        assert_eq!(parse_system_accent(None, None, None), None);
     }
 
     /// Reads a real registry value; it must answer without panicking and the

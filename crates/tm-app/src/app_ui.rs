@@ -253,6 +253,23 @@ pub fn tab_header(
     #[cfg(target_os = "windows")]
     let restart_target = explorer_restart_target(app);
 
+    let panel_rect = ui.max_rect();
+    // When `CentralPanel` is transparent only for the content body below the
+    // header (`!mica_header && mica_content`), paint the header strip opaque
+    // before placing its title and commands so Mica starts cleanly below it.
+    if app.mica_active && !app.shared.settings.mica_header && app.shared.settings.mica_content {
+        let header_bottom =
+            ui.cursor().top() + original::HEADER_ROW_H + ui.spacing().item_spacing.y + 2.0;
+        ui.painter().rect_filled(
+            egui::Rect::from_min_max(
+                egui::Pos2::new(panel_rect.left(), panel_rect.top()),
+                egui::Pos2::new(panel_rect.right(), header_bottom),
+            ),
+            0.0,
+            pal.window_bg,
+        );
+    }
+
     // One exact row, allocated before anything is drawn in it: the parent
     // cursor advances by the same height the old `ui.horizontal` produced, so
     // the table below keeps its position.
@@ -369,6 +386,17 @@ pub fn tab_header(
         original::finish_toolbar_focus(ui.ctx(), app.tab);
     }
     ui.add_space(2.0);
+    // Conversely, when `CentralPanel` is transparent only for the page header
+    // (`mica_header && !mica_content`), paint the remaining body area opaque
+    // before the tab draws its table or cards.
+    if app.mica_active && app.shared.settings.mica_header && !app.shared.settings.mica_content {
+        let body_top = ui.cursor().top();
+        let body_rect =
+            egui::Rect::from_min_max(egui::Pos2::new(panel_rect.left(), body_top), panel_rect.max);
+        if body_rect.height() > 0.0 {
+            ui.painter().rect_filled(body_rect, 0.0, pal.window_bg);
+        }
+    }
 }
 
 /// The row spacing entry at the end of a list page's overflow menu.
