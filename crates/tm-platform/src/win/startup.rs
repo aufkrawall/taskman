@@ -148,6 +148,9 @@ pub fn list_startup() -> Vec<StartupItem> {
 
 /// The startup tasks of packaged apps, which Windows keeps for each user.
 const PACKAGES_KEY: &str = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\SystemAppData";
+/// Per-user installed AppX/MSIX packages mapping full package names to their
+/// `PackageRootFolder` on disk.
+const REPO_PACKAGES_KEY: &str = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages";
 
 /// `Windows.ApplicationModel.StartupTaskState`.
 mod task_state {
@@ -155,6 +158,109 @@ mod task_state {
     pub const ENABLED: u32 = 2;
     pub const DISABLED_BY_POLICY: u32 = 3;
     pub const ENABLED_BY_POLICY: u32 = 4;
+}
+
+/// Match a PackageFullName (`<Name>_<Version>_<Arch>_<ResourceId>_<PublisherId>`)
+/// against a PackageFamilyName (`<Name>_<PublisherId>`).
+fn package_full_matches_family(full_name: &str, family: &str) -> bool {
+    let Some((fam_name, fam_pub)) = family.rsplit_once('_') else {
+        return false;
+    };
+    let Some((full_name_part, rest)) = full_name.split_once('_') else {
+        return false;
+    };
+    let Some((_, full_pub)) = rest.rsplit_once('_') else {
+        return false;
+    };
+    full_name_part.eq_ignore_ascii_case(fam_name) && full_pub.eq_ignore_ascii_case(fam_pub)
+}
+
+/// Extract a double-quoted XML attribute value from a single tag slice.
+fn xml_attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+    let needle = format!("{name}=\"");
+    let idx = tag.find(&needle)?;
+    let rest = &tag[idx + needle.len()..];
+    let end = rest.find('"')?;
+    let val = rest[..end].trim();
+    (!val.is_empty()).then_some(val)
+}
+
+/// Parse an `AppxManifest.xml` to locate the relative executable path for
+/// `task_id` (falling back to the package's primary `<Application Executable=...>`).
+fn manifest_startup_executable(xml: &str, task_id: &str) -> Option<String> {
+    let mut app_exe: Option<&str> = None;
+    let mut ext_exe: Option<&str> = None;
+    let mut rest = xml;
+    while let Some(lt) = rest.find('<') {
+        let after_lt = &rest[lt + 1..];
+        let Some(gt) = after_lt.find('>') else {
+            break;
+        };
+        let tag = after_lt[..gt].trim();
+        rest = &after_lt[gt + 1..];
+
+        if let Some(closing) = tag.strip_prefix('/') {
+            let close_name = closing.split(':').next_back().unwrap_or("").trim();
+            if close_name.eq_ignore_ascii_case("Extension") {
+                ext_exe = None;
+            }
+            continue;
+        }
+        let raw_name = tag.split_whitespace().next().unwrap_or("");
+        let local_name = raw_name.split(':').next_back().unwrap_or(raw_name);
+        if local_name.eq_ignore_ascii_case("Application") {
+            if let Some(exe) = xml_attr(tag, "Executable")
+                && app_exe.is_none()
+            {
+                app_exe = Some(exe);
+            }
+        } else if local_name.eq_ignore_ascii_case("Extension") {
+            if let Some(exe) = xml_attr(tag, "Executable") {
+                ext_exe = Some(exe);
+            }
+        } else if local_name.eq_ignore_ascii_case("StartupTask")
+            && xml_attr(tag, "TaskId").is_some_and(|tid| tid.eq_ignore_ascii_case(task_id))
+            && let Some(exe) = xml_attr(tag, "Executable").or(ext_exe).or(app_exe)
+        {
+            return Some(exe.to_string());
+        }
+    }
+    app_exe.map(str::to_string)
+}
+
+/// Resolve the executable path and package root folder for an AppX/MSIX startup
+/// task (`family!task_id`). Returns `(exe_path, package_root_folder)`.
+pub(crate) fn resolve_package_executable(family: &str, task_id: &str) -> Option<(String, String)> {
+    let repo = CURRENT_USER.open(REPO_PACKAGES_KEY).ok()?;
+    let keys = repo.keys().ok()?;
+    for full_name in keys.take(MAX_PACKAGES) {
+        if !package_full_matches_family(&full_name, family) {
+            continue;
+        }
+        let Ok(pkg_key) = repo.open(&full_name) else {
+            continue;
+        };
+        let Ok(root) = pkg_key.get_string("PackageRootFolder") else {
+            continue;
+        };
+        if !super::authenticode::is_local_path(&root) {
+            continue;
+        }
+        let manifest_path = std::path::Path::new(&root).join("AppxManifest.xml");
+        let Ok(xml) = std::fs::read_to_string(&manifest_path) else {
+            continue;
+        };
+        let Some(rel_exe) = manifest_startup_executable(&xml, task_id) else {
+            continue;
+        };
+        let normalized_rel = rel_exe.replace('/', "\\");
+        let candidate = std::path::Path::new(&root).join(&normalized_rel);
+        let candidate_str = candidate.to_string_lossy().to_string();
+        if super::authenticode::is_local_path(&candidate_str) && candidate.is_file() {
+            return Some((candidate_str, root));
+        }
+    }
+    None
 }
 
 fn package_tasks() -> Vec<StartupItem> {
@@ -177,12 +283,14 @@ fn package_tasks() -> Vec<StartupItem> {
             let name = family
                 .rsplit_once('_')
                 .map_or(family.as_str(), |(name, _)| name);
+            let publisher = resolve_package_executable(&family, &task)
+                .and_then(|(exe, _)| resolve_publisher(&exe));
             out.push(StartupItem {
                 id: format!(r"package:{family}\{task}"),
                 name: name.to_string(),
                 command: format!("{family}!{task}"),
                 location: r"HKCU\...\AppModel\SystemAppData".to_string(),
-                publisher: None,
+                publisher,
                 enabled,
                 impact: if enabled {
                     StartupImpact::Unknown
@@ -615,5 +723,38 @@ mod tests {
     fn env_expansion_substitutes_a_known_variable() {
         let path = std::env::var("PATH").expect("PATH is always set");
         assert_eq!(expand_env_vars("<%PATH%>"), format!("<{path}>"));
+    }
+
+    #[test]
+    fn package_manifest_extracts_startup_task_executable() {
+        assert!(package_full_matches_family(
+            "Microsoft.WindowsTerminal_1.25.3551.0_x64__8wekyb3d8bbwe",
+            "Microsoft.WindowsTerminal_8wekyb3d8bbwe"
+        ));
+        assert!(!package_full_matches_family(
+            "Microsoft.WindowsTerminal_1.25.3551.0_x64__otherpub",
+            "Microsoft.WindowsTerminal_8wekyb3d8bbwe"
+        ));
+        let xml = r#"
+        <Package>
+          <Applications>
+            <Application Id="App" Executable="Main.exe">
+              <Extensions>
+                <desktop:Extension Category="windows.startupTask" Executable="Tray.exe">
+                  <desktop:StartupTask TaskId="MyStartup" Enabled="true" />
+                </desktop:Extension>
+              </Extensions>
+            </Application>
+          </Applications>
+        </Package>
+        "#;
+        assert_eq!(
+            manifest_startup_executable(xml, "MyStartup").as_deref(),
+            Some("Tray.exe")
+        );
+        assert_eq!(
+            manifest_startup_executable(xml, "OtherTask").as_deref(),
+            Some("Main.exe")
+        );
     }
 }

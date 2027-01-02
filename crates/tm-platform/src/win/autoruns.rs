@@ -110,24 +110,28 @@ fn expand_env_vars(s: &str) -> String {
 }
 
 /// Best-effort file path behind an autorun value: quoted paths, environment
-/// variables, `rundll32.exe dll,entry` targets, and bare file names resolved
-/// against System32.
+/// variables, `rundll32.exe dll,entry` targets, unquoted paths containing
+/// spaces (Windows `CreateProcessW` prefix search), and bare file names
+/// resolved against System32 / SysWOW64 / Windows.
 fn resolve_image_path(raw: &str, win_dir: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
+    let is_local_file = |candidate: &str| {
+        authenticode::is_local_path(candidate) && std::path::Path::new(candidate).is_file()
+    };
     // Split off the leading token, keeping track of how many bytes of
     // `trimmed` it consumed (quotes included) so the rundll32 case can find
     // the remainder.
-    let (first_token, consumed) = if let Some(rest) = trimmed.strip_prefix('"') {
+    let (first_token, consumed, was_quoted) = if let Some(rest) = trimmed.strip_prefix('"') {
         match rest.find('"') {
-            Some(end) => (rest[..end].to_string(), end + 2), // opening + closing quote
-            None => (rest.to_string(), trimmed.len()),
+            Some(end) => (rest[..end].to_string(), end + 2, true),
+            None => (rest.to_string(), trimmed.len(), true),
         }
     } else {
         let end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
-        (trimmed[..end].to_string(), end)
+        (trimmed[..end].to_string(), end, false)
     };
     if first_token.is_empty() {
         return None;
@@ -158,27 +162,56 @@ fn resolve_image_path(raw: &str, win_dir: &str) -> Option<String> {
     } else {
         first_token.clone()
     };
-    let expanded = expand_env_vars(&candidate);
-    let expanded = expand_system_root(&expanded, win_dir);
-    if authenticode::is_local_path(&expanded) && std::path::Path::new(&expanded).exists() {
+    let expanded = expand_system_root(&expand_env_vars(&candidate), win_dir);
+    if is_local_file(&expanded) {
         return Some(expanded);
     }
-    // A bare DLL/EXE name lives in System32, or like Explorer above it.
-    if !expanded.contains('\\') && !expanded.contains('/') && !expanded.contains(':') {
-        let system32 = format!(r"{win_dir}\System32\{expanded}");
-        if authenticode::is_local_path(&system32) && std::path::Path::new(&system32).exists() {
-            return Some(system32);
+    // Unquoted command lines with spaces (e.g. `C:\ProgramData\Microsoft\Windows
+    // Defender\Platform\...\MpCmdRun.exe -IdleTask`): walk whitespace boundaries
+    // like Windows `CreateProcessW` instead of stopping at a directory prefix.
+    if !was_quoted && !lower.ends_with("rundll32.exe") && !lower.ends_with("rundll32") {
+        let full_expanded = expand_system_root(&expand_env_vars(trimmed), win_dir);
+        if is_local_file(&full_expanded) {
+            return Some(full_expanded);
         }
-        let windows = format!(r"{win_dir}\{expanded}");
-        if std::path::Path::new(&windows).is_file() {
-            return Some(windows);
+        for (idx, ch) in full_expanded.char_indices() {
+            if ch.is_whitespace() && idx > 0 {
+                let prefix = &full_expanded[..idx];
+                if is_local_file(prefix) {
+                    return Some(prefix.to_string());
+                }
+            }
+        }
+    }
+    // A bare DLL/EXE name lives in System32, SysWOW64 (32-bit codecs/shell),
+    // or directly under Windows (explorer.exe, regedit.exe).
+    if !expanded.contains('\\') && !expanded.contains('/') && !expanded.contains(':') {
+        let candidates = if expanded.contains('.') {
+            vec![
+                format!(r"{win_dir}\System32\{expanded}"),
+                format!(r"{win_dir}\SysWOW64\{expanded}"),
+                format!(r"{win_dir}\{expanded}"),
+            ]
+        } else {
+            vec![
+                format!(r"{win_dir}\System32\{expanded}"),
+                format!(r"{win_dir}\System32\{expanded}.exe"),
+                format!(r"{win_dir}\SysWOW64\{expanded}.exe"),
+                format!(r"{win_dir}\{expanded}.exe"),
+            ]
+        };
+        for path in candidates {
+            if is_local_file(&path) {
+                return Some(path);
+            }
         }
     }
     None
 }
 
-/// Replace a leading `%SystemRoot%` / `\SystemRoot\` with the real Windows
-/// directory; other variables go through [`expand_env_vars`].
+/// Replace a leading `%SystemRoot%`, `\SystemRoot\`, `System32\`, or
+/// `SysWOW64\` with the real Windows directory; other variables go through
+/// [`expand_env_vars`].
 fn expand_system_root(s: &str, win_dir: &str) -> String {
     let lower = s.to_ascii_lowercase();
     if lower.starts_with("%systemroot%\\") {
@@ -186,6 +219,9 @@ fn expand_system_root(s: &str, win_dir: &str) -> String {
     }
     if lower.starts_with("\\systemroot\\") {
         return format!(r"{win_dir}\{}", &s[12..]);
+    }
+    if lower.starts_with("system32\\") || lower.starts_with("syswow64\\") {
+        return format!(r"{win_dir}\{s}");
     }
     s.to_string()
 }
@@ -286,19 +322,49 @@ fn class_server(hive: &Key, path: &str) -> Option<String> {
         })
 }
 
-/// The file behind a command or path: its first token, or all of it when the
-/// path has spaces and no quotes.
+/// The file behind a command or path: the whole string first (for unquoted
+/// paths with spaces), then command-line token resolution.
 fn image_of(text: &str, win_dir: &str) -> Option<String> {
-    resolve_image_path(text, win_dir).or_else(|| {
-        let whole = expand_system_root(&expand_env_vars(text.trim()), win_dir);
-        (authenticode::is_local_path(&whole) && std::path::Path::new(&whole).is_file())
-            .then_some(whole)
-    })
+    let whole = expand_system_root(&expand_env_vars(text.trim()), win_dir);
+    if authenticode::is_local_path(&whole) && std::path::Path::new(&whole).is_file() {
+        return Some(whole);
+    }
+    resolve_image_path(text, win_dir)
 }
 
-/// Resolve the file behind a class id.
+/// Resolve the file behind a Windows service name (`ServiceDll` first, then
+/// `ImagePath`). Used for COM `AppID\LocalService` handlers.
+fn resolve_service_name_path(service_name: &str, win_dir: &str) -> Option<String> {
+    let subkey = format!(r"{SERVICES_KEY}\{service_name}");
+    let key = LOCAL_MACHINE.open(&subkey).ok()?;
+    if let Some(dll) = service_dll(&subkey, &key)
+        && let Some(path) = image_of(&dll, win_dir)
+    {
+        return Some(path);
+    }
+    let image_path = read_text(&key, "ImagePath")?;
+    resolve_service_image_path(&image_path, win_dir)
+}
+
+/// Resolve the file behind a class id: `InProcServer32`/`LocalServer32` first,
+/// then `AppID -> LocalService` for service-hosted Windows COM tasks (e.g.
+/// `StartComponentCleanup` / `TrustedInstaller`, `LanguageOverlayServer`).
 fn resolve_clsid_path(clsid: &str, win_dir: &str) -> Option<String> {
-    class_keys(clsid).find_map(|(hive, path)| image_of(&class_server(hive.key(), &path)?, win_dir))
+    class_keys(clsid).find_map(|(hive, path)| {
+        if let Some(server) = class_server(hive.key(), &path)
+            && let Some(file) = image_of(&server, win_dir)
+        {
+            return Some(file);
+        }
+        let clsid_key = hive.key().open(&path).ok()?;
+        let app_id = read_text(&clsid_key, "AppID")?;
+        let app_id = normalize_clsid(&app_id);
+        let app_key = LOCAL_MACHINE
+            .open(format!(r"SOFTWARE\Classes\AppID\{app_id}"))
+            .ok()?;
+        let service_name = read_text(&app_key, "LocalService")?;
+        resolve_service_name_path(&service_name, win_dir)
+    })
 }
 
 /// Look up the display name of a class (its default value).
@@ -585,14 +651,25 @@ fn scan_lists(win_dir: &str, probe: Probe, out: &mut Vec<AutorunEntry>) {
     }
 }
 
-/// Strip `\??\` or `\\?\` NT object-manager prefixes (turning `\??\UNC\...` and
-/// `\\?\UNC\...` into standard `\\...` UNC paths) so paths are readable and
-/// properly classified by `authenticode::is_local_path`.
+/// Strip optional `smss.exe` flags (`*1`, etc.) and `\??\` / `\\?\` NT
+/// object-manager prefixes (turning `\??\UNC\...` and `\\?\UNC\...` into
+/// standard `\\...` UNC paths) so paths are readable and properly classified
+/// by `authenticode::is_local_path`.
 fn strip_nt_prefix(raw: &str) -> std::borrow::Cow<'_, str> {
-    let rest = raw
+    let trimmed = if let Some(after_star) = raw.strip_prefix('*') {
+        let rest = after_star.trim_start_matches(|c: char| c.is_ascii_digit());
+        if rest.starts_with(r"\??\") || rest.starts_with(r"\\?\") {
+            rest
+        } else {
+            raw
+        }
+    } else {
+        raw
+    };
+    let rest = trimmed
         .strip_prefix(r"\??\")
-        .or_else(|| raw.strip_prefix(r"\\?\"))
-        .unwrap_or(raw);
+        .or_else(|| trimmed.strip_prefix(r"\\?\"))
+        .unwrap_or(trimmed);
     if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(r"UNC\") {
         std::borrow::Cow::Owned(format!(r"\\{}", &rest[4..]))
     } else {
@@ -872,29 +949,19 @@ fn scan_ifeo(win_dir: &str, probe: Probe, out: &mut Vec<AutorunEntry>) {
             }
         }
 
-        // GlobalFlag / MitigationOptions / UseFilter: numeric flags, shown as
-        // one entry per image when any of them is set. MitigationOptions is a
-        // REG_QWORD bitmask, not text.
-        let global_flag = read_dword(&key, "GlobalFlag");
-        let mitigation = registry::qword(LOCAL_MACHINE, &subkey, "MitigationOptions");
-        let use_filter = read_dword(&key, "UseFilter");
-        if global_flag.is_some() || mitigation.is_some() || use_filter.is_some() {
-            let mut flags = Vec::new();
-            if let Some(flag) = global_flag {
-                flags.push(format!("GlobalFlag=0x{flag:x}"));
-            }
-            if let Some(m) = mitigation {
-                flags.push(format!("MitigationOptions=0x{m:x}"));
-            }
-            if let Some(f) = use_filter {
-                flags.push(format!("UseFilter={f}"));
-            }
+        // GlobalFlag: non-zero numeric flags (e.g. silent process exit / loader
+        // snaps / page heap). Pure `MitigationOptions` (Windows Exploit
+        // Protection hardening) and bare `UseFilter` flags are not autoruns and
+        // are inspected per-process in Process Properties -> Influences.
+        if let Some(flag) = read_dword(&key, "GlobalFlag")
+            && flag != 0
+        {
             out.push(AutorunEntry {
                 id: format!("ifeo:{image}:flags"),
                 category: AutorunCategory::IFEO,
                 name: format!("{exe_name} (IFEO flags)"),
                 path: None,
-                command: Some(flags.join("; ")),
+                command: Some(format!("GlobalFlag=0x{flag:x}")),
                 publisher: None,
                 signature: signature_str(SignatureStatus::Unknown),
                 enabled,
@@ -980,13 +1047,17 @@ fn scan_services(win_dir: &str, probe: Probe, out: &mut Vec<AutorunEntry>) {
             continue;
         };
 
-        // Only Win32 services (not drivers, which have their own category).
-        // Type value: 0x1 = kernel driver, 0x2 = FS driver, 0x10 = Win32 own
-        // process, 0x20 = Win32 share process, 0x100/0x200 are _INTERACTIVE
-        // flags ORed in. Drivers are skipped here.
-        let service_type = read_dword(&key, "Type").unwrap_or(0x10);
-        if service_type & 0x3 != 0 {
-            // Bit 0 (kernel driver) or bit 1 (filesystem driver) set.
+        // Only Win32 services (not drivers, which have their own category, and
+        // not non-service configuration/performance-counter subkeys like
+        // `.NET CLR Data`, `Winsock`, or `WSearchIdxPi` that carry no `Type`).
+        // Type value: 0x1 = kernel driver, 0x2 = FS driver, 0x4 = adapter,
+        // 0x8 = recognizer driver (`Fs_Rec`), 0x10 = Win32 own process,
+        // 0x20 = Win32 share process, 0x50/0x60 = user services.
+        let Some(service_type) = read_dword(&key, "Type") else {
+            continue;
+        };
+        if service_type & 0xF != 0 {
+            // Driver / adapter / recognizer-driver bits set.
             continue;
         }
 
@@ -1565,15 +1636,43 @@ fn scan(probe: Probe, tasks: &[TaskDefinition]) -> Vec<AutorunEntry> {
     let win_dir = windows_dir();
     let mut out = Vec::new();
 
-    // Logon: reuse the existing Run-key + Startup-folder scan.
+    // Logon: reuse the existing Run-key + Startup-folder + packaged-app scan.
     for item in startup::list_startup() {
-        let path = startup::command_target(&item.command);
-        let (description, publisher, signature) =
+        let pkg_info = item
+            .id
+            .strip_prefix("package:")
+            .and_then(|_| item.command.split_once('!'))
+            .and_then(|(family, task)| startup::resolve_package_executable(family, task));
+        let path = pkg_info
+            .as_ref()
+            .map(|(exe, _)| exe.clone())
+            .or_else(|| startup::command_target(&item.command));
+        let (description, publisher, mut signature) =
             path.as_deref().map(|p| probe.meta(p)).unwrap_or((
                 None,
                 item.publisher.clone(),
                 signature_str(SignatureStatus::Unknown),
             ));
+        // MSIX / Store packages (e.g. Microsoft Photos) sign the package via
+        // `AppxSignature.p7x` rather than embedding Authenticode in every inner
+        // `.exe`. Fall back to verifying `AppxSignature.p7x` when the exe
+        // itself has no embedded/catalog signature.
+        if probe == Probe::Images
+            && signature == "Unsigned"
+            && let Some((_, pkg_root)) = &pkg_info
+        {
+            let p7x = std::path::Path::new(pkg_root).join("AppxSignature.p7x");
+            let p7x_str = p7x.to_string_lossy().to_string();
+            if authenticode::is_local_path(&p7x_str) && p7x.is_file() {
+                let pkg_sig = authenticode::verify_file_signature(&p7x_str);
+                if matches!(
+                    pkg_sig,
+                    SignatureStatus::Microsoft | SignatureStatus::Signed
+                ) {
+                    signature = signature_str(pkg_sig);
+                }
+            }
+        }
         out.push(AutorunEntry {
             id: format!("logon:{}", item.id),
             category: AutorunCategory::Logon,
@@ -1876,6 +1975,57 @@ mod tests {
                 .collect()
         };
         assert_eq!(stable(preview), stable(&complete));
+    }
+
+    #[test]
+    fn resolve_image_path_handles_spaced_unquoted_paths_and_ignores_directories() {
+        let base = std::env::temp_dir().join(format!("tm-autoruns-space-{}", std::process::id()));
+        let dir_prefix = base.join("Windows");
+        let nested = base.join("Windows Defender").join("Platform");
+        let exe = nested.join("MpCmdRun.exe");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&dir_prefix).expect("create directory prefix");
+        std::fs::create_dir_all(&nested).expect("create nested dir");
+        std::fs::write(&exe, b"stub").expect("create stub exe");
+
+        let win_dir = windows_dir();
+        let cmd = format!("{} -IdleTask -TaskName WdCleanup", exe.display());
+        // Even though `<base>\Windows` exists as a directory, resolution must
+        // keep walking whitespace boundaries to the real `.exe` file.
+        assert_eq!(
+            resolve_image_path(&cmd, &win_dir).as_deref(),
+            Some(exe.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            image_of(&exe.to_string_lossy(), &win_dir).as_deref(),
+            Some(exe.to_string_lossy().as_ref())
+        );
+        // Extensionless bare System32 commands resolve to their `.exe`.
+        let cmd_exe = resolve_image_path("cmd /c echo hi", &win_dir);
+        assert!(
+            cmd_exe
+                .as_deref()
+                .is_some_and(|p| p.to_ascii_lowercase().ends_with(r"\system32\cmd.exe")),
+            "expected System32\\cmd.exe, got {cmd_exe:?}"
+        );
+        // Relative `system32\` paths expand against `win_dir`.
+        assert_eq!(
+            expand_system_root(r"system32\svchost.exe", r"C:\Windows"),
+            r"C:\Windows\system32\svchost.exe"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn strip_nt_prefix_strips_smss_star_flags() {
+        assert_eq!(
+            strip_nt_prefix(r"*1\??\C:\Windows\System32\gamingservicesproxy.dll.0").as_ref(),
+            r"C:\Windows\System32\gamingservicesproxy.dll.0"
+        );
+        assert_eq!(
+            strip_nt_prefix(r"\??\UNC\server\share\file.dll").as_ref(),
+            r"\\server\share\file.dll"
+        );
     }
 
     #[test]

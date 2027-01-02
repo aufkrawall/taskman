@@ -1,3 +1,15 @@
+## 2027-01-02 - Autoruns: Hide Microsoft / Hide Windows leak audit & resolution fixes
+
+- Audited real host autoruns output with `hide_microsoft = true && hide_windows = true`: visible entries dropped from 212 (190 suspects) to 86 (third-party apps + a handful of orphaned/missing-file entries).
+- Fixed seven root causes in `autoruns.rs`, `startup.rs`, and `drivers.rs`:
+  1. `resolve_image_path` / `image_of`: switched `.exists()` to `.is_file()`, added progressive whitespace-boundary prefix resolution for unquoted commands with spaces (fixing Defender `MpCmdRun.exe` and Office `OfficeC2RClient.exe` truncating to directory paths), added `SysWOW64\` and extensionless `.exe` fallbacks, and expanded relative `system32\`/`syswow64\` paths.
+  2. `scan_services`: required an explicit `Type` DWORD and skipped all driver/adapter/recognizer types (`service_type & 0xF != 0`), removing ~65 non-service config/perf-counter subkeys and `Fs_Rec`.
+  3. `scan_ifeo`: restricted IFEO autoruns to `Debugger`, `VerifierDlls`, and non-zero `GlobalFlag` (dropping pure `MitigationOptions` Exploit Protection flags and bare `UseFilter`).
+  4. Packaged/Store apps (`startup.rs::resolve_package_executable` + `autoruns.rs`): resolve `PackageRootFolder` from `HKCU\...\AppModel\Repository\Packages` + `AppxManifest.xml` executable, and fall back to verifying `<root>\AppxSignature.p7x` when an MSIX inner `.exe` (such as `Photos.exe`) has no embedded signature.
+  5. `resolve_clsid_path`: fall back to `AppID -> LocalService -> ServiceDll/ImagePath` for service-hosted Windows COM tasks (`StartComponentCleanup`, `ReconcileLanguageResources`, `ReFsDedupSvc`, `SharedPC`).
+  6. `drivers.rs`: fall back to `%SystemRoot%\System32\drivers\<service_name>.sys` for registered drivers with empty `ImagePath` (`exfat`, `ReFS`, `ReFSv1`).
+  7. `strip_nt_prefix`: strip leading `smss.exe` `*<digits>` flags before `\??\` in `PendingFileRenameOperations`.
+
 ## 2027-01-02 - Autoruns: PendingFileRenameOperations / PendingFileRenameOperations2
 
 - Added `PendingFileRenameOperations` and `PendingFileRenameOperations2` (`HKLM\SYSTEM\CurrentControlSet\Control\Session Manager`) to `BootExecute` in `autoruns.rs` and `autoruns_switch.rs`.

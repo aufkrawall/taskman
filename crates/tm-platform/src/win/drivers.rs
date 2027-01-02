@@ -363,6 +363,17 @@ fn enumerate(
                 }
                 registered.insert(key);
             }
+            if path.is_empty() && !service_name.is_empty() {
+                // Windows's documented default for kernel/filesystem drivers
+                // registered without an explicit `ImagePath` (e.g. `exfat`,
+                // `ReFS`, `ReFSv1`).
+                let default_sys = format!(r"{win_dir}\System32\drivers\{service_name}.sys");
+                if authenticode::is_local_path(&default_sys)
+                    && std::path::Path::new(&default_sys).is_file()
+                {
+                    path = default_sys;
+                }
+            }
 
             let (description, publisher, signature) = probe(&path);
 
