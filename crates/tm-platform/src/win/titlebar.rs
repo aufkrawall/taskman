@@ -9,17 +9,25 @@
 //! The caption buttons are painted by egui but hit-tested by Windows, and that
 //! split is where the hover has to be careful:
 //!
-//! * A caption button is a *non-client* area, so none of its mouse messages
-//!   reaches egui. A hover the app has to paint therefore needs its own wake
-//!   (`Wake`), or the highlight waits for whatever repaints next.
+//! * Maximize stays a *non-client* area (`HTMAXBUTTON` — the Windows 11 Snap
+//!   Layouts flyout is keyed on it), so none of its mouse messages reaches
+//!   egui and a hover the app has to paint needs its own wake (`Wake`), or the
+//!   highlight waits for whatever repaints next. Minimize and Close hit-test
+//!   as `HTCLIENT`: their clicks arrive as ordinary client messages, which the
+//!   subclass answers itself and swallows before egui sees them. Advertising
+//!   `HTMINBUTTON`/`HTCLOSE` is what told DWM native caption buttons exist at
+//!   those rects, and DWM drew its own button chrome behind the transparent
+//!   Mica strip; the non-client paint is suppressed outright too
+//!   (`WM_NCPAINT` returns 0, `WM_NCACTIVATE` goes on with `lParam` -1).
 //! * A caption button is also where the cursor *leaves* the window: the
 //!   buttons sit in the top-right corner, so the way out of the window usually
-//!   starts on one. Nothing else tells this window the cursor is gone — winit
-//!   only tracks the client area, and `WM_NCMOUSEMOVE` is swallowed below, so
-//!   `DefWindowProc` never registers for it either — hence the explicit
-//!   `TrackMouseEvent(TME_NONCLIENT)` registration. Without it the last
-//!   highlight stays painted (Close in red) and a half-finished press stays
-//!   armed after the cursor is gone.
+//!   starts on one. For the non-client areas nothing else tells this window
+//!   the cursor is gone — winit only tracks the client area, and
+//!   `WM_NCMOUSEMOVE` is swallowed below, so `DefWindowProc` never registers
+//!   for it either — hence the explicit `TrackMouseEvent(TME_NONCLIENT)`
+//!   registration; the client-area buttons are covered by `WM_MOUSELEAVE`.
+//!   Without it the last highlight stays painted (Close in red) and a
+//!   half-finished press stays armed after the cursor is gone.
 //! * The hover is resolved from the **cursor's current position**, never from
 //!   the last shell message. A cached value outlives a hide or a minimize and
 //!   is then painted into the first frame of the next show — the close button
@@ -46,6 +54,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST;
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Shell::{
     ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, DefSubclassProc, RemoveWindowSubclass,
     SetWindowSubclass,
@@ -55,8 +64,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HTMAXBUTTON, HTMINBUTTON, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, NCCALCSIZE_PARAMS, SM_CXFRAME,
     SM_CXPADDEDBORDER, SM_CYFRAME, SPI_SETWORKAREA, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WM_ACTIVATE, WM_CLOSE,
-    WM_DISPLAYCHANGE, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN,
-    WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_SETTINGCHANGE, WM_SHOWWINDOW, WM_SIZE,
+    WM_DISPLAYCHANGE, WM_EXITSIZEMOVE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOVE,
+    WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN,
+    WM_NCLBUTTONUP, WM_NCMOUSEHOVER, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_NCPAINT, WM_SETTINGCHANGE,
+    WM_SHOWWINDOW, WM_SIZE,
 };
 
 const SUBCLASS_ID: usize = 0x544D_5442; // "TMTB"
@@ -355,11 +366,18 @@ fn code_of(button: Option<CaptionButton>) -> u8 {
     button.map_or(0, CaptionButton::code)
 }
 
+/// The hit-test code `WM_NCHITTEST` answers for a caption button.
+///
+/// Minimize and Close read as ordinary client area: `HTMINBUTTON`/`HTCLOSE`
+/// tell DWM native caption buttons exist at those rects, and it draws its own
+/// button chrome behind the transparent Mica strip — the ghosting. Their
+/// clicks are handled by the subclass as client messages (see
+/// [`client_btn_at`]). Maximize keeps `HTMAXBUTTON`: the Windows 11 Snap
+/// Layouts flyout is keyed on it.
 fn hit_code_of(button: CaptionButton) -> u32 {
     match button {
-        CaptionButton::Minimize => HTMINBUTTON,
+        CaptionButton::Minimize | CaptionButton::Close => HTCLIENT,
         CaptionButton::Maximize => HTMAXBUTTON,
-        CaptionButton::Close => HTCLOSE,
     }
 }
 
@@ -501,6 +519,38 @@ fn resolve_hover(hwnd: HWND) -> Option<CaptionButton> {
         [point.x as f32 / scale, point.y as f32 / scale],
         top_resize_pt,
     )
+}
+
+/// The caption button under a client-area mouse message (`WM_LBUTTON*`),
+/// resolved from the message's own client coordinates.
+///
+/// Minimize and Close hit-test as `HTCLIENT` (see [`hit_code_of`]), so their
+/// presses and releases arrive here instead of as non-client messages. The
+/// subclass acts on them and swallows them: egui paints the buttons but must
+/// never see a click on one.
+fn client_btn_at(hwnd: HWND, lparam: LPARAM) -> u8 {
+    let (layout, overlays) = {
+        let state = tm_core::sync::lock(&STATE);
+        match state.layout {
+            Some(layout) => (layout, state.overlays.clone()),
+            None => return 0,
+        }
+    };
+    let sx = (lparam.0 as i16) as i32;
+    let sy = ((lparam.0 >> 16) as i16) as i32;
+    let mut client = RECT::default();
+    if GetClientRect(hwnd, &mut client).is_err() {
+        return 0;
+    }
+    let scale = scale_for(hwnd, &layout);
+    let top_resize_pt = top_resize_px(hwnd) as f32 / scale;
+    code_of(caption_button_at(
+        &layout,
+        &overlays,
+        client_points(client, scale),
+        [sx as f32 / scale, sy as f32 / scale],
+        top_resize_pt,
+    ))
 }
 
 /// Re-resolve the hover and wake the app when the answer changed.
@@ -689,6 +739,20 @@ unsafe extern "system" fn titlebar_subclass_proc(
             refresh_hover(hwnd);
             return LRESULT(0);
         }
+        WM_MOUSELEAVE => {
+            // The cursor left the client area — from a client-area caption
+            // button (Minimize/Close) that can be straight off the window,
+            // where no button-up will ever arrive. Drop the press and
+            // re-resolve the hover. The message itself still goes on below:
+            // winit needs it for its own leave tracking.
+            tm_core::sync::lock(&STATE).pressed = 0;
+            refresh_hover(hwnd);
+        }
+        WM_NCMOUSEHOVER | WM_NCLBUTTONDBLCLK if btn_from_hit(wparam.0 as isize) != 0 => {
+            // Native hot-tracking and double-click handling would paint or act
+            // on caption buttons the app owns.
+            return LRESULT(0);
+        }
         WM_SHOWWINDOW => {
             // A show is where a hover left over from the previous one would be
             // painted, so it is resolved again before anything is drawn.
@@ -699,18 +763,29 @@ unsafe extern "system" fn titlebar_subclass_proc(
             }
         }
         WM_NCACTIVATE => {
-            // Observed only: the default handling still runs below.
             set_active(hwnd, wparam.0 != 0);
+            // `lParam` -1 tells DefWindowProc the activation changed without
+            // repainting the non-client area — the strip is DWM-composed and
+            // egui paints it, and a native repaint is the ghosting.
+            // SAFETY: as above.
+            return unsafe { DefSubclassProc(hwnd, msg, wparam, LPARAM(-1)) };
         }
-        WM_ACTIVATE | WM_SIZE => {
+        WM_NCPAINT => {
+            // The non-client area is DWM-composed glass over the egui strip;
+            // DefWindowProc painting it draws native caption chrome behind the
+            // transparent Mica material.
+            return LRESULT(0);
+        }
+        WM_ACTIVATE | WM_SIZE | WM_MOVE | WM_EXITSIZEMOVE => {
             // Activation and geometry changes can put another (or no) button
             // under a cursor that has not moved.
             refresh_hover(hwnd);
         }
         WM_NCLBUTTONDOWN => {
             let btn = btn_from_hit(wparam.0 as isize);
+            // A new press supersedes any armed one.
+            tm_core::sync::lock(&STATE).pressed = btn;
             if btn != 0 {
-                tm_core::sync::lock(&STATE).pressed = btn;
                 return LRESULT(0);
             }
         }
@@ -720,14 +795,48 @@ unsafe extern "system" fn titlebar_subclass_proc(
                 let mut state = tm_core::sync::lock(&STATE);
                 std::mem::take(&mut state.pressed)
             };
-            if btn != 0 && btn == pressed {
-                execute_caption_button(hwnd, btn);
-                // The action changes what the cursor is over — a minimize ends
-                // the hover outright — so the highlight is resolved again
-                // instead of being left as the pre-click one.
-                refresh_hover(hwnd);
+            if btn != 0 {
+                if btn == pressed {
+                    execute_caption_button(hwnd, btn);
+                    // The action changes what the cursor is over — a minimize
+                    // ends the hover outright — so the highlight is resolved
+                    // again instead of being left as the pre-click one.
+                    refresh_hover(hwnd);
+                }
+                // A release over a caption button never falls through to
+                // DefWindowProc: its native handling paints the button chrome.
                 return LRESULT(0);
             }
+        }
+        WM_LBUTTONDOWN => {
+            // Minimize/Close are HTCLIENT now, so their presses arrive as
+            // ordinary client messages. Answer them here and swallow them:
+            // egui paints the buttons and must not see the click.
+            let btn = client_btn_at(hwnd, lparam);
+            tm_core::sync::lock(&STATE).pressed = btn;
+            if btn != 0 {
+                return LRESULT(0);
+            }
+        }
+        WM_LBUTTONUP => {
+            let btn = client_btn_at(hwnd, lparam);
+            let pressed = {
+                let mut state = tm_core::sync::lock(&STATE);
+                std::mem::take(&mut state.pressed)
+            };
+            if btn != 0 || pressed != 0 {
+                if btn != 0 && btn == pressed {
+                    execute_caption_button(hwnd, btn);
+                    refresh_hover(hwnd);
+                }
+                // The press this release belongs to was swallowed at
+                // button-down, so egui never saw it and must not see the
+                // release either.
+                return LRESULT(0);
+            }
+        }
+        WM_LBUTTONDBLCLK if client_btn_at(hwnd, lparam) != 0 => {
+            return LRESULT(0);
         }
         WM_NCDESTROY => {
             // SAFETY: removes what `install` added, on the thread of the window.
@@ -748,6 +857,11 @@ unsafe extern "system" fn titlebar_subclass_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Tests that publish to or install into the global `STATE` take this lock
+    /// so they cannot interleave: a window destroyed mid-test resets the whole
+    /// state, including another test's published layout.
+    static STATE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     const CLIENT: [f32; 2] = [1038.0, 800.0];
 
@@ -835,14 +949,27 @@ mod tests {
         for (point, hit) in [
             ([50.0, 21.0], HTCAPTION),
             ([200.0, 2.0], HTCAPTION),
-            ([1030.0, 21.0], HTCLOSE),
+            ([1030.0, 21.0], HTCLIENT),
             ([50.0, 60.0], HTCLIENT),
         ] {
             assert_eq!(client_hit(&layout, &dialog, CLIENT, point), hit);
         }
         assert_eq!(client_hit(&layout, &[], CLIENT, [200.0, 21.0]), HTCAPTION);
         assert_eq!(client_hit(&layout, &[], CLIENT, [500.0, 21.0]), HTCLIENT);
-        assert_eq!(client_hit(&layout, &[], CLIENT, [1010.0, 21.0]), HTCLOSE);
+        assert_eq!(client_hit(&layout, &[], CLIENT, [1010.0, 21.0]), HTCLIENT);
+    }
+
+    /// Minimize and Close must not be advertised as native caption buttons:
+    /// those codes are what made DWM draw its own button chrome behind the
+    /// transparent Mica strip. Maximize keeps `HTMAXBUTTON` — the Snap Layouts
+    /// flyout is keyed on it — and the bar itself stays a drag region.
+    #[test]
+    fn only_maximize_is_advertised_as_a_native_caption_button() {
+        let layout = layout();
+        assert_eq!(client_hit(&layout, &[], CLIENT, [920.0, 21.0]), HTCLIENT);
+        assert_eq!(client_hit(&layout, &[], CLIENT, [970.0, 21.0]), HTMAXBUTTON);
+        assert_eq!(client_hit(&layout, &[], CLIENT, [1010.0, 21.0]), HTCLIENT);
+        assert_eq!(client_hit(&layout, &[], CLIENT, [200.0, 21.0]), HTCAPTION);
     }
 
     /// A maximized window fills the work area, but leaves the edge of an
@@ -905,6 +1032,7 @@ mod tests {
         use std::sync::atomic::AtomicUsize;
         use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WS_EX_TOOLWINDOW, WS_POPUP};
 
+        let _serial = STATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let window = OwnedWindow::create(&WindowSpec {
             class: "STATIC",
             ex_style: WS_EX_TOOLWINDOW,
@@ -943,6 +1071,46 @@ mod tests {
         drop(window);
         assert!(!is_active());
         assert!(window_active(), "nothing installed is never dimmed");
+    }
+
+    /// Minimize and Close hit-test as `HTCLIENT`, so their clicks arrive as
+    /// client-area messages and the subclass answers them from the message
+    /// coordinates. This pins that resolution; the press/release routing in
+    /// the window procedure itself is GUI-only (no headless harness for it).
+    #[test]
+    fn client_area_clicks_resolve_to_the_painted_buttons() {
+        use crate::win::win32::window::{OwnedWindow, WindowSpec};
+        use windows::Win32::UI::WindowsAndMessaging::WS_POPUP;
+
+        let _serial = STATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let window = OwnedWindow::create(&WindowSpec {
+            class: "STATIC",
+            style: WS_POPUP,
+            place: [0, 0, 400, 200],
+            ..Default::default()
+        })
+        .expect("test window");
+        let hwnd = window.hwnd();
+
+        update_layout(TitlebarLayout {
+            bar_height: 50.0,
+            ppp: 1.0,
+            search_rect: None,
+            min_btn: Some([300.0, 20.0, 330.0, 50.0]),
+            max_btn: Some([330.0, 20.0, 360.0, 50.0]),
+            close_btn: Some([360.0, 20.0, 390.0, 50.0]),
+        });
+        let at = |x: i32, y: i32| client_btn_at(hwnd, LPARAM(((y << 16) | x) as isize));
+        assert_eq!(at(315, 35), CaptionButton::Minimize.code());
+        assert_eq!(at(345, 35), CaptionButton::Maximize.code());
+        assert_eq!(at(375, 35), CaptionButton::Close.code());
+        // Plain client area, and the top resize strip, hit no button.
+        assert_eq!(at(100, 100), 0);
+        assert_eq!(at(375, 1), 0);
+        // A dialog covering a button takes its clicks.
+        update_overlays(vec![[360.0, 20.0, 390.0, 50.0]]);
+        assert_eq!(at(375, 35), 0);
+        update_overlays(Vec::new());
     }
 
     #[test]
