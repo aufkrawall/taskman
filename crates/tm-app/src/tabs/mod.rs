@@ -6,6 +6,8 @@ pub mod connections;
 pub mod details;
 pub mod drivers;
 pub mod hosted_services;
+#[cfg(target_os = "windows")]
+mod influence_report;
 pub mod influences;
 pub mod inspector;
 pub mod modules;

@@ -18,6 +18,7 @@ mod gpu;
 pub(crate) mod hotkey_hook;
 pub mod icons;
 mod image_path;
+pub mod influence_probes;
 /// Cross-process coordination between the instances of one session.
 pub mod instance;
 pub mod locale;

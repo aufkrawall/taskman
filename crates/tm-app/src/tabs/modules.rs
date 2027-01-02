@@ -422,6 +422,15 @@ impl State {
         self.unload.busy() || self.queued_unload.is_some()
     }
 
+    /// Select the module at `base` and bring it into view, for a page that
+    /// links here.
+    #[cfg(target_os = "windows")]
+    pub fn reveal(&mut self, base: u64) {
+        self.filter.clear();
+        self.selected_base = Some(base);
+        self.scroll_to_base = Some(base);
+    }
+
     /// The loaded module list, for the Threads page's start addresses.
     pub fn modules(&self) -> Option<Vec<ProcessModule>> {
         match &*tm_core::sync::lock(&self.load) {
@@ -828,6 +837,10 @@ fn module_provenance(
     module: &ProcessModule,
     origin_thread_count: usize,
 ) -> Option<ModuleProvenance> {
+    // Without the program's folder every DLL of its own would look foreign.
+    if state.proc_exe_path.is_empty() {
+        return None;
+    }
     let signature = tm_core::sync::lock(&state.signatures)
         .get(&module.path.to_ascii_lowercase())
         .copied()?;
@@ -954,7 +967,7 @@ fn module_matches_filter(module: &ProcessModule, needle: &str) -> bool {
 /// Short label for a module's provenance, for the Origin column.
 fn provenance_label(provenance: &Option<ModuleProvenance>) -> String {
     match provenance {
-        Some(ModuleProvenance::InjectedOrExternal { reasons, .. }) => {
+        Some(ModuleProvenance::InjectedOrExternal { reasons }) => {
             let parts: Vec<&str> = reasons.iter().map(reason_label).collect();
             if parts.is_empty() {
                 i18n::tr(K::ProvenanceInjected).to_string()
@@ -970,12 +983,13 @@ fn provenance_label(provenance: &Option<ModuleProvenance>) -> String {
 }
 
 /// Short i18n label for one influence reason.
-fn reason_label(reason: &InfluenceReason) -> &'static str {
+pub(crate) fn reason_label(reason: &InfluenceReason) -> &'static str {
     match reason {
         InfluenceReason::AppInitDLL => i18n::tr(K::ReasonAppInitDLL),
         InfluenceReason::IFEOVerifierDll => i18n::tr(K::ReasonIFEOVerifierDll),
         InfluenceReason::ExternalDirectory => i18n::tr(K::ReasonExternalDirectory),
         InfluenceReason::Unsigned => i18n::tr(K::ReasonUnsigned),
+        InfluenceReason::SignatureUnverified => i18n::tr(K::ReasonSignatureUnverified),
         InfluenceReason::NoOriginThreads => i18n::tr(K::ReasonNoOriginThreads),
         InfluenceReason::KnownSuspiciousPath => i18n::tr(K::ReasonKnownSuspiciousPath),
         InfluenceReason::ProxyDllSideload => i18n::tr(K::ReasonProxyDllSideload),
@@ -1979,7 +1993,6 @@ mod tests {
         assert_eq!(
             provenance_rank(&Some(ModuleProvenance::InjectedOrExternal {
                 reasons: vec![],
-                source_process: None,
             })),
             0
         );
@@ -2003,25 +2016,16 @@ mod tests {
                 InfluenceReason::ExternalDirectory,
                 InfluenceReason::Unsigned,
             ],
-            source_process: None,
         });
         let label = provenance_label(&with_reasons);
         assert!(label.contains('+'), "reasons are joined: {label}");
-        let no_reasons = Some(ModuleProvenance::InjectedOrExternal {
-            reasons: vec![],
-            source_process: None,
-        });
+        let no_reasons = Some(ModuleProvenance::InjectedOrExternal { reasons: vec![] });
         assert!(!provenance_label(&no_reasons).is_empty());
     }
 
     #[test]
     fn pin_external_sorts_injected_modules_first() {
-        let external = || {
-            Some(ModuleProvenance::InjectedOrExternal {
-                reasons: vec![],
-                source_process: None,
-            })
-        };
+        let external = || Some(ModuleProvenance::InjectedOrExternal { reasons: vec![] });
         let row = |name: &str, base: u64, provenance: Option<ModuleProvenance>| Row {
             module: module(name, base, 1),
             threads: None,

@@ -596,11 +596,12 @@ pod! {
 /// One handle of the system handle table: who holds it, its value, its type
 /// and the kernel address of the object it refers to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct HandleObject {
-    pid: usize,
-    handle_value: usize,
-    object_type_index: u16,
-    object: u64,
+pub(super) struct HandleObject {
+    pub(super) pid: usize,
+    pub(super) handle_value: usize,
+    pub(super) granted_access: u32,
+    pub(super) object_type_index: u16,
+    pub(super) object: u64,
 }
 
 /// The whole system handle table, or `None` when it could not be read.
@@ -608,7 +609,7 @@ struct HandleObject {
 /// Object addresses come back as zero for a caller without `SeDebugPrivilege`
 /// on current Windows builds, so callers enable it first and treat a zero as
 /// "unknown", never as an address.
-fn system_handle_objects() -> Option<Vec<HandleObject>> {
+pub(super) fn system_handle_objects() -> Option<Vec<HandleObject>> {
     let mut buf = vec![0u8; 4 * 1024 * 1024];
     let written = crate::win::cpu_load::CpuLoadAccountant::nt_query(
         &mut buf,
@@ -632,6 +633,7 @@ fn parse_handle_objects(buf: &[u8]) -> Option<Vec<HandleObject>> {
             .map(|entry| HandleObject {
                 pid: entry.unique_process_id,
                 handle_value: entry.handle_value,
+                granted_access: entry.granted_access,
                 object_type_index: entry.object_type_index,
                 object: entry.object as u64,
             })
@@ -798,12 +800,14 @@ mod tests {
                 HandleObject {
                     pid: 22_832,
                     handle_value: 0x208,
+                    granted_access: 0x0012_019f,
                     object_type_index: 41,
                     object: 0xffff_d007_ed04_9be0,
                 },
                 HandleObject {
                     pid: 4,
                     handle_value: 0x4,
+                    granted_access: 0x0012_019f,
                     object_type_index: 7,
                     object: 0,
                 },

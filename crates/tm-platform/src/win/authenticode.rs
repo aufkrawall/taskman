@@ -436,6 +436,8 @@ const MICROSOFT_SUBJECTS: &[&str] = &[
     "microsoft corporation",
     "microsoft windows hardware compatibility publisher",
     "microsoft windows hardware abstraction layer publisher",
+    // The Visual C++ runtime that Windows ships in System32.
+    "microsoft windows software compatibility publisher",
 ];
 
 /// `CertGetNameStringW` returns SimpleDisplay names verbatim, including

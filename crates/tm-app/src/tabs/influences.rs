@@ -1,895 +1,767 @@
-//! Process Properties → Influences: external factors affecting a process.
+//! Process Properties → Influences: what acts on a process from outside.
 //!
-//! Windows only: the data sources (AppInit_DLLs, IFEO, Authenticode
-//! signatures, mitigation policies) are Windows concepts. The page collects
-//! everything in one background poll while it is shown, at the app's update
-//! speed (frozen while paused; F5 refreshes on demand).
+//! Windows only: the data sources (module provenance, IFEO, Authenticode
+//! signatures, handle tables) are Windows concepts. One background pass
+//! collects everything while the page is shown, at the app's update speed
+//! (frozen while paused; F5 refreshes on demand). `influence_report` turns it
+//! into findings, and this file draws them.
 
 use eframe::egui;
+#[cfg(target_os = "windows")]
+use std::collections::HashSet;
+#[cfg(target_os = "windows")]
+use std::path::{Path, PathBuf};
 #[cfg(target_os = "windows")]
 use std::time::{Duration, Instant};
 use tm_core::i18n::{self, K};
 #[cfg(target_os = "windows")]
-use tm_core::model::{
-    AppCompatLayerInfo, DebuggerInfo, InfluenceReason, ModuleProvenance, OverlayWindowInfo,
-    SilentProcessExitInfo, ThreadStartIssue, UnbackedRegionInfo,
-};
-use tm_core::model::{IfeoEntry, InfluenceParentInfo, InjectedModuleInfo};
+use tm_core::model::{InfluenceParentInfo, InjectedModuleInfo, MemoryScan, ModuleProvenance};
+#[cfg(target_os = "windows")]
+use tm_platform::actions::{PlatformActions, ProcessModule, ProcessThread};
+#[cfg(target_os = "windows")]
+use tm_platform::win::authenticode::{SignatureStatus, verify_file_signature};
+#[cfg(target_os = "windows")]
+use tm_platform::win::{influence_probes as probes, process_influences as checks};
 
 use crate::app::{ProcessIdentity, TaskManApp};
+#[cfg(target_os = "windows")]
+use crate::tabs::influence_report::{
+    self, Action, Check, Facts, Finding, GROUPS, Report, Row, Severity, ThreadStarts, VulkanFacts,
+};
+#[cfg(target_os = "windows")]
 use crate::tabs::inspector::{self, Poll};
 use crate::theme;
 
-/// Fastest refresh; slower update speeds slow it down, Paused stops it.
-/// Registry reads and signature verification are cached, so the floor can be
-/// close to the Modules page's.
+/// Fastest refresh; slower update speeds slow it down, Paused stops it. One
+/// pass costs about 0.15 s, most of it the system handle table.
 #[cfg(target_os = "windows")]
-const REFRESH_FLOOR: Duration = Duration::from_secs(4);
+const REFRESH_FLOOR: Duration = Duration::from_secs(5);
 
-/// Everything the Influences page shows, collected in one background pass.
-#[derive(Debug, Clone, Default)]
-pub struct InfluencesData {
-    pub injected_modules: Vec<InjectedModuleInfo>,
-    /// Why the module list could not be enumerated (access denied, protected
-    /// process). `None` means the enumeration succeeded — an empty
-    /// `injected_modules` then genuinely means "no external modules".
-    pub modules_error: Option<String>,
-    pub ifeo_entry: Option<IfeoEntry>,
-    pub appinit_dlls: Vec<String>,
-    pub parent_info: Option<InfluenceParentInfo>,
-    /// Why the security query failed. `None` means it succeeded.
-    pub security_error: Option<String>,
-    pub mitigation_policies: Vec<String>,
-    // ---- Anti-cheat detections (Phase 2) ----
-    /// Debugger attachment evidence. `None` when the query was not attempted
-    /// (non-Windows); `Some` with `error` set when access was denied.
+/// Evidence lines a finding shows; the copied report has all of them.
+#[cfg(target_os = "windows")]
+const MAX_ROWS: usize = 12;
+
+/// Where the user asked to go.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Jump {
+    /// The module with this base address, on the Modules page.
     #[cfg(target_os = "windows")]
-    pub debugger_info: Option<DebuggerInfo>,
-    /// Overlay windows drawn on top of the target's windows.
+    Module(u64),
+    /// The properties of another process.
     #[cfg(target_os = "windows")]
-    pub overlay_windows: Vec<OverlayWindowInfo>,
-    /// Threads whose start address lies outside every loaded module.
-    #[cfg(target_os = "windows")]
-    pub thread_start_issues: Vec<ThreadStartIssue>,
-    /// Whether thread start addresses were available at all. `false` means
-    /// the kernel withheld them (or the thread list failed) — the empty
-    /// `thread_start_issues` then must not read as "all clean".
-    #[cfg(target_os = "windows")]
-    pub thread_starts_available: bool,
-    /// Executable memory regions not backed by any loaded module.
-    #[cfg(target_os = "windows")]
-    pub unbacked_regions: Vec<UnbackedRegionInfo>,
-    /// Why the memory scan failed. `None` means it ran to completion.
-    #[cfg(target_os = "windows")]
-    pub unbacked_error: Option<String>,
-    /// AppCertDlls registry entries (load into every process).
-    #[cfg(target_os = "windows")]
-    pub appcert_dlls: Vec<String>,
-    /// SilentProcessExit entry for this executable.
-    #[cfg(target_os = "windows")]
-    pub silent_process_exit: Option<SilentProcessExitInfo>,
-    /// AppCompatFlags Layers shim flags for this executable.
-    #[cfg(target_os = "windows")]
-    pub appcompat_layers: Vec<AppCompatLayerInfo>,
+    Process(ProcessIdentity),
+}
+
+#[cfg(target_os = "windows")]
+#[derive(Debug)]
+struct Page {
+    /// Name and path, the first lines of the copied report.
+    process: String,
+    parent: Option<InfluenceParentInfo>,
+    report: Report,
 }
 
 #[derive(Default)]
 pub struct State {
-    poll: Poll<InfluencesData>,
-    data: Option<Result<InfluencesData, String>>,
+    #[cfg(target_os = "windows")]
+    poll: Poll<Page>,
+    #[cfg(target_os = "windows")]
+    page: Option<Result<Page, String>>,
     /// Why the newest refresh failed while older data is still shown.
+    #[cfg(target_os = "windows")]
     stale: Option<String>,
 }
 
 impl State {
     /// F5: query again now, whatever the update speed.
     pub fn request_refresh(&mut self) {
+        #[cfg(target_os = "windows")]
         self.poll.request();
     }
 }
 
+#[cfg(not(target_os = "windows"))]
+pub fn tick(_: &mut State, _: &TaskManApp, _: &egui::Context, _: &ProcessIdentity) {}
+
+#[cfg(target_os = "windows")]
 pub fn tick(state: &mut State, app: &TaskManApp, ctx: &egui::Context, identity: &ProcessIdentity) {
     if let Some(result) = state.poll.take() {
-        inspector::merge(&mut state.data, &mut state.stale, result);
+        inspector::merge(&mut state.page, &mut state.stale, result);
     }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = (app, ctx, identity);
-        return;
+    let every = inspector::page_interval(app.shared.settings.update_speed, REFRESH_FLOOR);
+    if state.poll.due(Instant::now(), every) {
+        let actions = app.actions.clone();
+        let identity = identity.clone();
+        let process = app.latest_snapshot().and_then(|snapshot| {
+            crate::tabs::details::process_properties_target(&snapshot, &identity)
+                .map(|process| (process.name.clone(), process.exe_path.clone()))
+        });
+        state.poll.start(ctx, "tm-influences", move || {
+            let (name, path) = process.unwrap_or_default();
+            let facts = collect(&*actions, &identity, &name, path);
+            Ok(Page {
+                process: format!("{name} (PID {})\n{}", identity.pid, facts.exe_path),
+                report: influence_report::build(&facts),
+                parent: facts.parent,
+            })
+        });
     }
-    #[cfg(target_os = "windows")]
-    {
-        let every = inspector::page_interval(app.shared.settings.update_speed, REFRESH_FLOOR);
-        if state.poll.due(Instant::now(), every) {
-            start(state, app, ctx, identity);
-        }
-        if let Some(every) = every {
-            ctx.request_repaint_after(every);
-        }
+    if let Some(every) = every {
+        ctx.request_repaint_after(every);
     }
 }
 
 #[cfg(target_os = "windows")]
-fn start(state: &mut State, app: &TaskManApp, ctx: &egui::Context, identity: &ProcessIdentity) {
-    let actions = app.actions.clone();
-    let identity = identity.clone();
-    let snapshot = app.latest_snapshot();
-    let process = snapshot.as_deref().and_then(|snapshot| {
-        crate::tabs::details::process_properties_target(snapshot, &identity).cloned()
-    });
-    state.poll.start(ctx, "tm-influences", move || {
-        collect_influences(&*actions, &identity, process.as_ref())
-    });
+fn text<T>(result: Result<T, tm_core::TmError>) -> Check<T> {
+    result.map_err(|error| error.to_string())
 }
 
 #[cfg(target_os = "windows")]
-fn collect_influences(
-    actions: &dyn tm_platform::actions::PlatformActions,
+fn collect(
+    actions: &dyn PlatformActions,
     identity: &ProcessIdentity,
-    process: Option<&tm_core::model::ProcessEntry>,
-) -> Result<InfluencesData, String> {
-    use std::path::Path;
-
-    // AppInit DLLs and IFEO entry come from the registry.
-    let mut data = InfluencesData {
-        appinit_dlls: tm_platform::win::process_influences::read_appinit_dlls(),
-        appcert_dlls: tm_platform::win::process_influences::read_appcert_dlls(),
-        ..Default::default()
-    };
-    if let Some(process) = process {
-        data.ifeo_entry = tm_platform::win::process_influences::read_ifeo_entry(&process.name);
-        data.silent_process_exit =
-            tm_platform::win::process_influences::read_silent_process_exit(&process.name);
-        if let Some(exe_path) = process.exe_path.as_deref().and_then(|p| p.to_str()) {
-            data.appcompat_layers =
-                tm_platform::win::process_influences::read_appcompat_layers(exe_path);
-        }
-    }
-
-    // Split the IFEO VerifierDlls value into individual DLL paths so
-    // classify_module can tag matching loaded modules.
-    let ifeo_verifier_dlls: Vec<String> = data
-        .ifeo_entry
-        .as_ref()
-        .and_then(|entry| entry.verifier_dlls.as_deref())
-        .map(tm_platform::win::process_influences::split_verifier_dlls)
+    name: &str,
+    exe_path: Option<PathBuf>,
+) -> Facts {
+    let (pid, start) = (identity.pid, identity.start_epoch_s);
+    let wow64 = checks::is_wow64(pid).unwrap_or(false);
+    let threads = text(actions.list_process_threads(pid, start)).map(|list| list.threads);
+    let modules = text(actions.list_process_modules(pid, start));
+    // The loader lists the executable first.
+    let exe_path = exe_path
+        .or_else(|| {
+            let first = modules.as_ref().ok()?.first()?;
+            Some(PathBuf::from(&first.path))
+        })
+        .filter(|path| path.is_absolute())
         .unwrap_or_default();
-
-    // Fetch threads once: origin-thread counts (NoOriginThreads), debugger
-    // hardware-breakpoint check, and thread start-address validation all use
-    // the same snapshot. Without thread evidence the NoOriginThreads reason
-    // is skipped (ORIGIN_THREADS_UNKNOWN) rather than falsely raised.
-    let threads = actions
-        .list_process_threads(identity.pid, identity.start_epoch_s)
-        .ok();
-    let thread_starts: Option<(Vec<u64>, bool)> = threads.as_ref().map(|threads| {
-        let unknown = threads.threads.iter().any(|t| t.start_address.is_none());
-        let starts: Vec<u64> = threads
-            .threads
-            .iter()
-            .filter_map(|t| t.start_address)
-            .collect();
-        (starts, unknown)
-    });
-
-    // Fetch modules once: classification, thread start-address validation,
-    // and the unbacked-memory scan all use the same list. Errors are
-    // captured, not swallowed: a protected process must render as
-    // "unavailable", never as "no external modules detected".
-    let modules = match actions.list_process_modules(identity.pid, identity.start_epoch_s) {
-        Ok(modules) => Some(modules),
-        Err(error) => {
-            data.modules_error = Some(format!("{error}"));
-            None
+    let exe_text = exe_path.to_string_lossy().into_owned();
+    let known_path = || {
+        if exe_text.is_empty() {
+            Err(i18n::tr(K::InfluencesPathUnknown).to_string())
+        } else {
+            Ok(())
         }
     };
 
-    if let Some(modules) = &modules {
-        let proc_path = process
-            .and_then(|p| p.exe_path.as_deref())
-            .unwrap_or_else(|| Path::new(""));
+    let ifeo = text(checks::read_ifeo_entry(
+        name,
+        (!exe_text.is_empty()).then_some(exe_text.as_str()),
+    ));
+    let appinit = text(checks::read_appinit_config(wow64));
 
-        let appinit = &data.appinit_dlls;
+    let (memory, thread_starts, modules) =
+        scan_memory(actions, identity, modules, threads.as_ref());
+    let with_modules = |modules: &Check<Vec<ProcessModule>>| match modules {
+        Ok(modules) => Ok(modules.clone()),
+        Err(error) => Err(i18n::trf(K::InfluencesModulesUnavailable, &[error])),
+    };
+    let listed = with_modules(&modules);
+
+    let mut own_modules = HashSet::new();
+    let foreign = known_path().and(listed.clone()).map(|modules| {
+        let active = appinit
+            .as_ref()
+            .ok()
+            .filter(|config| !config.disabled_by_secure_boot)
+            .map(|config| config.dlls.as_slice())
+            .unwrap_or_default();
+        let verifier = ifeo
+            .as_ref()
+            .ok()
+            .and_then(|entry| entry.as_ref()?.verifier_dlls.as_deref())
+            .map(checks::split_verifier_dlls)
+            .unwrap_or_default();
+        let mut foreign = Vec::new();
         for module in modules {
-            let signature = tm_platform::win::authenticode::verify_file_signature(&module.path);
-            let origin_count = match &thread_starts {
-                Some((starts, unknown_starts)) => {
-                    let count = starts
-                        .iter()
-                        .filter(|&&addr| {
-                            addr >= module.base_address
-                                && addr - module.base_address < module.size_bytes
-                        })
-                        .count();
-                    if count == 0 && *unknown_starts {
-                        tm_platform::win::process_influences::ORIGIN_THREADS_UNKNOWN
-                    } else {
-                        count
-                    }
-                }
-                None => tm_platform::win::process_influences::ORIGIN_THREADS_UNKNOWN,
-            };
-            let provenance = tm_platform::win::process_influences::classify_module(
-                proc_path,
+            let signature = verify_file_signature(&module.path);
+            let provenance = checks::classify_module(
+                &exe_path,
                 Path::new(&module.path),
                 signature,
-                origin_count,
-                appinit,
-                &ifeo_verifier_dlls,
+                origin_threads(&module, threads.as_deref().ok()),
+                active,
+                &verifier,
             );
-            if let ModuleProvenance::InjectedOrExternal {
-                reasons,
-                source_process,
-            } = provenance
-            {
-                data.injected_modules.push(InjectedModuleInfo {
-                    name: module.name.clone(),
-                    path: module.path.clone(),
-                    base_address: module.base_address,
-                    size_bytes: module.size_bytes,
-                    reasons,
-                    source_process,
-                });
-            }
-        }
-
-        // Thread start-address validation: threads starting outside every
-        // loaded module are a manual-map / shellcode signal.
-        if let Some(threads) = &threads {
-            data.thread_starts_available =
-                threads.threads.iter().any(|t| t.start_address.is_some());
-            data.thread_start_issues =
-                tm_platform::win::process_influences::find_invalid_thread_starts(
-                    &threads.threads,
-                    modules,
-                );
-        }
-
-        // Unbacked executable memory scan: MEM_PRIVATE / MEM_MAPPED regions
-        // with PAGE_EXECUTE* protection not backed by any loaded module.
-        match tm_platform::win::process_influences::scan_unbacked_memory(
-            identity.pid,
-            identity.start_epoch_s,
-            modules,
-        ) {
-            Ok(regions) => data.unbacked_regions = regions,
-            Err(error) => data.unbacked_error = Some(format!("{error}")),
-        }
-    }
-
-    // ---- Anti-cheat detections that do not need the module list ----
-
-    // Debugger detection across all available signals.
-    data.debugger_info = Some(tm_platform::win::process_influences::detect_debugger(
-        identity.pid,
-        identity.start_epoch_s,
-        threads.as_ref().map(|t| t.threads.as_slice()),
-    ));
-
-    // Overlay window scanner: topmost+layered/transparent windows overlapping
-    // the target's windows. Session-wide EnumWindows; no handle needed.
-    data.overlay_windows = tm_platform::win::process_influences::scan_overlay_windows(identity.pid);
-
-    // Parent process info and mitigation policies from the security query.
-    match actions.process_security_info_checked(identity.pid, identity.start_epoch_s) {
-        Ok(security) => {
-            if let Some(parent) = security.parent {
-                data.parent_info = Some(InfluenceParentInfo {
-                    pid: parent.pid,
-                    name: parent.name.unwrap_or_default(),
-                    path: parent.path,
-                    priority_class: None,
-                    has_child_priority_policy: false,
-                });
-            }
-            // Flatten the mitigation policies into display strings. None means
-            // Windows did not expose that policy for this process.
-            let policies = [
-                ("DEP", security.dep.map(|v| format!("{v:#x}"))),
-                ("ASLR", security.aslr.map(|v| format!("{v:#x}"))),
-                (
-                    "DynamicCode",
-                    security.dynamic_code.map(|v| format!("{v:#x}")),
-                ),
-                (
-                    "CFG",
-                    security.control_flow_guard.map(|v| format!("{v:#x}")),
-                ),
-                ("Signature", security.signature.map(|v| format!("{v:#x}"))),
-                ("ImageLoad", security.image_load.map(|v| format!("{v:#x}"))),
-                (
-                    "ChildProcess",
-                    security.child_process.map(|v| format!("{v:#x}")),
-                ),
-                (
-                    "ShadowStack",
-                    security.user_shadow_stack.map(|v| format!("{v:#x}")),
-                ),
-                ("SEHOP", security.sehop.map(|v| format!("{v:#x}"))),
-                (
-                    "PayloadRestriction",
-                    security.payload_restriction.map(|v| format!("{v:#x}")),
-                ),
-            ];
-            for (name, value) in policies {
-                if let Some(value) = value {
-                    data.mitigation_policies.push(format!("{name}: {value}"));
+            match provenance {
+                ModuleProvenance::InjectedOrExternal { reasons } => {
+                    foreign.push(InjectedModuleInfo {
+                        name: module.name,
+                        path: module.path,
+                        base_address: module.base_address,
+                        size_bytes: module.size_bytes,
+                        reasons,
+                        signed: matches!(
+                            signature,
+                            SignatureStatus::Microsoft | SignatureStatus::Signed
+                        ),
+                    });
+                }
+                _ => {
+                    own_modules.insert(module.path.to_lowercase());
                 }
             }
         }
-        Err(error) => {
-            data.security_error = Some(format!("{error}"));
+        foreign
+    });
+
+    Facts {
+        jit: modules
+            .as_ref()
+            .ok()
+            .and_then(|modules| probes::jit_runtime(modules, &exe_path)),
+        parent: actions
+            .process_security_info_checked(pid, start)
+            .ok()
+            .and_then(|security| security.parent)
+            .map(|parent| InfluenceParentInfo {
+                pid: parent.pid,
+                name: parent.name.unwrap_or_default(),
+                path: parent.path,
+            }),
+        own_modules,
+        modules: foreign,
+        memory,
+        threads: thread_starts,
+        debugger: text(checks::detect_debugger(pid, start)),
+        breakpoints: threads
+            .as_ref()
+            .map(|threads| checks::hardware_breakpoints(threads))
+            .map_err(Clone::clone),
+        patches: listed
+            .clone()
+            .and_then(|modules| text(probes::scan_code_patches(pid, start, &modules))),
+        handles: text(probes::audit_process_handles(pid, start)),
+        overlays: text(checks::scan_overlay_windows(pid)),
+        vulkan: listed.and_then(|modules| vulkan_layers(wow64, &modules)),
+        environment: text(probes::loader_environment(pid, start)),
+        ifeo,
+        appinit,
+        appcert: text(checks::read_appcert_dlls()),
+        silent_exit: text(checks::read_silent_process_exit(name)),
+        compat: known_path().and_then(|()| text(checks::read_appcompat_layers(&exe_text))),
+        exe_path: exe_text,
+    }
+}
+
+/// The checks that compare addresses with the module list, and the list they
+/// used. A DLL can load or unload between the two reads and then look like
+/// hidden code, so a suspicious answer is asked for once more with a fresh list.
+#[cfg(target_os = "windows")]
+fn scan_memory(
+    actions: &dyn PlatformActions,
+    identity: &ProcessIdentity,
+    modules: Check<Vec<ProcessModule>>,
+    threads: Result<&Vec<ProcessThread>, &String>,
+) -> (
+    Check<MemoryScan>,
+    Check<ThreadStarts>,
+    Check<Vec<ProcessModule>>,
+) {
+    let (pid, start) = (identity.pid, identity.start_epoch_s);
+    let scan = |modules: &Check<Vec<ProcessModule>>| {
+        let modules = modules
+            .as_ref()
+            .map_err(|error| i18n::trf(K::InfluencesModulesUnavailable, &[error]))?;
+        let memory = text(checks::scan_unbacked_memory(pid, start, modules)).map(|mut scan| {
+            // Windows maps its own files without loading them, for resources.
+            scan.unlisted_images.retain(|image| {
+                image
+                    .path
+                    .as_deref()
+                    .is_none_or(|path| verify_file_signature(path) != SignatureStatus::Microsoft)
+            });
+            scan
+        });
+        Ok::<_, String>((memory, thread_starts(threads, modules)))
+    };
+    let answer = |result: Result<(Check<MemoryScan>, Check<ThreadStarts>), String>| match result {
+        Ok(answer) => answer,
+        Err(error) => (Err(error.clone()), Err(error)),
+    };
+    let (memory, starts) = answer(scan(&modules));
+    let suspicious = memory.as_ref().is_ok_and(|scan| {
+        !scan.unlisted_images.is_empty()
+            || scan
+                .regions
+                .iter()
+                .any(|region| region.has_pe_header || region.inside_module.is_some())
+    }) || starts
+        .as_ref()
+        .is_ok_and(|starts| !starts.outside.is_empty());
+    if !suspicious {
+        return (memory, starts, modules);
+    }
+    let fresh = text(actions.list_process_modules(pid, start));
+    if fresh.is_err() {
+        return (memory, starts, modules);
+    }
+    let (memory, starts) = answer(scan(&fresh));
+    (memory, starts, fresh)
+}
+
+#[cfg(target_os = "windows")]
+fn thread_starts(
+    threads: Result<&Vec<ProcessThread>, &String>,
+    modules: &[ProcessModule],
+) -> Check<ThreadStarts> {
+    let threads = threads.map_err(Clone::clone)?;
+    Ok(ThreadStarts {
+        outside: checks::find_invalid_thread_starts(threads, modules),
+        unknown: threads
+            .iter()
+            .filter(|thread| thread.start_address.is_none())
+            .count(),
+    })
+}
+
+/// Threads that start in `module`. Zero is only known when every start address
+/// is.
+#[cfg(target_os = "windows")]
+fn origin_threads(module: &ProcessModule, threads: Option<&[ProcessThread]>) -> usize {
+    let Some(threads) = threads else {
+        return checks::ORIGIN_THREADS_UNKNOWN;
+    };
+    let count = threads
+        .iter()
+        .filter_map(|thread| thread.start_address)
+        .filter(|start| {
+            *start >= module.base_address && start - module.base_address < module.size_bytes
+        })
+        .count();
+    if count == 0 && threads.iter().any(|thread| thread.start_address.is_none()) {
+        checks::ORIGIN_THREADS_UNKNOWN
+    } else {
+        count
+    }
+}
+
+/// The registered layers that this process has loaded. Without the Vulkan
+/// loader there are none, whatever is registered.
+#[cfg(target_os = "windows")]
+fn vulkan_layers(wow64: bool, modules: &[ProcessModule]) -> Check<VulkanFacts> {
+    let has = |name: &str| {
+        modules
+            .iter()
+            .any(|module| module.name.eq_ignore_ascii_case(name))
+    };
+    if !has("vulkan-1.dll") {
+        return Ok(VulkanFacts::default());
+    }
+    let (layers, unreadable) = text(probes::vulkan_implicit_layers(wow64))?;
+    Ok(VulkanFacts {
+        loaded: layers
+            .into_iter()
+            .filter(|layer| {
+                Path::new(&layer.library)
+                    .file_name()
+                    .is_some_and(|file| has(&file.to_string_lossy()))
+            })
+            .collect(),
+        unreadable,
+    })
+}
+
+// ------------------------------------------------------------------- drawing
+
+#[cfg(not(target_os = "windows"))]
+pub fn show(
+    _: &mut TaskManApp,
+    ui: &mut egui::Ui,
+    _: &mut State,
+    _: &theme::Palette,
+) -> Option<Jump> {
+    ui.label(i18n::tr(K::ModulesReadOnly));
+    None
+}
+
+/// Returns where the user asked to go.
+#[cfg(target_os = "windows")]
+pub fn show(
+    app: &mut TaskManApp,
+    ui: &mut egui::Ui,
+    state: &mut State,
+    pal: &theme::Palette,
+) -> Option<Jump> {
+    let page = match &state.page {
+        None => {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(i18n::tr(K::InfluencesCollecting));
+            });
+            return None;
         }
-    }
-
-    Ok(data)
-}
-
-/// Short i18n label for one influence reason.
-#[cfg(target_os = "windows")]
-fn reason_label(reason: &InfluenceReason) -> &'static str {
-    match reason {
-        InfluenceReason::AppInitDLL => i18n::tr(K::ReasonAppInitDLL),
-        InfluenceReason::IFEOVerifierDll => i18n::tr(K::ReasonIFEOVerifierDll),
-        InfluenceReason::ExternalDirectory => i18n::tr(K::ReasonExternalDirectory),
-        InfluenceReason::Unsigned => i18n::tr(K::ReasonUnsigned),
-        InfluenceReason::NoOriginThreads => i18n::tr(K::ReasonNoOriginThreads),
-        InfluenceReason::KnownSuspiciousPath => i18n::tr(K::ReasonKnownSuspiciousPath),
-        InfluenceReason::ProxyDllSideload => i18n::tr(K::ReasonProxyDllSideload),
-        InfluenceReason::NonMicrosoftSystemDll => i18n::tr(K::ReasonNonMicrosoftSystemDll),
-    }
-}
-
-pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui, state: &mut State, pal: &theme::Palette) {
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = (app, state, pal);
-        ui.label(i18n::tr(K::ModulesReadOnly));
-        return;
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let _ = app;
-        show_windows(ui, state, pal);
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn show_windows(ui: &mut egui::Ui, state: &mut State, pal: &theme::Palette) {
-    // The layout stays stable across loading, error, and loaded states: every
-    // section header is always rendered, with a placeholder in the body while
-    // data is unavailable. This prevents the tab from collapsing to a single
-    // spinner line during the first poll.
-    let data: Option<&InfluencesData> = match &state.data {
-        None => None,
         Some(Err(error)) => {
             ui.colored_label(pal.heat_high, error);
-            ui.add_space(4.0);
-            None
+            return None;
         }
-        Some(Ok(data)) => Some(data),
+        Some(Ok(page)) => page,
     };
     if let Some(error) = state.stale.as_deref() {
         ui.label(egui::RichText::new(error).small().color(pal.heat_high));
     }
+    let report = &page.report;
+    let mut action = None;
 
-    /// Render a spinner + label placeholder for a section whose data is still
-    /// being gathered.
-    fn loading_placeholder(ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.spinner();
-            ui.label(egui::RichText::new(i18n::tr(K::GatheringData)).small());
+    verdict(app, ui, page, pal);
+    for (severity, heading) in GROUPS {
+        let findings: Vec<&Finding> = report
+            .findings
+            .iter()
+            .filter(|finding| finding.severity == severity)
+            .collect();
+        if findings.is_empty() {
+            continue;
+        }
+        let title = format!("{} ({})", i18n::tr(heading), findings.len());
+        ui.add_space(8.0);
+        let mut body = |ui: &mut egui::Ui| {
+            for finding in &findings {
+                show_finding(ui, finding, pal, &mut action);
+            }
+        };
+        if severity == Severity::Info {
+            group(ui, "info", &title, pal.text, body);
+        } else {
+            ui.label(egui::RichText::new(title).strong());
+            body(ui);
+        }
+    }
+    if !report.limited.is_empty() {
+        ui.add_space(8.0);
+        let title = format!(
+            "{} ({})",
+            i18n::tr(K::InfluencesGroupLimited),
+            report.limited.len()
+        );
+        group(ui, "limited", &title, pal.warn_orange, |ui| {
+            if app.is_elevated == Some(false) {
+                ui.label(egui::RichText::new(i18n::tr(K::InfluencesAdminHint)).color(pal.text_dim));
+            }
+            for (check, why) in &report.limited {
+                value(ui, check, why, pal);
+            }
         });
     }
-
-    // ---- Section 1: Externally loaded / injected modules ----
-    ui.label(
-        egui::RichText::new(i18n::tr(K::InfluencesInjectedModules))
-            .strong()
-            .color(pal.injected_text),
-    );
-    ui.add_space(2.0);
-    match data {
-        None => loading_placeholder(ui),
-        Some(data) => {
-            if let Some(error) = &data.modules_error {
-                ui.label(
-                    egui::RichText::new(i18n::trf(K::InfluencesModulesUnavailable, &[error]))
-                        .small()
-                        .color(pal.heat_high),
-                );
-            } else if data.injected_modules.is_empty() {
-                ui.label(
-                    egui::RichText::new(i18n::tr(K::InfluencesNoInjected))
-                        .small()
-                        .color(pal.text_dim),
-                );
-            } else {
-                for module in &data.injected_modules {
-                    ui.horizontal(|ui| {
-                        // Purple accent bar matching the Modules page.
-                        let (rect, _) = ui.allocate_exact_size(
-                            egui::vec2(3.0, ui.text_style_height(&egui::TextStyle::Body)),
-                            egui::Sense::hover(),
-                        );
-                        ui.painter_at(rect)
-                            .rect_filled(rect, 1.5, pal.injected_text);
-                        ui.label(&module.name);
-                        let reasons: Vec<&str> = module.reasons.iter().map(reason_label).collect();
-                        ui.label(
-                            egui::RichText::new(reasons.join(" + "))
-                                .small()
-                                .color(pal.injected_text),
-                        );
-                    });
-                    ui.label(
-                        egui::RichText::new(&module.path)
-                            .small()
-                            .color(pal.text_dim),
-                    );
-                    ui.add_space(2.0);
-                }
+    if !report.clean.is_empty() {
+        ui.add_space(8.0);
+        let title = format!(
+            "{} ({})",
+            i18n::tr(K::InfluencesGroupClean),
+            report.clean.len()
+        );
+        group(ui, "clean", &title, pal.text, |ui| {
+            for check in &report.clean {
+                ui.label(*check);
             }
+        });
+    }
+    if let Some(parent) = &page.parent {
+        ui.add_space(10.0);
+        ui.separator();
+        let mut row = Row {
+            label: i18n::tr(K::InfluencesStartedBy).to_string(),
+            value: format!("{} (PID {})", parent.name, parent.pid),
+            actions: vec![Action::ShowProcess {
+                pid: parent.pid,
+                name: parent.name.clone(),
+            }],
+        };
+        if let Some(path) = &parent.path {
+            row.actions.push(Action::OpenLocation(path.clone()));
+        }
+        show_row(ui, &row, pal, &mut action);
+    }
+
+    match action? {
+        Action::ShowModule(base) => Some(Jump::Module(base)),
+        Action::ShowProcess { pid, name } => {
+            let identity = running(app, pid, &name);
+            if identity.is_none() {
+                app.shared.toast(i18n::tr(K::ProcessExited));
+            }
+            identity.map(Jump::Process)
+        }
+        Action::OpenLocation(path) => {
+            let actions = app.actions.clone();
+            app.run_shell_action(ui.ctx(), move || actions.open_file_location(&path));
+            None
         }
     }
-    ui.add_space(8.0);
-    ui.separator();
-    ui.add_space(4.0);
+}
 
-    // ---- Section 2: Registry & OS hooks ----
-    ui.label(egui::RichText::new(i18n::tr(K::InfluencesRegistryHooks)).strong());
-    ui.add_space(2.0);
+/// The process `pid`, if it still is the program that was found.
+#[cfg(target_os = "windows")]
+fn running(app: &TaskManApp, pid: u32, name: &str) -> Option<ProcessIdentity> {
+    let snapshot = app.latest_snapshot()?;
+    let process = snapshot.process(pid)?;
+    (!process.synthetic && (name.is_empty() || process.name.eq_ignore_ascii_case(name))).then(
+        || ProcessIdentity {
+            pid,
+            start_epoch_s: process.creation_identity(),
+        },
+    )
+}
 
-    match data {
-        None => loading_placeholder(ui),
-        Some(data) => {
-            // IFEO entry.
-            if let Some(ifeo) = &data.ifeo_entry {
-                ui.label(egui::RichText::new("IFEO:").small().strong());
-                if let Some(debugger) = &ifeo.debugger {
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(i18n::tr(K::InfluencesIfEoDebugger)).small());
-                        ui.label(
-                            egui::RichText::new(debugger)
-                                .small()
-                                .color(pal.injected_text),
-                        );
-                    });
-                }
-                if let Some(flag) = ifeo.global_flag {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new(i18n::tr(K::InfluencesIfEoGlobalFlag)).small(),
-                        );
-                        ui.label(egui::RichText::new(format!("{flag:#x}")).small());
-                    });
-                }
-                if let Some(dlls) = &ifeo.verifier_dlls {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new(i18n::tr(K::InfluencesIfEoVerifierDlls)).small(),
-                        );
-                        ui.label(egui::RichText::new(dlls).small().color(pal.injected_text));
-                    });
-                }
-                if let Some(options) = &ifeo.mitigation_options {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new(i18n::tr(K::InfluencesIfEoMitigation)).small(),
-                        );
-                        ui.label(egui::RichText::new(options).small());
-                    });
-                }
-            } else {
-                ui.label(
-                    egui::RichText::new(i18n::tr(K::InfluencesNoIfEo))
-                        .small()
-                        .color(pal.text_dim),
-                );
-            }
-            ui.add_space(4.0);
-
-            // AppInit DLLs.
-            if data.appinit_dlls.is_empty() {
-                ui.label(
-                    egui::RichText::new(i18n::tr(K::InfluencesNoAppInit))
-                        .small()
-                        .color(pal.text_dim),
-                );
-            } else {
-                ui.label(egui::RichText::new(i18n::tr(K::InfluencesAppInitDlls)).small());
-                for dll in &data.appinit_dlls {
-                    ui.label(
-                        egui::RichText::new(format!("  • {dll}"))
-                            .small()
-                            .color(pal.injected_text),
-                    );
-                }
-            }
-            ui.add_space(4.0);
-
-            // AppCertDlls: DLLs that load into every process.
-            if data.appcert_dlls.is_empty() {
-                ui.label(
-                    egui::RichText::new(i18n::tr(K::InfluencesNoAppCertDlls))
-                        .small()
-                        .color(pal.text_dim),
-                );
-            } else {
-                ui.label(egui::RichText::new(i18n::tr(K::InfluencesAppCertDlls)).small());
-                for dll in &data.appcert_dlls {
-                    ui.label(
-                        egui::RichText::new(format!("  • {dll}"))
-                            .small()
-                            .color(pal.injected_text),
-                    );
-                }
-            }
-            ui.add_space(4.0);
-
-            // SilentProcessExit entry for this executable.
-            if let Some(spe) = &data.silent_process_exit {
-                ui.label(
-                    egui::RichText::new(i18n::tr(K::InfluencesSilentProcessExit))
-                        .small()
-                        .strong(),
-                );
-                if let Some(mode) = spe.reporting_mode {
-                    ui.label(
-                        egui::RichText::new(i18n::trf(
-                            K::InfluencesSilentProcessExitReportingMode,
-                            &[&format!("{mode:#x}")],
-                        ))
-                        .small(),
-                    );
-                }
-                if let Some(monitor) = &spe.monitor_process {
-                    ui.label(
-                        egui::RichText::new(i18n::trf(
-                            K::InfluencesSilentProcessExitMonitor,
-                            &[monitor],
-                        ))
-                        .small()
-                        .color(pal.injected_text),
-                    );
-                }
-                if let Some(folder) = &spe.local_dump_folder {
-                    ui.label(
-                        egui::RichText::new(i18n::trf(
-                            K::InfluencesSilentProcessExitDumpFolder,
-                            &[folder],
-                        ))
-                        .small(),
-                    );
-                }
-                if let Some(dump_type) = spe.dump_type {
-                    ui.label(
-                        egui::RichText::new(i18n::trf(
-                            K::InfluencesSilentProcessExitDumpType,
-                            &[&format!("{dump_type:#x}")],
-                        ))
-                        .small(),
-                    );
-                }
-            } else {
-                ui.label(
-                    egui::RichText::new(i18n::tr(K::InfluencesNoSilentProcessExit))
-                        .small()
-                        .color(pal.text_dim),
-                );
-            }
-            ui.add_space(4.0);
-
-            // AppCompatFlags Layers shim flags.
-            if data.appcompat_layers.is_empty() {
-                ui.label(
-                    egui::RichText::new(i18n::tr(K::InfluencesNoAppCompatLayers))
-                        .small()
-                        .color(pal.text_dim),
-                );
-            } else {
-                ui.label(egui::RichText::new(i18n::tr(K::InfluencesAppCompatLayers)).small());
-                for layer in &data.appcompat_layers {
-                    let hive = if layer.per_user {
-                        i18n::tr(K::InfluencesAppCompatHiveUser)
-                    } else {
-                        i18n::tr(K::InfluencesAppCompatHiveMachine)
-                    };
-                    ui.label(
-                        egui::RichText::new(format!("  • {} ({hive})", layer.flags))
-                            .small()
-                            .color(pal.injected_text),
-                    );
-                }
-            }
-        }
+#[cfg(target_os = "windows")]
+fn severity_color(severity: Severity, pal: &theme::Palette) -> egui::Color32 {
+    match severity {
+        Severity::High => pal.heat_high,
+        Severity::Review => pal.warn_orange,
+        Severity::Info => pal.accent,
     }
-    ui.add_space(8.0);
-    ui.separator();
-    ui.add_space(4.0);
+}
 
-    // ---- Section 3: Parent process ----
-    ui.label(egui::RichText::new(i18n::tr(K::InfluencesParentProcess)).strong());
-    ui.add_space(2.0);
-    match data {
-        None => loading_placeholder(ui),
-        Some(data) => {
-            if let Some(parent) = &data.parent_info {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(format!("{} (PID {})", parent.name, parent.pid))
-                            .small(),
-                    );
-                    if let Some(path) = &parent.path {
-                        ui.label(egui::RichText::new(path).small().color(pal.text_dim));
-                    }
-                });
-            } else if let Some(error) = &data.security_error {
+/// The answer to "is something wrong?", before any detail.
+#[cfg(target_os = "windows")]
+fn verdict(app: &TaskManApp, ui: &mut egui::Ui, page: &Page, pal: &theme::Palette) {
+    let report = &page.report;
+    let color = match report.worst() {
+        Some(severity @ (Severity::High | Severity::Review)) => severity_color(severity, pal),
+        _ if !report.limited.is_empty() => pal.text_dim,
+        _ => pal.ok_green,
+    };
+    card(ui, color, pal, |ui| {
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
                 ui.label(
-                    egui::RichText::new(i18n::trf(K::InfluencesSecurityUnavailable, &[error]))
-                        .small()
-                        .color(pal.heat_high),
+                    egui::RichText::new(report.verdict()).font(theme::font_semibold_in(ui, 15.0)),
                 );
-            } else {
-                ui.label(egui::RichText::new("—").small().color(pal.text_dim));
-            }
-        }
-    }
-    ui.add_space(8.0);
-    ui.separator();
-    ui.add_space(4.0);
-
-    // ---- Section 4: Environment & mitigations ----
-    ui.label(egui::RichText::new(i18n::tr(K::InfluencesEnvironment)).strong());
-    ui.add_space(2.0);
-    match data {
-        None => loading_placeholder(ui),
-        Some(data) => {
-            if let Some(error) = &data.security_error {
-                ui.label(
-                    egui::RichText::new(i18n::trf(K::InfluencesSecurityUnavailable, &[error]))
-                        .small()
-                        .color(pal.heat_high),
-                );
-            } else if data.mitigation_policies.is_empty() {
-                ui.label(egui::RichText::new("—").small().color(pal.text_dim));
-            } else {
-                ui.label(egui::RichText::new(i18n::tr(K::InfluencesMitigationPolicies)).small());
-                for policy in &data.mitigation_policies {
-                    ui.label(egui::RichText::new(format!("  • {policy}")).small());
-                }
-            }
-        }
-    }
-    ui.add_space(8.0);
-    ui.separator();
-    ui.add_space(4.0);
-
-    // ---- Section 5: Debugger ----
-    ui.label(
-        egui::RichText::new(i18n::tr(K::InfluencesDebugger))
-            .strong()
-            .color(pal.injected_text),
-    );
-    ui.add_space(2.0);
-    match data {
-        None => loading_placeholder(ui),
-        Some(data) => {
-            match &data.debugger_info {
-                None => {
-                    ui.label(egui::RichText::new("—").small().color(pal.text_dim));
-                }
-                Some(info) => {
-                    if let Some(error) = &info.error {
-                        ui.label(
-                            egui::RichText::new(i18n::trf(
-                                K::InfluencesDebuggerUnavailable,
-                                &[error],
-                            ))
-                            .small()
-                            .color(pal.heat_high),
-                        );
-                    } else if info.any_detected() {
-                        // List each signal that fired.
-                        let mut signals: Vec<String> = Vec::new();
-                        if info.check_remote_present == Some(true) {
-                            signals
-                                .push(i18n::tr(K::InfluencesDebuggerSignalCheckRemote).to_string());
-                        }
-                        if info.debug_port == Some(true) {
-                            signals
-                                .push(i18n::tr(K::InfluencesDebuggerSignalDebugPort).to_string());
-                        }
-                        if info.debug_object == Some(true) {
-                            signals
-                                .push(i18n::tr(K::InfluencesDebuggerSignalDebugObject).to_string());
-                        }
-                        if info.debug_flags == Some(0) {
-                            signals
-                                .push(i18n::tr(K::InfluencesDebuggerSignalDebugFlags).to_string());
-                        }
-                        if info.peb_being_debugged == Some(true) {
-                            signals.push(i18n::tr(K::InfluencesDebuggerSignalPeb).to_string());
-                        }
-                        if info.peb_nt_global_flag.is_some_and(|f| f & 0x70 != 0) {
-                            signals.push(format!(
-                                "{} ({:#x})",
-                                i18n::tr(K::InfluencesDebuggerSignalNtGlobalFlag),
-                                info.peb_nt_global_flag.unwrap_or(0)
-                            ));
-                        }
-                        ui.label(
-                            egui::RichText::new(i18n::trf(
-                                K::InfluencesDebuggerAttached,
-                                &[&signals.join(", ")],
-                            ))
-                            .small()
-                            .color(pal.heat_high),
-                        );
-                        if !info.hardware_breakpoint_threads.is_empty() {
-                            let tids: Vec<String> = info
-                                .hardware_breakpoint_threads
-                                .iter()
-                                .map(|tid| tid.to_string())
-                                .collect();
-                            ui.label(
-                                egui::RichText::new(i18n::trf(
-                                    K::InfluencesDebuggerHwBreakpoints,
-                                    &[&tids.join(", ")],
-                                ))
-                                .small()
-                                .color(pal.heat_high),
-                            );
-                        }
-                    } else {
-                        ui.label(
-                            egui::RichText::new(i18n::tr(K::InfluencesDebuggerNotAttached))
-                                .small()
-                                .color(pal.text_dim),
-                        );
-                    }
-                }
-            }
-        }
-    }
-    ui.add_space(8.0);
-    ui.separator();
-    ui.add_space(4.0);
-
-    // ---- Section 6: Overlay Windows ----
-    ui.label(egui::RichText::new(i18n::tr(K::InfluencesOverlayWindows)).strong());
-    ui.add_space(2.0);
-    match data {
-        None => loading_placeholder(ui),
-        Some(data) => {
-            if data.overlay_windows.is_empty() {
-                ui.label(
-                    egui::RichText::new(i18n::tr(K::InfluencesNoOverlayWindows))
-                        .small()
-                        .color(pal.text_dim),
-                );
-            } else {
-                for overlay in &data.overlay_windows {
-                    ui.horizontal(|ui| {
-                        let (rect, _) = ui.allocate_exact_size(
-                            egui::vec2(3.0, ui.text_style_height(&egui::TextStyle::Body)),
-                            egui::Sense::hover(),
-                        );
-                        ui.painter_at(rect)
-                            .rect_filled(rect, 1.5, pal.injected_text);
-                        let title = if overlay.title.is_empty() {
-                            "(no title)".to_string()
-                        } else {
-                            overlay.title.clone()
-                        };
-                        ui.label(egui::RichText::new(title).small());
-                        ui.label(
-                            egui::RichText::new(i18n::trf(
-                                K::InfluencesOverlayOwner,
-                                &[&overlay.owner_name, &overlay.owner_pid.to_string()],
-                            ))
-                            .small()
-                            .color(pal.injected_text),
-                        );
-                    });
-                    ui.add_space(2.0);
-                }
-            }
-        }
-    }
-    ui.add_space(8.0);
-    ui.separator();
-    ui.add_space(4.0);
-
-    // ---- Section 7: Thread Start Validation ----
-    ui.label(egui::RichText::new(i18n::tr(K::InfluencesThreadStartValidation)).strong());
-    ui.add_space(2.0);
-    match data {
-        None => loading_placeholder(ui),
-        Some(data) => {
-            if !data.thread_starts_available {
-                ui.label(
-                    egui::RichText::new(i18n::tr(K::InfluencesThreadStartsUnavailable))
-                        .small()
-                        .color(pal.heat_high),
-                );
-            } else if data.thread_start_issues.is_empty() {
-                ui.label(
-                    egui::RichText::new(i18n::tr(K::InfluencesNoInvalidThreadStarts))
-                        .small()
-                        .color(pal.text_dim),
-                );
-            } else {
-                for issue in &data.thread_start_issues {
-                    ui.label(
-                        egui::RichText::new(i18n::trf(
-                            K::InfluencesThreadStartIssue,
-                            &[
-                                &issue.tid.to_string(),
-                                &format!("{:#x}", issue.start_address),
-                            ],
-                        ))
-                        .small()
-                        .color(pal.heat_high),
-                    );
-                }
-            }
-        }
-    }
-    ui.add_space(8.0);
-    ui.separator();
-    ui.add_space(4.0);
-
-    // ---- Section 8: Unbacked Memory ----
-    ui.label(egui::RichText::new(i18n::tr(K::InfluencesUnbackedMemory)).strong());
-    ui.add_space(2.0);
-    match data {
-        None => loading_placeholder(ui),
-        Some(data) => {
-            if let Some(error) = &data.unbacked_error {
                 ui.label(
                     egui::RichText::new(i18n::trf(
-                        K::InfluencesUnbackedMemoryUnavailable,
-                        &[error],
+                        K::InfluencesVerdictCounts,
+                        &[
+                            &report.clean.len().to_string(),
+                            &report.limited.len().to_string(),
+                        ],
                     ))
                     .small()
-                    .color(pal.heat_high),
+                    .color(pal.text_dim),
                 );
-            } else if data.unbacked_regions.is_empty() {
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button(i18n::tr(K::InfluencesCopyReport)).clicked() {
+                    ui.ctx().copy_text(report.to_text(&page.process));
+                    app.shared.toast(i18n::tr(K::Copied));
+                }
+            });
+        });
+    });
+}
+
+/// A surface with a coloured edge on the left.
+#[cfg(target_os = "windows")]
+fn card(
+    ui: &mut egui::Ui,
+    color: egui::Color32,
+    pal: &theme::Palette,
+    content: impl FnOnce(&mut egui::Ui),
+) {
+    let shown = egui::Frame::new()
+        .fill(pal.card_bg)
+        .corner_radius(4.0)
+        .inner_margin(egui::Margin {
+            left: 14,
+            right: 10,
+            top: 8,
+            bottom: 8,
+        })
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            content(ui);
+        });
+    let mut edge = shown.response.rect;
+    edge.set_width(4.0);
+    ui.painter().rect_filled(edge, 2.0, color);
+}
+
+#[cfg(target_os = "windows")]
+fn group(
+    ui: &mut egui::Ui,
+    id: &str,
+    title: &str,
+    color: egui::Color32,
+    content: impl FnOnce(&mut egui::Ui),
+) {
+    egui::CollapsingHeader::new(egui::RichText::new(title).strong().color(color))
+        .id_salt(("influences", id))
+        .default_open(false)
+        .show(ui, content);
+}
+
+#[cfg(target_os = "windows")]
+fn show_finding(
+    ui: &mut egui::Ui,
+    finding: &Finding,
+    pal: &theme::Palette,
+    action: &mut Option<Action>,
+) {
+    ui.add_space(4.0);
+    ui.push_id(&finding.key, |ui| {
+        card(ui, severity_color(finding.severity, pal), pal, |ui| {
+            ui.add(egui::Label::new(egui::RichText::new(&finding.title).strong()).wrap());
+            ui.add(egui::Label::new(egui::RichText::new(finding.text).color(pal.text_dim)).wrap());
+            ui.add_space(2.0);
+            for (index, row) in finding.rows.iter().take(MAX_ROWS).enumerate() {
+                ui.push_id(index, |ui| show_row(ui, row, pal, action));
+            }
+            if let Some(more) = finding.rows.len().checked_sub(MAX_ROWS).filter(|n| *n > 0) {
                 ui.label(
-                    egui::RichText::new(i18n::tr(K::InfluencesNoUnbackedMemory))
-                        .small()
+                    egui::RichText::new(i18n::trf(K::InfluencesMore, &[&more.to_string()]))
                         .color(pal.text_dim),
                 );
-            } else {
-                for region in &data.unbacked_regions {
-                    let kind = if region.is_mapped {
-                        i18n::tr(K::InfluencesUnbackedMapped)
-                    } else {
-                        i18n::tr(K::InfluencesUnbackedPrivate)
-                    };
-                    let pe = if region.has_pe_header {
-                        i18n::tr(K::InfluencesUnbackedPeHeader)
-                    } else {
-                        ""
-                    };
-                    let end = region.base_address.saturating_add(region.size_bytes);
-                    ui.label(
-                        egui::RichText::new(i18n::trf(
-                            K::InfluencesUnbackedRegion,
-                            &[
-                                &format!("{:#x}", region.base_address),
-                                &format!("{:#x}", end),
-                                &region.size_bytes.to_string(),
-                                kind,
-                                pe,
-                            ],
-                        ))
-                        .small()
-                        .color(pal.heat_high),
-                    );
-                }
+            }
+        });
+    });
+}
+
+/// A value the keyboard cursor of the page can reach and copy.
+#[cfg(target_os = "windows")]
+fn value(ui: &mut egui::Ui, label: &str, text: &str, pal: &theme::Palette) {
+    ui.horizontal_wrapped(|ui| {
+        if !label.is_empty() {
+            ui.label(egui::RichText::new(format!("{label}:")).color(pal.text_dim));
+        }
+        let response = ui.add(egui::Label::new(text).wrap());
+        crate::tabs::details::keyboard_value(ui, &response, label, text);
+    });
+}
+
+#[cfg(target_os = "windows")]
+fn show_row(ui: &mut egui::Ui, row: &Row, pal: &theme::Palette, action: &mut Option<Action>) {
+    value(ui, &row.label, &row.value, pal);
+    if row.actions.is_empty() {
+        return;
+    }
+    ui.horizontal(|ui| {
+        for choice in &row.actions {
+            let label = i18n::tr(match choice {
+                Action::ShowModule(_) => K::InfluencesActionModule,
+                Action::ShowProcess { .. } => K::InfluencesActionProcess,
+                Action::OpenLocation(_) => K::OpenFileLocation,
+            });
+            if ui.small_button(label).clicked() {
+                *action = Some(choice.clone());
             }
         }
+    });
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod tests {
+    use super::*;
+
+    fn module(base: u64) -> ProcessModule {
+        ProcessModule {
+            name: "a.dll".into(),
+            path: r"C:\a.dll".into(),
+            base_address: base,
+            size_bytes: 0x100,
+        }
+    }
+
+    /// The whole pass over a real process: every check must come to an answer.
+    #[test]
+    fn a_pass_over_this_process_answers_every_check() {
+        let actions = tm_platform::win::create_actions();
+        let identity = ProcessIdentity {
+            pid: std::process::id(),
+            start_epoch_s: None,
+        };
+        let facts = collect(&actions, &identity, "test.exe", None);
+        assert!(!facts.exe_path.is_empty(), "taken from the module list");
+        let report = influence_report::build(&facts);
+        for (check, result) in [
+            ("modules", facts.modules.err()),
+            ("memory", facts.memory.err()),
+            ("debugger", facts.debugger.err()),
+            ("patches", facts.patches.err()),
+            ("environment", facts.environment.err()),
+        ] {
+            assert_eq!(result, None, "{check}");
+        }
+        assert!(
+            report
+                .findings
+                .iter()
+                .all(|finding| finding.severity != Severity::High),
+            "{:#?}",
+            report.findings
+        );
+    }
+
+    #[test]
+    fn a_refused_module_list_refuses_what_depends_on_it() {
+        let actions = tm_platform::win::create_actions();
+        let identity = ProcessIdentity {
+            pid: std::process::id(),
+            start_epoch_s: None,
+        };
+        let refused = Err("denied".to_string());
+        let (memory, starts, _) = scan_memory(&actions, &identity, refused, Ok(&Vec::new()));
+        assert!(memory.is_err_and(|error| error.contains("denied")));
+        assert!(starts.is_err());
+    }
+
+    #[test]
+    fn no_own_threads_needs_every_start_address() {
+        assert_eq!(
+            origin_threads(&module(0x1000), None),
+            checks::ORIGIN_THREADS_UNKNOWN
+        );
+        assert_eq!(origin_threads(&module(0x1000), Some(&[])), 0);
+    }
+
+    /// Draw one finding and hand the page these keys, one per frame.
+    fn press(keys: &[egui::Key]) -> Option<Action> {
+        let ctx = egui::Context::default();
+        let finding = Finding {
+            key: "module-1000".into(),
+            severity: Severity::Review,
+            title: "Foreign module".into(),
+            text: "What it means",
+            rows: vec![Row {
+                label: "Path".into(),
+                value: r"C:\a.dll".into(),
+                actions: vec![
+                    Action::ShowModule(0x1000),
+                    Action::OpenLocation(r"C:\a.dll".into()),
+                ],
+            }],
+        };
+        let mut action = None;
+        let idle = egui::RawInput::default();
+        let inputs = keys.iter().map(|key| egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: *key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        });
+        for input in std::iter::once(idle).chain(inputs) {
+            let output = ctx.run_ui(input, |ui| {
+                crate::tabs::details::begin_values(ui.ctx(), egui::Id::unique("influences-test"));
+                show_finding(ui, &finding, &theme::DARK, &mut action);
+            });
+            assert!(!output.shapes.is_empty());
+            output.drop_without_applying_deltas();
+        }
+        action
+    }
+
+    /// The evidence is the first Tab stop (Ctrl+C copies it), its buttons
+    /// follow.
+    #[test]
+    fn findings_work_from_the_keyboard() {
+        use egui::Key::{Enter, Tab};
+        assert_eq!(press(&[Tab, Tab, Enter]), Some(Action::ShowModule(0x1000)));
+        assert_eq!(
+            press(&[Tab, Tab, Tab, Enter]),
+            Some(Action::OpenLocation(r"C:\a.dll".into()))
+        );
+        assert_eq!(press(&[Tab, Enter]), None);
     }
 }

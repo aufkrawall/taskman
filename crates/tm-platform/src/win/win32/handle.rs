@@ -257,6 +257,7 @@ impl ModuleSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::Foundation::ERROR_BAD_LENGTH;
     use windows::Win32::System::Threading::{
         PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     };
@@ -268,8 +269,18 @@ mod tests {
         assert!(processes.iter().any(|entry| entry.th32ProcessID == pid));
         let threads = threads().expect("thread list");
         assert!(threads.iter().any(|entry| entry.th32OwnerProcessID == pid));
-        let modules = ModuleSnapshot::of(pid).and_then(|list| list.modules());
-        assert!(modules.is_ok_and(|modules| modules.len() > 1));
+        // Tests load DLLs on other threads meanwhile. Windows then answers
+        // ERROR_BAD_LENGTH and documents to ask again.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let modules = loop {
+            match ModuleSnapshot::of(pid).and_then(|list| list.modules()) {
+                Err(error)
+                    if error.code() == ERROR_BAD_LENGTH.to_hresult()
+                        && std::time::Instant::now() < deadline => {}
+                answer => break answer.expect("module list"),
+            }
+        };
+        assert!(modules.len() > 1);
     }
 
     #[test]

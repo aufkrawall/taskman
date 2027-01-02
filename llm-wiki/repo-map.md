@@ -180,6 +180,11 @@ platform boundary (`tm-core` ← `tm-platform` ← `tm-app` / `tm-service`), and
     cache; public API `verify_file_signature(path) -> SignatureStatus` and
     `is_local_path(path)`, shared by drivers and the autoruns scanner
     and process influence detection),
+    `process_influences.rs` (module provenance, IFEO/AppInit/AppCert/shims, debugger,
+    overlay windows, address space walk) and `influence_probes.rs` (process handle audit,
+    code patches, loader environment, Vulkan layers, known runtimes and products), both for
+    Process Properties → Influences; `tm-app/tabs/influence_report.rs` turns their facts into
+    findings and `tabs/influences.rs` collects and draws,
     `window_chrome.rs` (DWM caption colour / dark mode / backdrop / cloaking,
     `force_foreground` (never merges input queues; safe from any thread) and
     `force_foreground_attached` (`AttachThreadInput` with the foreground thread

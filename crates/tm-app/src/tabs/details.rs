@@ -5720,6 +5720,7 @@ pub fn process_properties_dialog(app: &mut TaskManApp, ctx: &egui::Context) {
     let mut open = true;
     let mut close_clicked = false;
     let mut service_jump = None;
+    let mut influence_jump: Option<crate::tabs::influences::Jump> = None;
     let was_confirming = dialog.modules.confirming();
     // A tab-through dialog (same contract as the settings dialog): Tab is NOT
     // consumed, so the tab strip, the footer buttons and the Close button are
@@ -5944,7 +5945,7 @@ pub fn process_properties_dialog(app: &mut TaskManApp, ctx: &egui::Context) {
                                     ui.label("—");
                                 }
                                 ProcessPropertiesTab::Influences => {
-                                    crate::tabs::influences::show(
+                                    influence_jump = crate::tabs::influences::show(
                                         app,
                                         ui,
                                         &mut dialog.influences,
@@ -6014,8 +6015,24 @@ pub fn process_properties_dialog(app: &mut TaskManApp, ctx: &egui::Context) {
         app.tab = crate::app::Tab::Services;
     }
 
+    let mut next_process = None;
+    match influence_jump {
+        #[cfg(target_os = "windows")]
+        Some(crate::tabs::influences::Jump::Module(base)) => {
+            dialog.modules.reveal(base);
+            dialog.tab = ProcessPropertiesTab::Modules;
+        }
+        #[cfg(target_os = "windows")]
+        Some(crate::tabs::influences::Jump::Process(identity)) => next_process = Some(identity),
+        None => {}
+    }
+
     if open && !close_clicked && !close_now && service_jump.is_none() {
-        app.proc_props = Some(dialog);
+        match next_process {
+            // The window stays; only the process it shows changes.
+            Some(identity) => open_process_properties(app, identity),
+            None => app.proc_props = Some(dialog),
+        }
     } else {
         ctx.data_mut(|d| {
             d.remove_temp::<std::sync::Arc<crate::app::ToastQueue>>(egui::Id::unique(

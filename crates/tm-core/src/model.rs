@@ -1600,8 +1600,10 @@ pub enum InfluenceReason {
     IFEOVerifierDll,
     /// Not in the application's directory tree or any expected system location.
     ExternalDirectory,
-    /// No valid Authenticode signature.
+    /// The file carries no Authenticode signature.
     Unsigned,
+    /// The signature is invalid, or could not be checked.
+    SignatureUnverified,
     /// Module starts no threads (classic injected hook/overlay DLL).
     NoOriginThreads,
     /// Resides in a temp directory, AppData, Public, or similar.
@@ -1617,10 +1619,7 @@ pub enum InfluenceReason {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ModuleProvenance {
     /// Externally injected or otherwise not attributable to the app or OS.
-    InjectedOrExternal {
-        reasons: Vec<InfluenceReason>,
-        source_process: Option<String>,
-    },
+    InjectedOrExternal { reasons: Vec<InfluenceReason> },
     /// In the target's executable directory or subtree, or same AppX package.
     AppOwned,
     /// Under %SystemRoot% (System32, SysWOW64, WinSxS, .NET GAC) and
@@ -1640,7 +1639,7 @@ impl ModuleProvenance {
     /// The reasons for an external classification, empty for owned modules.
     pub fn reasons(&self) -> &[InfluenceReason] {
         match self {
-            ModuleProvenance::InjectedOrExternal { reasons, .. } => reasons,
+            ModuleProvenance::InjectedOrExternal { reasons } => reasons,
             _ => &[],
         }
     }
@@ -1654,51 +1653,47 @@ pub struct InjectedModuleInfo {
     pub base_address: u64,
     pub size_bytes: u64,
     pub reasons: Vec<InfluenceReason>,
-    pub source_process: Option<String>,
+    /// Carries a valid signature, Microsoft's or another publisher's.
+    pub signed: bool,
 }
 
 /// One Image File Execution Options entry targeting an executable.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IfeoEntry {
     pub exe_name: String,
+    /// The full path the entry is limited to (`UseFilter`/`FilterFullPath`).
+    pub filter_path: Option<String>,
     pub debugger: Option<String>,
     pub global_flag: Option<u32>,
     pub verifier_dlls: Option<String>,
     pub mitigation_options: Option<String>,
 }
 
+/// The AppInit_DLLs configuration that applies to one process.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppInitConfig {
+    pub dlls: Vec<String>,
+    /// Windows ignores the list while Secure Boot is on.
+    pub disabled_by_secure_boot: bool,
+}
+
 /// Parent process metadata for the Influences page.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InfluenceParentInfo {
     pub pid: u32,
     pub name: String,
     pub path: Option<String>,
-    pub priority_class: Option<String>,
-    pub has_child_priority_policy: bool,
 }
 
-/// All external factors affecting a process, for the Influences page.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct ProcessInfluences {
-    pub injected_modules: Vec<InjectedModuleInfo>,
-    pub ifeo_entries: Vec<IfeoEntry>,
-    pub appinit_dlls: Vec<String>,
-    pub parent_info: Option<InfluenceParentInfo>,
-    pub mitigation_policies: Vec<String>,
-}
-
-/// Debugger attachment evidence for one process. Every field is `None` when
-/// the corresponding query was unavailable (access denied, protected process)
-/// — never a fabricated "not debugged".
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+/// Debugger attachment evidence for one process. A field is `None` when its
+/// query was refused — never a fabricated "not debugged".
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DebuggerInfo {
     /// `CheckRemoteDebuggerPresent` result.
     pub check_remote_present: Option<bool>,
-    /// `NtQueryInformationProcess(ProcessDebugPort)`: non-zero means a
-    /// user-mode debugger is attached.
+    /// `NtQueryInformationProcess(ProcessDebugPort)` is not zero.
     pub debug_port: Option<bool>,
-    /// `NtQueryInformationProcess(ProcessDebugObjectHandle)`: succeeds when a
-    /// kernel debug object exists.
+    /// The process has a debug object (`ProcessDebugObjectHandle`).
     pub debug_object: Option<bool>,
     /// `NtQueryInformationProcess(ProcessDebugFlags)`: 0 means being debugged.
     pub debug_flags: Option<u32>,
@@ -1706,72 +1701,173 @@ pub struct DebuggerInfo {
     pub peb_being_debugged: Option<bool>,
     /// PEB `NtGlobalFlag` (`0x70` = heap validation flags set by debuggers).
     pub peb_nt_global_flag: Option<u32>,
-    /// TIDs of threads with hardware breakpoints (DR0-DR3) set.
-    pub hardware_breakpoint_threads: Vec<u32>,
-    /// Why the process could not be queried at all.
-    pub error: Option<String>,
 }
 
 impl DebuggerInfo {
-    /// Whether any signal indicates an attached debugger.
-    pub fn any_detected(&self) -> bool {
+    /// The kernel says a debugger is attached right now.
+    pub fn attached(&self) -> bool {
         self.check_remote_present == Some(true)
             || self.debug_port == Some(true)
             || self.debug_object == Some(true)
             || self.debug_flags == Some(0)
-            || self.peb_being_debugged == Some(true)
+    }
+
+    /// Whether the kernel answered at least one attachment query.
+    pub fn attachment_known(&self) -> bool {
+        self.check_remote_present.is_some()
+            || self.debug_port.is_some()
+            || self.debug_object.is_some()
+            || self.debug_flags.is_some()
+    }
+
+    /// Marks in the process's own memory that a debugger leaves behind. The
+    /// process can change them, and GlobalFlag settings cause them too.
+    pub fn traces(&self) -> bool {
+        self.peb_being_debugged == Some(true)
             || self
                 .peb_nt_global_flag
                 .is_some_and(|flags| flags & 0x70 != 0)
-            || !self.hardware_breakpoint_threads.is_empty()
     }
+}
+
+/// Threads with an enabled hardware breakpoint (DR0-DR3).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HardwareBreakpoints {
+    pub threads: Vec<u32>,
+    /// Threads whose debug registers could not be read.
+    pub unreadable: usize,
 }
 
 /// One overlay window drawn on top of the target process's window: a
 /// topmost, layered or transparent top-level window whose rectangle overlaps
 /// the target's. Catches Discord/Steam/OBS overlays and external ESP cheat
 /// overlays that inject no DLL.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OverlayWindowInfo {
     pub title: String,
     pub owner_pid: u32,
     pub owner_name: String,
-    /// Raw `GWL_EXSTYLE` bits for display.
-    pub ex_style: u32,
+    /// Mouse clicks pass through to the window below.
+    pub click_through: bool,
+    /// How much of the target's window it covers, in percent.
+    pub coverage_pct: u8,
 }
 
-/// One thread whose start address lies outside every loaded module: a
-/// manual-map / shellcode signal.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// One thread whose start address lies outside every loaded module.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadStartIssue {
     pub tid: u32,
     pub start_address: u64,
 }
 
-/// One executable memory region not backed by any loaded module: a
-/// reflective-injection / manual-mapping signal.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// One executable memory region that no loaded module accounts for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnbackedRegionInfo {
     pub base_address: u64,
     pub size_bytes: u64,
-    /// Raw `PAGE_PROTECTION_FLAGS` bits.
-    pub protection: u32,
+    /// Writable and executable at once.
+    pub writable: bool,
     /// `MEM_MAPPED` (section injection) rather than `MEM_PRIVATE`.
     pub is_mapped: bool,
     /// Whether an MZ/PE header was found at the region base.
     pub has_pe_header: bool,
+    /// The module in whose address range the region lies: the memory that was
+    /// loaded from its file has been replaced.
+    pub inside_module: Option<String>,
 }
 
-/// DLLs listed under AppCertDlls: loaded into every process that calls
-/// CreateProcess/WinExec.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct AppCertDllsInfo {
-    pub dlls: Vec<String>,
+/// An executable image that is mapped but missing from the module list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnlistedImageInfo {
+    pub base_address: u64,
+    /// `None` when Windows did not name the file.
+    pub path: Option<String>,
 }
 
-/// SilentProcessExit registry entry for one executable: a persistence and
-/// injection vector when paired with IFEO `GlobalFlag & 0x200`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// What a walk over the address space found.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryScan {
+    pub regions: Vec<UnbackedRegionInfo>,
+    pub unlisted_images: Vec<UnlistedImageInfo>,
+    /// The walk stopped at its limit, so the lists are incomplete.
+    pub truncated: bool,
+}
+
+/// One place where the code of a system DLL differs from its file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodePatchInfo {
+    pub module: String,
+    pub address: u64,
+    /// Nearest exported function at or before the change, with the offset.
+    pub function: Option<(String, u32)>,
+    pub target: PatchTarget,
+}
+
+/// Where a patched piece of code jumps to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PatchTarget {
+    /// The change is not a jump this check can follow.
+    Unknown,
+    /// Into a loaded module, by path.
+    Module(String),
+    /// Into memory that belongs to no module.
+    Outside(u64),
+}
+
+/// Result of comparing system DLL code with the files it came from.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodePatchScan {
+    pub patches: Vec<CodePatchInfo>,
+    pub compared: usize,
+    /// DLLs that could not be compared, by name.
+    pub skipped: Vec<String>,
+    /// More changes were found than are listed.
+    pub truncated: bool,
+}
+
+/// Another process that holds a handle with memory or thread rights.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandleHolderInfo {
+    pub pid: u32,
+    pub name: String,
+    pub path: Option<String>,
+    /// Union of the access rights of all its handles to the target.
+    pub access: u32,
+}
+
+impl HandleHolderInfo {
+    /// `PROCESS_CREATE_THREAD | PROCESS_VM_OPERATION | PROCESS_VM_WRITE`.
+    const MODIFY: u32 = 0x0002 | 0x0008 | 0x0020;
+
+    /// The holder can change the target, not only read it.
+    pub fn can_modify(&self) -> bool {
+        self.access & Self::MODIFY != 0
+    }
+}
+
+/// Who holds handles to a process.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandleAudit {
+    /// Windows' own signed programs are left out.
+    pub holders: Vec<HandleHolderInfo>,
+    /// Processes whose handles could not be looked at.
+    pub unchecked: usize,
+}
+
+/// One registered Vulkan implicit layer: a DLL the Vulkan loader adds to every
+/// Vulkan program.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VulkanLayerInfo {
+    pub name: String,
+    pub description: String,
+    pub manifest: String,
+    /// Absolute path, or the bare name the manifest gives.
+    pub library: String,
+}
+
+/// SilentProcessExit registry entry for one executable. Windows acts on it
+/// only together with IFEO `GlobalFlag & 0x200`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SilentProcessExitInfo {
     pub exe_name: String,
     pub reporting_mode: Option<u32>,
@@ -1781,7 +1877,7 @@ pub struct SilentProcessExitInfo {
 }
 
 /// One AppCompatFlags Layers entry: shim flags applied to an executable.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppCompatLayerInfo {
     pub exe_path: String,
     pub flags: String,

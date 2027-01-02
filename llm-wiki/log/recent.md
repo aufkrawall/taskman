@@ -1,3 +1,11 @@
+## 2027-01-02 - Influences tab: findings instead of raw sections
+
+- Audit result: `trf` only knows `{}`, and four strings used `{:#x}`; a test now rejects format specs in any key.
+- Measured unelevated in a debug build on explorer, pwsh and Chromium processes: module list 1-7 ms, memory walk
+  2-15 ms, code compare 1-10 ms, handle audit 95-130 ms. First signature check of 354 modules: about 3 s, cached later.
+- Zero code patches, unlisted images or hidden PE headers on those processes, so these findings are not noisy there.
+- Not tested: a process with a real overlay hook, an elevated run, and the look of the new layout.
+
 ## 2027-01-02 - Every autorun entry switchable, more start locations
 
 - `autoruns_places.rs` is the one table for the scanner and the switch. A new registry place is one line there;

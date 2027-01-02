@@ -17,6 +17,7 @@
 //! * [`registry`]: registry values.
 //! * [`scm`]: service-manager handles and queries.
 //! * [`module`]: system DLLs, loaded from System32 only.
+//! * [`memory`]: regions, reads and image views of another process.
 //! * [`pipe`]: the server end of a named pipe, with time limits.
 //! * [`window`]: windows, messages, enumerations and event hooks.
 //! * [`gdi`]: bitmaps, icons and regions that free themselves.
@@ -37,6 +38,7 @@ pub mod file;
 pub mod gdi;
 pub mod handle;
 pub mod info;
+pub mod memory;
 pub mod module;
 pub mod pipe;
 pub mod registry;

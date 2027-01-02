@@ -93,11 +93,20 @@ pub fn tr_in(lang: Lang, key: K) -> &'static str {
 /// Translate and substitute each `{}` placeholder with the given arguments
 /// in order.
 pub fn trf(key: K, args: &[&str]) -> String {
-    let mut s = tr(key).to_string();
-    for a in args {
-        s = s.replacen("{}", a, 1);
+    fill(tr(key), args)
+}
+
+/// One pass over the template, so that an argument which itself contains `{}`
+/// (a window title, a path) is never taken for a placeholder.
+fn fill(template: &str, args: &[&str]) -> String {
+    let mut args = args.iter();
+    let mut parts = template.split("{}");
+    let mut text = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        text.push_str(args.next().copied().unwrap_or("{}"));
+        text.push_str(part);
     }
-    s
+    text
 }
 
 /// Declare every translatable string: `Key => ["deutsch", "english"]`.
@@ -443,67 +452,132 @@ keys! {
     ReasonIFEOVerifierDll => ["IFEO VerifierDll", "IFEO VerifierDll"],
     ReasonExternalDirectory => ["Externes Verzeichnis", "External directory"],
     ReasonUnsigned => ["Unsigniert", "Unsigned"],
+    ReasonSignatureUnverified => ["Signatur nicht bestätigt", "Signature not verified"],
     ReasonNoOriginThreads => ["Keine eigenen Threads", "No origin threads"],
     ReasonKnownSuspiciousPath => ["Verdächtiger Pfad", "Suspicious path"],
     ReasonProxyDllSideload => ["Proxy-DLL-Sideloading", "Proxy DLL sideload"],
     ReasonNonMicrosoftSystemDll => ["Nicht-Microsoft-DLL im Systemverzeichnis", "Non-Microsoft DLL in system directory"],
-    InfluencesInjectedModules => ["Extern geladene / injizierte Module", "Externally loaded / injected modules"],
-    InfluencesRegistryHooks => ["Registrierungs- und OS-Hooks für diesen Prozess", "Registry & OS hooks targeting this process"],
-    InfluencesParentProcess => ["Übergeordneter Prozess", "Parent process"],
-    InfluencesEnvironment => ["Umgebung & Schutzmaßnahmen", "Environment & mitigations"],
-    InfluencesIfEoDebugger => ["Debugger", "Debugger"],
-    InfluencesIfEoGlobalFlag => ["GlobalFlag", "GlobalFlag"],
-    InfluencesIfEoVerifierDlls => ["VerifierDlls", "VerifierDlls"],
-    InfluencesIfEoMitigation => ["MitigationOptions", "MitigationOptions"],
-    InfluencesAppInitDlls => ["AppInit-DLLs (laden in diesen Prozess)", "AppInit DLLs (load into this process)"],
-    InfluencesNoIfEo => ["Keine IFEO-Einträge für diese ausführbare Datei", "No IFEO entries for this executable"],
-    InfluencesNoAppInit => ["Keine AppInit-DLLs konfiguriert", "No AppInit DLLs configured"],
-    InfluencesNoInjected => ["Keine extern geladenen Module erkannt", "No externally loaded modules detected"],
+    InfluencesVerdictHigh => ["Deutliche Anzeichen für einen Eingriff: {}", "Strong signs of interference: {}"],
+    InfluencesVerdictReview => ["Prüfenswerte Einflüsse: {}", "Influences worth a look: {}"],
+    InfluencesVerdictInfo => ["Nichts Auffälliges, nur übliche Einflüsse: {}", "Nothing suspicious, only common influences: {}"],
+    InfluencesVerdictNone => ["Keine Einflüsse von außen gefunden", "No outside influences found"],
+    InfluencesVerdictLimited => ["Nichts gefunden, aber nicht alles war prüfbar", "Nothing found, but not everything could be checked"],
+    InfluencesVerdictCounts => ["Prüfungen ohne Befund: {} · unvollständig: {}", "Checks without findings: {} · incomplete: {}"],
+    InfluencesCollecting => ["Prozess wird untersucht …", "Examining the process …"],
+    InfluencesCopyReport => ["Bericht kopieren", "Copy report"],
+    InfluencesGroupHigh => ["Deutliche Anzeichen für einen Eingriff", "Strong signs of interference"],
+    InfluencesGroupReview => ["Prüfenswert", "Worth a look"],
+    InfluencesGroupInfo => ["Meist harmlos", "Usually harmless"],
+    InfluencesGroupLimited => ["Nicht vollständig geprüft", "Not fully checked"],
+    InfluencesGroupClean => ["Geprüft, kein Befund", "Checked, nothing found"],
+    InfluencesAdminHint => ["Mit Administratorrechten kann TaskMan mehr prüfen.", "With administrator rights TaskMan can check more."],
+    InfluencesStartedBy => ["Gestartet von", "Started by"],
+    InfluencesActionModule => ["In Module zeigen", "Show in Modules"],
+    InfluencesActionProcess => ["Prozess anzeigen", "Show process"],
+    InfluencesMore => ["… und {} weitere", "… and {} more"],
+    InfluencesLooksLike => ["vermutlich {}", "looks like {}"],
     InfluencesModulesUnavailable => ["Modulliste nicht verfügbar: {}", "Module list unavailable: {}"],
-    InfluencesSecurityUnavailable => ["Sicherheitsinformationen nicht verfügbar: {}", "Security information unavailable: {}"],
-    InfluencesParentPriority => ["Prioritätsklasse", "Priority class"],
-    InfluencesParentChildPolicy => ["Unterprozess-Prioritätsrichtlinie", "Child priority policy"],
-    InfluencesMitigationPolicies => ["Schutzrichtlinien (Mitigation Policies)", "Mitigation policies"],
-    InfluencesJumpToModule => ["Zum Modul springen", "Jump to module"],
-    // ---- Anti-cheat detections (Phase 2) ----
-    InfluencesDebugger => ["Debugger", "Debugger"],
-    InfluencesDebuggerAttached => ["Debugger erkannt: {}", "Debugger detected: {}"],
-    InfluencesDebuggerNotAttached => ["Kein Debugger erkannt", "No debugger detected"],
-    InfluencesDebuggerUnavailable => ["Debugger-Prüfung nicht verfügbar: {}", "Debugger check unavailable: {}"],
-    InfluencesDebuggerSignalCheckRemote => ["CheckRemoteDebuggerPresent", "CheckRemoteDebuggerPresent"],
-    InfluencesDebuggerSignalDebugPort => ["Debug-Port (ProcessDebugPort)", "Debug port (ProcessDebugPort)"],
-    InfluencesDebuggerSignalDebugObject => ["Debug-Objekt (ProcessDebugObjectHandle)", "Debug object (ProcessDebugObjectHandle)"],
-    InfluencesDebuggerSignalDebugFlags => ["Debug-Flags (ProcessDebugFlags)", "Debug flags (ProcessDebugFlags)"],
-    InfluencesDebuggerSignalPeb => ["PEB BeingDebugged", "PEB BeingDebugged"],
-    InfluencesDebuggerSignalNtGlobalFlag => ["PEB NtGlobalFlag", "PEB NtGlobalFlag"],
-    InfluencesDebuggerHwBreakpoints => ["Hardware-Breakpoints auf Threads: {}", "Hardware breakpoints on threads: {}"],
-    InfluencesOverlayWindows => ["Overlay-Fenster über diesem Prozess", "Overlay windows on top of this process"],
-    InfluencesNoOverlayWindows => ["Keine Overlay-Fenster erkannt", "No overlay windows detected"],
-    InfluencesOverlayOwner => ["Besitzer: {} (PID {})", "Owner: {} (PID {})"],
-    InfluencesThreadStartValidation => ["Thread-Startadressen außerhalb geladener Module", "Thread start addresses outside loaded modules"],
-    InfluencesNoInvalidThreadStarts => ["Alle Thread-Startadressen liegen in geladenen Modulen", "All thread start addresses lie within loaded modules"],
-    InfluencesThreadStartsUnavailable => ["Thread-Startadressen nicht verfügbar", "Thread start addresses unavailable"],
-    InfluencesThreadStartIssue => ["Thread {}: Startadresse {:#x} außerhalb aller Module", "Thread {}: start address {:#x} outside all modules"],
-    InfluencesUnbackedMemory => ["Nicht modulgestützter ausführbarer Speicher", "Unbacked executable memory"],
-    InfluencesNoUnbackedMemory => ["Kein nicht modulgestützter ausführbarer Speicher erkannt", "No unbacked executable memory detected"],
-    InfluencesUnbackedMemoryUnavailable => ["Speicherprüfung nicht verfügbar: {}", "Memory scan unavailable: {}"],
-    InfluencesUnbackedRegion => ["{:#x} – {:#x} ({} Bytes, {}{})", "{:#x} – {:#x} ({} bytes, {}{})"],
-    InfluencesUnbackedPrivate => ["privat", "private"],
-    InfluencesUnbackedMapped => ["gemappt", "mapped"],
-    InfluencesUnbackedPeHeader => [", PE-Header", ", PE header"],
-    InfluencesAppCertDlls => ["AppCertDlls (laden in jeden Prozess)", "AppCertDlls (load into every process)"],
-    InfluencesNoAppCertDlls => ["Keine AppCertDlls konfiguriert", "No AppCertDlls configured"],
-    InfluencesSilentProcessExit => ["SilentProcessExit", "SilentProcessExit"],
-    InfluencesSilentProcessExitMonitor => ["MonitorProcess: {}", "MonitorProcess: {}"],
-    InfluencesSilentProcessExitDumpFolder => ["LocalDumpFolder: {}", "LocalDumpFolder: {}"],
-    InfluencesSilentProcessExitReportingMode => ["ReportingMode: {:#x}", "ReportingMode: {:#x}"],
-    InfluencesSilentProcessExitDumpType => ["DumpType: {:#x}", "DumpType: {:#x}"],
-    InfluencesNoSilentProcessExit => ["Kein SilentProcessExit-Eintrag für diese Datei", "No SilentProcessExit entry for this executable"],
-    InfluencesAppCompatLayers => ["AppCompatFlags Layers (Shim-Flags)", "AppCompatFlags Layers (shim flags)"],
-    InfluencesNoAppCompatLayers => ["Keine AppCompat-Shim-Flags für diese Datei", "No AppCompat shim flags for this executable"],
-    InfluencesAppCompatLayerEntry => ["{}: {} ({})", "{}: {} ({})"],
-    InfluencesAppCompatHiveMachine => ["HKLM", "HKLM"],
-    InfluencesAppCompatHiveUser => ["HKCU", "HKCU"],
+    InfluencesPathUnknown => ["Der Pfad der ausführbaren Datei ist unbekannt.", "The path of the executable is unknown."],
+    InfluencesCheckModules => ["Fremde Module", "Foreign modules"],
+    InfluencesCheckMemory => ["Code außerhalb von Modulen", "Code outside of modules"],
+    InfluencesCheckThreads => ["Startadressen der Threads", "Thread start addresses"],
+    InfluencesCheckDebugger => ["Debugger", "Debugger"],
+    InfluencesCheckBreakpoints => ["Hardware-Haltepunkte", "Hardware breakpoints"],
+    InfluencesCheckPatches => ["Veränderter Code in System-DLLs", "Changed code in system DLLs"],
+    InfluencesCheckHandles => ["Speicherzugriff durch andere Programme", "Memory access by other programs"],
+    InfluencesCheckOverlays => ["Overlay-Fenster", "Overlay windows"],
+    InfluencesCheckVulkan => ["Vulkan-Layer", "Vulkan layers"],
+    InfluencesCheckEnvironment => ["Umgebungsvariablen, die Code laden", "Environment variables that load code"],
+    InfluencesCheckIfeo => ["Image File Execution Options (IFEO)", "Image File Execution Options (IFEO)"],
+    InfluencesCheckGlobalDlls => ["AppInit- und AppCert-DLLs", "AppInit and AppCert DLLs"],
+    InfluencesCheckSilentExit => ["Überwachung des Prozessendes", "Process exit monitoring"],
+    InfluencesCheckCompat => ["Kompatibilitätsmodus", "Compatibility mode"],
+    InfluencesModuleTitle => ["Fremdes Modul: {}", "Foreign module: {}"],
+    InfluencesModuleText => ["Diese DLL gehört weder zum Programm noch zu Windows. Overlays, Shell-Erweiterungen und Virenscanner laden solche DLLs, unerwünschte Programme ebenso.", "This DLL belongs neither to the program nor to Windows. Overlays, shell extensions and antivirus software load such DLLs, and so does unwanted software."],
+    InfluencesProxyTitle => ["DLL mit dem Namen einer System-DLL im Programmordner: {}", "DLL with the name of a system DLL in the program folder: {}"],
+    InfluencesProxyText => ["Sie wird anstelle der Windows-DLL geladen. ReShade, Special K und Spiel-Mods arbeiten so, manche Schadprogramme auch.", "It is loaded in place of the Windows DLL. ReShade, Special K and game mods work this way, and so does some malware."],
+    InfluencesSignedModulesTitle => ["Signierte Module anderer Programme: {}", "Signed modules of other programs: {}"],
+    InfluencesSignedModulesText => ["Sie stammen von einem bestätigten Herausgeber und liegen außerhalb des Programmordners.", "They come from a verified publisher and lie outside the program folder."],
+    InfluencesRowPath => ["Pfad", "Path"],
+    InfluencesRowReason => ["Grund", "Reason"],
+    InfluencesRowAddress => ["Adresse", "Address"],
+    InfluencesHiddenPeTitle => ["Versteckt geladene Programmdatei im Speicher", "Program file loaded into memory in secret"],
+    InfluencesHiddenPeText => ["Ausführbarer Speicher beginnt mit dem Kopf einer DLL oder EXE, die nicht als Modul bekannt ist. So sieht eine manuell eingeblendete DLL aus; auch Kopierschutz tut das.", "Executable memory starts with the header of a DLL or EXE that is not known as a module. This is what a manually mapped DLL looks like; copy protection does it too."],
+    InfluencesReplacedTitle => ["Modul im Speicher ersetzt: {}", "Module replaced in memory: {}"],
+    InfluencesReplacedText => ["Im Adressbereich dieses Moduls liegt ausführbarer Speicher, der nicht aus seiner Datei stammt.", "The address range of this module contains executable memory that does not come from its file."],
+    InfluencesUnlistedTitle => ["Geladenes Programmabbild fehlt in der Modulliste", "Loaded image missing from the module list"],
+    InfluencesUnlistedText => ["Die Datei ist ausführbar eingeblendet, der Prozess führt sie aber nicht als Modul. Manche Programme lesen Dateien so aus, eine versteckte DLL sieht ebenso aus.", "The file is mapped as executable code, but the process does not list it as a module. Some programs read files this way, and a hidden DLL looks the same."],
+    InfluencesUnknownFile => ["unbekannte Datei", "unknown file"],
+    InfluencesJitTitle => ["Zur Laufzeit erzeugter Code ({}): {} Bereiche, {}", "Code generated at run time ({}): {} regions, {}"],
+    InfluencesJitText => ["Diese Laufzeitumgebung übersetzt Code im Speicher, das ist normal. Eingeschleuster Code ließe sich darin nicht unterscheiden.", "This runtime compiles code in memory, which is normal. Injected code could not be told apart from it."],
+    InfluencesCodeTitle => ["Ausführbarer Speicher außerhalb von Modulen: {} Bereiche, {}", "Executable memory outside of modules: {} regions, {}"],
+    InfluencesCodeText => ["Keine bekannte Laufzeitumgebung erklärt diesen Code. Hooks von Overlays, Kopierschutz und eingeschleuster Code sehen so aus.", "No known runtime explains this code. Hooks of overlays, copy protection and injected code look like this."],
+    InfluencesRegionPrivate => ["privat", "private"],
+    InfluencesRegionMapped => ["eingeblendet", "mapped"],
+    InfluencesRegionWritable => ["beschreibbar", "writable"],
+    InfluencesMemoryTruncated => ["Der Adressraum hat zu viele solche Bereiche, die Suche wurde abgebrochen.", "The address space has too many such regions; the search was stopped."],
+    InfluencesThreadTitle => ["Thread startet in Speicher ohne Modul", "Thread starts in memory without a module"],
+    InfluencesThreadText => ["Der Startcode des Threads gehört zu keinem Modul. So läuft eingeschleuster Code.", "The thread's start code belongs to no module. Injected code runs this way."],
+    InfluencesThreadGoneTitle => ["Startadresse eines Threads gehört zu keinem Modul mehr", "Start address of a thread belongs to no module any more"],
+    InfluencesThreadGoneText => ["An der Adresse liegt kein ausführbarer Code. Meist wurde die DLL entladen, die den Thread gestartet hat.", "There is no executable code at the address. Usually the DLL that started the thread has been unloaded."],
+    InfluencesThreadRow => ["Thread {}", "Thread {}"],
+    InfluencesThreadsUnknown => ["Threads ohne lesbare Startadresse: {}", "Threads without a readable start address: {}"],
+    InfluencesDebuggerTitle => ["Ein Debugger ist angehängt", "A debugger is attached"],
+    InfluencesDebuggerText => ["Er kann den Prozess anhalten, auslesen und verändern.", "It can stop, read and change the process."],
+    InfluencesTracesTitle => ["Spuren eines Debuggers", "Traces of a debugger"],
+    InfluencesTracesText => ["Der Prozess wurde unter einem Debugger gestartet oder hat Debug-Einstellungen aus der Registrierung. Zurzeit ist keiner angehängt.", "The process was started under a debugger or has debug settings from the registry. None is attached at the moment."],
+    InfluencesRowSignals => ["Hinweise", "Signals"],
+    InfluencesBreakpointTitle => ["Hardware-Haltepunkte gesetzt", "Hardware breakpoints set"],
+    InfluencesBreakpointText => ["Debugger und manche Hooks setzen sie, um Code oder Daten zu überwachen.", "Debuggers and some hooks set them to watch code or data."],
+    InfluencesRowThreads => ["Threads", "Threads"],
+    InfluencesBreakpointsUnknown => ["Threads ohne lesbare Debug-Register: {}", "Threads without readable debug registers: {}"],
+    InfluencesPatchForeignTitle => ["System-DLLs umgeleitet nach {}", "System DLLs redirected to {}"],
+    InfluencesPatchOwnTitle => ["Das Programm hat System-DLLs für sich selbst umgeleitet", "The program redirected system DLLs for itself"],
+    InfluencesPatchOutsideTitle => ["System-DLLs in Speicher ohne Modul umgeleitet", "System DLLs redirected to memory without a module"],
+    InfluencesPatchUnknownTitle => ["Code von System-DLLs verändert", "Code of system DLLs changed"],
+    InfluencesPatchText => ["Der Code im Speicher weicht von der Datei ab. Overlays, Virenscanner und Cheats fangen auf diese Weise Funktionsaufrufe ab.", "The code in memory differs from the file. Overlays, antivirus software and cheats intercept function calls this way."],
+    InfluencesPatchOwnText => ["Das Ziel gehört zum Programm oder zu Windows. Browser schützen sich zum Beispiel so.", "The target belongs to the program or to Windows. Browsers protect themselves this way, for example."],
+    InfluencesPatchSkipped => ["Nicht vergleichbar: {}", "Could not be compared: {}"],
+    InfluencesPatchTruncated => ["Es gibt mehr Änderungen, als angezeigt werden.", "There are more changes than are shown."],
+    InfluencesHandleWriteTitle => ["{} kann den Speicher dieses Prozesses verändern", "{} can change the memory of this process"],
+    InfluencesHandleWriteText => ["Das Programm hält ein offenes Handle mit Schreibrechten. Launcher, Overlays und Virenscanner brauchen das, Cheats und Injektoren auch.", "The program holds an open handle with write access. Launchers, overlays and antivirus software need this, and so do cheats and injectors."],
+    InfluencesHandleReadTitle => ["Programme mit Lesezugriff auf den Speicher: {}", "Programs that can read its memory: {}"],
+    InfluencesHandleReadText => ["Systemmonitore und Overlays lesen auf diese Weise Messwerte aus.", "System monitors and overlays read their values this way."],
+    InfluencesHandleOwnTitle => ["Eigene Programmteile oder der Starter mit Speicherzugriff: {}", "Its own parts or its launcher with memory access: {}"],
+    InfluencesHandleOwnText => ["Ein Prozess behält das Handle auf Prozesse, die er gestartet hat.", "A process keeps the handle to processes it has started."],
+    InfluencesHandlesUnchecked => ["Programme, deren Handles nicht lesbar waren: {}", "Programs whose handles could not be read: {}"],
+    InfluencesOverlayTitle => ["Overlay-Fenster über diesem Prozess: {}", "Overlay windows on top of this process: {}"],
+    InfluencesOverlayText => ["Die Fenster liegen immer im Vordergrund über dem Programm, ohne darin zu laufen.", "The windows always stay on top of the program without running inside it."],
+    InfluencesOverlayClickTitle => ["Durchklickbares Overlay über dem ganzen Fenster: {}", "Click-through overlay across the whole window: {}"],
+    InfluencesOverlayClickText => ["Es deckt das Fenster ab und lässt Mausklicks durch. Leistungsanzeigen tun das, externe Cheats auch.", "It covers the window and lets mouse clicks through. Performance displays do this, and so do external cheats."],
+    InfluencesOverlayRow => ["deckt {} % ab", "covers {} %"],
+    InfluencesNoTitle => ["(ohne Titel)", "(no title)"],
+    InfluencesVulkanTitle => ["Vulkan-Layer in diesem Prozess: {}", "Vulkan layers in this process: {}"],
+    InfluencesVulkanText => ["Vulkan lädt diese DLLs in jedes Vulkan-Programm. Die meisten sind Overlays oder Aufnahmeprogramme.", "Vulkan loads these DLLs into every Vulkan program. Most are overlays or recording programs."],
+    InfluencesVulkanUnreadable => ["Nicht lesbare Layer-Beschreibungen: {}", "Unreadable layer manifests: {}"],
+    InfluencesEnvironmentTitle => ["Umgebungsvariablen laden zusätzlichen Code", "Environment variables load additional code"],
+    InfluencesEnvironmentText => ["Profiler und Entwicklerwerkzeuge setzen sie. Ohne ein solches Werkzeug sollten sie hier nicht stehen.", "Profilers and developer tools set them. Without such a tool they should not be here."],
+    InfluencesIfeoDebuggerTitle => ["Windows startet ein anderes Programm anstelle von {}", "Windows starts another program in place of {}"],
+    InfluencesIfeoDebuggerText => ["Der Registrierungseintrag „Debugger“ leitet jeden Start um. Werkzeuge ersetzen so Systemprogramme, Schadprogramme nutzen es ebenfalls.", "The registry entry \"Debugger\" redirects every start. Tools replace system programs this way, and malware uses it too."],
+    InfluencesIfeoVerifierTitle => ["Prüf-DLLs für {} eingetragen", "Verifier DLLs registered for {}"],
+    InfluencesIfeoVerifierText => ["Windows lädt diese DLLs beim Start in den Prozess. Der Application Verifier trägt sie ein.", "Windows loads these DLLs into the process when it starts. Application Verifier registers them."],
+    InfluencesIfeoOtherTitle => ["Besondere Starteinstellungen für {}", "Special start settings for {}"],
+    InfluencesIfeoOtherText => ["Die Registrierung ändert Debug- oder Schutzeinstellungen dieses Programms.", "The registry changes debug or protection settings of this program."],
+    InfluencesRowFilter => ["Nur für", "Only for"],
+    InfluencesAppInitTitle => ["AppInit-DLLs: laden in jedes Programm mit Fenstern", "AppInit DLLs: loaded into every program with windows"],
+    InfluencesAppInitText => ["Ein alter Mechanismus, den heute kaum ein seriöses Programm nutzt.", "An old mechanism that hardly any reputable program uses today."],
+    InfluencesAppInitOffTitle => ["AppInit-DLLs eingetragen, aber wirkungslos", "AppInit DLLs registered, but without effect"],
+    InfluencesAppInitOffText => ["Windows beachtet sie nicht, solange Secure Boot eingeschaltet ist.", "Windows ignores them while Secure Boot is on."],
+    InfluencesAppCertTitle => ["AppCert-DLLs: laden in Programme, die andere starten", "AppCert DLLs: loaded into programs that start others"],
+    InfluencesAppCertText => ["Kaum ein seriöses Programm nutzt diesen Mechanismus.", "Hardly any reputable program uses this mechanism."],
+    InfluencesSilentExitTitle => ["Beim Ende dieses Prozesses startet ein anderes Programm", "Another program starts when this process ends"],
+    InfluencesSilentExitInfoTitle => ["Überwachung des Prozessendes eingetragen", "Process exit monitoring registered"],
+    InfluencesSilentExitText => ["Die Registrierung (SilentProcessExit) legt das fest. Es dient der Fehlersuche, kann aber auch Programme heimlich starten.", "The registry (SilentProcessExit) sets this up. It is meant for troubleshooting, but can also start programs in secret."],
+    InfluencesSilentExitInactive => ["Ohne GlobalFlag 0x200 ist der Eintrag wirkungslos.", "Without GlobalFlag 0x200 the entry has no effect."],
+    InfluencesCompatTitle => ["Kompatibilitätsmodus eingestellt", "Compatibility mode set"],
+    InfluencesCompatText => ["Windows verhält sich gegenüber diesem Programm anders, zum Beispiel wie eine ältere Version.", "Windows behaves differently towards this program, for example like an older version."],
+    InfluencesCompatUser => ["Für diesen Benutzer", "For this user"],
+    InfluencesCompatMachine => ["Für alle Benutzer", "For all users"],
     Copy => ["Kopieren", "Copy"],
     CopyPath => ["Pfad kopieren", "Copy path"],
     Properties => ["Eigenschaften", "Properties"],
@@ -1796,6 +1870,13 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_argument_is_never_read_as_a_placeholder() {
+        assert_eq!(fill("{} by {}", &["a {} b", "c"]), "a {} b by c");
+        assert_eq!(fill("{}{}", &["x"]), "x{}");
+        assert_eq!(fill("none", &["x"]), "none");
+    }
+
     /// Every key must carry BOTH languages, and `trf` substitutes `{}`
     /// positionally — so a German/English placeholder-count mismatch would
     /// leave a literal `{}` (or a lost argument) in one language only.
@@ -1810,6 +1891,11 @@ mod tests {
                 en.matches("{}").count(),
                 "{key:?} placeholder count differs between de/en: {de:?} vs {en:?}"
             );
+            // `trf` knows `{}` alone. Regression: `{:#x}` reached the screen as
+            // it is, and its argument landed in the next placeholder.
+            for text in [de, en] {
+                assert!(!text.contains("{:"), "{key:?} has a format spec: {text:?}");
+            }
         }
     }
 

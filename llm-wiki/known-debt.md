@@ -195,6 +195,22 @@ the module leaves or the bounded budget is spent, and the honest
 `ModuleUnloadOutcome` (still mapped, with how many references were dropped) is
 what the user sees; permanently pinned or re-loaded modules stay.
 
+## Process Properties → Influences (2027-01-02)
+
+- Every check returns `Result`, and `influence_report::build` files it as finding, clean or limited. Never map an
+  error to an empty list; that was the cause of the false "nothing found" lines.
+- The code patch check compares with a `SEC_IMAGE` view of the file, not with the file's bytes: Windows relocates an
+  image once per boot and shares the pages, so an untouched module is identical and needs no relocation handling.
+  Modules the loader had to move are skipped and named. Only a fixed list of system DLLs is compared.
+- `NtQueryInformationProcess(ProcessBasicInformation)` gives a 64-bit caller the 64-bit PEB for WOW64 processes too.
+- Windows maps a few executable pages behind `SizeOfImage`. Match images by allocation base, not by range.
+- Without elevation the handle table has no object addresses. The audit then duplicates candidate handles, which works
+  for the user's own processes; the rest are counted as unchecked (20 on the development PC).
+- Not covered: kernel callbacks, pending APCs, hooks in DLLs outside the list, handles to threads, window hooks that
+  load no DLL, kernel drivers (they have their own tab). ARM64 has no hardware breakpoint or jump decoding.
+- Not exposed: the checks run in the GUI's token, not through the broker, so services and protected processes show as
+  not fully checked unless TaskMan is elevated.
+
 ## Process Properties list pages (2026-10-21)
 
 - Linux thread inspection comes from `/proc/<pid>/task`; procfs exposes no
