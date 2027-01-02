@@ -1649,6 +1649,108 @@ pub struct ProcessInfluences {
     pub mitigation_policies: Vec<String>,
 }
 
+/// Debugger attachment evidence for one process. Every field is `None` when
+/// the corresponding query was unavailable (access denied, protected process)
+/// — never a fabricated "not debugged".
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DebuggerInfo {
+    /// `CheckRemoteDebuggerPresent` result.
+    pub check_remote_present: Option<bool>,
+    /// `NtQueryInformationProcess(ProcessDebugPort)`: non-zero means a
+    /// user-mode debugger is attached.
+    pub debug_port: Option<bool>,
+    /// `NtQueryInformationProcess(ProcessDebugObjectHandle)`: succeeds when a
+    /// kernel debug object exists.
+    pub debug_object: Option<bool>,
+    /// `NtQueryInformationProcess(ProcessDebugFlags)`: 0 means being debugged.
+    pub debug_flags: Option<u32>,
+    /// PEB `BeingDebugged` byte read from the target's address space.
+    pub peb_being_debugged: Option<bool>,
+    /// PEB `NtGlobalFlag` (`0x70` = heap validation flags set by debuggers).
+    pub peb_nt_global_flag: Option<u32>,
+    /// TIDs of threads with hardware breakpoints (DR0-DR3) set.
+    pub hardware_breakpoint_threads: Vec<u32>,
+    /// Why the process could not be queried at all.
+    pub error: Option<String>,
+}
+
+impl DebuggerInfo {
+    /// Whether any signal indicates an attached debugger.
+    pub fn any_detected(&self) -> bool {
+        self.check_remote_present == Some(true)
+            || self.debug_port == Some(true)
+            || self.debug_object == Some(true)
+            || self.debug_flags == Some(0)
+            || self.peb_being_debugged == Some(true)
+            || self
+                .peb_nt_global_flag
+                .is_some_and(|flags| flags & 0x70 != 0)
+            || !self.hardware_breakpoint_threads.is_empty()
+    }
+}
+
+/// One overlay window drawn on top of the target process's window: a
+/// topmost, layered or transparent top-level window whose rectangle overlaps
+/// the target's. Catches Discord/Steam/OBS overlays and external ESP cheat
+/// overlays that inject no DLL.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OverlayWindowInfo {
+    pub title: String,
+    pub owner_pid: u32,
+    pub owner_name: String,
+    /// Raw `GWL_EXSTYLE` bits for display.
+    pub ex_style: u32,
+}
+
+/// One thread whose start address lies outside every loaded module: a
+/// manual-map / shellcode signal.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThreadStartIssue {
+    pub tid: u32,
+    pub start_address: u64,
+}
+
+/// One executable memory region not backed by any loaded module: a
+/// reflective-injection / manual-mapping signal.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UnbackedRegionInfo {
+    pub base_address: u64,
+    pub size_bytes: u64,
+    /// Raw `PAGE_PROTECTION_FLAGS` bits.
+    pub protection: u32,
+    /// `MEM_MAPPED` (section injection) rather than `MEM_PRIVATE`.
+    pub is_mapped: bool,
+    /// Whether an MZ/PE header was found at the region base.
+    pub has_pe_header: bool,
+}
+
+/// DLLs listed under AppCertDlls: loaded into every process that calls
+/// CreateProcess/WinExec.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AppCertDllsInfo {
+    pub dlls: Vec<String>,
+}
+
+/// SilentProcessExit registry entry for one executable: a persistence and
+/// injection vector when paired with IFEO `GlobalFlag & 0x200`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SilentProcessExitInfo {
+    pub exe_name: String,
+    pub reporting_mode: Option<u32>,
+    pub monitor_process: Option<String>,
+    pub local_dump_folder: Option<String>,
+    pub dump_type: Option<u32>,
+}
+
+/// One AppCompatFlags Layers entry: shim flags applied to an executable.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppCompatLayerInfo {
+    pub exe_path: String,
+    pub flags: String,
+    /// `true` for the HKCU view, `false` for HKLM.
+    pub per_user: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

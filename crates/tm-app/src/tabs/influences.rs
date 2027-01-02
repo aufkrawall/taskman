@@ -9,9 +9,12 @@ use eframe::egui;
 #[cfg(target_os = "windows")]
 use std::time::{Duration, Instant};
 use tm_core::i18n::{self, K};
-use tm_core::model::{IfeoEntry, InfluenceParentInfo, InjectedModuleInfo};
 #[cfg(target_os = "windows")]
-use tm_core::model::{InfluenceReason, ModuleProvenance};
+use tm_core::model::{
+    AppCompatLayerInfo, DebuggerInfo, InfluenceReason, ModuleProvenance, OverlayWindowInfo,
+    SilentProcessExitInfo, ThreadStartIssue, UnbackedRegionInfo,
+};
+use tm_core::model::{IfeoEntry, InfluenceParentInfo, InjectedModuleInfo};
 
 use crate::app::{ProcessIdentity, TaskManApp};
 use crate::tabs::inspector::{self, Poll};
@@ -37,6 +40,28 @@ pub struct InfluencesData {
     /// Why the security query failed. `None` means it succeeded.
     pub security_error: Option<String>,
     pub mitigation_policies: Vec<String>,
+    // ---- Anti-cheat detections (Phase 2) ----
+    /// Debugger attachment evidence. `None` when the query was not attempted
+    /// (non-Windows); `Some` with `error` set when access was denied.
+    pub debugger_info: Option<DebuggerInfo>,
+    /// Overlay windows drawn on top of the target's windows.
+    pub overlay_windows: Vec<OverlayWindowInfo>,
+    /// Threads whose start address lies outside every loaded module.
+    pub thread_start_issues: Vec<ThreadStartIssue>,
+    /// Whether thread start addresses were available at all. `false` means
+    /// the kernel withheld them (or the thread list failed) — the empty
+    /// `thread_start_issues` then must not read as "all clean".
+    pub thread_starts_available: bool,
+    /// Executable memory regions not backed by any loaded module.
+    pub unbacked_regions: Vec<UnbackedRegionInfo>,
+    /// Why the memory scan failed. `None` means it ran to completion.
+    pub unbacked_error: Option<String>,
+    /// AppCertDlls registry entries (load into every process).
+    pub appcert_dlls: Vec<String>,
+    /// SilentProcessExit entry for this executable.
+    pub silent_process_exit: Option<SilentProcessExitInfo>,
+    /// AppCompatFlags Layers shim flags for this executable.
+    pub appcompat_layers: Vec<AppCompatLayerInfo>,
 }
 
 #[derive(Default)]
@@ -99,10 +124,17 @@ fn collect_influences(
     // AppInit DLLs and IFEO entry come from the registry.
     let mut data = InfluencesData {
         appinit_dlls: tm_platform::win::process_influences::read_appinit_dlls(),
+        appcert_dlls: tm_platform::win::process_influences::read_appcert_dlls(),
         ..Default::default()
     };
     if let Some(process) = process {
         data.ifeo_entry = tm_platform::win::process_influences::read_ifeo_entry(&process.name);
+        data.silent_process_exit =
+            tm_platform::win::process_influences::read_silent_process_exit(&process.name);
+        if let Some(exe_path) = process.exe_path.as_deref().and_then(|p| p.to_str()) {
+            data.appcompat_layers =
+                tm_platform::win::process_influences::read_appcompat_layers(exe_path);
+        }
     }
 
     // Split the IFEO VerifierDlls value into individual DLL paths so
@@ -114,81 +146,120 @@ fn collect_influences(
         .map(tm_platform::win::process_influences::split_verifier_dlls)
         .unwrap_or_default();
 
-    // Fetch threads once for origin-thread counts, so NoOriginThreads is
-    // consistent with the Modules page. Without thread evidence the reason
+    // Fetch threads once: origin-thread counts (NoOriginThreads), debugger
+    // hardware-breakpoint check, and thread start-address validation all use
+    // the same snapshot. Without thread evidence the NoOriginThreads reason
     // is skipped (ORIGIN_THREADS_UNKNOWN) rather than falsely raised.
-    let thread_starts: Option<(Vec<u64>, bool)> =
-        match actions.list_process_threads(identity.pid, identity.start_epoch_s) {
-            Ok(threads) => {
-                let unknown = threads.threads.iter().any(|t| t.start_address.is_none());
-                let starts: Vec<u64> = threads
-                    .threads
-                    .iter()
-                    .filter_map(|t| t.start_address)
-                    .collect();
-                Some((starts, unknown))
-            }
-            Err(_) => None,
-        };
+    let threads = actions
+        .list_process_threads(identity.pid, identity.start_epoch_s)
+        .ok();
+    let thread_starts: Option<(Vec<u64>, bool)> = threads.as_ref().map(|threads| {
+        let unknown = threads.threads.iter().any(|t| t.start_address.is_none());
+        let starts: Vec<u64> = threads
+            .threads
+            .iter()
+            .filter_map(|t| t.start_address)
+            .collect();
+        (starts, unknown)
+    });
 
-    // Classify every loaded module; keep the external ones. Errors are
+    // Fetch modules once: classification, thread start-address validation,
+    // and the unbacked-memory scan all use the same list. Errors are
     // captured, not swallowed: a protected process must render as
     // "unavailable", never as "no external modules detected".
-    match actions.list_process_modules(identity.pid, identity.start_epoch_s) {
-        Ok(modules) => {
-            let proc_path = process
-                .and_then(|p| p.exe_path.as_deref())
-                .unwrap_or_else(|| Path::new(""));
-
-            let appinit = &data.appinit_dlls;
-            for module in &modules {
-                let signature =
-                    tm_platform::win::authenticode::verify_file_signature(&module.path);
-                let origin_count = match &thread_starts {
-                    Some((starts, unknown_starts)) => {
-                        let count = starts
-                            .iter()
-                            .filter(|&&addr| {
-                                addr >= module.base_address
-                                    && addr - module.base_address < module.size_bytes
-                            })
-                            .count();
-                        if count == 0 && *unknown_starts {
-                            tm_platform::win::process_influences::ORIGIN_THREADS_UNKNOWN
-                        } else {
-                            count
-                        }
-                    }
-                    None => tm_platform::win::process_influences::ORIGIN_THREADS_UNKNOWN,
-                };
-                let provenance = tm_platform::win::process_influences::classify_module(
-                    proc_path,
-                    Path::new(&module.path),
-                    signature,
-                    origin_count,
-                    appinit,
-                    &ifeo_verifier_dlls,
-                );
-                if let ModuleProvenance::InjectedOrExternal {
-                    reasons,
-                    source_process,
-                } = provenance
-                {
-                    data.injected_modules.push(InjectedModuleInfo {
-                        name: module.name.clone(),
-                        path: module.path.clone(),
-                        base_address: module.base_address,
-                        size_bytes: module.size_bytes,
-                        reasons,
-                        source_process,
-                    });
-                }
-            }
-        }
+    let modules = match actions.list_process_modules(identity.pid, identity.start_epoch_s) {
+        Ok(modules) => Some(modules),
         Err(error) => {
             data.modules_error = Some(format!("{error}"));
+            None
+        }
+    };
+
+    if let Some(modules) = &modules {
+        let proc_path = process
+            .and_then(|p| p.exe_path.as_deref())
+            .unwrap_or_else(|| Path::new(""));
+
+        let appinit = &data.appinit_dlls;
+        for module in modules {
+            let signature = tm_platform::win::authenticode::verify_file_signature(&module.path);
+            let origin_count = match &thread_starts {
+                Some((starts, unknown_starts)) => {
+                    let count = starts
+                        .iter()
+                        .filter(|&&addr| {
+                            addr >= module.base_address
+                                && addr - module.base_address < module.size_bytes
+                        })
+                        .count();
+                    if count == 0 && *unknown_starts {
+                        tm_platform::win::process_influences::ORIGIN_THREADS_UNKNOWN
+                    } else {
+                        count
+                    }
+                }
+                None => tm_platform::win::process_influences::ORIGIN_THREADS_UNKNOWN,
+            };
+            let provenance = tm_platform::win::process_influences::classify_module(
+                proc_path,
+                Path::new(&module.path),
+                signature,
+                origin_count,
+                appinit,
+                &ifeo_verifier_dlls,
+            );
+            if let ModuleProvenance::InjectedOrExternal {
+                reasons,
+                source_process,
+            } = provenance
+            {
+                data.injected_modules.push(InjectedModuleInfo {
+                    name: module.name.clone(),
+                    path: module.path.clone(),
+                    base_address: module.base_address,
+                    size_bytes: module.size_bytes,
+                    reasons,
+                    source_process,
+                });
+            }
+        }
+
+        // Thread start-address validation: threads starting outside every
+        // loaded module are a manual-map / shellcode signal.
+        if let Some(threads) = &threads {
+            data.thread_starts_available =
+                threads.threads.iter().any(|t| t.start_address.is_some());
+            data.thread_start_issues =
+                tm_platform::win::process_influences::find_invalid_thread_starts(
+                    &threads.threads,
+                    modules,
+                );
+        }
+
+        // Unbacked executable memory scan: MEM_PRIVATE / MEM_MAPPED regions
+        // with PAGE_EXECUTE* protection not backed by any loaded module.
+        match tm_platform::win::process_influences::scan_unbacked_memory(
+            identity.pid,
+            identity.start_epoch_s,
+            modules,
+        ) {
+            Ok(regions) => data.unbacked_regions = regions,
+            Err(error) => data.unbacked_error = Some(format!("{error}")),
         }
     }
+
+    // ---- Anti-cheat detections that do not need the module list ----
+
+    // Debugger detection across all available signals.
+    data.debugger_info = Some(tm_platform::win::process_influences::detect_debugger(
+        identity.pid,
+        identity.start_epoch_s,
+        threads.as_ref().map(|t| t.threads.as_slice()),
+    ));
+
+    // Overlay window scanner: topmost+layered/transparent windows overlapping
+    // the target's windows. Session-wide EnumWindows; no handle needed.
+    data.overlay_windows = tm_platform::win::process_influences::scan_overlay_windows(identity.pid);
 
     // Parent process info and mitigation policies from the security query.
     match actions.process_security_info_checked(identity.pid, identity.start_epoch_s) {
@@ -314,12 +385,9 @@ fn show_windows(ui: &mut egui::Ui, state: &mut State, pal: &theme::Palette) {
         Some(data) => {
             if let Some(error) = &data.modules_error {
                 ui.label(
-                    egui::RichText::new(i18n::trf(
-                        K::InfluencesModulesUnavailable,
-                        &[error],
-                    ))
-                    .small()
-                    .color(pal.heat_high),
+                    egui::RichText::new(i18n::trf(K::InfluencesModulesUnavailable, &[error]))
+                        .small()
+                        .color(pal.heat_high),
                 );
             } else if data.injected_modules.is_empty() {
                 ui.label(
@@ -338,8 +406,7 @@ fn show_windows(ui: &mut egui::Ui, state: &mut State, pal: &theme::Palette) {
                         ui.painter_at(rect)
                             .rect_filled(rect, 1.5, pal.injected_text);
                         ui.label(&module.name);
-                        let reasons: Vec<&str> =
-                            module.reasons.iter().map(reason_label).collect();
+                        let reasons: Vec<&str> = module.reasons.iter().map(reason_label).collect();
                         ui.label(
                             egui::RichText::new(reasons.join(" + "))
                                 .small()
@@ -382,19 +449,25 @@ fn show_windows(ui: &mut egui::Ui, state: &mut State, pal: &theme::Palette) {
                 }
                 if let Some(flag) = ifeo.global_flag {
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(i18n::tr(K::InfluencesIfEoGlobalFlag)).small());
+                        ui.label(
+                            egui::RichText::new(i18n::tr(K::InfluencesIfEoGlobalFlag)).small(),
+                        );
                         ui.label(egui::RichText::new(format!("{flag:#x}")).small());
                     });
                 }
                 if let Some(dlls) = &ifeo.verifier_dlls {
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(i18n::tr(K::InfluencesIfEoVerifierDlls)).small());
+                        ui.label(
+                            egui::RichText::new(i18n::tr(K::InfluencesIfEoVerifierDlls)).small(),
+                        );
                         ui.label(egui::RichText::new(dlls).small().color(pal.injected_text));
                     });
                 }
                 if let Some(options) = &ifeo.mitigation_options {
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(i18n::tr(K::InfluencesIfEoMitigation)).small());
+                        ui.label(
+                            egui::RichText::new(i18n::tr(K::InfluencesIfEoMitigation)).small(),
+                        );
                         ui.label(egui::RichText::new(options).small());
                     });
                 }
@@ -424,6 +497,102 @@ fn show_windows(ui: &mut egui::Ui, state: &mut State, pal: &theme::Palette) {
                     );
                 }
             }
+            ui.add_space(4.0);
+
+            // AppCertDlls: DLLs that load into every process.
+            if data.appcert_dlls.is_empty() {
+                ui.label(
+                    egui::RichText::new(i18n::tr(K::InfluencesNoAppCertDlls))
+                        .small()
+                        .color(pal.text_dim),
+                );
+            } else {
+                ui.label(egui::RichText::new(i18n::tr(K::InfluencesAppCertDlls)).small());
+                for dll in &data.appcert_dlls {
+                    ui.label(
+                        egui::RichText::new(format!("  • {dll}"))
+                            .small()
+                            .color(pal.injected_text),
+                    );
+                }
+            }
+            ui.add_space(4.0);
+
+            // SilentProcessExit entry for this executable.
+            if let Some(spe) = &data.silent_process_exit {
+                ui.label(
+                    egui::RichText::new(i18n::tr(K::InfluencesSilentProcessExit))
+                        .small()
+                        .strong(),
+                );
+                if let Some(mode) = spe.reporting_mode {
+                    ui.label(
+                        egui::RichText::new(i18n::trf(
+                            K::InfluencesSilentProcessExitReportingMode,
+                            &[&format!("{mode:#x}")],
+                        ))
+                        .small(),
+                    );
+                }
+                if let Some(monitor) = &spe.monitor_process {
+                    ui.label(
+                        egui::RichText::new(i18n::trf(
+                            K::InfluencesSilentProcessExitMonitor,
+                            &[monitor],
+                        ))
+                        .small()
+                        .color(pal.injected_text),
+                    );
+                }
+                if let Some(folder) = &spe.local_dump_folder {
+                    ui.label(
+                        egui::RichText::new(i18n::trf(
+                            K::InfluencesSilentProcessExitDumpFolder,
+                            &[folder],
+                        ))
+                        .small(),
+                    );
+                }
+                if let Some(dump_type) = spe.dump_type {
+                    ui.label(
+                        egui::RichText::new(i18n::trf(
+                            K::InfluencesSilentProcessExitDumpType,
+                            &[&format!("{dump_type:#x}")],
+                        ))
+                        .small(),
+                    );
+                }
+            } else {
+                ui.label(
+                    egui::RichText::new(i18n::tr(K::InfluencesNoSilentProcessExit))
+                        .small()
+                        .color(pal.text_dim),
+                );
+            }
+            ui.add_space(4.0);
+
+            // AppCompatFlags Layers shim flags.
+            if data.appcompat_layers.is_empty() {
+                ui.label(
+                    egui::RichText::new(i18n::tr(K::InfluencesNoAppCompatLayers))
+                        .small()
+                        .color(pal.text_dim),
+                );
+            } else {
+                ui.label(egui::RichText::new(i18n::tr(K::InfluencesAppCompatLayers)).small());
+                for layer in &data.appcompat_layers {
+                    let hive = if layer.per_user {
+                        i18n::tr(K::InfluencesAppCompatHiveUser)
+                    } else {
+                        i18n::tr(K::InfluencesAppCompatHiveMachine)
+                    };
+                    ui.label(
+                        egui::RichText::new(format!("  • {} ({hive})", layer.flags))
+                            .small()
+                            .color(pal.injected_text),
+                    );
+                }
+            }
         }
     }
     ui.add_space(8.0);
@@ -448,12 +617,9 @@ fn show_windows(ui: &mut egui::Ui, state: &mut State, pal: &theme::Palette) {
                 });
             } else if let Some(error) = &data.security_error {
                 ui.label(
-                    egui::RichText::new(i18n::trf(
-                        K::InfluencesSecurityUnavailable,
-                        &[error],
-                    ))
-                    .small()
-                    .color(pal.heat_high),
+                    egui::RichText::new(i18n::trf(K::InfluencesSecurityUnavailable, &[error]))
+                        .small()
+                        .color(pal.heat_high),
                 );
             } else {
                 ui.label(egui::RichText::new("—").small().color(pal.text_dim));
@@ -472,12 +638,9 @@ fn show_windows(ui: &mut egui::Ui, state: &mut State, pal: &theme::Palette) {
         Some(data) => {
             if let Some(error) = &data.security_error {
                 ui.label(
-                    egui::RichText::new(i18n::trf(
-                        K::InfluencesSecurityUnavailable,
-                        &[error],
-                    ))
-                    .small()
-                    .color(pal.heat_high),
+                    egui::RichText::new(i18n::trf(K::InfluencesSecurityUnavailable, &[error]))
+                        .small()
+                        .color(pal.heat_high),
                 );
             } else if data.mitigation_policies.is_empty() {
                 ui.label(egui::RichText::new("—").small().color(pal.text_dim));
@@ -485,6 +648,237 @@ fn show_windows(ui: &mut egui::Ui, state: &mut State, pal: &theme::Palette) {
                 ui.label(egui::RichText::new(i18n::tr(K::InfluencesMitigationPolicies)).small());
                 for policy in &data.mitigation_policies {
                     ui.label(egui::RichText::new(format!("  • {policy}")).small());
+                }
+            }
+        }
+    }
+    ui.add_space(8.0);
+    ui.separator();
+    ui.add_space(4.0);
+
+    // ---- Section 5: Debugger ----
+    ui.label(
+        egui::RichText::new(i18n::tr(K::InfluencesDebugger))
+            .strong()
+            .color(pal.injected_text),
+    );
+    ui.add_space(2.0);
+    match data {
+        None => loading_placeholder(ui),
+        Some(data) => {
+            match &data.debugger_info {
+                None => {
+                    ui.label(egui::RichText::new("—").small().color(pal.text_dim));
+                }
+                Some(info) => {
+                    if let Some(error) = &info.error {
+                        ui.label(
+                            egui::RichText::new(i18n::trf(
+                                K::InfluencesDebuggerUnavailable,
+                                &[error],
+                            ))
+                            .small()
+                            .color(pal.heat_high),
+                        );
+                    } else if info.any_detected() {
+                        // List each signal that fired.
+                        let mut signals: Vec<String> = Vec::new();
+                        if info.check_remote_present == Some(true) {
+                            signals
+                                .push(i18n::tr(K::InfluencesDebuggerSignalCheckRemote).to_string());
+                        }
+                        if info.debug_port == Some(true) {
+                            signals
+                                .push(i18n::tr(K::InfluencesDebuggerSignalDebugPort).to_string());
+                        }
+                        if info.debug_object == Some(true) {
+                            signals
+                                .push(i18n::tr(K::InfluencesDebuggerSignalDebugObject).to_string());
+                        }
+                        if info.debug_flags == Some(0) {
+                            signals
+                                .push(i18n::tr(K::InfluencesDebuggerSignalDebugFlags).to_string());
+                        }
+                        if info.peb_being_debugged == Some(true) {
+                            signals.push(i18n::tr(K::InfluencesDebuggerSignalPeb).to_string());
+                        }
+                        if info.peb_nt_global_flag.is_some_and(|f| f & 0x70 != 0) {
+                            signals.push(format!(
+                                "{} ({:#x})",
+                                i18n::tr(K::InfluencesDebuggerSignalNtGlobalFlag),
+                                info.peb_nt_global_flag.unwrap_or(0)
+                            ));
+                        }
+                        ui.label(
+                            egui::RichText::new(i18n::trf(
+                                K::InfluencesDebuggerAttached,
+                                &[&signals.join(", ")],
+                            ))
+                            .small()
+                            .color(pal.heat_high),
+                        );
+                        if !info.hardware_breakpoint_threads.is_empty() {
+                            let tids: Vec<String> = info
+                                .hardware_breakpoint_threads
+                                .iter()
+                                .map(|tid| tid.to_string())
+                                .collect();
+                            ui.label(
+                                egui::RichText::new(i18n::trf(
+                                    K::InfluencesDebuggerHwBreakpoints,
+                                    &[&tids.join(", ")],
+                                ))
+                                .small()
+                                .color(pal.heat_high),
+                            );
+                        }
+                    } else {
+                        ui.label(
+                            egui::RichText::new(i18n::tr(K::InfluencesDebuggerNotAttached))
+                                .small()
+                                .color(pal.text_dim),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    ui.add_space(8.0);
+    ui.separator();
+    ui.add_space(4.0);
+
+    // ---- Section 6: Overlay Windows ----
+    ui.label(egui::RichText::new(i18n::tr(K::InfluencesOverlayWindows)).strong());
+    ui.add_space(2.0);
+    match data {
+        None => loading_placeholder(ui),
+        Some(data) => {
+            if data.overlay_windows.is_empty() {
+                ui.label(
+                    egui::RichText::new(i18n::tr(K::InfluencesNoOverlayWindows))
+                        .small()
+                        .color(pal.text_dim),
+                );
+            } else {
+                for overlay in &data.overlay_windows {
+                    ui.horizontal(|ui| {
+                        let (rect, _) = ui.allocate_exact_size(
+                            egui::vec2(3.0, ui.text_style_height(&egui::TextStyle::Body)),
+                            egui::Sense::hover(),
+                        );
+                        ui.painter_at(rect)
+                            .rect_filled(rect, 1.5, pal.injected_text);
+                        let title = if overlay.title.is_empty() {
+                            "(no title)".to_string()
+                        } else {
+                            overlay.title.clone()
+                        };
+                        ui.label(egui::RichText::new(title).small());
+                        ui.label(
+                            egui::RichText::new(i18n::trf(
+                                K::InfluencesOverlayOwner,
+                                &[&overlay.owner_name, &overlay.owner_pid.to_string()],
+                            ))
+                            .small()
+                            .color(pal.injected_text),
+                        );
+                    });
+                    ui.add_space(2.0);
+                }
+            }
+        }
+    }
+    ui.add_space(8.0);
+    ui.separator();
+    ui.add_space(4.0);
+
+    // ---- Section 7: Thread Start Validation ----
+    ui.label(egui::RichText::new(i18n::tr(K::InfluencesThreadStartValidation)).strong());
+    ui.add_space(2.0);
+    match data {
+        None => loading_placeholder(ui),
+        Some(data) => {
+            if !data.thread_starts_available {
+                ui.label(
+                    egui::RichText::new(i18n::tr(K::InfluencesThreadStartsUnavailable))
+                        .small()
+                        .color(pal.heat_high),
+                );
+            } else if data.thread_start_issues.is_empty() {
+                ui.label(
+                    egui::RichText::new(i18n::tr(K::InfluencesNoInvalidThreadStarts))
+                        .small()
+                        .color(pal.text_dim),
+                );
+            } else {
+                for issue in &data.thread_start_issues {
+                    ui.label(
+                        egui::RichText::new(i18n::trf(
+                            K::InfluencesThreadStartIssue,
+                            &[
+                                &issue.tid.to_string(),
+                                &format!("{:#x}", issue.start_address),
+                            ],
+                        ))
+                        .small()
+                        .color(pal.heat_high),
+                    );
+                }
+            }
+        }
+    }
+    ui.add_space(8.0);
+    ui.separator();
+    ui.add_space(4.0);
+
+    // ---- Section 8: Unbacked Memory ----
+    ui.label(egui::RichText::new(i18n::tr(K::InfluencesUnbackedMemory)).strong());
+    ui.add_space(2.0);
+    match data {
+        None => loading_placeholder(ui),
+        Some(data) => {
+            if let Some(error) = &data.unbacked_error {
+                ui.label(
+                    egui::RichText::new(i18n::trf(
+                        K::InfluencesUnbackedMemoryUnavailable,
+                        &[error],
+                    ))
+                    .small()
+                    .color(pal.heat_high),
+                );
+            } else if data.unbacked_regions.is_empty() {
+                ui.label(
+                    egui::RichText::new(i18n::tr(K::InfluencesNoUnbackedMemory))
+                        .small()
+                        .color(pal.text_dim),
+                );
+            } else {
+                for region in &data.unbacked_regions {
+                    let kind = if region.is_mapped {
+                        i18n::tr(K::InfluencesUnbackedMapped)
+                    } else {
+                        i18n::tr(K::InfluencesUnbackedPrivate)
+                    };
+                    let pe = if region.has_pe_header {
+                        i18n::tr(K::InfluencesUnbackedPeHeader)
+                    } else {
+                        ""
+                    };
+                    let end = region.base_address.saturating_add(region.size_bytes);
+                    ui.label(
+                        egui::RichText::new(i18n::trf(
+                            K::InfluencesUnbackedRegion,
+                            &[
+                                &format!("{:#x}", region.base_address),
+                                &format!("{:#x}", end),
+                                &region.size_bytes.to_string(),
+                                kind,
+                                pe,
+                            ],
+                        ))
+                        .small()
+                        .color(pal.heat_high),
+                    );
                 }
             }
         }

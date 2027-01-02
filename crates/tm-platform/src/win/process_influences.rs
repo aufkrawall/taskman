@@ -1,19 +1,50 @@
-//! External influence detection: module provenance classification and
-//! registry/OS hook enumeration for Process Properties.
+//! External influence detection: module provenance classification,
+//! registry/OS hook enumeration, and anti-cheat detections (debugger,
+//! overlay windows, thread start validation, unbacked memory) for Process
+//! Properties.
 //!
 //! Classification is purely path- and signature-based; it never opens the
 //! target process. Signature verification goes through
 //! [`super::authenticode::verify_file_signature`], which caches per
 //! path+mtime process-wide, so classifying a module list costs one cached
 //! lookup per distinct module path.
+//!
+//! The anti-cheat detections (`detect_debugger`, `scan_unbacked_memory`)
+//! open the target process with scoped `SeDebugPrivilege`; when access is
+//! denied (protected/anti-cheat processes) they report an honest error
+//! rather than a false "clean".
 
 use std::path::{Path, PathBuf};
 
-use tm_core::model::{InfluenceReason, ModuleProvenance};
+use tm_core::model::{
+    AppCompatLayerInfo, DebuggerInfo, InfluenceReason, ModuleProvenance, OverlayWindowInfo,
+    SilentProcessExitInfo, ThreadStartIssue, UnbackedRegionInfo,
+};
 
 use super::authenticode::SignatureStatus;
+use super::process_ops::{acquire_debug_privilege, open_process_verified};
 use super::win32::file::long_path;
-use super::win32::registry::{self, LOCAL_MACHINE};
+use super::win32::registry::{self, CURRENT_USER, LOCAL_MACHINE};
+use super::win32::{RawWin32, api, handle, info, window};
+use crate::actions::{ProcessModule, ProcessThread};
+use windows::Wdk::System::Threading::{
+    ProcessBasicInformation, ProcessDebugFlags, ProcessDebugObjectHandle, ProcessDebugPort,
+};
+use windows::Win32::Foundation::{HANDLE, RECT};
+use windows::Win32::System::Diagnostics::Debug::{
+    CONTEXT, CONTEXT_DEBUG_REGISTERS_AMD64, CheckRemoteDebuggerPresent, GetThreadContext,
+    ReadProcessMemory,
+};
+use windows::Win32::System::Memory::{
+    MEM_COMMIT, MEM_MAPPED, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE, PAGE_EXECUTE_READ,
+    PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_PROTECTION_FLAGS, VirtualQueryEx,
+};
+use windows::Win32::System::Threading as th;
+use windows::Win32::System::Threading::PROCESS_BASIC_INFORMATION;
+use windows::Win32::UI::WindowsAndMessaging::{
+    GWL_EXSTYLE, WS_EX_LAYERED, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+};
+use windows::core::BOOL;
 
 /// The AppInit_DLLs registry key under Windows NT CurrentVersion, in both
 /// the native and the 32-bit (WOW6432Node) view. DLLs listed here load into
@@ -357,10 +388,7 @@ pub fn classify_module(
 
     // 1. System: under %SystemRoot% AND Microsoft-signed, with no registry
     //    hook naming it.
-    if under_system_root
-        && signature == SignatureStatus::Microsoft
-        && !ifeo_match
-        && !appinit_match
+    if under_system_root && signature == SignatureStatus::Microsoft && !ifeo_match && !appinit_match
     {
         return ModuleProvenance::System;
     }
@@ -426,11 +454,7 @@ pub fn classify_module(
     // A signed non-Microsoft DLL under %SystemRoot% would otherwise produce
     // an empty reason list: it is in an expected location, signed, and not
     // in a suspicious path. Name the condition explicitly.
-    if under_system_root
-        && signature == SignatureStatus::Signed
-        && !ifeo_match
-        && !appinit_match
-    {
+    if under_system_root && signature == SignatureStatus::Signed && !ifeo_match && !appinit_match {
         reasons.push(InfluenceReason::NonMicrosoftSystemDll);
     }
     // ORIGIN_THREADS_UNKNOWN (usize::MAX) is not 0, so the NoOriginThreads
@@ -446,6 +470,545 @@ pub fn classify_module(
         reasons,
         source_process: None,
     }
+}
+
+// ============================================================================
+// Anti-cheat detections (Phase 2)
+// ============================================================================
+
+/// PEB field offsets. `BeingDebugged` is at 0x002 on both x86 and x64;
+/// `NtGlobalFlag` is at 0x0BC on x64 and 0x068 on x86.
+const PEB_BEING_DEBUGGED_OFFSET: usize = 0x002;
+const PEB_NT_GLOBAL_FLAG_OFFSET_X64: usize = 0x0BC;
+const PEB_NT_GLOBAL_FLAG_OFFSET_X86: usize = 0x068;
+/// How much of the PEB to read: enough to cover NtGlobalFlag on both
+/// architectures.
+const PEB_READ_SIZE: usize = 0x100;
+
+/// Detect debugger attachment on the target process across all available
+/// signals. Every field is `None` when the corresponding query was
+/// unavailable — a protected process that denies `PROCESS_QUERY_INFORMATION`
+/// yields `error: Some(..)` and all-`None` fields, never a false "clean".
+///
+/// `threads` supplies the TIDs for the hardware-breakpoint check; when
+/// `None`, that check is skipped (the field stays empty, which callers must
+/// not read as "no breakpoints").
+pub fn detect_debugger(
+    pid: u32,
+    expected_start_epoch_s: Option<i64>,
+    threads: Option<&[ProcessThread]>,
+) -> DebuggerInfo {
+    let mut result = DebuggerInfo::default();
+    let _debug_priv = acquire_debug_privilege();
+
+    // Full query access unlocks the debug-port and PEB reads; fall back to
+    // limited access so at least CheckRemoteDebuggerPresent still runs.
+    let process = open_process_verified(
+        pid,
+        th::PROCESS_QUERY_INFORMATION | th::PROCESS_VM_READ,
+        expected_start_epoch_s,
+    )
+    .or_else(|_| {
+        open_process_verified(
+            pid,
+            th::PROCESS_QUERY_LIMITED_INFORMATION,
+            expected_start_epoch_s,
+        )
+    });
+    let process = match process {
+        Ok(process) => process,
+        Err(error) => {
+            result.error = Some(format!("{error}"));
+            return result;
+        }
+    };
+    let handle = process.raw();
+
+    // 1. CheckRemoteDebuggerPresent — the Win32 wrapper around the debug port.
+    let mut present = BOOL::default();
+    // SAFETY: `present` is a live output; the kernel validates the handle.
+    result.check_remote_present = unsafe { CheckRemoteDebuggerPresent(handle, &mut present) }
+        .ok()
+        .map(|()| present.as_bool());
+
+    // 2. ProcessDebugPort — non-zero means a user-mode debugger is attached.
+    result.debug_port = info::nt_process::<usize>(handle, ProcessDebugPort).map(|port| port != 0);
+
+    // 3. ProcessDebugObjectHandle — succeeds only when a kernel debug object
+    //    exists. STATUS_PORT_NOT_SET is a clean "no kernel debugger".
+    let mut debug_object = HANDLE::default();
+    // SAFETY: the pointer and size describe `debug_object`.
+    let status = unsafe {
+        windows::Wdk::System::Threading::NtQueryInformationProcess(
+            handle,
+            ProcessDebugObjectHandle,
+            (&raw mut debug_object).cast(),
+            size_of::<HANDLE>() as u32,
+            std::ptr::null_mut(),
+        )
+    };
+    result.debug_object = if status.0 == 0 {
+        Some(!debug_object.is_invalid())
+    } else if status == windows::Win32::Foundation::STATUS_PORT_NOT_SET {
+        Some(false)
+    } else {
+        None
+    };
+
+    // 4. ProcessDebugFlags — 0 means the process is being debugged.
+    result.debug_flags = info::nt_process::<u32>(handle, ProcessDebugFlags);
+
+    // 5. PEB BeingDebugged + NtGlobalFlag, read from the target's address
+    //    space. Needs PROCESS_VM_READ; skipped when only limited access was
+    //    granted.
+    if let Some(basic) =
+        info::nt_process::<PROCESS_BASIC_INFORMATION>(handle, ProcessBasicInformation)
+        && !basic.PebBaseAddress.is_null()
+    {
+        let peb_address = basic.PebBaseAddress as *const u8;
+        let mut peb_bytes = [0u8; PEB_READ_SIZE];
+        let mut bytes_read = 0usize;
+        // SAFETY: `peb_bytes` is a live output buffer of PEB_READ_SIZE bytes;
+        // the kernel validates the process handle and the remote address.
+        let read_ok = unsafe {
+            ReadProcessMemory(
+                handle,
+                peb_address.cast(),
+                peb_bytes.as_mut_ptr().cast(),
+                PEB_READ_SIZE,
+                Some(&mut bytes_read),
+            )
+        }
+        .is_ok();
+        if read_ok && bytes_read > PEB_BEING_DEBUGGED_OFFSET {
+            result.peb_being_debugged = Some(peb_bytes[PEB_BEING_DEBUGGED_OFFSET] != 0);
+            // NtGlobalFlag offset depends on the target's bitness.
+            let mut wow64 = BOOL::default();
+            // SAFETY: `wow64` is a live output; the kernel validates the handle.
+            let is_wow64 =
+                unsafe { windows::Win32::System::Threading::IsWow64Process(handle, &mut wow64) }
+                    .is_ok()
+                    && wow64.as_bool();
+            let flag_offset = if is_wow64 {
+                PEB_NT_GLOBAL_FLAG_OFFSET_X86
+            } else {
+                PEB_NT_GLOBAL_FLAG_OFFSET_X64
+            };
+            if bytes_read >= flag_offset + 4 {
+                result.peb_nt_global_flag = Some(u32::from_le_bytes(
+                    peb_bytes[flag_offset..flag_offset + 4]
+                        .try_into()
+                        .unwrap_or([0; 4]),
+                ));
+            }
+        }
+    }
+
+    // 6. Hardware breakpoints: DR0-DR3 set on any thread. GetThreadContext is
+    //    a point-in-time kernel snapshot; it does not suspend the thread.
+    if let Some(threads) = threads {
+        for thread in threads {
+            if thread_has_hardware_breakpoint(thread.tid) {
+                result.hardware_breakpoint_threads.push(thread.tid);
+            }
+        }
+    }
+
+    result
+}
+
+/// Whether one thread has any hardware breakpoint (DR0-DR3) set. Opens the
+/// thread with `THREAD_GET_CONTEXT`; returns `false` when the thread cannot
+/// be opened (protected process, exited thread) — the caller treats the
+/// absence as "no evidence", not as a clean bill.
+fn thread_has_hardware_breakpoint(tid: u32) -> bool {
+    let Ok(thread) = handle::open_thread(th::THREAD_GET_CONTEXT, tid) else {
+        return false;
+    };
+    let mut context = CONTEXT {
+        ContextFlags: CONTEXT_DEBUG_REGISTERS_AMD64,
+        ..Default::default()
+    };
+    // SAFETY: `context` carries its own size via ContextFlags; the kernel
+    // validates the thread handle. GetThreadContext does not suspend the
+    // thread — it is a point-in-time register snapshot.
+    let ok = unsafe { GetThreadContext(thread.raw(), &mut context) }.is_ok();
+    ok && (context.Dr0 != 0 || context.Dr1 != 0 || context.Dr2 != 0 || context.Dr3 != 0)
+}
+
+/// Scan for overlay windows drawn on top of the target process's windows:
+/// top-level windows with `WS_EX_TOPMOST` plus (`WS_EX_LAYERED` or
+/// `WS_EX_TRANSPARENT`) whose rectangle overlaps one of the target's window
+/// rectangles. Catches Discord/Steam/OBS overlays and external ESP cheat
+/// overlays that inject zero DLLs. No process handle is needed — EnumWindows
+/// is session-wide.
+pub fn scan_overlay_windows(target_pid: u32) -> Vec<OverlayWindowInfo> {
+    use std::ops::ControlFlow;
+
+    // First pass: collect the target's own top-level window rectangles.
+    let mut target_rects: Vec<RECT> = Vec::new();
+    window::enum_windows(|hwnd| {
+        let mut pid = 0u32;
+        api::GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == target_pid && api::IsWindowVisible(hwnd).as_bool() {
+            let mut rect = RECT::default();
+            if api::GetWindowRect(hwnd, &mut rect).is_ok() && !rect_is_empty(&rect) {
+                target_rects.push(rect);
+            }
+        }
+        ControlFlow::Continue(())
+    });
+    if target_rects.is_empty() {
+        return Vec::new();
+    }
+
+    // Second pass: find topmost+layered/transparent windows overlapping the
+    // target that belong to a different process.
+    let mut overlays: Vec<OverlayWindowInfo> = Vec::new();
+    window::enum_windows(|hwnd| {
+        let mut pid = 0u32;
+        api::GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == target_pid || pid == 0 {
+            return ControlFlow::Continue(());
+        }
+        if !api::IsWindowVisible(hwnd).as_bool() {
+            return ControlFlow::Continue(());
+        }
+        let ex_style = api::GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let is_topmost = ex_style & WS_EX_TOPMOST.0 != 0;
+        let is_layered_or_transparent = ex_style & (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) != 0;
+        if !is_topmost || !is_layered_or_transparent {
+            return ControlFlow::Continue(());
+        }
+        let mut rect = RECT::default();
+        if api::GetWindowRect(hwnd, &mut rect).is_err() || rect_is_empty(&rect) {
+            return ControlFlow::Continue(());
+        }
+        if !target_rects
+            .iter()
+            .any(|target| rects_overlap(target, &rect))
+        {
+            return ControlFlow::Continue(());
+        }
+        // Resolve the owning process name for the report.
+        let owner_name = handle::open_process(th::PROCESS_QUERY_LIMITED_INFORMATION, pid)
+            .ok()
+            .and_then(|process| {
+                handle::process_image_path(process.raw(), th::PROCESS_NAME_WIN32).ok()
+            })
+            .and_then(|path| {
+                Path::new(&path)
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+            })
+            .unwrap_or_default();
+        let mut title_buffer = [0u16; 512];
+        let title_len = api::InternalGetWindowText(hwnd, &mut title_buffer);
+        let title_len = usize::try_from(title_len)
+            .unwrap_or(0)
+            .min(title_buffer.len());
+        overlays.push(OverlayWindowInfo {
+            title: String::from_utf16_lossy(&title_buffer[..title_len]),
+            owner_pid: pid,
+            owner_name,
+            ex_style,
+        });
+        ControlFlow::Continue(())
+    });
+    overlays
+}
+
+/// Whether a window rectangle has zero area.
+fn rect_is_empty(rect: &RECT) -> bool {
+    rect.right <= rect.left || rect.bottom <= rect.top
+}
+
+/// Whether two rectangles overlap (intersection has non-zero area).
+fn rects_overlap(a: &RECT, b: &RECT) -> bool {
+    a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
+}
+
+/// Find threads whose start address lies outside every loaded module's
+/// range. A thread starting in unbacked memory is a manual-map / shellcode
+/// signal: legitimate threads start inside a mapped image (the exe, a DLL,
+/// or a system module). Pure function: the caller supplies both lists.
+///
+/// Threads with no recorded start address (`None`) are skipped — the kernel
+/// zeroes Win32StartAddress for callers without SeDebugPrivilege on current
+/// Windows 11 builds, and "unknown" must not read as "suspicious".
+pub fn find_invalid_thread_starts(
+    threads: &[ProcessThread],
+    modules: &[ProcessModule],
+) -> Vec<ThreadStartIssue> {
+    threads
+        .iter()
+        .filter_map(|thread| {
+            let start = thread.start_address?;
+            let inside_any_module = modules.iter().any(|module| {
+                start >= module.base_address && start - module.base_address < module.size_bytes
+            });
+            (!inside_any_module).then_some(ThreadStartIssue {
+                tid: thread.tid,
+                start_address: start,
+            })
+        })
+        .collect()
+}
+
+/// Page-protection bits that make a region executable.
+const EXECUTE_PROTECTIONS: &[PAGE_PROTECTION_FLAGS] = &[
+    PAGE_EXECUTE,
+    PAGE_EXECUTE_READ,
+    PAGE_EXECUTE_READWRITE,
+    PAGE_EXECUTE_WRITECOPY,
+];
+
+/// Whether `protect` is one of the PAGE_EXECUTE* values.
+fn is_executable_protection(protect: PAGE_PROTECTION_FLAGS) -> bool {
+    EXECUTE_PROTECTIONS.contains(&protect)
+}
+
+/// Scan the target's virtual address space for executable regions not backed
+/// by any loaded module: `MEM_PRIVATE` or `MEM_MAPPED` regions with
+/// `PAGE_EXECUTE*` protection. These are the footprint of reflective DLL
+/// injection, manual mapping, and shellcode. Regions whose base holds an
+/// MZ/PE header are flagged separately.
+///
+/// Returns an error when the process cannot be opened or queried — the
+/// caller must render that as "unavailable", never as "no unbacked memory".
+pub fn scan_unbacked_memory(
+    pid: u32,
+    expected_start_epoch_s: Option<i64>,
+    modules: &[ProcessModule],
+) -> Result<Vec<UnbackedRegionInfo>, tm_core::TmError> {
+    let _debug_priv = acquire_debug_privilege();
+    let process = open_process_verified(
+        pid,
+        th::PROCESS_QUERY_INFORMATION | th::PROCESS_VM_READ,
+        expected_start_epoch_s,
+    )?;
+    let handle = process.raw();
+
+    // The scan walks from address 0 upward; VirtualQueryEx fails at the top
+    // of the user-mode address space, which ends the loop.
+    let mut regions = Vec::new();
+    let mut address: usize = 0;
+    // Cap the region count so a hostile or corrupt address space cannot keep
+    // the scanner busy indefinitely.
+    const MAX_REGIONS: usize = 4096;
+    while regions.len() < MAX_REGIONS {
+        let mut mbi = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: `mbi` is a live output of the size VirtualQueryEx expects;
+        // the kernel validates the process handle and the address.
+        let queried = unsafe {
+            VirtualQueryEx(
+                handle,
+                Some(address as *const core::ffi::c_void),
+                &mut mbi,
+                size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        if queried == 0 {
+            break;
+        }
+        let base = mbi.BaseAddress as usize;
+        let size = mbi.RegionSize;
+        let Some(next) = base.checked_add(size) else {
+            break;
+        };
+        if next <= address {
+            break;
+        }
+        address = next;
+
+        // Only committed regions have meaningful protection/type.
+        if mbi.State != MEM_COMMIT {
+            continue;
+        }
+        // Only MEM_PRIVATE and MEM_MAPPED can be unbacked; MEM_IMAGE regions
+        // are file-backed by definition (module stomping is a Phase 3 check).
+        if mbi.Type != MEM_PRIVATE && mbi.Type != MEM_MAPPED {
+            continue;
+        }
+        if !is_executable_protection(mbi.Protect) {
+            continue;
+        }
+        let region_base = base as u64;
+        let region_end = region_base.saturating_add(size as u64);
+        // Skip regions that overlap any loaded module.
+        let overlaps_module = modules.iter().any(|module| {
+            let module_end = module.base_address.saturating_add(module.size_bytes);
+            region_base < module_end && region_end > module.base_address
+        });
+        if overlaps_module {
+            continue;
+        }
+        // Read the first bytes to check for an MZ/PE header.
+        let has_pe_header = region_has_pe_header(handle, base, size);
+        regions.push(UnbackedRegionInfo {
+            base_address: region_base,
+            size_bytes: size as u64,
+            protection: mbi.Protect.0,
+            is_mapped: mbi.Type == MEM_MAPPED,
+            has_pe_header,
+        });
+    }
+    Ok(regions)
+}
+
+/// Whether the region at `base` starts with an MZ header (`0x5A4D`) whose
+/// PE header offset points at a `PE\0\0` signature. Reads at most the first
+/// page; returns `false` when the read fails.
+fn region_has_pe_header(handle: HANDLE, base: usize, region_size: usize) -> bool {
+    let read_size = region_size.min(0x1000);
+    if read_size < 0x40 {
+        return false;
+    }
+    let mut buffer = vec![0u8; read_size];
+    let mut bytes_read = 0usize;
+    // SAFETY: `buffer` is a live output of `read_size` bytes; the kernel
+    // validates the process handle and the remote address.
+    let ok = unsafe {
+        ReadProcessMemory(
+            handle,
+            base as *const core::ffi::c_void,
+            buffer.as_mut_ptr().cast(),
+            read_size,
+            Some(&mut bytes_read),
+        )
+    }
+    .is_ok();
+    ok && bytes_read >= 0x40 && bytes_have_pe_header(&buffer[..bytes_read])
+}
+
+/// Whether `bytes` starts with an MZ header whose `e_lfanew` points at a
+/// `PE\0\0` signature. Pure parsing logic, split out for unit tests.
+fn bytes_have_pe_header(bytes: &[u8]) -> bool {
+    if bytes.len() < 0x40 {
+        return false;
+    }
+    // MZ signature.
+    if bytes[0] != 0x4D || bytes[1] != 0x5A {
+        return false;
+    }
+    // e_lfanew at 0x3C points at the PE signature.
+    let pe_offset = u32::from_le_bytes(bytes[0x3C..0x40].try_into().unwrap_or([0; 4])) as usize;
+    if pe_offset + 4 > bytes.len() {
+        return false;
+    }
+    bytes[pe_offset] == 0x50
+        && bytes[pe_offset + 1] == 0x45
+        && bytes[pe_offset + 2] == 0
+        && bytes[pe_offset + 3] == 0
+}
+
+// ============================================================================
+// Registry-based influence detection (Phase 2, Addition 5)
+// ============================================================================
+
+/// The AppCertDlls key: DLLs listed here load into every process that calls
+/// CreateProcess/WinExec. A classic stealth-injection persistence vector.
+const APPCERT_KEY: &str = r"SYSTEM\CurrentControlSet\Control\Session Manager\AppCertDlls";
+
+/// Read all AppCertDlls entries. Value names are decimal indices ("0", "1",
+/// ...); the value data is the DLL path. Entries are returned sorted by
+/// their numeric index so the report order is stable.
+pub fn read_appcert_dlls() -> Vec<String> {
+    let mut dlls = Vec::new();
+    let Ok(key) = LOCAL_MACHINE.open(APPCERT_KEY) else {
+        return dlls;
+    };
+    let Ok(values) = key.values() else {
+        return dlls;
+    };
+    let mut entries: Vec<(u32, String)> = Vec::new();
+    for (name, value) in values {
+        if value.ty() != registry::Type::String {
+            continue;
+        }
+        let path = registry::decode(&value);
+        if path.is_empty() {
+            continue;
+        }
+        // Numeric value names sort by their index; anything else sorts last.
+        let index = name.parse::<u32>().unwrap_or(u32::MAX);
+        entries.push((index, path));
+    }
+    entries.sort_by_key(|(index, _)| *index);
+    for (_, path) in entries {
+        if !dlls.iter().any(|known| known.eq_ignore_ascii_case(&path)) {
+            dlls.push(path);
+        }
+    }
+    dlls
+}
+
+/// The SilentProcessExit root, in both registry views.
+const SILENT_EXIT_ROOT: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\SilentProcessExit";
+const SILENT_EXIT_ROOT_WOW64: &str =
+    r"SOFTWARE\WOW6432Node\Microsoft\Windows NT\CurrentVersion\SilentProcessExit";
+
+/// Read the SilentProcessExit entry for one executable name. Returns `None`
+/// when no subkey exists for it. `MonitorProcess` paired with IFEO
+/// `GlobalFlag & 0x200` is a classic persistence/injection vector.
+pub fn read_silent_process_exit(exe_name: &str) -> Option<SilentProcessExitInfo> {
+    // Same injection-safety rule as the IFEO reader: a path separator would
+    // escape the SilentProcessExit root.
+    if exe_name.is_empty() || exe_name.contains(['\\', '/']) {
+        return None;
+    }
+    for root in [SILENT_EXIT_ROOT, SILENT_EXIT_ROOT_WOW64] {
+        let path = format!("{root}\\{exe_name}");
+        if LOCAL_MACHINE.open(&path).is_err() {
+            continue;
+        }
+        let read_text = |name: &str| match registry::text(LOCAL_MACHINE, &path, name) {
+            registry::Text::Text(value) => Some(value),
+            _ => None,
+        };
+        let info = SilentProcessExitInfo {
+            exe_name: exe_name.to_string(),
+            reporting_mode: registry::dword(LOCAL_MACHINE, &path, "ReportingMode"),
+            monitor_process: read_text("MonitorProcess"),
+            local_dump_folder: read_text("LocalDumpFolder"),
+            dump_type: registry::dword(LOCAL_MACHINE, &path, "DumpType"),
+        };
+        if info.reporting_mode.is_some()
+            || info.monitor_process.is_some()
+            || info.local_dump_folder.is_some()
+            || info.dump_type.is_some()
+        {
+            return Some(info);
+        }
+    }
+    None
+}
+
+/// The AppCompatFlags Layers key path, identical in both hives.
+const APPCOMPAT_LAYERS_KEY: &str =
+    r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers";
+
+/// Read the AppCompatFlags Layers entries for one executable path. The value
+/// name is the full exe path; the value data is the space-separated shim
+/// flags (e.g. `RUNASADMIN WIN8RTM HIGHDPIAWARE`). Both HKLM and HKCU views
+/// are read.
+pub fn read_appcompat_layers(exe_path: &str) -> Vec<AppCompatLayerInfo> {
+    let mut layers = Vec::new();
+    if exe_path.is_empty() {
+        return layers;
+    }
+    for (root, per_user) in [(LOCAL_MACHINE, false), (CURRENT_USER, true)] {
+        if let registry::Text::Text(flags) = registry::text(root, APPCOMPAT_LAYERS_KEY, exe_path)
+            && !flags.is_empty()
+        {
+            layers.push(AppCompatLayerInfo {
+                exe_path: exe_path.to_string(),
+                flags,
+                per_user,
+            });
+        }
+    }
+    layers
 }
 
 #[cfg(test)]
@@ -809,8 +1372,14 @@ mod tests {
         let proc = p(r"C:\Apps\MyApp\myapp.exe");
         let module = p(r"C:\Windows\System32\verifier.dll");
         let verifier_dlls = vec![r"C:\Windows\System32\verifier.dll".to_string()];
-        let result =
-            classify_module(&proc, &module, SignatureStatus::Microsoft, 5, &[], &verifier_dlls);
+        let result = classify_module(
+            &proc,
+            &module,
+            SignatureStatus::Microsoft,
+            5,
+            &[],
+            &verifier_dlls,
+        );
         match result {
             ModuleProvenance::InjectedOrExternal { reasons, .. } => {
                 assert!(reasons.contains(&InfluenceReason::IFEOVerifierDll));
@@ -825,8 +1394,14 @@ mod tests {
         let proc = p(r"C:\Apps\MyApp\myapp.exe");
         let module = p(r"C:\Apps\MyApp\verifier.dll");
         let verifier_dlls = vec![r"C:\Apps\MyApp\verifier.dll".to_string()];
-        let result =
-            classify_module(&proc, &module, SignatureStatus::Signed, 3, &[], &verifier_dlls);
+        let result = classify_module(
+            &proc,
+            &module,
+            SignatureStatus::Signed,
+            3,
+            &[],
+            &verifier_dlls,
+        );
         match result {
             ModuleProvenance::InjectedOrExternal { reasons, .. } => {
                 assert!(reasons.contains(&InfluenceReason::IFEOVerifierDll));
@@ -854,5 +1429,228 @@ mod tests {
         assert!(is_known_system_dll_name(&p(r"C:\Games\version.dll")));
         assert!(!is_known_system_dll_name(&p(r"C:\Games\helper.dll")));
         assert!(!is_known_system_dll_name(&p(r"C:\Games\mygame.exe")));
+    }
+
+    // ---- Anti-cheat detection unit tests (pure logic) ----
+
+    fn make_thread(tid: u32, start_address: Option<u64>) -> ProcessThread {
+        ProcessThread {
+            tid,
+            name: None,
+            start_address,
+            priority: 8,
+            base_priority: 8,
+            nice: None,
+            context_switches: None,
+            kernel_time_100ns: 0,
+            user_time_100ns: 0,
+            created_epoch_s: None,
+            state: crate::actions::ThreadState::Waiting,
+            wait_reason: None,
+            wait_channel: None,
+            cycles: None,
+        }
+    }
+
+    fn make_module(base: u64, size: u64) -> ProcessModule {
+        ProcessModule {
+            name: "mod.dll".into(),
+            path: r"C:\mod.dll".into(),
+            base_address: base,
+            size_bytes: size,
+        }
+    }
+
+    #[test]
+    fn thread_start_inside_module_is_not_flagged() {
+        let modules = vec![make_module(0x1000, 0x500), make_module(0x8000, 0x1000)];
+        let threads = vec![
+            make_thread(1, Some(0x1100)), // inside first module
+            make_thread(2, Some(0x8FFF)), // inside second module
+        ];
+        assert!(find_invalid_thread_starts(&threads, &modules).is_empty());
+    }
+
+    #[test]
+    fn thread_start_outside_all_modules_is_flagged() {
+        let modules = vec![make_module(0x1000, 0x500)];
+        let threads = vec![
+            make_thread(1, Some(0x1100)), // inside
+            make_thread(2, Some(0x5000)), // outside — manual-map signal
+            make_thread(3, None),         // unknown — skipped, not flagged
+        ];
+        let issues = find_invalid_thread_starts(&threads, &modules);
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].tid, 2);
+        assert_eq!(issues[0].start_address, 0x5000);
+    }
+
+    #[test]
+    fn thread_start_at_module_boundary_is_inside() {
+        let modules = vec![make_module(0x1000, 0x500)];
+        // Start address exactly at base + size - 1 is still inside.
+        let threads = vec![make_thread(1, Some(0x1000 + 0x500 - 1))];
+        assert!(find_invalid_thread_starts(&threads, &modules).is_empty());
+        // Start address exactly at base + size is outside.
+        let threads = vec![make_thread(1, Some(0x1000 + 0x500))];
+        assert_eq!(find_invalid_thread_starts(&threads, &modules).len(), 1);
+    }
+
+    #[test]
+    fn rects_overlap_detects_intersection() {
+        let a = RECT {
+            left: 0,
+            top: 0,
+            right: 100,
+            bottom: 100,
+        };
+        let b = RECT {
+            left: 50,
+            top: 50,
+            right: 150,
+            bottom: 150,
+        };
+        let c = RECT {
+            left: 200,
+            top: 200,
+            right: 300,
+            bottom: 300,
+        };
+        let d = RECT {
+            left: 100,
+            top: 0,
+            right: 200,
+            bottom: 100,
+        }; // touches edge
+        assert!(rects_overlap(&a, &b));
+        assert!(rects_overlap(&b, &a));
+        assert!(!rects_overlap(&a, &c));
+        assert!(!rects_overlap(&a, &d), "touching edges do not overlap");
+    }
+
+    #[test]
+    fn rect_is_empty_detects_zero_area() {
+        assert!(rect_is_empty(&RECT {
+            left: 10,
+            top: 10,
+            right: 10,
+            bottom: 20
+        }));
+        assert!(rect_is_empty(&RECT {
+            left: 10,
+            top: 10,
+            right: 20,
+            bottom: 10
+        }));
+        assert!(!rect_is_empty(&RECT {
+            left: 0,
+            top: 0,
+            right: 100,
+            bottom: 100
+        }));
+    }
+
+    #[test]
+    fn executable_protection_covers_all_execute_variants() {
+        assert!(is_executable_protection(PAGE_EXECUTE));
+        assert!(is_executable_protection(PAGE_EXECUTE_READ));
+        assert!(is_executable_protection(PAGE_EXECUTE_READWRITE));
+        assert!(is_executable_protection(PAGE_EXECUTE_WRITECOPY));
+        assert!(!is_executable_protection(
+            windows::Win32::System::Memory::PAGE_READWRITE
+        ));
+        assert!(!is_executable_protection(
+            windows::Win32::System::Memory::PAGE_READONLY
+        ));
+        assert!(!is_executable_protection(
+            windows::Win32::System::Memory::PAGE_NOACCESS
+        ));
+    }
+
+    #[test]
+    fn pe_header_detection_accepts_valid_mz_pe() {
+        let mut bytes = vec![0u8; 0x200];
+        // MZ signature.
+        bytes[0] = 0x4D;
+        bytes[1] = 0x5A;
+        // e_lfanew at 0x3C → 0x80.
+        bytes[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        // PE\0\0 at 0x80.
+        bytes[0x80] = 0x50;
+        bytes[0x81] = 0x45;
+        assert!(bytes_have_pe_header(&bytes));
+    }
+
+    #[test]
+    fn pe_header_detection_rejects_non_mz() {
+        let mut bytes = vec![0u8; 0x200];
+        bytes[0] = 0x00;
+        bytes[1] = 0x00;
+        assert!(!bytes_have_pe_header(&bytes));
+        // MZ but no PE signature at e_lfanew.
+        bytes[0] = 0x4D;
+        bytes[1] = 0x5A;
+        assert!(!bytes_have_pe_header(&bytes));
+        // e_lfanew pointing outside the buffer.
+        bytes[0x3C..0x40].copy_from_slice(&0xFFFFu32.to_le_bytes());
+        assert!(!bytes_have_pe_header(&bytes));
+        // Too short to hold e_lfanew.
+        assert!(!bytes_have_pe_header(&bytes[..0x20]));
+    }
+
+    #[test]
+    fn debugger_info_any_detected_reflects_all_signals() {
+        assert!(!DebuggerInfo::default().any_detected());
+        assert!(
+            DebuggerInfo {
+                check_remote_present: Some(true),
+                ..Default::default()
+            }
+            .any_detected()
+        );
+        // debug_flags 0 = being debugged; 1 = NOT being debugged.
+        assert!(
+            DebuggerInfo {
+                debug_flags: Some(0),
+                ..Default::default()
+            }
+            .any_detected()
+        );
+        assert!(
+            !DebuggerInfo {
+                debug_flags: Some(1),
+                ..Default::default()
+            }
+            .any_detected()
+        );
+        assert!(
+            DebuggerInfo {
+                peb_nt_global_flag: Some(0x70),
+                ..Default::default()
+            }
+            .any_detected()
+        );
+        assert!(
+            !DebuggerInfo {
+                peb_nt_global_flag: Some(0),
+                ..Default::default()
+            }
+            .any_detected()
+        );
+        assert!(
+            DebuggerInfo {
+                hardware_breakpoint_threads: vec![42],
+                ..Default::default()
+            }
+            .any_detected()
+        );
+        // All-None (access denied) is not "detected".
+        assert!(
+            !DebuggerInfo {
+                error: Some("access denied".into()),
+                ..Default::default()
+            }
+            .any_detected()
+        );
     }
 }
