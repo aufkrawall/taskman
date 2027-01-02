@@ -17,11 +17,15 @@
 //!   subclass answers itself and swallows before egui sees them. Advertising
 //!   `HTMINBUTTON`/`HTCLOSE` is what told DWM native caption buttons exist at
 //!   those rects, and DWM drew its own button chrome behind the transparent
-//!   Mica strip — the ghosting. The non-client paint itself now goes on to
-//!   `DefSubclassProc` untouched, so DWM keeps maintaining the borders, shadow
-//!   and rounded corners; only the legacy GDI caption drawing is suppressed
-//!   (the `WTA_NONCLIENT` flags at install, `WM_NCUAHDRAWCAPTION` and
-//!   `WM_NCUAHDRAWFRAME` swallowed below).
+//!   Mica strip — the ghosting. The non-client paint goes on to
+//!   `DefSubclassProc` with the top caption strip clipped out of the update
+//!   region (`WM_NCPAINT` below), and `WM_NCACTIVATE` is forwarded with
+//!   `lParam = -1` so the default procedure updates the active flag without
+//!   repainting the caption synchronously outside `WM_NCPAINT` — either one
+//!   drew a second set of native buttons over the strip egui paints. DWM
+//!   keeps maintaining the borders, shadow and rounded corners; only the
+//!   legacy GDI caption drawing is suppressed (the `WTA_NONCLIENT` flags at
+//!   install, `WM_NCUAHDRAWCAPTION` and `WM_NCUAHDRAWFRAME` swallowed below).
 //! * A caption button is also where the cursor *leaves* the window: the
 //!   buttons sit in the top-right corner, so the way out of the window usually
 //!   starts on one. For the non-client areas nothing else tells this window
@@ -48,9 +52,10 @@
 
 use crate::win::win32::api::{
     GetAncestor, GetClientRect, GetCursorPos, GetDpiForWindow, GetForegroundWindow,
-    GetMonitorInfoW, GetSystemMetricsForDpi, IsIconic, IsWindowVisible, IsZoomed, MonitorFromRect,
-    ScreenToClient, SetWindowPos, ShowWindow, WindowFromPoint,
+    GetMonitorInfoW, GetSystemMetricsForDpi, GetWindowRect, IsIconic, IsWindowVisible, IsZoomed,
+    MonitorFromRect, ScreenToClient, SetWindowPos, ShowWindow, WindowFromPoint,
 };
+use crate::win::win32::gdi::Region;
 use crate::win::win32::module::Library;
 use crate::win::win32::window::{
     has_auto_hide_bar, post, suppress_nonclient_caption_drawing, taskbar_auto_hides,
@@ -59,7 +64,7 @@ use crate::win::win32::window::{
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST;
+use windows::Win32::Graphics::Gdi::{HRGN, MONITOR_DEFAULTTONEAREST, NULLREGION};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Shell::{
     ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, DefSubclassProc, RemoveWindowSubclass,
@@ -68,12 +73,12 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     GA_ROOT, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTCLOSE, HTLEFT,
     HTMAXBUTTON, HTMINBUTTON, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, NCCALCSIZE_PARAMS, SM_CXFRAME,
-    SM_CXPADDEDBORDER, SM_CYFRAME, SPI_SETWORKAREA, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WM_ACTIVATE, WM_CLOSE,
-    WM_DISPLAYCHANGE, WM_EXITSIZEMOVE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOVE,
-    WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN,
-    WM_NCLBUTTONUP, WM_NCMOUSEHOVER, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_SETTINGCHANGE,
-    WM_SHOWWINDOW, WM_SIZE,
+    SM_CXPADDEDBORDER, SM_CYCAPTION, SM_CYFRAME, SPI_SETWORKAREA, SW_MAXIMIZE, SW_MINIMIZE,
+    SW_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    WM_ACTIVATE, WM_CLOSE, WM_DISPLAYCHANGE, WM_EXITSIZEMOVE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOVE, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST,
+    WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSEHOVER, WM_NCMOUSELEAVE,
+    WM_NCMOUSEMOVE, WM_NCPAINT, WM_SETTINGCHANGE, WM_SHOWWINDOW, WM_SIZE,
 };
 
 const SUBCLASS_ID: usize = 0x544D_5442; // "TMTB"
@@ -286,7 +291,9 @@ pub fn install(hwnd_raw: isize, wake: Wake) {
     // Defensively keep uxtheme from drawing the legacy GDI caption (caption,
     // icon, sysmenu, mirrored help) behind the egui-painted strip. The
     // DWM-composed frame itself is untouched and keeps its rounded corners.
-    suppress_nonclient_caption_drawing(hwnd);
+    if !suppress_nonclient_caption_drawing(hwnd) {
+        tracing::debug!("uxtheme rejected the non-client caption suppression");
+    }
     INSTALLED.store(true, Ordering::Relaxed);
     {
         let mut state = tm_core::sync::lock(&STATE);
@@ -648,6 +655,86 @@ fn execute_caption_button(hwnd: HWND, btn: u8) {
     }
 }
 
+/// The caption strip to keep out of a non-client paint, in screen
+/// coordinates: inside the resize frames, from one pixel below the top edge
+/// down past the taller of the native caption and the app's own bar.
+fn caption_strip(window: RECT, frame_x: i32, height: i32) -> RECT {
+    RECT {
+        left: window.left + frame_x,
+        top: window.top + 1,
+        right: window.right - frame_x,
+        bottom: window.top + height,
+    }
+}
+
+/// Forward `WM_NCPAINT` with the top caption strip clipped out of the update
+/// region.
+///
+/// The default procedure paints the native caption — title text and the
+/// Min/Max/Close buttons — into whatever region it is handed, and the strip
+/// is the area egui paints itself: a region that still covers it draws a
+/// second set of buttons behind the transparent Mica material. Clipping the
+/// strip out leaves the borders, the shadow and the rounded corners to the
+/// default procedure, which is what maintains them.
+///
+/// The region `wparam` carries belongs to Windows and is never deleted here;
+/// the clip works on copies. Every failure falls back to forwarding the
+/// message unchanged.
+fn paint_nonclient_without_caption(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // SAFETY: the message goes on exactly as Windows delivered it, or with
+    // our own region in place of the one it sent.
+    let forward = |wparam: WPARAM| unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+    if IsIconic(hwnd).as_bool() {
+        // The clip geometry describes the restored frame; an iconic window
+        // paints its own small caption.
+        return forward(wparam);
+    }
+    let mut window = RECT::default();
+    if GetWindowRect(hwnd, &mut window).is_err() {
+        return forward(wparam);
+    }
+    // The update region Windows sent, or the whole frame when it sent no
+    // usable one (0, or the 1 that means "all of it").
+    let clipped = if wparam.0 <= 1 {
+        Region::rectangle(window)
+    } else {
+        Region::copy_of(HRGN(wparam.0 as *mut std::ffi::c_void))
+    };
+    let Some(clipped) = clipped else {
+        return forward(wparam);
+    };
+    let dpi = GetDpiForWindow(hwnd).max(96);
+    let frame_x =
+        GetSystemMetricsForDpi(SM_CXFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+    let caption_h = GetSystemMetricsForDpi(SM_CYCAPTION, dpi)
+        + GetSystemMetricsForDpi(SM_CYFRAME, dpi)
+        + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+    // The app's own bar can be taller than the native caption; the strip is
+    // clipped down to the taller of the two.
+    let bar_px = {
+        let state = tm_core::sync::lock(&STATE);
+        state.layout.map_or(0, |layout| {
+            (layout.bar_height * scale_for(hwnd, &layout)) as i32
+        })
+    };
+    let Some(exclude) = Region::rectangle(caption_strip(window, frame_x, caption_h.max(bar_px)))
+    else {
+        return forward(wparam);
+    };
+    if clipped.subtract(&exclude) == NULLREGION {
+        // Nothing outside the strip is left for the default procedure.
+        return LRESULT(0);
+    }
+    // Both regions stay alive until the call returns and are then deleted by
+    // their `Drop`; the region Windows sent is never touched.
+    forward(WPARAM(clipped.raw().0 as usize))
+}
+
 unsafe extern "system" fn titlebar_subclass_proc(
     hwnd: HWND,
     msg: u32,
@@ -770,11 +857,21 @@ unsafe extern "system" fn titlebar_subclass_proc(
             }
         }
         WM_NCACTIVATE => {
-            // Record the activation for the app's own dimming, then let the
-            // message go on with its original `lParam`: the default handling
-            // is what keeps DWM maintaining the frame — borders, shadow,
-            // rounded corners.
+            // Record the activation for the app's own dimming, then forward
+            // with `lParam = -1`: that updates the active flag Windows keeps
+            // internally WITHOUT letting the default procedure repaint the
+            // native caption synchronously. With the original lParam that
+            // repaint runs outside `WM_NCPAINT` — straight over the strip
+            // egui paints — which is the doubled buttons seen while dragging
+            // the window. The frame itself (borders, shadow, rounded
+            // corners) stays with DWM either way.
             set_active(hwnd, wparam.0 != 0);
+            // SAFETY: the message goes on with the activation flag and the
+            // no-repaint lParam; no pointer is involved.
+            return unsafe { DefSubclassProc(hwnd, msg, wparam, LPARAM(-1)) };
+        }
+        WM_NCPAINT => {
+            return paint_nonclient_without_caption(hwnd, msg, wparam, lparam);
         }
         WM_NCUAHDRAWCAPTION | WM_NCUAHDRAWFRAME => {
             // Undocumented uxtheme messages that make the default procedure
@@ -936,6 +1033,24 @@ mod tests {
         assert_eq!(
             caption_button_at(&layout, &[], CLIENT, [1000.0, 60.0], 0.0),
             None
+        );
+    }
+
+    /// The strip clipped out of a non-client paint sits inside the resize
+    /// frames, one pixel below the top edge, and reaches down past the
+    /// taller of the native caption and the app's bar.
+    #[test]
+    fn the_caption_strip_is_clipped_inside_the_frame() {
+        let window = RECT {
+            left: 100,
+            top: 50,
+            right: 1100,
+            bottom: 750,
+        };
+        let strip = caption_strip(window, 8, 40);
+        assert_eq!(
+            (strip.left, strip.top, strip.right, strip.bottom),
+            (108, 51, 1092, 90)
         );
     }
 

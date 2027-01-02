@@ -26,6 +26,7 @@ use crate::win::win32::gdi::{self, Region};
 use crate::win::win32::window::{set_extended_style, taskbar};
 use std::sync::Arc;
 use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Gdi::RGN_ERROR;
 use windows::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, SW_HIDE, SW_SHOWNOACTIVATE, WS_EX_TRANSPARENT,
 };
@@ -356,7 +357,7 @@ impl WindowCtx {
         };
         for rect in &key.local_rects {
             match Region::rectangle(rect.to_win32()) {
-                Some(cut) if visible.subtract(&cut) => {}
+                Some(cut) if visible.subtract(&cut) != RGN_ERROR => {}
                 _ => return false,
             }
         }

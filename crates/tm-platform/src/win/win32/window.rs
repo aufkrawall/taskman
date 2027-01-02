@@ -317,23 +317,35 @@ pub fn set_popup_menu_theme(dark: bool) {
 /// itself. The DWM-composed frame — borders, shadow, rounded corners — is not
 /// affected; those are maintained from the default window procedure.
 ///
-/// Best-effort: a window that rejects the attribute simply keeps its default
-/// non-client drawing.
-pub fn suppress_nonclient_caption_drawing(hwnd: HWND) {
+/// The attribute takes a `WTA_OPTIONS` struct — the flags and the mask of
+/// flags to change — not a bare flags word: passing the `u32` alone, with its
+/// own 4-byte size, made the call fail with `E_INVALIDARG` on every window, so
+/// nothing was ever suppressed. Note the flags hide the title text and icon,
+/// not the Min/Max/Close buttons; those stay off through the hit-test codes
+/// and the clipped non-client paint in `win/titlebar.rs`.
+///
+/// Best-effort: returns whether Windows accepted the attribute; a window that
+/// rejects it simply keeps its default non-client drawing.
+pub fn suppress_nonclient_caption_drawing(hwnd: HWND) -> bool {
     use windows::Win32::UI::Controls::{
-        SetWindowThemeAttribute, WTA_NONCLIENT, WTNCA_NODRAWCAPTION, WTNCA_NODRAWICON,
+        SetWindowThemeAttribute, WTA_NONCLIENT, WTA_OPTIONS, WTNCA_NODRAWCAPTION, WTNCA_NODRAWICON,
         WTNCA_NOMIRRORHELP, WTNCA_NOSYSMENU,
     };
     let flags = WTNCA_NODRAWCAPTION | WTNCA_NODRAWICON | WTNCA_NOSYSMENU | WTNCA_NOMIRRORHELP;
-    // SAFETY: `flags` is a plain `u32` the call only reads for its duration,
-    // and the size passed is its own.
+    let options = WTA_OPTIONS {
+        dwFlags: flags,
+        dwMask: flags,
+    };
+    // SAFETY: `options` is the `WTA_OPTIONS` struct the attribute takes, and
+    // the size passed is its own.
     unsafe {
-        let _ = SetWindowThemeAttribute(
+        SetWindowThemeAttribute(
             hwnd,
             WTA_NONCLIENT,
-            std::ptr::from_ref(&flags).cast(),
-            std::mem::size_of_val(&flags) as u32,
-        );
+            std::ptr::from_ref(&options).cast(),
+            std::mem::size_of_val(&options) as u32,
+        )
+        .is_ok()
     }
 }
 
@@ -509,5 +521,23 @@ mod tests {
         assert_eq!(Message::take().map(|msg| msg.message), Some(WM_APP + 2));
         // A timer message without a callback only reaches the window.
         post(window(WS_POPUP, None).hwnd(), WM_TIMER).expect("post");
+    }
+
+    /// Regression: `SetWindowThemeAttribute(WTA_NONCLIENT)` reads a
+    /// `WTA_OPTIONS` struct (flags plus mask), not a bare flags word — the
+    /// 4-byte `u32` the call used to be given failed with `E_INVALIDARG`
+    /// every time, so the legacy GDI caption was never actually suppressed.
+    #[test]
+    fn nonclient_caption_suppression_is_accepted() {
+        use windows::Win32::UI::Controls::IsThemeActive;
+        use windows::Win32::UI::WindowsAndMessaging::WS_OVERLAPPEDWINDOW;
+
+        // SAFETY: takes no arguments and has no preconditions.
+        if !unsafe { IsThemeActive() }.as_bool() {
+            // Classic theme: there are no theme attributes to set.
+            return;
+        }
+        let window = window(WS_OVERLAPPEDWINDOW, None);
+        assert!(suppress_nonclient_caption_drawing(window.hwnd()));
     }
 }

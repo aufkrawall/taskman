@@ -1,3 +1,32 @@
+## 2027-01-02 - Doubled caption buttons with Mica: three root causes, all fixed
+
+- Root causes of native Min/Max/Close buttons doubling behind the egui-painted strip
+  (`win/titlebar.rs`, `win/win32/window.rs`):
+  - `suppress_nonclient_caption_drawing` passed a 4-byte `u32` to
+    `SetWindowThemeAttribute(WTA_NONCLIENT)`, which reads an 8-byte `WTA_OPTIONS`
+    (`dwFlags` + `dwMask`) — `E_INVALIDARG` on every window, so the legacy GDI caption
+    was never suppressed. Now passes the struct and returns whether it was accepted;
+    pinned by `nonclient_caption_suppression_is_accepted` (verified failing with the
+    old ABI, passing with the struct).
+  - `WM_NCACTIVATE` was forwarded with its original lParam: DefWindowProc then repaints
+    the native caption synchronously WITHOUT going through `WM_NCPAINT` (dragging a
+    window fires it). Now forwarded with `lParam = -1` — the Chromium/Electron/Qt/WPF
+    pattern: updates the internal active flag, no synchronous caption repaint.
+  - `WM_NCPAINT` now clips the top caption strip out of the update region before
+    `DefSubclassProc` (`paint_nonclient_without_caption`): works on its own copies of
+    the region, never deletes the wParam HRGN, NULLREGION → return 0, every failure
+    forwards the message unchanged. DWM still maintains borders/shadow/rounded corners.
+- `WTNCA_NODRAWCAPTION` hides title text/icon only, NOT the Min/Max/Close buttons —
+  those stay off via the HTCLIENT hit codes plus the clipped paint.
+- `Region::subtract` (`win/win32/gdi.rs`) now returns the `GDI_REGION_TYPE` instead of
+  bool; its one caller (`taskbar_monitor/visibility.rs`) compares against `RGN_ERROR`,
+  same semantics as before. `Region` gained `copy_of` (copy a region the caller does
+  not own) and `raw`.
+- Not covered headlessly: the actual paint behavior. GUI check: move the window with
+  Mica on — no doubled buttons, corners rounded, frame clean, Snap Layouts on Maximize
+  hover. Fallback if this ever regresses: with DWMWCP_ROUND + pixel-exact margins kept,
+  `WM_NCPAINT => return 0` outright was never tested in that combination.
+
 ## 2026-12-29 - Bumped `egui-clearcpu` to `0.38.1-clearcpu.14`, tearing measured
 
 - `.13` still tore in two cases: windows below 1.5 million pixels (`BitBlt`, 0.3 to 0.9 % of scrolled
