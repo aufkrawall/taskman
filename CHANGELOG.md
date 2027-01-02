@@ -14,6 +14,7 @@
 
 ### Fixed
 
+- **Mica title bar, caption button ghosting:** With Mica active, the caption buttons left smeared trails after the window was moved. The native window wrapper did not forward the app's transparent clear color to the renderer, so every frame was cleared with an opaque dark gray over the transparent title bar strip. The clear color is now forwarded, and the DWM backdrop shows through cleanly.
 - **Phantom pagefile on systems without one:** The Memory page could show an empty pagefile entry on machines with no pagefile configured. Windows reports success with zero bytes written in that case; the parser now respects the reported length instead of reading the zeroed buffer as one record.
 - **Child process rules skipped when the path arrives late:** A child process whose executable path was not yet known when it first appeared could have a parent's child-priority policy applied permanently, hiding the child's own saved rules. Rule application now waits until the path is known, and a recycled parent PID no longer matches a child that started before it.
 - **Core-type reset left affinity restricted:** Switching a process back to "Both" core types cleared the CPU-set hints but did not restore a previously applied affinity mask. The full system affinity mask is now restored as well, and the process handle is opened with the access rights both mechanisms need.

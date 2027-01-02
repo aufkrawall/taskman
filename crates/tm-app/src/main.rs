@@ -1430,6 +1430,15 @@ impl NativeApp {
 }
 
 impl eframe::App for NativeApp {
+    /// Forwarded unchanged like every other hook: with Mica active the inner
+    /// app returns a fully transparent clear so the DWM backdrop shows through
+    /// the title bar strip. Without this forward eframe used the trait default
+    /// (a ~70 % opaque dark gray), which cleared over the transparent strip
+    /// every frame and ghosted the caption buttons after window moves.
+    fn clear_color(&self, visuals: &eframe::egui::Visuals) -> [f32; 4] {
+        <app::TaskManApp as eframe::App>::clear_color(&self.inner, visuals)
+    }
+
     fn logic(&mut self, ctx: &eframe::egui::Context, frame: &mut eframe::Frame) {
         // First data pass after the creator returned. The renderer's own setup
         // is NOT in this gap: eframe creates the wgpu instance, adapter, device
