@@ -982,6 +982,16 @@ pub trait PlatformActions: Send + Sync {
     ) -> Result<()> {
         Err(tm_core::TmError::Unsupported("create dump"))
     }
+    /// Write a live kernel memory dump to `path` (Windows: `NtSystemDebugControl`
+    /// with `SysDbgGetLiveKernelDump`, requiring administrator privileges).
+    fn create_live_kernel_dump(
+        &self,
+        _path: &std::path::Path,
+        _options: tm_core::model::LiveKernelDumpOptions,
+        _progress: Option<std::sync::Arc<tm_core::model::DumpProgressTracker>>,
+    ) -> Result<()> {
+        Err(tm_core::TmError::Unsupported("create live kernel dump"))
+    }
     fn open_file_location(&self, _path: &str) -> Result<()> {
         Err(tm_core::TmError::Unsupported("open file location"))
     }

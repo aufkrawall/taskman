@@ -115,13 +115,13 @@ fn ensure_fresh(app: &TaskManApp, ctx: &egui::Context) {
             Some(executor) => {
                 if !executor.run_quiet(|| {}, job) {
                     app.shared.services_fetch.end();
-                    app.shared.toast(i18n::tr(K::ActionQueueFull));
+                    app.shared.toast_alert(i18n::tr(K::ActionQueueFull));
                 }
             }
             None => {
                 drop(job);
                 app.shared.services_fetch.end();
-                app.shared.toast(i18n::tr(K::ActionFailed));
+                app.shared.toast_alert(i18n::tr(K::ActionFailed));
             }
         }
     }
@@ -660,7 +660,7 @@ pub(crate) fn dispatch_control(
                     } else {
                         i18n::trf(K::ErrMsg, &[&e.to_string()])
                     };
-                    crate::app::toast_from(&toasts, text)
+                    crate::app::toast_alert_from(&toasts, text)
                 }
             }
             *tm_core::sync::lock(&services_cache) = None;
@@ -669,7 +669,7 @@ pub(crate) fn dispatch_control(
             wake();
         });
     if spawned.is_err() {
-        app.shared.toast(i18n::tr(K::ActionFailed));
+        app.shared.toast_alert(i18n::tr(K::ActionFailed));
         app.shared.service_control.end();
     }
 }

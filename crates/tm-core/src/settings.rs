@@ -426,10 +426,10 @@ pub struct Settings {
     /// "Transparency effects" setting; ignored elsewhere. Default on.
     pub mica_titlebar: bool,
     /// Windows 11: extend the Mica material to the left navigation sidebar.
-    /// Default off.
+    /// Default on.
     pub mica_sidebar: bool,
     /// Windows 11: extend the Mica material to the per-tab page header
-    /// (title and command bar) directly below the title bar. Default off.
+    /// (title and command bar) directly below the title bar. Default on.
     pub mica_header: bool,
     /// Windows 11: extend the Mica material to the main content area below
     /// the page header (tables and performance page background). Default off.
@@ -441,6 +441,9 @@ pub struct Settings {
     /// Custom sRGB accent color when `accent_color_mode == Custom`. Defaults
     /// to [`DEFAULT_ACCENT_COLOR`] (`#0078D4`).
     pub accent_custom_color: [u8; 3],
+    /// Options applied when creating a Windows live kernel memory dump on the
+    /// System process (PID 4), mirroring Windows 11 Task Manager.
+    pub live_kernel_dump: crate::model::LiveKernelDumpOptions,
 }
 
 impl Default for Settings {
@@ -500,11 +503,12 @@ impl Default for Settings {
             autoruns_hide_microsoft: true,
             autoruns_hide_windows: true,
             mica_titlebar: true,
-            mica_sidebar: false,
-            mica_header: false,
+            mica_sidebar: true,
+            mica_header: true,
             mica_content: false,
             accent_color_mode: AccentColorMode::default(),
             accent_custom_color: DEFAULT_ACCENT_COLOR,
+            live_kernel_dump: crate::model::LiveKernelDumpOptions::default(),
         }
     }
 }
@@ -1173,6 +1177,26 @@ impl Settings {
         if let Some(rgb) = get("general", "accent_custom_color").and_then(|v| parse_hex_rgb(v)) {
             s.accent_custom_color = rgb;
         }
+        s.live_kernel_dump.abort_if_memory_insufficient = b(
+            "general",
+            "live_kernel_dump_abort_low_mem",
+            s.live_kernel_dump.abort_if_memory_insufficient,
+        );
+        s.live_kernel_dump.capture_hypervisor_pages = b(
+            "general",
+            "live_kernel_dump_hypervisor_pages",
+            s.live_kernel_dump.capture_hypervisor_pages,
+        );
+        s.live_kernel_dump.include_non_essential_pages = b(
+            "general",
+            "live_kernel_dump_non_essential_pages",
+            s.live_kernel_dump.include_non_essential_pages,
+        );
+        s.live_kernel_dump.capture_user_pages = b(
+            "general",
+            "live_kernel_dump_user_pages",
+            s.live_kernel_dump.capture_user_pages,
+        );
         if let Some(v) = get("general", "text_smoothing").and_then(|v| TextSmoothing::from_cfg(v)) {
             s.text_smoothing = v;
         }
@@ -1452,6 +1476,26 @@ impl Settings {
             (
                 "accent_custom_color",
                 write_hex_rgb(self.accent_custom_color),
+            ),
+            (
+                "live_kernel_dump_abort_low_mem",
+                self.live_kernel_dump
+                    .abort_if_memory_insufficient
+                    .to_string(),
+            ),
+            (
+                "live_kernel_dump_hypervisor_pages",
+                self.live_kernel_dump.capture_hypervisor_pages.to_string(),
+            ),
+            (
+                "live_kernel_dump_non_essential_pages",
+                self.live_kernel_dump
+                    .include_non_essential_pages
+                    .to_string(),
+            ),
+            (
+                "live_kernel_dump_user_pages",
+                self.live_kernel_dump.capture_user_pages.to_string(),
             ),
             ("text_smoothing", self.text_smoothing.as_cfg().to_string()),
             ("render_mode", self.render_mode.as_cfg().to_string()),
@@ -2271,16 +2315,17 @@ whatever=yes
     }
 
     #[test]
-    fn mica_areas_default_off_and_round_trip() {
-        // The extended Mica areas are opt-in; only the title bar defaults on.
+    fn mica_areas_default_and_round_trip() {
+        // Everything except the content area defaults on.
         let defaults = Settings::default();
-        assert!(!defaults.mica_sidebar);
-        assert!(!defaults.mica_header);
+        assert!(defaults.mica_titlebar);
+        assert!(defaults.mica_sidebar);
+        assert!(defaults.mica_header);
         assert!(!defaults.mica_content);
         // Absent keys keep the defaults, and legacy `mica_topbar` is ignored.
         let s = Settings::from_ini_text("[general]\nalways_on_top=1\nmica_topbar=true\n");
-        assert!(!s.mica_sidebar);
-        assert!(!s.mica_header);
+        assert!(s.mica_sidebar);
+        assert!(s.mica_header);
         assert!(!s.mica_content);
         // Each area parses independently and survives a save/load round trip.
         let s = Settings::from_ini_text(
@@ -2330,6 +2375,32 @@ whatever=yes
         );
         assert_eq!(invalid.accent_color_mode, AccentColorMode::System);
         assert_eq!(invalid.accent_custom_color, DEFAULT_ACCENT_COLOR);
+    }
+
+    #[test]
+    fn live_kernel_dump_options_default_and_round_trip() {
+        let defaults = Settings::default();
+        assert!(defaults.live_kernel_dump.abort_if_memory_insufficient);
+        assert!(!defaults.live_kernel_dump.capture_hypervisor_pages);
+        assert!(!defaults.live_kernel_dump.include_non_essential_pages);
+        assert!(!defaults.live_kernel_dump.capture_user_pages);
+
+        let custom = Settings {
+            live_kernel_dump: crate::model::LiveKernelDumpOptions {
+                abort_if_memory_insufficient: false,
+                capture_hypervisor_pages: true,
+                include_non_essential_pages: true,
+                capture_user_pages: true,
+            },
+            ..Settings::default()
+        };
+        let ini = custom.to_ini_text();
+        assert!(ini.contains("live_kernel_dump_abort_low_mem=false"));
+        assert!(ini.contains("live_kernel_dump_hypervisor_pages=true"));
+        assert!(ini.contains("live_kernel_dump_non_essential_pages=true"));
+        assert!(ini.contains("live_kernel_dump_user_pages=true"));
+        let reloaded = Settings::from_ini_text(&ini);
+        assert_eq!(reloaded.live_kernel_dump, custom.live_kernel_dump);
     }
 
     #[test]

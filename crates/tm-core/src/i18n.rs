@@ -1313,6 +1313,51 @@ keys! {
         "RequireSignedAppInit_DLLs=1: nur signierte DLLs werden geladen",
         "RequireSignedAppInit_DLLs=1: only signed DLLs load"
     ],
+    AutorunsDescPendingDelete => [
+        "Zum Löschen beim nächsten Neustart vorgemerkt",
+        "Scheduled for deletion at next reboot"
+    ],
+    AutorunsDescPendingRename => [
+        "Zum Umbenennen beim nächsten Neustart vorgemerkt",
+        "Scheduled for rename at next reboot"
+    ],
+    AutorunsDescPendingReplace => [
+        "Zum Ersetzen beim nächsten Neustart vorgemerkt",
+        "Scheduled for replacement at next reboot"
+    ],
+    LiveKernelDumpHeading => [
+        "Speicherabbildoptionen für Livekernel",
+        "Live kernel memory dump options"
+    ],
+    LiveKernelDumpHint => [
+        "Gilt beim Erstellen eines Livekernel-Speicherabbilds für den System-Prozess (PID 4). Erfordert Administratorrechte.",
+        "Applies when creating a live kernel memory dump on the System process (PID 4). Requires administrator privileges."
+    ],
+    LiveKernelAbortLowMem => [
+        "Abbrechen, wenn nicht genügend Arbeitsspeicher verfügbar ist",
+        "Abort if memory is insufficient"
+    ],
+    LiveKernelHypervisorPages => [
+        "Hypervisorseiten erfassen",
+        "Capture Hypervisor pages"
+    ],
+    LiveKernelNonEssentialPages => [
+        "Nicht wesentliche Seiten einschließen",
+        "Include non-essential pages"
+    ],
+    LiveKernelUserPages => [
+        "Benutzerseiten erfassen",
+        "Capture User pages"
+    ],
+    CreateLiveKernelDump => [
+        "Livekernel-Speicherabbilddatei erstellen…",
+        "Create live kernel memory dump file…"
+    ],
+    CreateLiveKernelDumpTip => [
+        "Erstellt ein Livekernel-Speicherabbild des laufenden Windows-Kernels ohne Neustart (erfordert Administratorrechte).",
+        "Creates a live memory dump of the running Windows kernel without rebooting (requires administrator privileges)."
+    ],
+    DumpLiveKernel => ["Livekernel", "Live kernel"],
     AutorunsDescKnownDllOutside => [
         "KnownDLL außerhalb von System32: {}",
         "KnownDLL outside System32: {}"

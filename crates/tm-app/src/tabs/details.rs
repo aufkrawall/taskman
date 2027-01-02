@@ -3215,41 +3215,56 @@ pub fn context_menu(app: &mut TaskManApp, ui: &mut egui::Ui, p: &ProcessEntry, h
         });
         ui.close();
     }
+    #[cfg(target_os = "windows")]
+    let is_system_kernel = !batch && p.pid == 4;
+    #[cfg(not(target_os = "windows"))]
+    let is_system_kernel = false;
+    #[cfg(target_os = "windows")]
+    if is_system_kernel
+        && menu::item(ui, i18n::tr(K::CreateLiveKernelDump))
+            .on_hover_text(i18n::tr(K::CreateLiveKernelDumpTip))
+            .clicked()
+    {
+        create_live_kernel_dump(app, &ctx, p.clone());
+        ui.close();
+    }
     #[cfg(any(target_os = "windows", target_os = "linux"))]
-    menu::submenu(ui, &batch_label(i18n::tr(K::CreateDumpFile)), |ui| {
-        for (dump_type, key, tip_key) in [
-            (DumpType::Minimal, K::DumpMinimal, K::DumpMinimalTip),
-            (DumpType::Limited, K::DumpLimited, K::DumpLimitedTip),
-            (DumpType::Normal, K::DumpNormal, K::DumpNormalTip),
-            (DumpType::Full, K::DumpFull, K::DumpFullTip),
-        ] {
-            if menu::item(ui, i18n::tr(key))
-                .on_hover_text(i18n::tr(tip_key))
-                .clicked()
-            {
-                if batch {
-                    let targets: Vec<ProcessEntry> = app
-                        .latest_snapshot()
-                        .map(|snap| {
-                            app.selection
-                                .all()
-                                .iter()
-                                .filter_map(|id| snap.process(id.pid).cloned())
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    if targets.is_empty() {
-                        app.shared.toast(i18n::tr(K::ProcessExited));
+    if !is_system_kernel {
+        menu::submenu(ui, &batch_label(i18n::tr(K::CreateDumpFile)), |ui| {
+            for (dump_type, key, tip_key) in [
+                (DumpType::Minimal, K::DumpMinimal, K::DumpMinimalTip),
+                (DumpType::Limited, K::DumpLimited, K::DumpLimitedTip),
+                (DumpType::Normal, K::DumpNormal, K::DumpNormalTip),
+                (DumpType::Full, K::DumpFull, K::DumpFullTip),
+            ] {
+                if menu::item(ui, i18n::tr(key))
+                    .on_hover_text(i18n::tr(tip_key))
+                    .clicked()
+                {
+                    if batch {
+                        let targets: Vec<ProcessEntry> = app
+                            .latest_snapshot()
+                            .map(|snap| {
+                                app.selection
+                                    .all()
+                                    .iter()
+                                    .filter_map(|id| snap.process(id.pid).cloned())
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if targets.is_empty() {
+                            app.shared.toast(i18n::tr(K::ProcessExited));
+                        } else {
+                            create_dumps(app, &ctx, targets, dump_type);
+                        }
                     } else {
-                        create_dumps(app, &ctx, targets, dump_type);
+                        create_dumps(app, &ctx, vec![p.clone()], dump_type);
                     }
-                } else {
-                    create_dumps(app, &ctx, vec![p.clone()], dump_type);
+                    ui.close();
                 }
-                ui.close();
             }
-        }
-    });
+        });
+    }
 
     menu::separator(ui);
     #[cfg(any(target_os = "windows", target_os = "linux"))]
@@ -3480,7 +3495,7 @@ pub(crate) fn create_dumps(
         return;
     }
     if !app.shared.dump_write.begin() {
-        app.shared.toast(i18n::tr(K::DumpAlreadyRunning));
+        app.shared.toast_alert(i18n::tr(K::DumpAlreadyRunning));
         return;
     }
 
@@ -3520,13 +3535,58 @@ pub(crate) fn create_dumps(
         });
     if spawned.is_err() {
         app.shared.dump_write.end();
-        app.shared.toast(i18n::tr(K::ActionFailed));
+        app.shared.toast_alert(i18n::tr(K::ActionFailed));
         return;
     }
     app.pending_dump_pick = Some(PendingDumpPick {
         rx,
         processes: live_processes,
         dump_type,
+        live_kernel: None,
+        timestamp,
+    });
+}
+
+/// Start a Windows live kernel memory dump on the System process (PID 4),
+/// opening the save-file dialog on a background thread and honoring the user's
+/// `Settings::live_kernel_dump` options.
+#[cfg(target_os = "windows")]
+pub(crate) fn create_live_kernel_dump(
+    app: &mut TaskManApp,
+    ctx: &egui::Context,
+    system_process: ProcessEntry,
+) {
+    if !app.shared.dump_write.begin() {
+        app.shared.toast_alert(i18n::tr(K::DumpAlreadyRunning));
+        return;
+    }
+    let timestamp = local_timestamp_for_filename();
+    let default_name = format!("System-live-kernel-{timestamp}.dmp");
+    let (tx, rx) = std::sync::mpsc::channel::<Option<std::path::PathBuf>>();
+    let parent = crate::dialogs::main_window_parent();
+    let wake = ctx.clone();
+    let spawned = std::thread::Builder::new()
+        .name("tm-dump-picker".into())
+        .spawn(move || {
+            let dialog = rfd::FileDialog::new();
+            let dialog = match parent.as_ref() {
+                Some(parent) => dialog.set_parent(parent),
+                None => dialog,
+            };
+            let picked = dialog.set_file_name(&default_name).save_file();
+            let _ = tx.send(picked);
+            wake.request_repaint();
+        });
+    if spawned.is_err() {
+        app.shared.dump_write.end();
+        app.shared.toast_alert(i18n::tr(K::ActionFailed));
+        return;
+    }
+    app.pending_dump_pick = Some(PendingDumpPick {
+        rx,
+        processes: vec![system_process],
+        dump_type: DumpType::Full,
+        live_kernel: Some(app.shared.settings.live_kernel_dump),
         timestamp,
     });
 }
@@ -3536,6 +3596,7 @@ pub(crate) struct PendingDumpPick {
     rx: std::sync::mpsc::Receiver<Option<std::path::PathBuf>>,
     processes: Vec<ProcessEntry>,
     dump_type: DumpType,
+    live_kernel: Option<tm_core::model::LiveKernelDumpOptions>,
     timestamp: String,
 }
 
@@ -3556,6 +3617,7 @@ pub(crate) fn poll_dump_picker(app: &mut TaskManApp, ctx: &egui::Context) {
     let Some(PendingDumpPick {
         processes,
         dump_type,
+        live_kernel,
         timestamp,
         ..
     }) = app.pending_dump_pick.take()
@@ -3578,7 +3640,7 @@ pub(crate) fn poll_dump_picker(app: &mut TaskManApp, ctx: &egui::Context) {
             })
             .collect()
     };
-    start_dump_job(app, ctx, targets, dump_type);
+    start_dump_job(app, ctx, targets, dump_type, live_kernel);
 }
 
 fn start_dump_job(
@@ -3586,6 +3648,7 @@ fn start_dump_job(
     ctx: &egui::Context,
     targets: Vec<(ProcessEntry, std::path::PathBuf)>,
     dump_type: DumpType,
+    live_kernel: Option<tm_core::model::LiveKernelDumpOptions>,
 ) {
     let count = targets.len();
     if count == 0 {
@@ -3613,7 +3676,11 @@ fn start_dump_job(
     let tracker = Arc::new(tm_core::model::DumpProgressTracker::new());
     let outcome = Arc::new(Mutex::new(None));
 
-    let first_est = estimate_dump_bytes(&first.0, dump_type);
+    let first_est = if live_kernel.is_some() {
+        None
+    } else {
+        estimate_dump_bytes(&first.0, dump_type)
+    };
     let current = Arc::new(Mutex::new(crate::app::ActiveDumpTargetInfo {
         index: 1,
         total: count,
@@ -3625,6 +3692,7 @@ fn start_dump_job(
 
     app.active_dump = Some(crate::app::ActiveDump {
         dump_type,
+        is_live_kernel: live_kernel.is_some(),
         tracker: tracker.clone(),
         started_at: std::time::Instant::now(),
         current: current.clone(),
@@ -3647,7 +3715,11 @@ fn start_dump_job(
                     break;
                 }
 
-                let est = estimate_dump_bytes(&p, dump_type);
+                let est = if live_kernel.is_some() {
+                    None
+                } else {
+                    estimate_dump_bytes(&p, dump_type)
+                };
                 {
                     let mut cur = tm_core::sync::lock(&current_worker);
                     cur.index = idx + 1;
@@ -3659,13 +3731,17 @@ fn start_dump_job(
                 tracker_worker.set_bytes_written(0);
                 wake.request_repaint();
 
-                let res = actions.create_dump_file_with_progress(
-                    p.pid,
-                    p.creation_identity(),
-                    &path,
-                    dump_type,
-                    Some(tracker_worker.clone()),
-                );
+                let res = if let Some(options) = live_kernel {
+                    actions.create_live_kernel_dump(&path, options, Some(tracker_worker.clone()))
+                } else {
+                    actions.create_dump_file_with_progress(
+                        p.pid,
+                        p.creation_identity(),
+                        &path,
+                        dump_type,
+                        Some(tracker_worker.clone()),
+                    )
+                };
 
                 match res {
                     Ok(()) => {
@@ -3695,7 +3771,10 @@ fn start_dump_job(
                     Ok(())
                 } else {
                     let err = last_err.unwrap_or_else(fallback_err);
-                    crate::app::toast_from(&toasts, i18n::trf(K::ErrMsg, &[&err.to_string()]));
+                    crate::app::toast_alert_from(
+                        &toasts,
+                        i18n::trf(K::ErrMsg, &[&err.to_string()]),
+                    );
                     Err(err)
                 }
             } else {
@@ -3706,7 +3785,7 @@ fn start_dump_job(
                     );
                     Ok(())
                 } else if succeeded > 0 {
-                    crate::app::toast_from(
+                    crate::app::toast_alert_from(
                         &toasts,
                         i18n::trf(
                             K::DumpBatchPartialMsg,
@@ -3723,7 +3802,7 @@ fn start_dump_job(
                         .as_ref()
                         .map(|e| e.to_string())
                         .unwrap_or_else(|| i18n::tr(K::ActionFailed).to_string());
-                    crate::app::toast_from(&toasts, i18n::trf(K::ErrMsg, &[&err_msg]));
+                    crate::app::toast_alert_from(&toasts, i18n::trf(K::ErrMsg, &[&err_msg]));
                     Err(last_err.unwrap_or_else(fallback_err))
                 }
             };
@@ -3735,7 +3814,7 @@ fn start_dump_job(
     if spawned.is_err() {
         app.active_dump = None;
         app.shared.dump_write.end();
-        app.shared.toast(i18n::tr(K::ActionFailed));
+        app.shared.toast_alert(i18n::tr(K::ActionFailed));
     }
 }
 
@@ -3897,11 +3976,15 @@ pub fn dump_progress_dialog(
 
             // Target header
             ui.horizontal(|ui| {
-                let type_label = match active.dump_type {
-                    DumpType::Minimal => i18n::tr(K::DumpMinimal),
-                    DumpType::Limited => i18n::tr(K::DumpLimited),
-                    DumpType::Normal => i18n::tr(K::DumpNormal),
-                    DumpType::Full => i18n::tr(K::DumpFull),
+                let type_label = if active.is_live_kernel {
+                    i18n::tr(K::DumpLiveKernel)
+                } else {
+                    match active.dump_type {
+                        DumpType::Minimal => i18n::tr(K::DumpMinimal),
+                        DumpType::Limited => i18n::tr(K::DumpLimited),
+                        DumpType::Normal => i18n::tr(K::DumpNormal),
+                        DumpType::Full => i18n::tr(K::DumpFull),
+                    }
                 };
                 let pid_text = format!("(PID {})", current.pid);
                 let batch_text =
@@ -6409,6 +6492,7 @@ mod tests {
         }));
         let active = crate::app::ActiveDump {
             dump_type: DumpType::Full,
+            is_live_kernel: false,
             tracker,
             started_at: std::time::Instant::now(),
             current: current.clone(),

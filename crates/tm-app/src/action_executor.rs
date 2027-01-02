@@ -119,7 +119,9 @@ impl ActionExecutor {
                         crate::app::toast_from(&toasts, msg);
                     }
                 }
-                Err(e) => crate::app::toast_from(&toasts, i18n::trf(K::ErrMsg, &[&e.to_string()])),
+                Err(e) => {
+                    crate::app::toast_alert_from(&toasts, i18n::trf(K::ErrMsg, &[&e.to_string()]))
+                }
             }
             completion_wake();
         };
@@ -127,13 +129,13 @@ impl ActionExecutor {
         match self.try_queue(queued) {
             Ok(()) => true,
             Err(QueueError::Full) => {
-                crate::app::toast_from(&overload_toasts, i18n::tr(K::ActionQueueFull));
+                crate::app::toast_alert_from(&overload_toasts, i18n::tr(K::ActionQueueFull));
                 wake();
                 false
             }
             Err(QueueError::Disconnected(job)) => {
                 drop(job);
-                crate::app::toast_from(&overload_toasts, i18n::tr(K::ActionFailed));
+                crate::app::toast_alert_from(&overload_toasts, i18n::tr(K::ActionFailed));
                 wake();
                 false
             }

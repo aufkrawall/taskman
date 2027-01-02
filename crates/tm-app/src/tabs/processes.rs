@@ -2052,65 +2052,89 @@ fn context_menu(app: &mut TaskManApp, ui: &mut egui::Ui, row: &RowData) {
         }
         ui.close();
     }
-    #[cfg(any(target_os = "windows", target_os = "linux"))]
-    menu::submenu(ui, &batch_label(i18n::tr(K::CreateDumpFile)), |ui| {
-        for (dump_type, key, tip_key) in [
-            (DumpType::Minimal, K::DumpMinimal, K::DumpMinimalTip),
-            (DumpType::Limited, K::DumpLimited, K::DumpLimitedTip),
-            (DumpType::Normal, K::DumpNormal, K::DumpNormalTip),
-            (DumpType::Full, K::DumpFull, K::DumpFullTip),
-        ] {
-            if menu::item(ui, i18n::tr(key))
-                .on_hover_text(i18n::tr(tip_key))
-                .clicked()
-            {
-                if batch {
-                    let targets: Vec<ProcessEntry> = app
-                        .latest_snapshot()
-                        .map(|snap| {
-                            app.selection
-                                .all()
-                                .iter()
-                                .filter_map(|id| snap.process(id.pid).cloned())
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    if targets.is_empty() {
-                        app.shared.toast(i18n::tr(K::ProcessExited));
-                    } else {
-                        crate::tabs::details::create_dumps(app, &ctx, targets, dump_type);
-                    }
-                } else if row.aggregate {
-                    let targets: Vec<ProcessEntry> = app
-                        .latest_snapshot()
-                        .map(|snap| {
-                            row.termination_targets
-                                .iter()
-                                .filter_map(|id| snap.process(id.pid).cloned())
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    if targets.is_empty() {
-                        app.shared.toast(i18n::tr(K::ProcessExited));
-                    } else {
-                        crate::tabs::details::create_dumps(app, &ctx, targets, dump_type);
-                    }
-                } else {
-                    let process = app
-                        .latest_snapshot()
-                        .as_ref()
-                        .and_then(|snapshot| snapshot.process(row.pid))
-                        .cloned();
-                    if let Some(process) = process {
-                        crate::tabs::details::create_dumps(app, &ctx, vec![process], dump_type);
-                    } else {
-                        app.shared.toast(i18n::tr(K::ProcessExited));
-                    }
-                }
-                ui.close();
-            }
+    #[cfg(target_os = "windows")]
+    let is_system_kernel = !batch && !row.aggregate && row.pid == 4;
+    #[cfg(not(target_os = "windows"))]
+    let is_system_kernel = false;
+    #[cfg(target_os = "windows")]
+    if is_system_kernel
+        && menu::item(ui, i18n::tr(K::CreateLiveKernelDump))
+            .on_hover_text(i18n::tr(K::CreateLiveKernelDumpTip))
+            .clicked()
+    {
+        let process = app
+            .latest_snapshot()
+            .as_ref()
+            .and_then(|snapshot| snapshot.process(row.pid))
+            .cloned();
+        if let Some(process) = process {
+            crate::tabs::details::create_live_kernel_dump(app, &ctx, process);
+        } else {
+            app.shared.toast(i18n::tr(K::ProcessExited));
         }
-    });
+        ui.close();
+    }
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    if !is_system_kernel {
+        menu::submenu(ui, &batch_label(i18n::tr(K::CreateDumpFile)), |ui| {
+            for (dump_type, key, tip_key) in [
+                (DumpType::Minimal, K::DumpMinimal, K::DumpMinimalTip),
+                (DumpType::Limited, K::DumpLimited, K::DumpLimitedTip),
+                (DumpType::Normal, K::DumpNormal, K::DumpNormalTip),
+                (DumpType::Full, K::DumpFull, K::DumpFullTip),
+            ] {
+                if menu::item(ui, i18n::tr(key))
+                    .on_hover_text(i18n::tr(tip_key))
+                    .clicked()
+                {
+                    if batch {
+                        let targets: Vec<ProcessEntry> = app
+                            .latest_snapshot()
+                            .map(|snap| {
+                                app.selection
+                                    .all()
+                                    .iter()
+                                    .filter_map(|id| snap.process(id.pid).cloned())
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if targets.is_empty() {
+                            app.shared.toast(i18n::tr(K::ProcessExited));
+                        } else {
+                            crate::tabs::details::create_dumps(app, &ctx, targets, dump_type);
+                        }
+                    } else if row.aggregate {
+                        let targets: Vec<ProcessEntry> = app
+                            .latest_snapshot()
+                            .map(|snap| {
+                                row.termination_targets
+                                    .iter()
+                                    .filter_map(|id| snap.process(id.pid).cloned())
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if targets.is_empty() {
+                            app.shared.toast(i18n::tr(K::ProcessExited));
+                        } else {
+                            crate::tabs::details::create_dumps(app, &ctx, targets, dump_type);
+                        }
+                    } else {
+                        let process = app
+                            .latest_snapshot()
+                            .as_ref()
+                            .and_then(|snapshot| snapshot.process(row.pid))
+                            .cloned();
+                        if let Some(process) = process {
+                            crate::tabs::details::create_dumps(app, &ctx, vec![process], dump_type);
+                        } else {
+                            app.shared.toast(i18n::tr(K::ProcessExited));
+                        }
+                    }
+                    ui.close();
+                }
+            }
+        });
+    }
     if menu::item(ui, i18n::tr(K::OnlineSearch)).clicked() {
         let url = search::online_search_url(&row.name);
         let actions = app.actions.clone();

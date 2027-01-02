@@ -30,7 +30,10 @@ pub const SIDEBAR_W_COLLAPSED: f32 = 54.0;
 // ---------------------------------------------------------------- top search
 
 /// Height of the title bar the app draws itself, in points.
-pub const TITLEBAR_H: f32 = 42.0;
+/// Height of the integrated Windows 11 title bar (matching native Task
+/// Manager's tall title bar: 8 px top/bottom breathing room around the 32 px
+/// search box).
+pub const TITLEBAR_H: f32 = 48.0;
 
 /// The dialogs, menus and toasts on screen that reach into the title bar. Call
 /// at the end of a frame, when all of them are drawn.
@@ -283,18 +286,80 @@ pub fn top_search_panel(app: &mut TaskManApp, ui_root: &mut egui::Ui, pal: &Pale
                 return;
             }
 
-            ui.painter().rect_filled(box_rect, 16.0, pal.card_bg);
+            let search_id = egui::Id::unique("global-search");
+            let search_focused = ui.ctx().memory(|m| m.has_focus(search_id));
+            let search_hovered = ui.rect_contains_pointer(box_rect);
+            let dark = ui.visuals().dark_mode;
+            let over_mica = app.mica_active && app.shared.settings.mica_titlebar;
+
+            // Windows 11 Task Manager Fluent search field: 4 px rounded
+            // rectangle with a translucent fill over Mica so the backdrop
+            // flows through, darkening slightly on focus with the signature
+            // 2 px accent underline along the bottom edge.
+            const SEARCH_RADIUS: f32 = 4.0;
+            let box_fill = if over_mica {
+                if dark {
+                    if search_focused {
+                        Color32::from_rgba_unmultiplied(18, 18, 18, 200)
+                    } else if search_hovered {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 22)
+                    } else {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 14)
+                    }
+                } else if search_focused {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 245)
+                } else if search_hovered {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 145)
+                } else {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 178)
+                }
+            } else if search_focused {
+                if dark { pal.window_bg } else { pal.card_bg }
+            } else if search_hovered {
+                pal.card_bg_hover
+            } else {
+                pal.card_bg
+            };
+            let border_color = if over_mica {
+                if dark {
+                    Color32::from_rgba_unmultiplied(
+                        255,
+                        255,
+                        255,
+                        if search_focused { 24 } else { 20 },
+                    )
+                } else {
+                    Color32::from_rgba_unmultiplied(0, 0, 0, if search_focused { 28 } else { 18 })
+                }
+            } else {
+                pal.stroke
+            };
+            ui.painter().rect_filled(box_rect, SEARCH_RADIUS, box_fill);
             ui.painter().rect_stroke(
                 box_rect,
-                16.0,
-                Stroke::new(1.0, pal.stroke),
+                SEARCH_RADIUS,
+                Stroke::new(1.0, border_color),
                 egui::StrokeKind::Inside,
             );
+            if !search_focused {
+                let bottom_edge = if dark {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 42)
+                } else {
+                    Color32::from_rgba_unmultiplied(0, 0, 0, 56)
+                };
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(box_rect.left() + 2.0, box_rect.bottom() - 0.5),
+                        Pos2::new(box_rect.right() - 2.0, box_rect.bottom() - 0.5),
+                    ],
+                    Stroke::new(1.0, bottom_edge),
+                );
+            }
             crate::icons::draw_at(
                 ui,
                 Rect::from_center_size(
-                    Pos2::new(box_rect.left() + 18.0, box_rect.center().y),
-                    egui::vec2(15.0, 15.0),
+                    Pos2::new(box_rect.left() + 16.0, box_rect.center().y),
+                    egui::vec2(14.0, 14.0),
                 ),
                 Icon::Search,
                 pal.text_dim,
@@ -305,7 +370,7 @@ pub fn top_search_panel(app: &mut TaskManApp, ui_root: &mut egui::Ui, pal: &Pale
             // for a control that is not there.
             let has_text = !app.search.is_empty();
             let clear_rect = Rect::from_center_size(
-                Pos2::new(box_rect.right() - 18.0, box_rect.center().y),
+                Pos2::new(box_rect.right() - 16.0, box_rect.center().y),
                 egui::vec2(24.0, 24.0),
             );
             let text_right = if has_text {
@@ -315,8 +380,8 @@ pub fn top_search_panel(app: &mut TaskManApp, ui_root: &mut egui::Ui, pal: &Pale
             };
 
             let edit_rect = Rect::from_min_max(
-                Pos2::new(box_rect.left() + 34.0, box_rect.top() + 3.0),
-                Pos2::new(text_right, box_rect.bottom() - 3.0),
+                Pos2::new(box_rect.left() + 36.0, box_rect.top() + 2.0),
+                Pos2::new(text_right, box_rect.bottom() - 2.0),
             );
             let mut edit_ui = ui.new_child(
                 egui::UiBuilder::new()
@@ -325,14 +390,13 @@ pub fn top_search_panel(app: &mut TaskManApp, ui_root: &mut egui::Ui, pal: &Pale
             );
             // Down Arrow enters the result list. Tab follows the ordinary
             // control order regardless of whether a query is present.
-            let search_id = egui::Id::unique("global-search");
             commit_search_on_down(ui.ctx(), search_id, app.modal_open(), || {
                 app.commit_search_selection(ui.ctx());
             });
             let edit = edit_ui.add(
                 egui::TextEdit::singleline(&mut app.search)
                     .hint_text(i18n::tr(K::GlobalSearchHint))
-                    .font(FontId::proportional(15.0))
+                    .font(FontId::proportional(14.0))
                     .frame(egui::Frame::NONE)
                     .desired_width(edit_rect.width())
                     .id(search_id),
@@ -363,14 +427,101 @@ pub fn top_search_panel(app: &mut TaskManApp, ui_root: &mut egui::Ui, pal: &Pale
                 }
             }
 
-            // Keyboard-focus ring for the frame-less text edit: egui paints
-            // no focus outline of its own here, so the accent stroke goes
-            // over the card's neutral one while the field owns the keyboard.
-            // Painting only — no layout, no hover change.
-            if edit.has_focus() {
+            // Allow dragging the window from the search box (matching Windows
+            // 11 Task Manager): when unfocused, pressing down defers focus
+            // until mouse release so dragging never flashes the accent
+            // underline or text cursor. Moving past the threshold hands the
+            // gesture to the window manager; releasing in place focuses the
+            // field. Dragging inside an already-focused non-empty field keeps
+            // text selection.
+            let drag_origin_id = egui::Id::unique("tm-search-drag-origin");
+            let (primary_pressed, primary_down, pointer_pos) = ui.input(|i| {
+                (
+                    i.pointer.primary_pressed(),
+                    i.pointer.primary_down(),
+                    i.pointer.interact_pos(),
+                )
+            });
+            let on_clear = has_text && pointer_pos.is_some_and(|p| clear_rect.contains(p));
+            if primary_pressed
+                && !on_clear
+                && let Some(pos) = pointer_pos
+                && box_rect.contains(pos)
+            {
+                let allow_drag =
+                    !search_focused || app.search.is_empty() || !edit_rect.contains(pos);
+                if allow_drag {
+                    ui.ctx()
+                        .data_mut(|d| d.insert_temp(drag_origin_id, (pos, search_focused)));
+                }
+            }
+            let pending_drag = ui
+                .ctx()
+                .data(|d| d.get_temp::<(Pos2, bool)>(drag_origin_id));
+            let mut defer_unfocused_press = false;
+            let mut focused_on_release = false;
+            let mut started_window_drag = false;
+            if primary_down {
+                if let Some((origin, was_focused)) = pending_drag {
+                    if !was_focused {
+                        defer_unfocused_press = true;
+                        edit.surrender_focus();
+                    }
+                    if let Some(pos) = pointer_pos
+                        && search_drag_threshold_met(origin, pos)
+                    {
+                        ui.ctx()
+                            .data_mut(|d| d.remove_temp::<(Pos2, bool)>(drag_origin_id));
+                        started_window_drag = true;
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                    }
+                }
+            } else if let Some((_, was_focused)) = pending_drag {
+                ui.ctx()
+                    .data_mut(|d| d.remove_temp::<(Pos2, bool)>(drag_origin_id));
+                if !was_focused && pointer_pos.is_some_and(|pos| box_rect.contains(pos)) {
+                    ui.ctx().memory_mut(|m| m.request_focus(search_id));
+                    ui.ctx().request_repaint();
+                    focused_on_release = true;
+                }
+            }
+
+            // Match Windows 11 Task Manager's search-bar cursor: stay on the
+            // default arrow while idle, during the first click press, or while
+            // dragging the window; switch to the I-beam only after the search
+            // field has been clicked once (and is focused).
+            if (edit.hovered() || edit.is_pointer_button_down_on())
+                && !search_uses_text_cursor(
+                    search_focused,
+                    primary_down && pending_drag.is_some(),
+                    started_window_drag,
+                )
+            {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Default);
+            }
+
+            // Win11 Fluent focus indicator: 2 px accent underline hugging the
+            // bottom edge of the search box.
+            let show_focus_chrome = !defer_unfocused_press
+                && !started_window_drag
+                && (edit.has_focus() || focused_on_release);
+            if show_focus_chrome {
                 ui.ctx()
                     .memory_mut(|mem| mem.set_focus_lock_filter(search_id, SEARCH_FOCUS_FILTER));
-                focus_ring(ui, box_rect, 16.0, pal);
+                let accent_bar = Rect::from_min_max(
+                    Pos2::new(box_rect.left() + 0.5, box_rect.bottom() - 2.0),
+                    Pos2::new(box_rect.right() - 0.5, box_rect.bottom()),
+                );
+                ui.painter().rect_filled(
+                    accent_bar,
+                    egui::CornerRadius {
+                        nw: 0,
+                        ne: 0,
+                        sw: 4,
+                        se: 4,
+                    },
+                    pal.accent,
+                );
             }
 
             // Enter commits the search: the page's selection lands on the
@@ -410,12 +561,16 @@ pub fn top_search_panel(app: &mut TaskManApp, ui_root: &mut egui::Ui, pal: &Pale
                     egui::WidgetInfo::labeled(egui::Role::Button, true, i18n::tr(K::ClearSearch))
                 });
                 if resp.hovered() {
-                    ui.painter()
-                        .circle_filled(clear_rect.center(), 11.0, pal.card_bg_hover);
+                    let clear_hover = if dark {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 18)
+                    } else {
+                        Color32::from_rgba_unmultiplied(0, 0, 0, 12)
+                    };
+                    ui.painter().rect_filled(clear_rect, 4.0, clear_hover);
                 }
                 crate::icons::draw_at(
                     ui,
-                    Rect::from_center_size(clear_rect.center(), egui::vec2(11.0, 11.0)),
+                    Rect::from_center_size(clear_rect.center(), egui::vec2(10.5, 10.5)),
                     Icon::Close,
                     if resp.hovered() {
                         pal.text
@@ -424,7 +579,7 @@ pub fn top_search_panel(app: &mut TaskManApp, ui_root: &mut egui::Ui, pal: &Pale
                     },
                 );
                 if resp.has_focus() {
-                    focus_ring(ui, clear_rect, 12.0, pal);
+                    focus_ring(ui, clear_rect, 4.0, pal);
                 }
                 if resp.clicked() {
                     app.search.clear();
@@ -514,6 +669,25 @@ fn focus_ring(ui: &egui::Ui, rect: Rect, corner_radius: f32, pal: &Palette) {
         Stroke::new(1.5, pal.accent),
         egui::StrokeKind::Inside,
     );
+}
+
+/// Minimum pointer travel (in egui points) before a press inside the search
+/// box promotes from a click (focus field) into a window drag.
+const SEARCH_DRAG_THRESHOLD: f32 = 4.0;
+
+fn search_drag_threshold_met(origin: Pos2, current: Pos2) -> bool {
+    origin.distance(current) >= SEARCH_DRAG_THRESHOLD
+}
+
+/// Whether hovering/interacting with the search box should display the text
+/// I-beam cursor: only once the field is already focused and not mid-drag of
+/// the window (matching Windows 11 Task Manager).
+fn search_uses_text_cursor(
+    was_focused: bool,
+    window_drag_pending: bool,
+    started_window_drag: bool,
+) -> bool {
+    was_focused && !window_drag_pending && !started_window_drag
 }
 
 /// Whether a pointer click should take the keyboard focus away from the
@@ -2086,7 +2260,7 @@ pub fn settings_dialog(app: &mut TaskManApp, ctx: &egui::Context, _pal: &theme::
                         }
                         Err(error) => app
                             .shared
-                            .toast(i18n::trf(K::ErrMsg, &[&error.to_string()])),
+                            .toast_alert(i18n::trf(K::ErrMsg, &[&error.to_string()])),
                     }
                 }
             }
@@ -2521,6 +2695,49 @@ pub fn settings_dialog(app: &mut TaskManApp, ctx: &egui::Context, _pal: &theme::
                         }
                     }
                 });
+
+                ui.add_space(10.0);
+                ui.heading(i18n::tr(K::LiveKernelDumpHeading));
+                ui.label(
+                    egui::RichText::new(i18n::tr(K::LiveKernelDumpHint))
+                        .size(11.5)
+                        .color(_pal.text_dim),
+                );
+                let mut lkd = app.shared.settings.live_kernel_dump;
+                let mut lkd_changed = false;
+                lkd_changed |= crate::widgets::controls::checkbox(
+                    ui,
+                    &mut lkd.abort_if_memory_insufficient,
+                    i18n::tr(K::LiveKernelAbortLowMem),
+                    _pal,
+                )
+                .changed();
+                lkd_changed |= crate::widgets::controls::checkbox(
+                    ui,
+                    &mut lkd.capture_hypervisor_pages,
+                    i18n::tr(K::LiveKernelHypervisorPages),
+                    _pal,
+                )
+                .changed();
+                lkd_changed |= crate::widgets::controls::checkbox_enabled(
+                    ui,
+                    &mut lkd.include_non_essential_pages,
+                    i18n::tr(K::LiveKernelNonEssentialPages),
+                    lkd.capture_hypervisor_pages,
+                    _pal,
+                )
+                .changed();
+                lkd_changed |= crate::widgets::controls::checkbox(
+                    ui,
+                    &mut lkd.capture_user_pages,
+                    i18n::tr(K::LiveKernelUserPages),
+                    _pal,
+                )
+                .changed();
+                if lkd_changed {
+                    app.shared.settings.live_kernel_dump = lkd;
+                    app.save_settings();
+                }
             }
 
             if elevation.section {
@@ -2619,7 +2836,7 @@ pub fn settings_dialog(app: &mut TaskManApp, ctx: &egui::Context, _pal: &theme::
                         // surface the mismatch instead of claiming a reset.
                         defaults.start_with_windows = app.shared.settings.start_with_windows;
                         app.shared
-                            .toast(i18n::trf(K::ErrMsg, &[&error.to_string()]));
+                            .toast_alert(i18n::trf(K::ErrMsg, &[&error.to_string()]));
                     }
                     apply_theme(ctx, defaults.theme);
                     theme::set_text_smoothing(defaults.text_smoothing);
@@ -2632,6 +2849,7 @@ pub fn settings_dialog(app: &mut TaskManApp, ctx: &egui::Context, _pal: &theme::
                     let keep_autosave = app.shared.settings.save_config;
                     app.shared.settings = defaults;
                     app.shared.settings.save_config = keep_autosave;
+                    app.sync_accent_color(ctx);
                     app.save_settings_forced();
                     app.sync_file_io_tracking_setting();
                 }
@@ -3201,7 +3419,7 @@ pub fn run_task_dialog(app: &mut TaskManApp, ctx: &egui::Context, _pal: &theme::
                 if spawned.is_ok() {
                     ctx.data_mut(|data| data.insert_temp(browse_id, slot));
                 } else {
-                    app.shared.toast(i18n::tr(K::ActionFailed));
+                    app.shared.toast_alert(i18n::tr(K::ActionFailed));
                 }
             }
         }
@@ -3223,15 +3441,20 @@ pub fn run_task_dialog(app: &mut TaskManApp, ctx: &egui::Context, _pal: &theme::
                         // launch result (including a missing executable),
                         // and this worker keeps that call off the UI thread.
                         let result = actions.run_new_task(&cmdline, elevated);
-                        let msg = match result {
-                            Ok(()) => i18n::trf(K::StartedMsg, &[&cmdline]),
-                            Err(error) => i18n::trf(K::ErrMsg, &[&error.to_string()]),
-                        };
-                        crate::app::toast_from(&toasts, msg);
+                        match result {
+                            Ok(()) => crate::app::toast_from(
+                                &toasts,
+                                i18n::trf(K::StartedMsg, &[&cmdline]),
+                            ),
+                            Err(error) => crate::app::toast_alert_from(
+                                &toasts,
+                                i18n::trf(K::ErrMsg, &[&error.to_string()]),
+                            ),
+                        }
                         wake.request_repaint();
                     });
                 if spawned.is_err() {
-                    app.shared.toast(i18n::tr(K::LaunchFailed));
+                    app.shared.toast_alert(i18n::tr(K::LaunchFailed));
                 }
                 app.run_dialog_open = false;
             } else {
@@ -3267,7 +3490,7 @@ pub fn draw_toasts_queue(toasts_queue: &crate::app::ToastQueue, ctx: &egui::Cont
     let mut toasts = tm_core::sync::lock(toasts_queue);
     // A toast the user never attended to expires on its own; the close button
     // and "clear all" are for dismissing one sooner.
-    toasts.retain(|t| t.born.elapsed() < crate::app::TOAST_TTL);
+    toasts.retain(|t| t.born.elapsed() < t.ttl());
     if toasts.is_empty() {
         publish_toast_stops(ctx, Vec::new());
         return;
@@ -3281,7 +3504,7 @@ pub fn draw_toasts_queue(toasts_queue: &crate::app::ToastQueue, ctx: &egui::Cont
     let mut closed_toast = None;
     let mut stops = Vec::new();
     for toast in toasts.iter() {
-        let alpha = toast_alpha(toast.born.elapsed());
+        let alpha = toast_alpha(toast.born.elapsed(), toast.ttl());
         let id = egui::Id::unique(("toast", toast.id));
         let response = egui::Area::new(id)
             .anchor(Align2::RIGHT_BOTTOM, [-12.0, -12.0 - y_offset])
@@ -3364,10 +3587,11 @@ pub fn draw_toasts_queue(toasts_queue: &crate::app::ToastQueue, ctx: &egui::Cont
     }
 }
 
-/// Opacity of a toast at `age`: fully opaque until [`crate::app::TOAST_FADE`]
-/// is left of its lifetime, then down to zero as it expires.
-fn toast_alpha(age: std::time::Duration) -> f32 {
-    let left = crate::app::TOAST_TTL.saturating_sub(age);
+/// Opacity of a toast at `age` with lifetime `ttl`: fully opaque until
+/// [`crate::app::TOAST_FADE`] is left of its lifetime, then down to zero as it
+/// expires.
+fn toast_alpha(age: std::time::Duration, ttl: std::time::Duration) -> f32 {
+    let left = ttl.saturating_sub(age);
     if left >= crate::app::TOAST_FADE {
         return 1.0;
     }
@@ -4529,6 +4753,19 @@ mod tests {
         assert!(!click_surrenders_search(false, field, Some(Pos2::ZERO)));
     }
 
+    #[test]
+    fn search_cursor_is_text_only_when_focused_and_not_dragging_window() {
+        // Unfocused idle, initial press, and drag all stay on the default arrow.
+        assert!(!search_uses_text_cursor(false, false, false));
+        assert!(!search_uses_text_cursor(false, true, false));
+        assert!(!search_uses_text_cursor(false, false, true));
+        // Focused and idle (or text-selecting a non-empty query) shows I-beam.
+        assert!(search_uses_text_cursor(true, false, false));
+        // Focused empty field while holding/starting a window drag stays arrow.
+        assert!(!search_uses_text_cursor(true, true, false));
+        assert!(!search_uses_text_cursor(true, false, true));
+    }
+
     /// Every F1 row exists in BOTH languages, with the key names the user's
     /// keyboard actually prints ("Strg" on German layouts) and stable anchor
     /// rows for the entries that read the same everywhere.
@@ -5096,14 +5333,16 @@ mod tests {
     /// the last stretch, so it never vanishes mid-glance.
     #[test]
     fn toast_alpha_is_opaque_until_the_fade_and_reaches_zero_at_expiry() {
-        use crate::app::{TOAST_FADE, TOAST_TTL};
-        assert_eq!(toast_alpha(Duration::ZERO), 1.0);
-        assert_eq!(toast_alpha(TOAST_TTL - TOAST_FADE), 1.0);
-        let half = toast_alpha(TOAST_TTL - TOAST_FADE / 2);
-        assert!((half - 0.5).abs() < 0.01, "mid-fade alpha: {half}");
-        assert_eq!(toast_alpha(TOAST_TTL), 0.0);
-        // Past expiry the toast is already gone; alpha must not go negative.
-        assert_eq!(toast_alpha(TOAST_TTL * 2), 0.0);
+        use crate::app::{TOAST_FADE, TOAST_INFO_TTL, TOAST_TTL};
+        for ttl in [TOAST_INFO_TTL, TOAST_TTL] {
+            assert_eq!(toast_alpha(Duration::ZERO, ttl), 1.0);
+            assert_eq!(toast_alpha(ttl - TOAST_FADE, ttl), 1.0);
+            let half = toast_alpha(ttl - TOAST_FADE / 2, ttl);
+            assert!((half - 0.5).abs() < 0.01, "mid-fade alpha: {half}");
+            assert_eq!(toast_alpha(ttl, ttl), 0.0);
+            // Past expiry the toast is already gone; alpha must not go negative.
+            assert_eq!(toast_alpha(ttl * 2, ttl), 0.0);
+        }
     }
 
     /// The bulk action appears only once there is a stack to clear, and one
@@ -5191,6 +5430,41 @@ mod tests {
         let left = tm_core::sync::lock(&toasts);
         assert_eq!(left.len(), 1, "the expired toast must be gone");
         assert_eq!(left[0].msg, "Fresh action");
+    }
+
+    /// Info/confirmation toasts disappear after a few seconds (`TOAST_INFO_TTL`),
+    /// whereas warnings and errors stay visible until `TOAST_TTL`.
+    #[test]
+    fn info_toasts_expire_before_alert_toasts() {
+        use std::sync::Mutex;
+        let toasts: crate::app::ToastQueue = Mutex::new(Vec::new());
+        crate::app::toast_from(&toasts, "Copied");
+        crate::app::toast_alert_from(&toasts, "Error: access denied");
+        let mid_age = crate::app::TOAST_INFO_TTL + Duration::from_secs(1);
+        assert!(mid_age < crate::app::TOAST_TTL);
+        {
+            let mut list = tm_core::sync::lock(&toasts);
+            let past = Instant::now()
+                .checked_sub(mid_age)
+                .expect("instant far enough from the epoch");
+            list[0].born = past;
+            list[1].born = past;
+        }
+
+        let ctx = egui::Context::default();
+        let screen_rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                ..Default::default()
+            },
+            |_| draw_toasts_queue(&toasts, &ctx),
+        );
+        out.textures_delta.clear();
+
+        let left = tm_core::sync::lock(&toasts);
+        assert_eq!(left.len(), 1, "info toast expires while alert survives");
+        assert_eq!(left[0].msg, "Error: access denied");
     }
 
     #[test]

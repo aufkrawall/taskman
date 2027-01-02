@@ -739,6 +739,14 @@ fn run_gui(mock: bool, args: &[String]) {
             };
             theme::set_accent_color(accent_base, accent_light2);
             theme::apply_startup(&cc.egui_ctx);
+            // On Windows, `tm_platform::apply_title_bar` owns DWM dark mode,
+            // caption colors, and Mica backdrop directly. Leaving egui's
+            // `sync_window_theme` enabled makes winit also call
+            // `SetWindowTheme` + undocumented `SetWindowCompositionAttribute`
+            // + synthetic `WM_NCACTIVATE` on every theme change, racing DWM's
+            // Mica polarity updates.
+            #[cfg(target_os = "windows")]
+            cc.egui_ctx.options_mut(|o| o.sync_window_theme = false);
             // Cloak the window and colour the native caption BEFORE the desktop
             // can compose it, so the first surface the user can see is the
             // app's own instead of an empty white one with a light-mode

@@ -20,7 +20,9 @@ use tm_core::i18n::{self, K};
 use tm_core::model::{AutorunCategory, AutorunEntry, AutorunSwitch};
 
 use super::authenticode::{self, SignatureStatus};
-use super::autoruns_places::{Hive, Image, LISTS, PLACES, Part, Place};
+use super::autoruns_places::{
+    Hive, Image, LISTS, PENDING_FILE_RENAME_VALUES, PLACES, Part, Place, SESSION_MANAGER,
+};
 use super::autoruns_switch::{self, DISABLED};
 use super::scheduled_tasks::{TaskAction, TaskDefinition};
 use super::win32::api::GetWindowsDirectoryW;
@@ -89,6 +91,9 @@ impl Probe {
         }
         if self == Self::Skip {
             return (None, None, AutorunEntry::SIGNATURE_PENDING.to_string());
+        }
+        if !std::path::Path::new(path).is_file() {
+            return (None, None, signature_str(SignatureStatus::Unknown));
         }
         let [description, publisher] = version::query(path);
         let signature = signature_str(authenticode::verify_file_signature(path));
@@ -576,6 +581,81 @@ fn scan_lists(win_dir: &str, probe: Probe, out: &mut Vec<AutorunEntry>) {
                 entry.description = Some(about.to_string());
             }
             out.push(entry);
+        }
+    }
+}
+
+/// Strip `\??\` or `\\?\` NT object-manager prefixes (turning `\??\UNC\...` and
+/// `\\?\UNC\...` into standard `\\...` UNC paths) so paths are readable and
+/// properly classified by `authenticode::is_local_path`.
+fn strip_nt_prefix(raw: &str) -> std::borrow::Cow<'_, str> {
+    let rest = raw
+        .strip_prefix(r"\??\")
+        .or_else(|| raw.strip_prefix(r"\\?\"))
+        .unwrap_or(raw);
+    if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(r"UNC\") {
+        std::borrow::Cow::Owned(format!(r"\\{}", &rest[4..]))
+    } else {
+        std::borrow::Cow::Borrowed(rest)
+    }
+}
+
+/// One entry from `PendingFileRenameOperations` / `PendingFileRenameOperations2`.
+fn pending_rename_entry(
+    value: &str,
+    raw_src: &str,
+    raw_dst: &str,
+    enabled: bool,
+    probe: Probe,
+) -> AutorunEntry {
+    let dos_src = strip_nt_prefix(raw_src);
+    let leaf = dos_src
+        .trim_end_matches(['\\', '/'])
+        .rsplit(['\\', '/'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(dos_src.as_ref());
+    let (command, fallback_desc) = if raw_dst.is_empty() {
+        (
+            format!("Delete {dos_src}"),
+            i18n::tr(K::AutorunsDescPendingDelete),
+        )
+    } else if let Some(rest) = raw_dst.strip_prefix('!') {
+        let dos_dst = strip_nt_prefix(rest);
+        (
+            format!("{dos_src} -> {dos_dst}"),
+            i18n::tr(K::AutorunsDescPendingReplace),
+        )
+    } else {
+        let dos_dst = strip_nt_prefix(raw_dst);
+        (
+            format!("{dos_src} -> {dos_dst}"),
+            i18n::tr(K::AutorunsDescPendingRename),
+        )
+    };
+    let name = format!("{value}: {leaf}");
+    let path = authenticode::is_local_path(&dos_src).then(|| dos_src.into_owned());
+    Found {
+        id: autoruns_switch::pending_rename_id(value, raw_src, raw_dst),
+        category: AutorunCategory::BootExecute,
+        name,
+        path,
+        command: Some(command),
+        enabled,
+        location: format!(r"HKLM\{SESSION_MANAGER}\{value}"),
+        description: Some(fallback_desc),
+    }
+    .into_entry(probe)
+}
+
+/// Pending boot-time file deletions and renames queued via
+/// `MoveFileExW(..., MOVEFILE_DELAY_UNTIL_REBOOT)` and executed by `smss.exe`.
+fn scan_pending_file_renames(probe: Probe, out: &mut Vec<AutorunEntry>) {
+    for value in PENDING_FILE_RENAME_VALUES {
+        for ((src, dst), enabled) in
+            autoruns_switch::pending_rename_items(LOCAL_MACHINE, SESSION_MANAGER, value)
+        {
+            out.push(pending_rename_entry(value, &src, &dst, enabled, probe));
         }
     }
 }
@@ -1511,6 +1591,7 @@ fn scan(probe: Probe, tasks: &[TaskDefinition]) -> Vec<AutorunEntry> {
 
     scan_places(&win_dir, probe, &mut out);
     scan_lists(&win_dir, probe, &mut out);
+    scan_pending_file_renames(probe, &mut out);
     scan_policy_scripts(&win_dir, probe, &mut out);
     scan_profiles(probe, &mut out);
     scan_ifeo(&win_dir, probe, &mut out);
@@ -1873,5 +1954,74 @@ mod tests {
                 entry.id
             );
         }
+    }
+
+    #[test]
+    fn pending_file_rename_entries_format_deletes_renames_and_replaces() {
+        let del = pending_rename_entry(
+            "PendingFileRenameOperations",
+            r"\??\C:\Program Files\NVIDIA Corporation\nvcontainer.dll",
+            "",
+            true,
+            Probe::Skip,
+        );
+        assert_eq!(del.category, AutorunCategory::BootExecute);
+        assert_eq!(del.name, "PendingFileRenameOperations: nvcontainer.dll");
+        assert_eq!(
+            del.path.as_deref(),
+            Some(r"C:\Program Files\NVIDIA Corporation\nvcontainer.dll")
+        );
+        assert_eq!(
+            del.command.as_deref(),
+            Some(r"Delete C:\Program Files\NVIDIA Corporation\nvcontainer.dll")
+        );
+        assert_eq!(
+            del.description.as_deref(),
+            Some(i18n::tr(K::AutorunsDescPendingDelete))
+        );
+        assert_eq!(
+            del.location,
+            r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\PendingFileRenameOperations"
+        );
+
+        let replace = pending_rename_entry(
+            "PendingFileRenameOperations2",
+            r"\??\C:\Temp\new.dll",
+            r"!\??\C:\App\old.dll",
+            false,
+            Probe::Skip,
+        );
+        assert!(!replace.enabled);
+        assert_eq!(replace.name, "PendingFileRenameOperations2: new.dll");
+        assert_eq!(
+            replace.command.as_deref(),
+            Some(r"C:\Temp\new.dll -> C:\App\old.dll")
+        );
+        assert_eq!(
+            replace.description.as_deref(),
+            Some(i18n::tr(K::AutorunsDescPendingReplace))
+        );
+
+        let rename = pending_rename_entry(
+            "PendingFileRenameOperations",
+            r"\\?\C:\Temp\a.bin",
+            r"\\?\C:\Temp\b.bin",
+            true,
+            Probe::Skip,
+        );
+        assert_eq!(
+            rename.description.as_deref(),
+            Some(i18n::tr(K::AutorunsDescPendingRename))
+        );
+
+        // UNC paths never become local image paths (prevents SMB probing).
+        let unc = pending_rename_entry(
+            "PendingFileRenameOperations",
+            r"\??\UNC\server\share\file.dll",
+            "",
+            true,
+            Probe::Skip,
+        );
+        assert_eq!(unc.path, None);
     }
 }

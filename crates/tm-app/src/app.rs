@@ -162,6 +162,17 @@ pub struct ProcessIdentity {
 
 static TOAST_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// Severity of a toast, which controls how long it stays visible unattended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastKind {
+    /// Routine confirmation or info ("Copied", "Started …", "History cleared").
+    /// Disappears automatically after [`TOAST_INFO_TTL`] (a few seconds).
+    Info,
+    /// Warning or error (failed action, busy queue, stale repair, partial
+    /// failure). Stays visible for [`TOAST_TTL`] so it is not missed.
+    Alert,
+}
+
 /// A toast with a stable monotonic id (an identity derived from elapsed time
 /// changes across frames and breaks egui's layout state).
 #[derive(Debug, Clone)]
@@ -169,11 +180,24 @@ pub struct Toast {
     pub id: u64,
     pub msg: String,
     pub born: std::time::Instant,
+    pub kind: ToastKind,
 }
 
-/// How long an unattended toast stays on screen. Long enough to read a result
-/// the user was not watching for, short enough that ignoring one does not
-/// leave the corner occupied for the rest of the session. The close button
+impl Toast {
+    pub fn ttl(&self) -> std::time::Duration {
+        match self.kind {
+            ToastKind::Info => TOAST_INFO_TTL,
+            ToastKind::Alert => TOAST_TTL,
+        }
+    }
+}
+
+/// How long an informational/confirmation toast stays on screen.
+pub const TOAST_INFO_TTL: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// How long a warning or error toast stays on screen. Long enough to read a
+/// failure the user was not watching for, short enough that ignoring one does
+/// not leave the corner occupied for the rest of the session. The close button
 /// stays the way to dismiss one sooner.
 pub const TOAST_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -184,17 +208,28 @@ const MAX_TOASTS: usize = 6;
 
 pub type ToastQueue = Mutex<Vec<Toast>>;
 
-/// Push a toast from any thread.
-pub fn toast_from(queue: &ToastQueue, msg: impl Into<String>) {
+fn push_toast(queue: &ToastQueue, msg: impl Into<String>, kind: ToastKind) {
     let mut t = tm_core::sync::lock(queue);
     t.push(Toast {
         id: TOAST_SEQ.fetch_add(1, Ordering::Relaxed),
         msg: msg.into(),
         born: std::time::Instant::now(),
+        kind,
     });
     if t.len() > MAX_TOASTS {
         t.remove(0);
     }
+}
+
+/// Push an informational/confirmation toast (auto-dismisses after a few
+/// seconds) from any thread.
+pub fn toast_from(queue: &ToastQueue, msg: impl Into<String>) {
+    push_toast(queue, msg, ToastKind::Info);
+}
+
+/// Push a warning or error toast (stays visible longer) from any thread.
+pub fn toast_alert_from(queue: &ToastQueue, msg: impl Into<String>) {
+    push_toast(queue, msg, ToastKind::Alert);
 }
 
 // ---------------------------------------------------------------- guards
@@ -257,9 +292,14 @@ pub struct SharedState {
 }
 
 impl SharedState {
-    /// Push a toast from UI code.
+    /// Push an informational/confirmation toast from UI code.
     pub fn toast(&self, msg: impl Into<String>) {
         crate::app::toast_from(&self.toasts, msg);
+    }
+
+    /// Push a warning or error toast from UI code.
+    pub fn toast_alert(&self, msg: impl Into<String>) {
+        crate::app::toast_alert_from(&self.toasts, msg);
     }
 
     pub fn service_control_busy(&self) -> bool {
@@ -310,6 +350,7 @@ pub struct PendingUacVirtualization {
 #[derive(Clone)]
 pub struct ActiveDump {
     pub dump_type: tm_core::model::DumpType,
+    pub is_live_kernel: bool,
     pub tracker: Arc<tm_core::model::DumpProgressTracker>,
     pub started_at: std::time::Instant,
     pub current: Arc<Mutex<ActiveDumpTargetInfo>>,
@@ -1173,6 +1214,7 @@ impl TaskManApp {
                         None,
                         Some(ActiveDump {
                             dump_type: tm_core::model::DumpType::Full,
+                            is_live_kernel: false,
                             tracker,
                             started_at: std::time::Instant::now(),
                             current: Arc::new(Mutex::new(ActiveDumpTargetInfo {
@@ -1794,7 +1836,7 @@ impl TaskManApp {
                         %error,
                         "saved process scheduling rule failed after three attempts"
                     );
-                    self.shared.toast(i18n::trf(
+                    self.shared.toast_alert(i18n::trf(
                         K::SavedProcessRuleFailed,
                         &[&result.identity.pid.to_string(), &error],
                     ));
@@ -2431,7 +2473,7 @@ impl TaskManApp {
             None => {
                 drop(job);
                 drop(success_msg);
-                crate::app::toast_from(&toasts, i18n::tr(K::ActionFailed));
+                crate::app::toast_alert_from(&toasts, i18n::tr(K::ActionFailed));
                 wake();
                 false
             }
@@ -2659,7 +2701,7 @@ fn check_task_manager_replacement(
                         registered = %value,
                         "the Task Manager registration names a missing executable"
                     );
-                    toast_from(&toasts, i18n::tr(K::TmStaleRepairToast));
+                    toast_alert_from(&toasts, i18n::tr(K::TmStaleRepairToast));
                     ctx.request_repaint();
                 }
                 Err(error) => {
@@ -3005,7 +3047,7 @@ impl eframe::App for TaskManApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         } else if let Some(next) = tm_core::sync::lock(&self.shared.toasts)
             .iter()
-            .map(|t| TOAST_TTL.saturating_sub(t.born.elapsed()))
+            .map(|t| t.ttl().saturating_sub(t.born.elapsed()))
             .min()
         {
             // A toast expires on its own, so the frame that removes it has to
@@ -3767,7 +3809,7 @@ impl TaskManApp {
                     );
                 }
             }
-            Err(e) => crate::app::toast_from(
+            Err(e) => crate::app::toast_alert_from(
                 &toasts,
                 tm_core::i18n::trf(tm_core::i18n::K::ErrMsg, &[&e.to_string()]),
             ),
@@ -3775,12 +3817,12 @@ impl TaskManApp {
         match &self.shared.executor {
             Some(executor) => {
                 if !executor.run_quiet(wake, job) {
-                    self.shared.toast(i18n::tr(K::ActionQueueFull));
+                    self.shared.toast_alert(i18n::tr(K::ActionQueueFull));
                 }
             }
             None => {
                 drop(job);
-                self.shared.toast(i18n::tr(K::ActionFailed));
+                self.shared.toast_alert(i18n::tr(K::ActionFailed));
             }
         }
     }

@@ -527,13 +527,13 @@ pub fn show(app: &mut TaskManApp, ui: &mut egui::Ui) {
                 Some(executor) => {
                     if !executor.run_quiet(|| {}, job) {
                         app.shared.sessions_fetch.end();
-                        app.shared.toast(i18n::tr(K::ActionQueueFull));
+                        app.shared.toast_alert(i18n::tr(K::ActionQueueFull));
                     }
                 }
                 None => {
                     drop(job);
                     app.shared.sessions_fetch.end();
-                    app.shared.toast(i18n::tr(K::ActionFailed));
+                    app.shared.toast_alert(i18n::tr(K::ActionFailed));
                 }
             }
         }

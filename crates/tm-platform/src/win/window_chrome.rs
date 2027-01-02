@@ -25,8 +25,9 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::UI::Accessibility::HWINEVENTHOOK;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSENDCHANGING, SWP_NOSIZE, WINEVENT_SKIPOWNPROCESS,
+    EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, HWND_NOTOPMOST, HWND_TOPMOST, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER,
+    WINEVENT_SKIPOWNPROCESS,
 };
 
 /// What the caption should look like, in the app's own terms.
@@ -103,6 +104,11 @@ fn set_attr<T: Pod>(hwnd: HWND, attr: DWMWINDOWATTRIBUTE, value: &T) -> bool {
 pub fn apply(hwnd: isize, look: TitleBar) -> bool {
     let hwnd = HWND(hwnd as *mut std::ffi::c_void);
 
+    let prev_dark = window_attribute::<windows::core::BOOL>(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE)
+        .ok()
+        .map(|b| b.as_bool());
+    let prev_backdrop = window_attribute::<i32>(hwnd, DWMWA_SYSTEMBACKDROP_TYPE).ok();
+
     // Dark mode first: it repaints the caption, so setting it after the
     // colors would briefly show the system default over them.
     let dark = windows::core::BOOL::from(look.dark);
@@ -117,6 +123,16 @@ pub fn apply(hwnd: isize, look: TitleBar) -> bool {
     // effects" switch is on — honoring that is an accessibility and battery
     // setting, and Windows' own apps drop their material when it is off.
     let want_mica = look.backdrop && transparency_effects_enabled();
+    // When dark/light polarity flips while Mica is already active on a
+    // DirectComposition window, re-setting `DWMSBT_MAINWINDOW` to the same
+    // value can leave DWM compositing the previously cached light/dark Mica
+    // backdrop until a minimize/restore tears it down. Bouncing through
+    // `DWMSBT_NONE` forces DWM to rebuild the backdrop with the new polarity.
+    let bounced_mica =
+        want_mica && prev_backdrop == Some(DWMSBT_MAINWINDOW) && prev_dark != Some(look.dark);
+    if bounced_mica {
+        set_attr(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &DWMSBT_NONE);
+    }
     let backdrop_set = set_attr(
         hwnd,
         DWMWA_SYSTEMBACKDROP_TYPE,
@@ -143,6 +159,22 @@ pub fn apply(hwnd: isize, look: TitleBar) -> bool {
 
     // The frame extension, and DWM's own caption buttons out of the way.
     crate::win::titlebar::set_mica_frame_extension(mica_active);
+    if bounced_mica && mica_active {
+        if !crate::win::titlebar::is_active() {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+        // Prompt a full-window present on the next frame so the retained
+        // software/DirectComposition surface and DWM backdrop recompose in lockstep.
+        invalidate_client_area(hwnd.0 as isize);
+    }
 
     mica_active
 }
@@ -1169,6 +1201,52 @@ mod tests {
             },
         );
         assert!(!no_mica, "backdrop=false must never report mica_active");
+    }
+
+    /// Regression: switching Dark -> Light -> Dark while Mica is active must
+    /// keep `DWMWA_USE_IMMERSIVE_DARK_MODE` and `DWMWA_SYSTEMBACKDROP_TYPE`
+    /// synchronized at every step.
+    #[test]
+    fn apply_keeps_dark_mode_and_mica_in_sync_across_theme_switches() {
+        let window = OwnedWindow::create(&WindowSpec {
+            class: "STATIC",
+            style: windows::Win32::UI::WindowsAndMessaging::WS_POPUP,
+            place: [0, 0, 64, 64],
+            ..Default::default()
+        })
+        .expect("test window");
+        let hwnd = window.hwnd();
+        let expected_mica = supports_mica() && transparency_effects_enabled();
+
+        let dark_look = TitleBar {
+            caption: [0x19, 0x19, 0x19],
+            text: [0xff, 0xff, 0xff],
+            border: [0x19, 0x19, 0x19],
+            dark: true,
+            backdrop: true,
+        };
+        let light_look = TitleBar {
+            caption: [0xf3, 0xf3, 0xf3],
+            text: [0x1a, 0x1a, 0x1a],
+            border: [0xf3, 0xf3, 0xf3],
+            dark: false,
+            backdrop: true,
+        };
+
+        for look in [dark_look, light_look, dark_look] {
+            let mica = apply(hwnd.0 as isize, look);
+            assert_eq!(mica, expected_mica);
+            if let Ok(dark_attr) =
+                window_attribute::<windows::core::BOOL>(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE)
+            {
+                assert_eq!(dark_attr.as_bool(), look.dark);
+            }
+            if expected_mica
+                && let Ok(bt) = window_attribute::<i32>(hwnd, DWMWA_SYSTEMBACKDROP_TYPE)
+            {
+                assert_eq!(bt, DWMSBT_MAINWINDOW);
+            }
+        }
     }
 
     /// A minimized window must not be activated: Windows would hand it the

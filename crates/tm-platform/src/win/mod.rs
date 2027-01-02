@@ -917,6 +917,14 @@ impl PlatformActions for WinActions {
             progress,
         )
     }
+    fn create_live_kernel_dump(
+        &self,
+        path: &std::path::Path,
+        options: tm_core::model::LiveKernelDumpOptions,
+        progress: Option<std::sync::Arc<tm_core::model::DumpProgressTracker>>,
+    ) -> Result<()> {
+        process_ops::create_live_kernel_dump(path, options, progress)
+    }
     fn open_file_location(&self, path: &str) -> Result<()> {
         process_ops::open_file_location(path)
     }

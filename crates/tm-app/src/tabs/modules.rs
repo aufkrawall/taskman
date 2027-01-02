@@ -675,7 +675,7 @@ fn begin_unload(app: &TaskManApp, state: &mut State, module: ProcessModule, ctx:
     // prevents a refresh from racing the action-time base/path revalidation.
     match unload_gate(state.fetch.busy(), state.unloading()) {
         UnloadGate::Busy => {
-            app.shared.toast(i18n::tr(K::ModuleBusy));
+            app.shared.toast_alert(i18n::tr(K::ModuleBusy));
             return;
         }
         UnloadGate::Queue => {
@@ -685,7 +685,7 @@ fn begin_unload(app: &TaskManApp, state: &mut State, module: ProcessModule, ctx:
         UnloadGate::Start => {}
     }
     if !state.unload.begin() {
-        app.shared.toast(i18n::tr(K::ModuleBusy));
+        app.shared.toast_alert(i18n::tr(K::ModuleBusy));
         return;
     }
     let actions = app.actions.clone();
@@ -780,24 +780,26 @@ fn begin_unload(app: &TaskManApp, state: &mut State, module: ProcessModule, ctx:
                 }
             }
 
-            let message = if observed_still_mapped == Some(false) {
-                i18n::trf(K::ModuleUnloadedMsg, &[&module_name])
-            } else if let Some(error) = action_error.as_deref() {
-                i18n::trf(K::ErrMsg, &[error])
-            } else if let Some(error) = refresh_error.as_deref() {
-                force_refresh_failed_message(releases, error)
-            } else if observed_still_mapped == Some(true) {
-                force_still_mapped_message(releases, &module_name)
+            if observed_still_mapped == Some(false) {
+                crate::app::toast_from(&toasts, i18n::trf(K::ModuleUnloadedMsg, &[&module_name]));
             } else {
-                i18n::tr(K::ActionFailed).to_string()
-            };
-            crate::app::toast_from(&toasts, message);
+                let message = if let Some(error) = action_error.as_deref() {
+                    i18n::trf(K::ErrMsg, &[error])
+                } else if let Some(error) = refresh_error.as_deref() {
+                    force_refresh_failed_message(releases, error)
+                } else if observed_still_mapped == Some(true) {
+                    force_still_mapped_message(releases, &module_name)
+                } else {
+                    i18n::tr(K::ActionFailed).to_string()
+                };
+                crate::app::toast_alert_from(&toasts, message);
+            }
             in_flight.end();
             wake.request_repaint();
         });
     if spawned.is_err() {
         state.unload.end();
-        app.shared.toast(i18n::tr(K::ActionFailed));
+        app.shared.toast_alert(i18n::tr(K::ActionFailed));
     }
 }
 

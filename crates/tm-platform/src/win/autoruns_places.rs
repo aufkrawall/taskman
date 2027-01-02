@@ -122,7 +122,14 @@ const WINDOWS: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Windows";
 pub(super) const WINDOWS_32: &str =
     r"SOFTWARE\Wow6432Node\Microsoft\Windows NT\CurrentVersion\Windows";
 const LSA: &str = r"SYSTEM\CurrentControlSet\Control\Lsa";
-const SESSION_MANAGER: &str = r"SYSTEM\CurrentControlSet\Control\Session Manager";
+pub(super) const SESSION_MANAGER: &str = r"SYSTEM\CurrentControlSet\Control\Session Manager";
+
+/// `REG_MULTI_SZ` `(source, target)` pair values executed by `smss.exe` early
+/// at boot (`MoveFileExW(..., MOVEFILE_DELAY_UNTIL_REBOOT)`).
+pub(super) const PENDING_FILE_RENAME_VALUES: &[&str] = &[
+    "PendingFileRenameOperations",
+    "PendingFileRenameOperations2",
+];
 
 pub(super) const LISTS: &[ListPlace] = &{
     const fn list(key: &'static str, value: &'static str, category: Category) -> ListPlace {

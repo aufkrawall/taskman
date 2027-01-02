@@ -469,11 +469,17 @@ impl Harness {
         let mut found = false;
         for clipped in &output.shapes {
             walk(&clipped.shape, &mut |shape| {
-                if shape.stroke.width > 0.0
+                let stroked_ring = shape.stroke.width > 0.0
                     && accents.contains(&shape.stroke.color)
                     && shape.rect.intersects(rect)
-                    && shape.rect.area() <= rect.area() * 3.0 + 200.0
-                {
+                    && shape.rect.area() <= rect.area() * 3.0 + 200.0;
+                // Win11 Fluent text-field focus bar: a 2 px accent underline
+                // along the bottom edge of the field's outer box.
+                let fluent_underline = accents.contains(&shape.fill)
+                    && shape.rect.height() <= 3.0
+                    && shape.rect.width() >= rect.width() * 0.5
+                    && shape.rect.intersects(rect.expand(8.0));
+                if stroked_ring || fluent_underline {
                     found = true;
                 }
             });

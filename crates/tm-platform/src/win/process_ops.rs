@@ -2890,6 +2890,207 @@ pub fn create_dump_file_with_progress(
     }
 }
 
+/// `SYSDBG_COMMAND::SysDbgGetLiveKernelDump` (37).
+const SYSDBG_GET_LIVE_KERNEL_DUMP: i32 = 37;
+/// `SYSDBG_LIVEDUMP_CONTROL_VERSION` (v1 layout supported by Windows 10 and 11).
+const SYSDBG_LIVEDUMP_CONTROL_VERSION: u32 = 1;
+/// `LIVE_SYSTEM_DUMP` pseudo-bugcheck code used by Windows Task Manager.
+const LIVE_SYSTEM_DUMP_BUGCHECK: u32 = 0x0000_0161;
+
+// `SYSDBG_LIVEDUMP_CONTROL_FLAGS` bit positions.
+const LIVEDUMP_FLAG_COMPRESS_PAGES: u32 = 1 << 1;
+const LIVEDUMP_FLAG_INCLUDE_USER_PAGES: u32 = 1 << 2;
+const LIVEDUMP_FLAG_ABORT_IF_LOW_MEM: u32 = 1 << 3;
+
+// `SYSDBG_LIVEDUMP_CONTROL_ADDPAGES` bit positions.
+const LIVEDUMP_ADDPAGES_HYPERVISOR: u32 = 1 << 0;
+const LIVEDUMP_ADDPAGES_NON_ESSENTIAL_HYPERVISOR: u32 = 1 << 1;
+
+const STATUS_INSUFFICIENT_RESOURCES: i32 = 0xC000_009Au32 as i32;
+const STATUS_NO_MEMORY: i32 = 0xC000_0017u32 as i32;
+const STATUS_PRIVILEGE_NOT_HELD: i32 = 0xC000_0061u32 as i32;
+const STATUS_CANCELLED: i32 = 0xC000_0120u32 as i32;
+
+/// Native `SYSDBG_LIVEDUMP_CONTROL` (v1) passed to
+/// `ntdll.dll::NtSystemDebugControl(SysDbgGetLiveKernelDump, ...)`.
+#[repr(C)]
+struct SysDbgLiveDumpControlV1 {
+    version: u32,
+    bug_check_code: u32,
+    bug_check_param1: usize,
+    bug_check_param2: usize,
+    bug_check_param3: usize,
+    bug_check_param4: usize,
+    dump_file_handle: HANDLE,
+    cancel_event_handle: HANDLE,
+    flags: u32,
+    add_pages_control: u32,
+}
+
+/// Map [`tm_core::model::LiveKernelDumpOptions`] to `(flags, add_pages_control)`
+/// bitmasks for `SYSDBG_LIVEDUMP_CONTROL`.
+fn live_kernel_dump_flags(options: tm_core::model::LiveKernelDumpOptions) -> (u32, u32) {
+    let mut flags = LIVEDUMP_FLAG_COMPRESS_PAGES;
+    if options.capture_user_pages {
+        flags |= LIVEDUMP_FLAG_INCLUDE_USER_PAGES;
+    }
+    if options.abort_if_memory_insufficient {
+        flags |= LIVEDUMP_FLAG_ABORT_IF_LOW_MEM;
+    }
+    let mut add_pages = 0u32;
+    if options.capture_hypervisor_pages {
+        add_pages |= LIVEDUMP_ADDPAGES_HYPERVISOR;
+        if options.include_non_essential_pages {
+            add_pages |= LIVEDUMP_ADDPAGES_NON_ESSENTIAL_HYPERVISOR;
+        }
+    }
+    (flags, add_pages)
+}
+
+/// Write a live kernel memory dump to `path` via
+/// `ntdll.dll::NtSystemDebugControl(SysDbgGetLiveKernelDump)`.
+///
+/// Always executes under the GUI's own token so a user-chosen file path can
+/// never become a LocalSystem write primitive; requires administrator rights
+/// (`SeDebugPrivilege`).
+pub fn create_live_kernel_dump(
+    path: &std::path::Path,
+    options: tm_core::model::LiveKernelDumpOptions,
+    progress: Option<std::sync::Arc<tm_core::model::DumpProgressTracker>>,
+) -> Result<()> {
+    use crate::win::win32::module::Library;
+    use std::os::windows::io::AsRawHandle;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use windows::Win32::System::Threading::{CreateEventW, SetEvent};
+
+    type NtSystemDebugControlFn = unsafe extern "system" fn(
+        i32,
+        *mut core::ffi::c_void,
+        u32,
+        *mut core::ffi::c_void,
+        u32,
+        *mut u32,
+    ) -> i32;
+
+    if progress.as_ref().is_some_and(|p| p.is_cancelled()) {
+        return Err(TmError::Canceled);
+    }
+
+    let ntdll =
+        Library::loaded("ntdll.dll").map_err(|e| TmError::platform("ntdll.dll", e.to_string()))?;
+    // SAFETY: documented NT native signature of `NtSystemDebugControl`.
+    let nt_system_debug_control =
+        unsafe { ntdll.export::<NtSystemDebugControlFn>(c"NtSystemDebugControl") }.ok_or(
+            TmError::Unsupported("NtSystemDebugControl is not available on this Windows version"),
+        )?;
+
+    let _priv_guard = acquire_debug_privilege();
+
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)
+        .map_err(|e| TmError::platform("create live kernel dump file", e.to_string()))?;
+
+    // SAFETY: creating an unnamed manual-reset event requires no external pointers;
+    // `handle::own` takes ownership of the freshly created Win32 handle.
+    let cancel_event = unsafe { CreateEventW(None, true, false, None).map(|h| handle::own(h)) }
+        .map_err(|e| TmError::platform("CreateEventW", e.to_string()))?;
+
+    let done = Arc::new(AtomicBool::new(false));
+    let watcher = progress.as_ref().map(|tracker| {
+        let tracker = tracker.clone();
+        let done = done.clone();
+        let path_buf = path.to_path_buf();
+        let raw_event = cancel_event.raw().0 as usize;
+        std::thread::Builder::new()
+            .name("tm-livedump-watch".into())
+            .spawn(move || {
+                let mut signaled = false;
+                while !done.load(Ordering::Acquire) {
+                    if !signaled && tracker.is_cancelled() {
+                        // SAFETY: `cancel_event` outlives this thread because we
+                        // join before dropping `cancel_event`.
+                        let _ = unsafe { SetEvent(HANDLE(raw_event as *mut core::ffi::c_void)) };
+                        signaled = true;
+                    }
+                    if let Ok(meta) = std::fs::metadata(&path_buf) {
+                        tracker.set_bytes_written(meta.len());
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            })
+            .ok()
+    });
+
+    let (flags, add_pages_control) = live_kernel_dump_flags(options);
+    let mut control = SysDbgLiveDumpControlV1 {
+        version: SYSDBG_LIVEDUMP_CONTROL_VERSION,
+        bug_check_code: LIVE_SYSTEM_DUMP_BUGCHECK,
+        bug_check_param1: 0,
+        bug_check_param2: 0,
+        bug_check_param3: 0,
+        bug_check_param4: 0,
+        dump_file_handle: HANDLE(file.as_raw_handle()),
+        cancel_event_handle: cancel_event.raw(),
+        flags,
+        add_pages_control,
+    };
+
+    // SAFETY: `control` is properly initialized, aligned, and its handles
+    // remain open for the duration of the synchronous call.
+    let status = unsafe {
+        nt_system_debug_control(
+            SYSDBG_GET_LIVE_KERNEL_DUMP,
+            std::ptr::from_mut(&mut control).cast(),
+            std::mem::size_of::<SysDbgLiveDumpControlV1>() as u32,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+
+    done.store(true, Ordering::Release);
+    if let Some(Some(handle)) = watcher {
+        let _ = handle.join();
+    }
+    if let Some(tracker) = &progress
+        && let Ok(meta) = file.metadata()
+    {
+        tracker.set_bytes_written(meta.len());
+    }
+    drop(file);
+    drop(cancel_event);
+
+    let was_cancelled =
+        status == STATUS_CANCELLED || progress.as_ref().is_some_and(|p| p.is_cancelled());
+    if status < 0 || was_cancelled {
+        let _ = std::fs::remove_file(path);
+    }
+    if was_cancelled {
+        return Err(TmError::Canceled);
+    }
+    if status >= 0 {
+        return Ok(());
+    }
+    match status {
+        STATUS_PRIVILEGE_NOT_HELD => Err(TmError::platform(
+            "NtSystemDebugControl",
+            "live kernel memory dump requires administrator privileges (SeDebugPrivilege)",
+        )),
+        STATUS_INSUFFICIENT_RESOURCES | STATUS_NO_MEMORY => Err(TmError::platform(
+            "NtSystemDebugControl",
+            "aborted: insufficient available memory for live kernel dump",
+        )),
+        other => Err(TmError::platform(
+            "NtSystemDebugControl",
+            format!("live kernel dump failed (NTSTATUS 0x{:08X})", other as u32),
+        )),
+    }
+}
+
 // Lets a test cancel a dump that is certainly being written: dbghelp calls back
 // on the thread that asked for the dump.
 #[cfg(test)]
@@ -3328,6 +3529,72 @@ mod tests {
         assert!(
             !dump_path.exists(),
             "canceled dump must not leave a file behind"
+        );
+    }
+
+    #[test]
+    fn live_kernel_dump_control_layout_and_flags() {
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(std::mem::size_of::<SysDbgLiveDumpControlV1>(), 64);
+
+        let defaults = tm_core::model::LiveKernelDumpOptions::default();
+        assert_eq!(
+            live_kernel_dump_flags(defaults),
+            (
+                LIVEDUMP_FLAG_COMPRESS_PAGES | LIVEDUMP_FLAG_ABORT_IF_LOW_MEM,
+                0
+            )
+        );
+
+        // Non-essential hypervisor pages must remain clear while hypervisor
+        // pages themselves are disabled.
+        let non_essential_only = tm_core::model::LiveKernelDumpOptions {
+            abort_if_memory_insufficient: false,
+            capture_hypervisor_pages: false,
+            include_non_essential_pages: true,
+            capture_user_pages: true,
+        };
+        assert_eq!(
+            live_kernel_dump_flags(non_essential_only),
+            (
+                LIVEDUMP_FLAG_COMPRESS_PAGES | LIVEDUMP_FLAG_INCLUDE_USER_PAGES,
+                0
+            )
+        );
+
+        let all = tm_core::model::LiveKernelDumpOptions {
+            abort_if_memory_insufficient: true,
+            capture_hypervisor_pages: true,
+            include_non_essential_pages: true,
+            capture_user_pages: true,
+        };
+        assert_eq!(
+            live_kernel_dump_flags(all),
+            (
+                LIVEDUMP_FLAG_COMPRESS_PAGES
+                    | LIVEDUMP_FLAG_INCLUDE_USER_PAGES
+                    | LIVEDUMP_FLAG_ABORT_IF_LOW_MEM,
+                LIVEDUMP_ADDPAGES_HYPERVISOR | LIVEDUMP_ADDPAGES_NON_ESSENTIAL_HYPERVISOR
+            )
+        );
+    }
+
+    #[test]
+    fn live_kernel_dump_cancels_before_start() {
+        let path =
+            std::env::temp_dir().join(format!("tm-livedump-cancel-{}.dmp", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let tracker = std::sync::Arc::new(tm_core::model::DumpProgressTracker::new());
+        tracker.request_cancel();
+        let res = create_live_kernel_dump(
+            &path,
+            tm_core::model::LiveKernelDumpOptions::default(),
+            Some(tracker),
+        );
+        assert!(matches!(res, Err(TmError::Canceled)));
+        assert!(
+            !path.exists(),
+            "pre-cancelled live dump must not create a file"
         );
     }
 

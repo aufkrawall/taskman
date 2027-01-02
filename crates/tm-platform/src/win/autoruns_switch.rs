@@ -23,7 +23,10 @@ use tm_core::model::AutorunSwitch;
 use super::autoruns::{
     IFEO_KEY, SERVICES_KEY, WINSOCK_NAMESPACE_CATALOG_KEY, WINSOCK_NAMESPACE_CATALOG64_KEY,
 };
-use super::autoruns_places::{Hive, LISTS, ListPlace, PLACES, Part as PlacePart, Place};
+use super::autoruns_places::{
+    Hive, LISTS, ListPlace, PENDING_FILE_RENAME_VALUES, PLACES, Part as PlacePart, Place,
+    SESSION_MANAGER,
+};
 use super::win32::registry::{self, Key, LOCAL_MACHINE, Type};
 use super::win32::{file, scm, winsock};
 use super::{scheduled_tasks, startup};
@@ -79,6 +82,13 @@ enum Target<'a> {
     Item {
         list: &'static ListPlace,
         item: &'a str,
+    },
+    /// An entry of `PendingFileRenameOperations[2]` under Session Manager:
+    /// a `(src, dst)` pair executed by `smss.exe` at next boot.
+    PendingRename {
+        value: &'static str,
+        src: &'a str,
+        dst: &'a str,
     },
     /// The options of an image; all of them live in one key and move together.
     Image(&'a str),
@@ -140,6 +150,20 @@ impl<'a> Target<'a> {
                 let item = behind(behind(rest, list.key, ':')?, list.value, ':')?;
                 is_value_name(item).then_some(Self::Item { list, item })
             }),
+            "pending_rename" => {
+                let (value, pair) = rest.split_once(':')?;
+                let value = PENDING_FILE_RENAME_VALUES
+                    .iter()
+                    .copied()
+                    .find(|known| known.eq_ignore_ascii_case(value))?;
+                let (src, dst) = pair.split_once('\t')?;
+                (!src.is_empty()
+                    && !src.contains('\0')
+                    && !dst.contains('\0')
+                    && src.encode_utf16().count() <= 1024
+                    && dst.encode_utf16().count() <= 1024)
+                    .then_some(Self::PendingRename { value, src, dst })
+            }
             "ifeo" => {
                 let image = behind(rest, IFEO_KEY, '\\')?.split(':').next()?;
                 is_subkey_name(image).then_some(Self::Image(image))
@@ -171,6 +195,7 @@ impl<'a> Target<'a> {
             Self::Place { .. } => AutorunSwitch::Free,
             Self::Service(name) => service_switch(name),
             Self::Item { list, item } => item_switch(list.value, item),
+            Self::PendingRename { .. } => AutorunSwitch::Risky,
             Self::Namespace { .. } => AutorunSwitch::Risky,
             Self::KnownDll => AutorunSwitch::WindowsOwned,
             Self::WinsockProtocol => AutorunSwitch::Unswitchable,
@@ -276,6 +301,10 @@ pub fn set_enabled(id: &str, enabled: bool) -> Result<()> {
         }
         Target::Item { list, item } => {
             set_item(LOCAL_MACHINE, list.key, list.value, item, enabled)?;
+        }
+        Target::PendingRename { value, src, dst } => {
+            change_pending_rename(LOCAL_MACHINE, SESSION_MANAGER, value, src, dst, enabled)
+                .map_err(failed("change pending boot file operations"))?;
         }
         Target::Namespace { key, entry } => set_namespace(key, entry, enabled)?,
         Target::KnownDll | Target::WinsockProtocol => unreachable!("refused above"),
@@ -662,6 +691,183 @@ fn change_list(
     write_list(&on_key, value, &on)
 }
 
+// ---------------------------------------------- PendingFileRenameOperations
+
+/// Stable entry id for one `(src, dst)` boot file rename/delete pair.
+pub(super) fn pending_rename_id(value: &str, src: &str, dst: &str) -> String {
+    format!("pending_rename:{value}:{src}\t{dst}")
+}
+
+/// Parse a `REG_MULTI_SZ` byte buffer of `(source, target)` UTF-16LE pairs.
+///
+/// Unlike ordinary multi-string lists, `PendingFileRenameOperations` encodes a
+/// deletion as an empty target string (`src\0\0`), which means empty strings in
+/// the second slot of a pair are meaningful and MUST NOT terminate or be
+/// stripped before pairing. Only an empty `source` ends the list.
+pub(super) fn parse_pending_rename_pairs(bytes: &[u8]) -> Vec<(String, String)> {
+    let (chunks, _) = bytes.as_chunks::<2>();
+    let units: Vec<u16> = chunks
+        .iter()
+        .map(|pair| u16::from_le_bytes(*pair))
+        .collect();
+    let parts: Vec<&[u16]> = units.split(|c| *c == 0).collect();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i + 1 < parts.len() {
+        let src = parts[i];
+        let dst = parts[i + 1];
+        if src.is_empty() {
+            break;
+        }
+        out.push((String::from_utf16_lossy(src), String::from_utf16_lossy(dst)));
+        i += 2;
+    }
+    out
+}
+
+/// Encode `(source, target)` pairs into the `REG_MULTI_SZ` UTF-16LE layout
+/// expected by `smss.exe` (preserving empty targets for deletions).
+pub(super) fn encode_pending_rename_pairs(pairs: &[(String, String)]) -> Vec<u8> {
+    let mut units = Vec::new();
+    for (src, dst) in pairs {
+        units.extend(src.encode_utf16());
+        units.push(0);
+        units.extend(dst.encode_utf16());
+        units.push(0);
+    }
+    units.push(0);
+    if pairs.is_empty() {
+        units.push(0);
+    }
+    units.into_iter().flat_map(u16::to_le_bytes).collect()
+}
+
+fn read_pending_rename_pairs(
+    key: &Key,
+    value: &str,
+) -> windows::core::Result<Vec<(String, String)>> {
+    let raw = key.get_value(value)?;
+    if raw.ty() != Type::MultiString {
+        return Err(windows::Win32::Foundation::ERROR_INVALID_DATATYPE
+            .to_hresult()
+            .into());
+    }
+    Ok(parse_pending_rename_pairs(&raw))
+}
+
+fn write_pending_rename_pairs(
+    key: &Key,
+    value: &str,
+    pairs: &[(String, String)],
+) -> windows::core::Result<()> {
+    if pairs.is_empty() {
+        return registry::remove_value(key, value);
+    }
+    let bytes = encode_pending_rename_pairs(pairs);
+    key.set_bytes(value, Type::MultiString, &bytes)
+}
+
+fn pair_eq(a: &(String, String), src: &str, dst: &str) -> bool {
+    a.0.eq_ignore_ascii_case(src) && a.1.eq_ignore_ascii_case(dst)
+}
+
+fn pair_token(src: &str, dst: &str) -> String {
+    format!("{src}\t{dst}")
+}
+
+/// Active and disabled `(src, dst)` boot file rename/delete pairs for `value`.
+pub(super) fn pending_rename_items(
+    hive: &Key,
+    key: &str,
+    value: &str,
+) -> Vec<((String, String), bool)> {
+    let read = |path: &str| {
+        hive.open(path)
+            .and_then(|k| read_pending_rename_pairs(&k, value))
+            .unwrap_or_default()
+    };
+    let on = read(key);
+    let off = read(&format!(r"{key}\{DISABLED}"));
+    let off: Vec<_> = off
+        .into_iter()
+        .filter(|(src, dst)| !on.iter().any(|live| pair_eq(live, src, dst)))
+        .map(|pair| (pair, false))
+        .collect();
+    on.into_iter().map(|pair| (pair, true)).chain(off).collect()
+}
+
+fn change_pending_rename(
+    hive: &Key,
+    key: &str,
+    value: &str,
+    src: &str,
+    dst: &str,
+    enabled: bool,
+) -> windows::core::Result<()> {
+    let missing = || {
+        windows::core::Error::from(windows::Win32::Foundation::ERROR_FILE_NOT_FOUND.to_hresult())
+    };
+    let off_path = format!(r"{key}\{DISABLED}");
+    let order_name = format!("{ORDER_PREFIX}{value}");
+    let on_key = open_writable(hive, key)?;
+    let mut on = match read_pending_rename_pairs(&on_key, value) {
+        Ok(pairs) => pairs,
+        Err(error) if registry::is_missing(&error) => Vec::new(),
+        Err(error) => return Err(error),
+    };
+
+    if enabled {
+        let off_key = open_writable(hive, &off_path)?;
+        let mut off = read_pending_rename_pairs(&off_key, value)?;
+        let at = off
+            .iter()
+            .position(|pair| pair_eq(pair, src, dst))
+            .ok_or_else(missing)?;
+        let pair = off.remove(at);
+        if !on.iter().any(|live| pair_eq(live, &pair.0, &pair.1)) {
+            let order = off_key.get_multi_string(&order_name).unwrap_or_default();
+            let live_tokens: Vec<String> = on.iter().map(|(s, d)| pair_token(s, d)).collect();
+            let at = insert_at(&order, &live_tokens, &pair_token(&pair.0, &pair.1));
+            on.insert(at, pair);
+            write_pending_rename_pairs(&on_key, value, &on)?;
+        }
+        if off.is_empty() {
+            registry::remove_value(&off_key, value)?;
+            return registry::remove_value(&off_key, &order_name);
+        }
+        return write_pending_rename_pairs(&off_key, value, &off);
+    }
+
+    let at = on
+        .iter()
+        .position(|pair| pair_eq(pair, src, dst))
+        .ok_or_else(missing)?;
+    let off_key = hive.create(&off_path)?;
+    let mut off = match read_pending_rename_pairs(&off_key, value) {
+        Ok(pairs) => pairs,
+        Err(error) if registry::is_missing(&error) => Vec::new(),
+        Err(error) => return Err(error),
+    };
+    let order = off_key.get_multi_string(&order_name).unwrap_or_default();
+    let on_tokens: Vec<String> = on.iter().map(|(s, d)| pair_token(s, d)).collect();
+    if on_tokens.iter().any(|t| position(&order, t).is_none()) {
+        let order = List {
+            ty: Type::MultiString,
+            items: on_tokens,
+            trailing: false,
+        };
+        write_list(&off_key, &order_name, &order)?;
+    }
+    let pair = on.remove(at);
+    // Drop any exact duplicates too so disabling stops the operation at boot.
+    on.retain(|other| !pair_eq(other, &pair.0, &pair.1));
+    if !off.iter().any(|other| pair_eq(other, &pair.0, &pair.1)) {
+        off.push(pair);
+        write_pending_rename_pairs(&off_key, value, &off)?;
+    }
+    write_pending_rename_pairs(&on_key, value, &on)
+}
+
 // ------------------------------------------------------- services, namespaces
 
 /// The start type a disabled service gets back.
@@ -1021,5 +1227,107 @@ mod tests {
         assert!(!is_machine_wide(r"logon:folder:user:C:\x\a.lnk"));
         assert!(is_machine_wide(r"logon:folder:common:C:\x\a.lnk"));
         assert!(is_machine_wide("service:Spooler"));
+        assert!(is_machine_wide(&pending_rename_id(
+            "PendingFileRenameOperations",
+            r"\??\C:\nv.dll",
+            "",
+        )));
+    }
+
+    #[test]
+    fn pending_rename_pairs_preserve_empty_delete_targets_across_round_trip() {
+        let pairs = vec![
+            (
+                r"\??\C:\Program Files\NVIDIA\a.dll".to_string(),
+                String::new(),
+            ),
+            (
+                r"\??\C:\temp\new.dll".to_string(),
+                r"!\??\C:\Program Files\App\old.dll".to_string(),
+            ),
+            (
+                r"\??\C:\Program Files\NVIDIA\b.dll".to_string(),
+                String::new(),
+            ),
+        ];
+        let encoded = encode_pending_rename_pairs(&pairs);
+        assert_eq!(parse_pending_rename_pairs(&encoded), pairs);
+        assert_eq!(
+            parse_pending_rename_pairs(&encode_pending_rename_pairs(&[])),
+            vec![]
+        );
+    }
+
+    #[test]
+    fn pending_rename_target_validation_is_allowlisted_and_risky() {
+        let valid = pending_rename_id("PendingFileRenameOperations", r"\??\C:\a.dll", "");
+        assert_eq!(switch_of(&valid), AutorunSwitch::Risky);
+        let valid2 = pending_rename_id(
+            "PendingFileRenameOperations2",
+            r"\??\C:\a.tmp",
+            r"!\??\C:\b.dll",
+        );
+        assert_eq!(switch_of(&valid2), AutorunSwitch::Risky);
+
+        // Unknown value names, empty source, or missing separator are rejected.
+        assert_eq!(
+            Target::parse("pending_rename:BootExecute:\\??\\C:\\a\t"),
+            None
+        );
+        assert_eq!(
+            Target::parse("pending_rename:PendingFileRenameOperations:\t"),
+            None
+        );
+        assert_eq!(
+            Target::parse("pending_rename:PendingFileRenameOperations:\\??\\C:\\a"),
+            None
+        );
+    }
+
+    #[test]
+    fn pending_rename_switch_disables_and_restores_in_order() {
+        let Some(scratch) = Scratch::new("pending_rename") else {
+            return;
+        };
+        let key_path = format!(r"{}\Session Manager", scratch.0);
+        let live = scratch.key("Session Manager");
+        let val = "PendingFileRenameOperations";
+        let a = (
+            r"\??\C:\Program Files\NVIDIA\a.dll".to_string(),
+            String::new(),
+        );
+        let b = (
+            r"\??\C:\temp\b.tmp".to_string(),
+            r"!\??\C:\Program Files\App\b.dll".to_string(),
+        );
+        let c = (
+            r"\??\C:\Program Files\NVIDIA\c.dll".to_string(),
+            String::new(),
+        );
+        write_pending_rename_pairs(&live, val, &[a.clone(), b.clone(), c.clone()]).unwrap();
+
+        // Disable the first deletion: moves into AutorunsDisabled, B and C remain live.
+        change_pending_rename(CURRENT_USER, &key_path, val, &a.0, &a.1, false).unwrap();
+        let items = pending_rename_items(CURRENT_USER, &key_path, val);
+        assert_eq!(
+            items,
+            vec![(b.clone(), true), (c.clone(), true), (a.clone(), false)]
+        );
+
+        // Re-enable A: returns to index 0 (before B and C), and AutorunsDisabled cleans up.
+        change_pending_rename(CURRENT_USER, &key_path, val, &a.0, &a.1, true).unwrap();
+        let items = pending_rename_items(CURRENT_USER, &key_path, val);
+        assert_eq!(
+            items,
+            vec![(a.clone(), true), (b.clone(), true), (c.clone(), true)]
+        );
+
+        // Disable all three: active value is removed cleanly; re-enabling B recreates it.
+        for pair in [&a, &b, &c] {
+            change_pending_rename(CURRENT_USER, &key_path, val, &pair.0, &pair.1, false).unwrap();
+        }
+        assert!(live.get_value(val).is_err(), "empty active value removed");
+        change_pending_rename(CURRENT_USER, &key_path, val, &b.0, &b.1, true).unwrap();
+        assert_eq!(read_pending_rename_pairs(&live, val).unwrap(), vec![b]);
     }
 }

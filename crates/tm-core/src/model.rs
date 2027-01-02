@@ -876,6 +876,32 @@ impl DumpType {
     ];
 }
 
+/// Options for Windows live kernel memory dumps (`NtSystemDebugControl` /
+/// `SysDbgGetLiveKernelDump`), mirroring Windows 11 Task Manager's Settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveKernelDumpOptions {
+    /// Abort the dump if available RAM is insufficient (default `true`).
+    pub abort_if_memory_insufficient: bool,
+    /// Include hypervisor memory pages (default `false`).
+    pub capture_hypervisor_pages: bool,
+    /// Include non-essential hypervisor pages (effective only when
+    /// `capture_hypervisor_pages` is enabled; default `false`).
+    pub include_non_essential_pages: bool,
+    /// Include user-mode memory pages alongside kernel memory (default `false`).
+    pub capture_user_pages: bool,
+}
+
+impl Default for LiveKernelDumpOptions {
+    fn default() -> Self {
+        Self {
+            abort_if_memory_insufficient: true,
+            capture_hypervisor_pages: false,
+            include_non_essential_pages: false,
+            capture_user_pages: false,
+        }
+    }
+}
+
 /// Progress and cooperative cancellation tracker for long-running process dump operations.
 #[derive(Default, Debug)]
 pub struct DumpProgressTracker {

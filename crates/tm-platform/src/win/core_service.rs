@@ -1856,6 +1856,15 @@ impl PlatformActions for BrokeredActions {
         )
     }
 
+    fn create_live_kernel_dump(
+        &self,
+        path: &Path,
+        options: tm_core::model::LiveKernelDumpOptions,
+        progress: Option<std::sync::Arc<tm_core::model::DumpProgressTracker>>,
+    ) -> Result<()> {
+        self.local.create_live_kernel_dump(path, options, progress)
+    }
+
     fn open_file_location(&self, path: &str) -> Result<()> {
         self.local.open_file_location(path)
     }
