@@ -141,11 +141,7 @@ pub fn apply(hwnd: isize, look: TitleBar) -> bool {
         set_attr(hwnd, DWMWA_BORDER_COLOR, &colorref(look.border));
     }
 
-    // Sheet-of-glass frame extension: MARGINS{-1,-1,-1,-1} while Mica is
-    // active, 1 px top edge otherwise. Combined with DWMWCP_ROUND (above)
-    // and WM_NCPAINT returning 0 in the title bar subclass, this is the
-    // Microsoft-documented pattern that keeps rounded corners, shadow and
-    // border without doubled caption buttons.
+    // The frame extension, and DWM's own caption buttons out of the way.
     crate::win::titlebar::set_mica_frame_extension(mica_active);
 
     mica_active

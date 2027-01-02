@@ -63,6 +63,7 @@ forward! {
         fn FillRect(dc: HDC, rect: &RECT, brush: HBRUSH) -> i32;
         fn MonitorFromRect(rect: &RECT, flags: MONITOR_FROM_FLAGS) -> HMONITOR;
         fn MonitorFromWindow(hwnd: HWND, flags: MONITOR_FROM_FLAGS) -> HMONITOR;
+        fn ClientToScreen(hwnd: HWND, point: &mut POINT) -> BOOL;
         fn ScreenToClient(hwnd: HWND, point: &mut POINT) -> BOOL;
     }
     windows::Win32::Storage::FileSystem {

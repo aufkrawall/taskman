@@ -17,17 +17,19 @@ use windows::Win32::UI::Shell::{
     ABM_GETAUTOHIDEBAREX, ABM_GETSTATE, ABS_AUTOHIDE, APPBARDATA, SHAppBarMessage,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateWindowExW, DestroyWindow, DispatchMessageW, EnumChildWindows, EnumWindows,
-    FindWindowExW, FindWindowW, GWL_EXSTYLE, HMENU, MF_SEPARATOR, MF_STRING, MSG, PM_REMOVE,
-    PostMessageW, PostThreadMessageW, RegisterWindowMessageW, SEND_MESSAGE_TIMEOUT_FLAGS,
-    SendMessageTimeoutW, SendMessageW, SetWindowLongPtrW, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    TrackPopupMenuEx, WINDOW_EX_STYLE, WINDOW_STYLE, WINEVENT_OUTOFCONTEXT, WNDENUMPROC,
+    AppendMenuW, CreateWindowExW, DestroyWindow, DispatchMessageW, EnableMenuItem,
+    EnumChildWindows, EnumWindows, FindWindowExW, FindWindowW, GWL_EXSTYLE, GWL_STYLE,
+    GetSystemMenu, HMENU, MF_BYCOMMAND, MF_ENABLED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG,
+    PM_REMOVE, PostMessageW, PostThreadMessageW, RegisterWindowMessageW, SC_CLOSE, SC_MAXIMIZE,
+    SC_MINIMIZE, SC_MOVE, SC_RESTORE, SC_SIZE, SEND_MESSAGE_TIMEOUT_FLAGS, SendMessageTimeoutW,
+    SendMessageW, SetWindowLongPtrW, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WINEVENT_OUTOFCONTEXT, WM_SYSCOMMAND, WNDENUMPROC,
 };
 use windows::core::{BOOL, PCWSTR, Result};
 
 use super::api::{
-    CreatePopupMenu, DestroyMenu, GetMessageW, IsWindow, PeekMessageW, SetMenuDefaultItem,
-    TranslateMessage,
+    CreatePopupMenu, DestroyMenu, GetMessageW, GetWindowLongPtrW, IsWindow, PeekMessageW,
+    SetMenuDefaultItem, TranslateMessage,
 };
 use super::module::{Library, own_instance};
 use super::wide;
@@ -346,6 +348,57 @@ pub fn suppress_nonclient_caption_drawing(hwnd: HWND) -> bool {
             std::mem::size_of_val(&options) as u32,
         )
         .is_ok()
+    }
+}
+
+/// Set or clear bits of the window's `GWL_STYLE`.
+pub fn change_style(hwnd: HWND, bits: WINDOW_STYLE, on: bool) {
+    let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+    let bits = bits.0 as isize;
+    let wanted = if on { style | bits } else { style & !bits };
+    if wanted != style {
+        // SAFETY: the style is a set of flags, not a pointer.
+        let _ = unsafe { SetWindowLongPtrW(hwnd, GWL_STYLE, wanted) };
+    }
+}
+
+/// The window's own system menu. Windows answers only while the window has
+/// `WS_SYSMENU`; the menu itself outlives the style.
+pub fn system_menu(hwnd: HWND) -> Option<HMENU> {
+    // SAFETY: takes a handle and a flag; the menu stays the window's.
+    let menu = unsafe { GetSystemMenu(hwnd, false) };
+    (!menu.is_invalid()).then_some(menu)
+}
+
+/// Show `menu`, from [`system_menu`], at a screen position and post the chosen
+/// command to the window.
+pub fn run_system_menu(hwnd: HWND, menu: HMENU, at: POINT, flags: u32, maximized: bool) {
+    for (command, enabled) in [
+        (SC_RESTORE, maximized),
+        (SC_MOVE, !maximized),
+        (SC_SIZE, !maximized),
+        (SC_MINIMIZE, true),
+        (SC_MAXIMIZE, !maximized),
+        (SC_CLOSE, true),
+    ] {
+        let state = if enabled { MF_ENABLED } else { MF_GRAYED };
+        // SAFETY: takes a menu handle and numbers.
+        let _ = unsafe { EnableMenuItem(menu, command, MF_BYCOMMAND | state) };
+    }
+    let _ = SetMenuDefaultItem(menu, SC_CLOSE, 0);
+    let flags = TPM_RETURNCMD.0 | flags;
+    // SAFETY: takes handles and numbers; the area to keep free is absent.
+    let chosen = unsafe { TrackPopupMenuEx(menu, flags, at.x, at.y, hwnd, None) }.0;
+    if chosen != 0 {
+        // SAFETY: a system command carries numbers; no pointer is involved.
+        let _ = unsafe {
+            PostMessageW(
+                Some(hwnd),
+                WM_SYSCOMMAND,
+                WPARAM(chosen as usize),
+                LPARAM(0),
+            )
+        };
     }
 }
 

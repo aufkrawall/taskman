@@ -17,16 +17,20 @@
 //!   subclass answers itself and swallows before egui sees them. Advertising
 //!   `HTMINBUTTON`/`HTCLOSE` is what told DWM native caption buttons exist at
 //!   those rects, and DWM drew its own button chrome behind the transparent
-//!   Mica strip — the ghosting. `WM_NCPAINT` returns 0 without forwarding
-//!   (the sheet-of-glass pattern: with `MARGINS{-1,-1,-1,-1}` the DWM frame
-//!   covers the whole client area, so the default procedure must not paint
-//!   the legacy GDI caption at all), and `WM_NCACTIVATE` is forwarded with
-//!   `lParam = -1` so the default procedure updates the active flag without
-//!   repainting the caption synchronously outside `WM_NCPAINT` — either one
-//!   drew a second set of native buttons over the strip egui paints. DWM
-//!   keeps maintaining the borders, shadow and rounded corners; only the
-//!   legacy GDI caption drawing is suppressed (the `WTA_NONCLIENT` flags at
-//!   install, `WM_NCUAHDRAWCAPTION` and `WM_NCUAHDRAWFRAME` swallowed below).
+//!   Mica strip — the ghosting.
+//! * `WM_NCPAINT` goes to the default procedure **unmodified**. That call is
+//!   what makes DWM treat the sides and the bottom as the invisible resize
+//!   border: swallow the message, or hand over a clipped region, and DWM
+//!   draws the outline and the Mica material around the whole window
+//!   rectangle — a thick frame around the client area. Measured on screen,
+//!   and independent of the `MARGINS`.
+//! * The price of that call is that DWM also draws the native caption buttons,
+//!   which show through a transparent strip. It draws them only for a window
+//!   with `WS_SYSMENU`, so the style is off while Mica is on. The system menu
+//!   goes with it, and the subclass shows it itself ([`show_system_menu`]).
+//!   Without Mica the strip is opaque and hides them; the style stays.
+//! * `WM_NCACTIVATE` is forwarded with `lParam = -1`, so the default procedure
+//!   updates the active flag without repainting the caption on its own.
 //! * A caption button is also where the cursor *leaves* the window: the
 //!   buttons sit in the top-right corner, so the way out of the window usually
 //!   starts on one. For the non-client areas nothing else tells this window
@@ -52,14 +56,14 @@
 //! ordinary client area: whatever is painted on top gets the click.
 
 use crate::win::win32::api::{
-    GetAncestor, GetClientRect, GetCursorPos, GetDpiForWindow, GetForegroundWindow,
-    GetMonitorInfoW, GetSystemMetricsForDpi, IsIconic, IsWindowVisible, IsZoomed,
-    MonitorFromRect, ScreenToClient, SetWindowPos, ShowWindow, WindowFromPoint,
+    ClientToScreen, GetAncestor, GetClientRect, GetCursorPos, GetDpiForWindow, GetForegroundWindow,
+    GetMonitorInfoW, GetSystemMetricsForDpi, IsIconic, IsWindowVisible, IsZoomed, MonitorFromRect,
+    ScreenToClient, SetWindowPos, ShowWindow, WindowFromPoint,
 };
 use crate::win::win32::module::Library;
 use crate::win::win32::window::{
-    has_auto_hide_bar, post, suppress_nonclient_caption_drawing, taskbar_auto_hides,
-    track_mouse_leave,
+    change_style, has_auto_hide_bar, post, run_system_menu, suppress_nonclient_caption_drawing,
+    system_menu, taskbar_auto_hides, track_mouse_leave,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -71,14 +75,15 @@ use windows::Win32::UI::Shell::{
     SetWindowSubclass,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GA_ROOT, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTCLOSE, HTLEFT,
-    HTMAXBUTTON, HTMINBUTTON, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, NCCALCSIZE_PARAMS, SM_CXFRAME,
-    SM_CXPADDEDBORDER, SM_CYFRAME, SPI_SETWORKAREA, SW_MAXIMIZE, SW_MINIMIZE,
-    SW_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    WM_ACTIVATE, WM_CLOSE, WM_DISPLAYCHANGE, WM_EXITSIZEMOVE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOVE, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST,
-    WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSEHOVER, WM_NCMOUSELEAVE,
-    WM_NCMOUSEMOVE, WM_NCPAINT, WM_SETTINGCHANGE, WM_SHOWWINDOW, WM_SIZE,
+    GA_ROOT, GWL_STYLE, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTCLOSE,
+    HTLEFT, HTMAXBUTTON, HTMINBUTTON, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, NCCALCSIZE_PARAMS,
+    SC_KEYMENU, SM_CXFRAME, SM_CXPADDEDBORDER, SM_CYFRAME, SPI_SETWORKAREA, STYLESTRUCT,
+    SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, TPM_RIGHTBUTTON, WM_ACTIVATE, WM_CLOSE, WM_DISPLAYCHANGE, WM_EXITSIZEMOVE,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOVE, WM_NCACTIVATE, WM_NCCALCSIZE,
+    WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP,
+    WM_NCMOUSEHOVER, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_NCRBUTTONUP, WM_SETTINGCHANGE,
+    WM_SHOWWINDOW, WM_SIZE, WM_STYLECHANGING, WM_SYSCOMMAND, WS_SYSMENU,
 };
 
 const SUBCLASS_ID: usize = 0x544D_5442; // "TMTB"
@@ -87,6 +92,10 @@ const SUBCLASS_ID: usize = 0x544D_5442; // "TMTB"
 /// the legacy GDI caption and frame; the `windows` crate does not expose them.
 const WM_NCUAHDRAWCAPTION: u32 = 0x00AE;
 const WM_NCUAHDRAWFRAME: u32 = 0x00AF;
+
+/// Undocumented: the taskbar asks for the system menu with it (Shift +
+/// right-click on the button), the screen position in `lParam`.
+const WM_POPUPSYSTEMMENU: u32 = 0x0313;
 
 /// What a maximized window leaves free along an auto-hide taskbar, in pixels:
 /// the width of the strip the hidden taskbar keeps on screen.
@@ -145,6 +154,8 @@ struct State {
     /// The frame is the active one (`WM_NCACTIVATE`). `true` while nothing is
     /// installed, so a window without this title bar never looks inactive.
     active: bool,
+    /// Mica is on: the window goes without `WS_SYSMENU`, whoever sets styles.
+    hide_native_buttons: bool,
 }
 
 impl State {
@@ -158,6 +169,7 @@ impl State {
             pressed: 0,
             leave_tracked: false,
             active: true,
+            hide_native_buttons: false,
         }
     }
 
@@ -209,25 +221,26 @@ pub fn is_active() -> bool {
     INSTALLED.load(Ordering::Relaxed)
 }
 
-/// Extend the DWM frame into the client area — the Microsoft-documented
-/// sheet-of-glass pattern.
+/// Extend the DWM frame into the client area and keep DWM's own caption
+/// buttons out of the Mica strip (see the module documentation).
 ///
-/// With Mica active the margins are `-1` on every edge: the frame covers the
-/// WHOLE client area and the material shows through wherever the app paints
-/// transparent. This is what Windows Terminal, WinUI 3, Notepad and the
-/// Windows 11 Task Manager all use; combined with `DWMWCP_ROUND` and
-/// `WM_NCPAINT` returning 0 it keeps the rounded corners, drop shadow and
-/// border while eliminating the doubled caption buttons. Without Mica the
-/// margins shrink back to a 1 px top edge, which keeps the rounded corners.
+/// With Mica the frame covers the whole client area (`-1` on every edge), so
+/// the material shows wherever the app paints transparent. Without it the
+/// margins shrink to a 1 px top edge, which keeps the rounded corners.
 ///
 /// Call when the Mica state changes. No-op while the integrated title bar is
 /// not installed.
 pub fn set_mica_frame_extension(mica_active: bool) {
-    let hwnd_raw = tm_core::sync::lock(&STATE).hwnd;
-    if hwnd_raw == 0 {
-        return;
-    }
+    let hwnd_raw = {
+        let mut state = tm_core::sync::lock(&STATE);
+        if state.hwnd == 0 {
+            return;
+        }
+        state.hide_native_buttons = mica_active;
+        state.hwnd
+    };
     let hwnd = HWND(hwnd_raw as *mut _);
+    change_style(hwnd, WS_SYSMENU, !mica_active);
     if let Some(extend) = dwm_extend_frame_fn() {
         let margins = if mica_active {
             Margins {
@@ -663,6 +676,49 @@ fn execute_caption_button(hwnd: HWND, btn: u8) {
     }
 }
 
+/// The signed coordinates packed into a mouse message's `lParam`.
+fn point_of(lparam: LPARAM) -> POINT {
+    POINT {
+        x: i32::from(lparam.0 as i16),
+        y: i32::from((lparam.0 >> 16) as i16),
+    }
+}
+
+/// Show the system menu the default procedure cannot show for a window without
+/// `WS_SYSMENU`, at a screen position or below the title bar's left end.
+/// `false` when Windows can do it itself.
+fn show_system_menu(hwnd: HWND, at: Option<POINT>) -> bool {
+    // Windows hands the menu out only to a window with the style. It keeps
+    // working without, so the style is there for the question alone.
+    let menu = {
+        let mut state = tm_core::sync::lock(&STATE);
+        if !state.hide_native_buttons {
+            return false;
+        }
+        state.hide_native_buttons = false;
+        drop(state);
+        change_style(hwnd, WS_SYSMENU, true);
+        let menu = system_menu(hwnd);
+        tm_core::sync::lock(&STATE).hide_native_buttons = true;
+        change_style(hwnd, WS_SYSMENU, false);
+        menu
+    };
+    let Some(menu) = menu else {
+        return false;
+    };
+    let at = at.unwrap_or_else(|| {
+        let layout = tm_core::sync::lock(&STATE).layout.unwrap_or_default();
+        let mut corner = POINT {
+            x: 0,
+            y: (layout.bar_height * scale_for(hwnd, &layout)) as i32,
+        };
+        let _ = ClientToScreen(hwnd, &mut corner);
+        corner
+    });
+    run_system_menu(hwnd, menu, at, TPM_RIGHTBUTTON.0, IsZoomed(hwnd).as_bool());
+    true
+}
+
 unsafe extern "system" fn titlebar_subclass_proc(
     hwnd: HWND,
     msg: u32,
@@ -709,9 +765,7 @@ unsafe extern "system" fn titlebar_subclass_proc(
                 _ => {}
             }
 
-            let sx = (lparam.0 as i16) as i32;
-            let sy = ((lparam.0 >> 16) as i16) as i32;
-            let mut pt = POINT { x: sx, y: sy };
+            let mut pt = point_of(lparam);
             let _ = ScreenToClient(hwnd, &mut pt);
 
             let mut client = RECT::default();
@@ -798,13 +852,31 @@ unsafe extern "system" fn titlebar_subclass_proc(
             // no-repaint lParam; no pointer is involved.
             return unsafe { DefSubclassProc(hwnd, msg, wparam, LPARAM(-1)) };
         }
-        WM_NCPAINT => {
-            // Sheet of glass: the DWM frame covers the whole client area
-            // (MARGINS -1), so the default procedure must not paint the
-            // legacy GDI caption over the strip egui paints. Returning 0
-            // without forwarding suppresses it entirely; DWM still maintains
-            // the borders, shadow and rounded corners itself.
-            return LRESULT(0);
+        WM_STYLECHANGING if wparam.0 as i32 == GWL_STYLE.0 && lparam.0 != 0 => {
+            // winit writes the whole style whenever one of its own flags
+            // changes (maximize, show, topmost) and would bring it back.
+            if tm_core::sync::lock(&STATE).hide_native_buttons {
+                // SAFETY: Windows passes its own `STYLESTRUCT`, which nothing
+                // else uses during the message.
+                let styles = unsafe { &mut *(lparam.0 as *mut STYLESTRUCT) };
+                styles.styleNew &= !WS_SYSMENU.0;
+            }
+        }
+        WM_NCRBUTTONUP if wparam.0 as u32 == HTCAPTION => {
+            if show_system_menu(hwnd, Some(point_of(lparam))) {
+                return LRESULT(0);
+            }
+        }
+        WM_POPUPSYSTEMMENU => {
+            if show_system_menu(hwnd, Some(point_of(lparam))) {
+                return LRESULT(0);
+            }
+        }
+        WM_SYSCOMMAND if wparam.0 as u32 & 0xFFF0 == SC_KEYMENU && lparam.0 == ' ' as isize => {
+            // Alt+Space.
+            if show_system_menu(hwnd, None) {
+                return LRESULT(0);
+            }
         }
         WM_NCUAHDRAWCAPTION | WM_NCUAHDRAWFRAME => {
             // Undocumented uxtheme messages that make the default procedure
@@ -1148,6 +1220,88 @@ mod tests {
         update_overlays(vec![[360.0, 20.0, 390.0, 50.0]]);
         assert_eq!(at(375, 35), 0);
         update_overlays(Vec::new());
+    }
+
+    /// With Mica, DWM draws its caption buttons behind the strip for a window
+    /// with `WS_SYSMENU`. winit rewrites the whole style on every flag change,
+    /// so the style has to stay off whoever sets it, and the system menu has
+    /// to be reachable without it.
+    #[test]
+    fn mica_keeps_the_sysmenu_style_off_and_gives_it_back() {
+        use crate::win::win32::api::GetWindowLongPtrW;
+        use crate::win::win32::window::{OwnedWindow, WindowSpec};
+        use windows::Win32::UI::WindowsAndMessaging::WS_OVERLAPPEDWINDOW;
+
+        let _serial = STATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let window = OwnedWindow::create(&WindowSpec {
+            class: "STATIC",
+            style: WS_OVERLAPPEDWINDOW,
+            place: [0, 0, 400, 200],
+            ..Default::default()
+        })
+        .expect("test window");
+        let hwnd = window.hwnd();
+        let has_style = || GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_SYSMENU.0 != 0;
+
+        install(hwnd.0 as isize, Arc::new(|| {}));
+        set_mica_frame_extension(true);
+        assert!(!has_style());
+        change_style(hwnd, WS_SYSMENU, true);
+        assert!(!has_style(), "a later style write must not bring it back");
+
+        set_mica_frame_extension(false);
+        assert!(has_style(), "without Mica Windows shows the menu itself");
+    }
+
+    /// Regression: `WM_NCPAINT` answered without the default procedure, or
+    /// with a clipped region, makes DWM draw a thick frame around the client
+    /// area. The message has to arrive there with the region Windows sent.
+    #[test]
+    fn nonclient_paint_reaches_the_default_procedure_unmodified() {
+        use crate::win::win32::window::{OwnedWindow, WindowSpec};
+        use std::sync::atomic::AtomicUsize;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SendMessageW, WM_NCPAINT, WS_OVERLAPPEDWINDOW,
+        };
+
+        static REGION: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "system" fn below(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+            _id: usize,
+            _data: usize,
+        ) -> LRESULT {
+            if msg == WM_NCPAINT {
+                REGION.store(wparam.0, Ordering::SeqCst);
+            }
+            // SAFETY: the message goes on exactly as it arrived.
+            unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+        }
+
+        let _serial = STATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let window = OwnedWindow::create(&WindowSpec {
+            class: "STATIC",
+            style: WS_OVERLAPPEDWINDOW,
+            place: [0, 0, 400, 200],
+            ..Default::default()
+        })
+        .expect("test window");
+        let hwnd = window.hwnd();
+        // Installed first, so it runs after the title bar.
+        // SAFETY: the procedure has the documented signature and is static.
+        assert!(unsafe { SetWindowSubclass(hwnd, Some(below), 1, 0) }.as_bool());
+        install(hwnd.0 as isize, Arc::new(|| {}));
+        for mica in [true, false] {
+            set_mica_frame_extension(mica);
+            REGION.store(0, Ordering::SeqCst);
+            // SAFETY: 1 stands for the whole frame; no region is passed.
+            unsafe { SendMessageW(hwnd, WM_NCPAINT, Some(WPARAM(1)), Some(LPARAM(0))) };
+            assert_eq!(REGION.load(Ordering::SeqCst), 1, "mica: {mica}");
+        }
+        // SAFETY: removes what was added above, on the same thread.
+        let _ = unsafe { RemoveWindowSubclass(hwnd, Some(below), 1) };
     }
 
     #[test]

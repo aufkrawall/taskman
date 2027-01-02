@@ -31,13 +31,11 @@ use windows::Wdk::System::Threading::{
     ProcessBasicInformation, ProcessDebugFlags, ProcessDebugObjectHandle, ProcessDebugPort,
 };
 use windows::Win32::Foundation::{HANDLE, RECT};
-use windows::Win32::System::Diagnostics::Debug::{
-    CheckRemoteDebuggerPresent, ReadProcessMemory,
-};
 #[cfg(target_arch = "x86_64")]
 use windows::Win32::System::Diagnostics::Debug::{
     CONTEXT, CONTEXT_DEBUG_REGISTERS_AMD64, GetThreadContext,
 };
+use windows::Win32::System::Diagnostics::Debug::{CheckRemoteDebuggerPresent, ReadProcessMemory};
 use windows::Win32::System::Memory::{
     MEM_COMMIT, MEM_MAPPED, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE, PAGE_EXECUTE_READ,
     PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_PROTECTION_FLAGS, VirtualQueryEx,

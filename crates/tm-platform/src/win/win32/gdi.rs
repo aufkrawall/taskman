@@ -239,5 +239,4 @@ mod tests {
         let (width, height, pixels) = bitmap.read_bgra(40).expect("pixels");
         assert_eq!((width, height, pixels.len()), (40, 8, 40 * 8 * 4));
     }
-
 }
