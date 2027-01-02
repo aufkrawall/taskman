@@ -17,8 +17,11 @@
 //!   subclass answers itself and swallows before egui sees them. Advertising
 //!   `HTMINBUTTON`/`HTCLOSE` is what told DWM native caption buttons exist at
 //!   those rects, and DWM drew its own button chrome behind the transparent
-//!   Mica strip; the non-client paint is suppressed outright too
-//!   (`WM_NCPAINT` returns 0, `WM_NCACTIVATE` goes on with `lParam` -1).
+//!   Mica strip — the ghosting. The non-client paint itself now goes on to
+//!   `DefSubclassProc` untouched, so DWM keeps maintaining the borders, shadow
+//!   and rounded corners; only the legacy GDI caption drawing is suppressed
+//!   (the `WTA_NONCLIENT` flags at install, `WM_NCUAHDRAWCAPTION` and
+//!   `WM_NCUAHDRAWFRAME` swallowed below).
 //! * A caption button is also where the cursor *leaves* the window: the
 //!   buttons sit in the top-right corner, so the way out of the window usually
 //!   starts on one. For the non-client areas nothing else tells this window
@@ -49,7 +52,10 @@ use crate::win::win32::api::{
     ScreenToClient, SetWindowPos, ShowWindow, WindowFromPoint,
 };
 use crate::win::win32::module::Library;
-use crate::win::win32::window::{has_auto_hide_bar, post, taskbar_auto_hides, track_mouse_leave};
+use crate::win::win32::window::{
+    has_auto_hide_bar, post, suppress_nonclient_caption_drawing, taskbar_auto_hides,
+    track_mouse_leave,
+};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -66,11 +72,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WM_ACTIVATE, WM_CLOSE,
     WM_DISPLAYCHANGE, WM_EXITSIZEMOVE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOVE,
     WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN,
-    WM_NCLBUTTONUP, WM_NCMOUSEHOVER, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_NCPAINT, WM_SETTINGCHANGE,
+    WM_NCLBUTTONUP, WM_NCMOUSEHOVER, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_SETTINGCHANGE,
     WM_SHOWWINDOW, WM_SIZE,
 };
 
 const SUBCLASS_ID: usize = 0x544D_5442; // "TMTB"
+
+/// Undocumented uxtheme messages that make the default window procedure draw
+/// the legacy GDI caption and frame; the `windows` crate does not expose them.
+const WM_NCUAHDRAWCAPTION: u32 = 0x00AE;
+const WM_NCUAHDRAWFRAME: u32 = 0x00AF;
 
 /// What a maximized window leaves free along an auto-hide taskbar, in pixels:
 /// the width of the strip the hidden taskbar keeps on screen.
@@ -193,40 +204,32 @@ pub fn is_active() -> bool {
     INSTALLED.load(Ordering::Relaxed)
 }
 
-/// Extend or shrink the DWM frame over the client area.
+/// Extend the DWM frame into the client area by exact pixel margins.
 ///
-/// With any Mica area active this is Microsoft's documented sheet-of-glass
-/// pattern for `DWMSBT_MAINWINDOW`: margins of -1 on every edge extend the
-/// frame over the WHOLE client area, so the material sits behind every
-/// panel and shows through exactly where the app paints transparent — an
-/// opaque panel occludes it, a transparent one reveals it. No pixel height
-/// is involved, so toggling an area or moving the window between DPIs never
-/// leaves a seam. With all Mica areas off the frame shrinks back to the 1 px
-/// top edge, which keeps the rounded corners, drop shadow and subtle border.
+/// The frame reaches only as far as the configured Mica areas do: `top_px`
+/// rows at the top edge (the title/top bar) and `left_px` columns at the left
+/// edge (the sidebar), so the material sits behind exactly the panels the app
+/// paints transparent — an opaque panel occludes it, a transparent one reveals
+/// it. Pixel-exact margins rather than a sheet of glass (-1 on every edge):
+/// extending the frame over the WHOLE client area is what cost the window its
+/// rounded corners and visible frame. With no Mica area active the margins
+/// shrink back to the 1 px top edge, which keeps the rounded corners, drop
+/// shadow and subtle border.
 ///
-/// Call when the Mica state changes. No-op while the integrated title bar is
-/// not installed.
-pub fn set_mica_frame_extension(mica_active: bool) {
+/// Call when the Mica state, the DPI/zoom scale or the sidebar width changes.
+/// No-op while the integrated title bar is not installed.
+pub fn set_mica_frame_margins(left_px: i32, top_px: i32) {
     let hwnd_raw = tm_core::sync::lock(&STATE).hwnd;
     if hwnd_raw == 0 {
         return;
     }
     let hwnd = HWND(hwnd_raw as *mut _);
     if let Some(extend) = dwm_extend_frame_fn() {
-        let margins = if mica_active {
-            Margins {
-                cx_left_width: -1,
-                cx_right_width: -1,
-                cy_top_height: -1,
-                cy_bottom_height: -1,
-            }
-        } else {
-            Margins {
-                cx_left_width: 0,
-                cx_right_width: 0,
-                cy_top_height: 1,
-                cy_bottom_height: 0,
-            }
+        let margins = Margins {
+            cx_left_width: left_px.max(0),
+            cx_right_width: 0,
+            cy_top_height: top_px.max(1),
+            cy_bottom_height: 0,
         };
         // SAFETY: reads `margins`, which has the layout of `MARGINS`.
         let _ = unsafe { extend(hwnd, &margins) };
@@ -280,6 +283,10 @@ pub fn install(hwnd_raw: isize, wake: Wake) {
     if !ok.as_bool() {
         return;
     }
+    // Defensively keep uxtheme from drawing the legacy GDI caption (caption,
+    // icon, sysmenu, mirrored help) behind the egui-painted strip. The
+    // DWM-composed frame itself is untouched and keeps its rounded corners.
+    suppress_nonclient_caption_drawing(hwnd);
     INSTALLED.store(true, Ordering::Relaxed);
     {
         let mut state = tm_core::sync::lock(&STATE);
@@ -763,17 +770,17 @@ unsafe extern "system" fn titlebar_subclass_proc(
             }
         }
         WM_NCACTIVATE => {
+            // Record the activation for the app's own dimming, then let the
+            // message go on with its original `lParam`: the default handling
+            // is what keeps DWM maintaining the frame — borders, shadow,
+            // rounded corners.
             set_active(hwnd, wparam.0 != 0);
-            // `lParam` -1 tells DefWindowProc the activation changed without
-            // repainting the non-client area — the strip is DWM-composed and
-            // egui paints it, and a native repaint is the ghosting.
-            // SAFETY: as above.
-            return unsafe { DefSubclassProc(hwnd, msg, wparam, LPARAM(-1)) };
         }
-        WM_NCPAINT => {
-            // The non-client area is DWM-composed glass over the egui strip;
-            // DefWindowProc painting it draws native caption chrome behind the
-            // transparent Mica material.
+        WM_NCUAHDRAWCAPTION | WM_NCUAHDRAWFRAME => {
+            // Undocumented uxtheme messages that make the default procedure
+            // draw the legacy GDI caption/frame. Swallowed: the strip is
+            // DWM-composed and egui paints it, and native GDI chrome behind
+            // the transparent Mica material is the ghosting.
             return LRESULT(0);
         }
         WM_ACTIVATE | WM_SIZE | WM_MOVE | WM_EXITSIZEMOVE => {

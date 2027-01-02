@@ -311,6 +311,32 @@ pub fn set_popup_menu_theme(dark: bool) {
     }
 }
 
+/// Suppress the legacy GDI caption drawing on `hwnd` (`SetWindowThemeAttribute`
+/// with `WTA_NONCLIENT`): no drawn caption, icon, system menu or mirrored help
+/// button, so uxtheme never paints native chrome behind a strip the app draws
+/// itself. The DWM-composed frame — borders, shadow, rounded corners — is not
+/// affected; those are maintained from the default window procedure.
+///
+/// Best-effort: a window that rejects the attribute simply keeps its default
+/// non-client drawing.
+pub fn suppress_nonclient_caption_drawing(hwnd: HWND) {
+    use windows::Win32::UI::Controls::{
+        SetWindowThemeAttribute, WTA_NONCLIENT, WTNCA_NODRAWCAPTION, WTNCA_NODRAWICON,
+        WTNCA_NOMIRRORHELP, WTNCA_NOSYSMENU,
+    };
+    let flags = WTNCA_NODRAWCAPTION | WTNCA_NODRAWICON | WTNCA_NOSYSMENU | WTNCA_NOMIRRORHELP;
+    // SAFETY: `flags` is a plain `u32` the call only reads for its duration,
+    // and the size passed is its own.
+    unsafe {
+        let _ = SetWindowThemeAttribute(
+            hwnd,
+            WTA_NONCLIENT,
+            std::ptr::from_ref(&flags).cast(),
+            std::mem::size_of_val(&flags) as u32,
+        );
+    }
+}
+
 /// A context menu whose entries answer with their number.
 pub struct PopupMenu(HMENU);
 

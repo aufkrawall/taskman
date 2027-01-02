@@ -258,6 +258,22 @@ pub fn titlebar_window_active() -> bool {
     true
 }
 
+/// Extend the DWM frame into the client area by exact pixel margins: `top_px`
+/// rows at the top edge and `left_px` columns at the left edge, reaching only
+/// as far as the configured Mica areas do, so the material sits behind exactly
+/// the panels the app paints transparent. With no Mica area active, pass the
+/// 1 px top edge that keeps the rounded corners, drop shadow and border.
+///
+/// A no-op where there is no integrated title bar (non-Windows hosts, or
+/// Windows before the title bar is installed).
+#[cfg(target_os = "windows")]
+pub fn set_mica_frame_margins(left_px: i32, top_px: i32) {
+    win::titlebar::set_mica_frame_margins(left_px, top_px);
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn set_mica_frame_margins(_left_px: i32, _top_px: i32) {}
+
 /// Make the Windows always-on-top setting win against shell-owned topmost
 /// surfaces too. Non-Windows hosts keep using the toolkit's window level.
 #[cfg(target_os = "windows")]

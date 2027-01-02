@@ -20,7 +20,8 @@ use crate::win::win32::{Pod, wide};
 use windows::Win32::Foundation::{COLORREF, HWND};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_CLOAK, DWMWA_SYSTEMBACKDROP_TYPE,
-    DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWINDOWATTRIBUTE,
+    DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DWMWINDOWATTRIBUTE,
 };
 use windows::Win32::UI::Accessibility::HWINEVENTHOOK;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -50,10 +51,11 @@ pub struct TitleBar {
     ///
     /// What this can and cannot do is worth being exact about. DWM composes
     /// the material BEHIND the window and it shows through wherever the
-    /// window is transparent. While Mica is active [`apply`] extends the DWM
-    /// frame over the whole client area (sheet of glass), so the material
-    /// sits behind every panel: each opaque egui panel occludes it, each
-    /// transparent one reveals it.
+    /// window is transparent. While Mica is active the caller extends the DWM
+    /// frame by pixel-exact margins (`set_mica_frame_margins`) that reach only
+    /// as far as the configured areas do, so the material sits behind exactly
+    /// those panels: each opaque egui panel occludes it, each transparent one
+    /// reveals it.
     ///
     /// When Mica is active ([`apply`] returns `true`), the caption colours
     /// are reset to `DWMWA_COLOR_DEFAULT` so DWM draws the material instead
@@ -95,10 +97,10 @@ fn set_attr<T: Pod>(hwnd: HWND, attr: DWMWINDOWATTRIBUTE, value: &T) -> bool {
 /// before 22621) — in all those cases the caption color applies as before and
 /// the caller must paint the Mica areas opaque.
 ///
-/// While Mica is active the DWM frame is extended over the whole client area
-/// (sheet of glass, margins of -1) so the material shows through every
-/// transparent panel; with Mica off it shrinks back to the 1 px top edge.
-/// The extension is a no-op until the integrated title bar is installed.
+/// While Mica is active the DWM frame is extended by pixel-exact margins so
+/// the material shows through the configured transparent panels; the caller
+/// sets those margins through `set_mica_frame_margins` (a no-op until the
+/// integrated title bar is installed), not this function.
 pub fn apply(hwnd: isize, look: TitleBar) -> bool {
     let hwnd = HWND(hwnd as *mut std::ffi::c_void);
 
@@ -106,6 +108,11 @@ pub fn apply(hwnd: isize, look: TitleBar) -> bool {
     // colors would briefly show the system default over them.
     let dark = windows::core::BOOL::from(look.dark);
     set_attr(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark);
+
+    // Ask for rounded corners explicitly rather than leaving them to the
+    // system policy. Best-effort: Windows 10 rejects the attribute (ignored
+    // here), and Windows 11 still squares the corners while maximized.
+    set_attr(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &DWMWCP_ROUND.0);
 
     // Mica only when the user asked for it AND Windows' own "Transparency
     // effects" switch is on — honoring that is an accessibility and battery
@@ -135,12 +142,10 @@ pub fn apply(hwnd: isize, look: TitleBar) -> bool {
         set_attr(hwnd, DWMWA_BORDER_COLOR, &colorref(look.border));
     }
 
-    // Sheet of glass while any Mica area is active: the frame covers the
-    // whole client area, so the material sits behind every panel and shows
-    // through exactly the ones the app paints transparent. No pixel heights
-    // means no DPI seams when an area is toggled. No-op until the integrated
-    // title bar is installed (the creation-time call happens before that).
-    crate::win::titlebar::set_mica_frame_extension(mica_active);
+    // The DWM frame extension is NOT done here: the caller sets pixel-exact
+    // margins through `tm_platform::set_mica_frame_margins`, reaching only as
+    // far as the configured Mica areas do. A sheet of glass over the whole
+    // client area is what cost the window its rounded corners and frame.
 
     mica_active
 }

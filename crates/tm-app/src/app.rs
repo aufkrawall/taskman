@@ -501,9 +501,13 @@ pub struct TaskManApp {
     /// (`(caption rgb, dark, any Mica area configured)`).
     /// The native title bar is not repainted per frame — each DWM attribute
     /// recomposes the window frame — so it is only written when the theme
-    /// actually changes. The Mica frame extension is a DPI-independent sheet
-    /// of glass, so the scale factor is no longer part of the key.
+    /// actually changes.
     title_bar_applied: Option<([u8; 3], bool, bool)>,
+    /// DWM frame margins last pushed, in physical pixels (`(left, top)`).
+    /// Pixel-exact per configured Mica area, so unlike the caption key above
+    /// they depend on the scale factor and the sidebar width: recomputed every
+    /// frame, but only written when the values change.
+    mica_margins_applied: Option<(i32, i32)>,
     /// Whether Mica actually took effect on the last apply: DWM accepted the
     /// backdrop AND the presentation path carries per-pixel alpha
     /// (DirectComposition). Only then may the configured Mica areas paint
@@ -1452,6 +1456,7 @@ impl TaskManApp {
             selection: crate::selection::Selection::default(),
             select_all_requested: false,
             title_bar_applied: None,
+            mica_margins_applied: None,
             mica_active: false,
             #[cfg(target_os = "windows")]
             native_topmost_applied: None,
@@ -4018,10 +4023,11 @@ impl TaskManApp {
     /// them.
     ///
     /// With Mica active the caption colors are reset to DWM's default and
-    /// the DWM frame is extended over the whole client area (sheet of
-    /// glass), so the material shows behind every panel. Each configured
-    /// Mica area paints transparent only when `self.mica_active` holds —
-    /// DWM accepted the backdrop AND the surface carries per-pixel alpha.
+    /// the DWM frame is extended by pixel-exact margins that reach only as
+    /// far as the configured Mica areas do, so the material shows behind
+    /// exactly those panels. Each configured Mica area paints transparent
+    /// only when `self.mica_active` holds — DWM accepted the backdrop AND
+    /// the surface carries per-pixel alpha.
     fn sync_title_bar(
         &mut self,
         ctx: &egui::Context,
@@ -4031,60 +4037,90 @@ impl TaskManApp {
         let dark = matches!(ctx.theme(), egui::Theme::Dark);
         let caption = [pal.window_bg.r(), pal.window_bg.g(), pal.window_bg.b()];
         let settings = &self.shared.settings;
-        // The DWM backdrop and the frame extension depend only on WHETHER
-        // any Mica area is configured, not on which one — the per-area
-        // painting reads the settings live every frame.
+        // The DWM backdrop depends only on WHETHER any Mica area is
+        // configured, not on which one — the per-area painting reads the
+        // settings live every frame.
         let any_mica = settings.mica_titlebar || settings.mica_topbar || settings.mica_sidebar;
-        if self.title_bar_applied == Some((caption, dark, any_mica)) {
-            return;
+        let mica_titlebar = settings.mica_titlebar;
+        let mica_topbar = settings.mica_topbar;
+        let mica_sidebar = settings.mica_sidebar;
+        let sidebar_collapsed = settings.sidebar_collapsed;
+        if self.title_bar_applied != Some((caption, dark, any_mica)) {
+            #[cfg(target_os = "windows")]
+            {
+                use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+                let Ok(handle) = frame.window_handle() else {
+                    return;
+                };
+                let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+                    return;
+                };
+                let hwnd = win32.hwnd.get();
+                tm_platform::install_integrated_titlebar(
+                    hwnd,
+                    // Caption buttons are non-client areas: their hover changes
+                    // reach the window procedure, never egui, so the title bar
+                    // wakes the UI itself instead of the highlight waiting for
+                    // whatever repaints next.
+                    std::sync::Arc::new({
+                        let ctx = ctx.clone();
+                        move || ctx.request_repaint()
+                    }),
+                );
+                // Mica is only truly active when BOTH DWM accepted the backdrop
+                // AND the presentation path can composite per-pixel alpha. The
+                // BitBlt/DIB fallback cannot — transparent pixels would paint
+                // solid black there. Gate the DWM backdrop request on the
+                // surface capability so a BitBlt fallback never gets DWMSBT_MAINWINDOW.
+                let transparent_surface = frame.info().transparent_surface;
+                let backdrop_ok = tm_platform::apply_title_bar(
+                    hwnd,
+                    caption,
+                    [pal.text.r(), pal.text.g(), pal.text.b()],
+                    [pal.window_bg.r(), pal.window_bg.g(), pal.window_bg.b()],
+                    dark,
+                    any_mica && transparent_surface,
+                );
+                self.mica_active = backdrop_ok && transparent_surface;
+            }
+            // Non-Windows hosts have no DWM caption to repaint; the palette is
+            // still tracked so a future backend can reuse this hook.
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = frame;
+                self.mica_active = false;
+            }
+            self.title_bar_applied = Some((caption, dark, any_mica));
         }
-        #[cfg(target_os = "windows")]
-        {
-            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-            let Ok(handle) = frame.window_handle() else {
-                return;
-            };
-            let RawWindowHandle::Win32(win32) = handle.as_raw() else {
-                return;
-            };
-            let hwnd = win32.hwnd.get();
-            tm_platform::install_integrated_titlebar(
-                hwnd,
-                // Caption buttons are non-client areas: their hover changes
-                // reach the window procedure, never egui, so the title bar
-                // wakes the UI itself instead of the highlight waiting for
-                // whatever repaints next.
-                std::sync::Arc::new({
-                    let ctx = ctx.clone();
-                    move || ctx.request_repaint()
-                }),
-            );
-            // Mica is only truly active when BOTH DWM accepted the backdrop
-            // AND the presentation path can composite per-pixel alpha. The
-            // BitBlt/DIB fallback cannot — transparent pixels would paint
-            // solid black there. Gate the DWM backdrop request on the
-            // surface capability so a BitBlt fallback never gets DWMSBT_MAINWINDOW.
-            let transparent_surface = frame.info().transparent_surface;
-            let backdrop_ok = tm_platform::apply_title_bar(
-                hwnd,
-                caption,
-                [pal.text.r(), pal.text.g(), pal.text.b()],
-                [pal.window_bg.r(), pal.window_bg.g(), pal.window_bg.b()],
-                dark,
-                any_mica && transparent_surface,
-            );
-            self.mica_active = backdrop_ok && transparent_surface;
-            // The DWM frame extension (sheet of glass while any Mica area is
-            // active, 1 px top edge otherwise) happens inside apply_title_bar.
+
+        // Pixel-exact DWM frame margins for the Mica areas: the frame reaches
+        // only as far as the configured transparent areas do — the title/top
+        // bar height at the top edge, the sidebar width at the left edge — and
+        // shrinks back to the 1 px top edge otherwise, which keeps the rounded
+        // corners, drop shadow and border. Recomputed every frame because the
+        // scale factor, the sidebar collapse state and the configured areas
+        // are not part of the title-bar key above; pushed to DWM only when the
+        // pixel values actually change (each call recomposes the frame).
+        let ppp = ctx.pixels_per_point();
+        let top_px = if self.mica_active && (mica_titlebar || mica_topbar) {
+            (crate::app_ui::TITLEBAR_H * ppp).ceil() as i32
+        } else {
+            1
+        };
+        let sidebar_w = if sidebar_collapsed {
+            crate::app_ui::SIDEBAR_W_COLLAPSED
+        } else {
+            crate::app_ui::SIDEBAR_W
+        };
+        let left_px = if self.mica_active && mica_sidebar {
+            (sidebar_w * ppp).ceil() as i32
+        } else {
+            0
+        };
+        if self.mica_margins_applied != Some((left_px, top_px)) {
+            tm_platform::set_mica_frame_margins(left_px, top_px);
+            self.mica_margins_applied = Some((left_px, top_px));
         }
-        // Non-Windows hosts have no DWM caption to repaint; the palette is
-        // still tracked so a future backend can reuse this hook.
-        #[cfg(not(target_os = "windows"))]
-        {
-            let _ = frame;
-            self.mica_active = false;
-        }
-        self.title_bar_applied = Some((caption, dark, any_mica));
     }
 
     /// End the selected processes (toolbar "Task beenden") — on the executor.
