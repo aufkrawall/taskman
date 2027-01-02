@@ -2159,6 +2159,26 @@ fn rate_or_dash(measured: bool, bytes_per_s: f64) -> String {
     }
 }
 
+/// `DiskInfo::avg_resp_ms` is 0 when no request completed in the interval or
+/// the platform has no source for it. Neither is a response time.
+fn response_time_or_dash(avg_resp_ms: f32) -> String {
+    if avg_resp_ms > 0.0 {
+        format!("{avg_resp_ms:.1} ms")
+    } else {
+        "\u{2014}".to_string()
+    }
+}
+
+/// Always takes its line, so the rows below it stay put when the disk goes idle.
+fn response_time_row(ui: &mut egui::Ui, pal: &Palette, avg_resp_ms: f32) {
+    kv_row(
+        ui,
+        pal,
+        i18n::tr(K::KvAvgResponse),
+        &response_time_or_dash(avg_resp_ms),
+    );
+}
+
 /// Commit charge, cache and the pools are Windows figures: macOS leaves them
 /// all at 0 and a Linux kernel without `CommitLimit` reports no commit charge
 /// either, so 0 means "not reported", not "measured zero". A row gated on one
@@ -2650,14 +2670,7 @@ fn disk_page(app: &mut TaskManApp, ui: &mut egui::Ui, pal: &Palette, entry: &Res
         },
         |ui| {
             ui.vertical(|ui| {
-                if disk.avg_resp_ms > 0.0 {
-                    kv_row(
-                        ui,
-                        pal,
-                        i18n::tr(K::KvAvgResponse),
-                        &format!("{:.1} ms", disk.avg_resp_ms),
-                    );
-                }
+                response_time_row(ui, pal, disk.avg_resp_ms);
                 if !disk.media.label().is_empty() {
                     kv_row(ui, pal, i18n::tr(K::KvDiskType), disk.media.label());
                 }
@@ -3772,6 +3785,27 @@ mod tests {
         assert_eq!(mem_bytes_or_dash(true, 0), format::format_bytes_loc(0));
         assert_eq!(rate_or_dash(false, 0.0), "\u{2014}");
         assert_eq!(rate_or_dash(true, 0.0), format::format_rate_mb(0.0));
+    }
+
+    /// Regression: the row was only drawn for a response time above zero, so
+    /// every row below it moved up whenever the disk went idle.
+    #[test]
+    fn an_idle_disk_keeps_its_response_time_row() {
+        assert_eq!(response_time_or_dash(0.0), "\u{2014}");
+        assert_eq!(response_time_or_dash(1.25), format!("{:.1} ms", 1.25));
+
+        let row_height = |avg_resp_ms: f32| {
+            let mut height = 0.0;
+            let mut output = egui::Context::default().run_ui(egui::RawInput::default(), |ui| {
+                let top = ui.cursor().top();
+                response_time_row(ui, &crate::theme::DARK, avg_resp_ms);
+                height = ui.cursor().top() - top;
+            });
+            output.textures_delta.clear();
+            height
+        };
+        assert!(row_height(0.0) > 0.0, "an idle disk still has the row");
+        assert_eq!(row_height(0.0), row_height(1.25));
     }
 
     /// Regression: the Committed chart built its series with `series(..)` and
