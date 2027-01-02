@@ -447,16 +447,15 @@ pub struct TaskManApp {
     pub search: String,
 
     /// Caption appearance last pushed to DWM
-    /// (`(caption rgb, dark, mica setting, pixels_per_point bits)`).
+    /// (`(caption rgb, dark, any Mica area configured)`).
     /// The native title bar is not repainted per frame — each DWM attribute
     /// recomposes the window frame — so it is only written when the theme
-    /// actually changes. The scale factor is part of the key because the Mica
-    /// frame extension is in physical pixels and must be recomputed on a
-    /// DPI/zoom change.
-    title_bar_applied: Option<([u8; 3], bool, bool, u32)>,
+    /// actually changes. The Mica frame extension is a DPI-independent sheet
+    /// of glass, so the scale factor is no longer part of the key.
+    title_bar_applied: Option<([u8; 3], bool, bool)>,
     /// Whether Mica actually took effect on the last apply: DWM accepted the
     /// backdrop AND the presentation path carries per-pixel alpha
-    /// (DirectComposition). Only then may the title bar strip paint
+    /// (DirectComposition). Only then may the configured Mica areas paint
     /// transparent; otherwise transparent pixels would show as solid black.
     pub(crate) mica_active: bool,
     /// Native Win32 strict-topmost state last applied to the root HWND.
@@ -3897,10 +3896,10 @@ impl TaskManApp {
     /// them.
     ///
     /// With Mica active the caption colors are reset to DWM's default and
-    /// the DWM frame is extended over the title bar strip, so the material
-    /// shows behind it. The strip itself paints transparent only when
-    /// `self.mica_active` holds — DWM accepted the backdrop AND the surface
-    /// carries per-pixel alpha.
+    /// the DWM frame is extended over the whole client area (sheet of
+    /// glass), so the material shows behind every panel. Each configured
+    /// Mica area paints transparent only when `self.mica_active` holds —
+    /// DWM accepted the backdrop AND the surface carries per-pixel alpha.
     fn sync_title_bar(
         &mut self,
         ctx: &egui::Context,
@@ -3909,13 +3908,12 @@ impl TaskManApp {
     ) {
         let dark = matches!(ctx.theme(), egui::Theme::Dark);
         let caption = [pal.window_bg.r(), pal.window_bg.g(), pal.window_bg.b()];
-        let mica_setting = self.shared.settings.mica_titlebar;
-        let ppp = ctx.pixels_per_point();
-        // The scale factor goes into the key as its bit pattern: the Mica
-        // frame extension is in physical pixels and must follow DPI/zoom
-        // changes, which would otherwise leave the frame at the old height.
-        let ppp_bits = ppp.to_bits();
-        if self.title_bar_applied == Some((caption, dark, mica_setting, ppp_bits)) {
+        let settings = &self.shared.settings;
+        // The DWM backdrop and the frame extension depend only on WHETHER
+        // any Mica area is configured, not on which one — the per-area
+        // painting reads the settings live every frame.
+        let any_mica = settings.mica_titlebar || settings.mica_topbar || settings.mica_sidebar;
+        if self.title_bar_applied == Some((caption, dark, any_mica)) {
             return;
         }
         #[cfg(target_os = "windows")]
@@ -3951,19 +3949,11 @@ impl TaskManApp {
                 [pal.text.r(), pal.text.g(), pal.text.b()],
                 [pal.window_bg.r(), pal.window_bg.g(), pal.window_bg.b()],
                 dark,
-                mica_setting && transparent_surface,
+                any_mica && transparent_surface,
             );
             self.mica_active = backdrop_ok && transparent_surface;
-            // Extend the DWM frame over the title bar strip so the material
-            // has somewhere to show. 1 px (rounded corners only) when Mica
-            // is off. The strip height is TITLEBAR_H egui points; convert to
-            // physical pixels with the window's current scale.
-            let top_px = if self.mica_active {
-                (crate::app_ui::TITLEBAR_H * ppp).round() as i32
-            } else {
-                1
-            };
-            tm_platform::set_mica_frame_height(top_px);
+            // The DWM frame extension (sheet of glass while any Mica area is
+            // active, 1 px top edge otherwise) happens inside apply_title_bar.
         }
         // Non-Windows hosts have no DWM caption to repaint; the palette is
         // still tracked so a future backend can reuse this hook.
@@ -3972,7 +3962,7 @@ impl TaskManApp {
             let _ = frame;
             self.mica_active = false;
         }
-        self.title_bar_applied = Some((caption, dark, mica_setting, ppp_bits));
+        self.title_bar_applied = Some((caption, dark, any_mica));
     }
 
     /// End the selected processes (toolbar "Task beenden") — on the executor.

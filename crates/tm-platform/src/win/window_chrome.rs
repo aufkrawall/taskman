@@ -44,19 +44,20 @@ pub struct TitleBar {
     /// `DWMWA_TEXT_COLOR`.
     pub dark: bool,
     /// Ask DWM for the Windows 11 Mica material behind the window, honoring
-    /// the user's "Transparency effects" setting.
+    /// the user's "Transparency effects" setting. The caller passes the OR of
+    /// all configured Mica areas (title bar, top bar, sidebar), already gated
+    /// on the presentation path carrying per-pixel alpha.
     ///
     /// What this can and cannot do is worth being exact about. DWM composes
     /// the material BEHIND the window and it shows through wherever the
-    /// window is transparent. The window's client area is opaque — the CPU
-    /// renderer presents through `BitBlt` from a DIB, which carries no usable
-    /// alpha — so the material can only appear where DWM draws: the frame,
-    /// the rounded corners and the caption. And on the caption an explicit
-    /// [`Self::caption`] colour wins over the material.
+    /// window is transparent. While Mica is active [`apply`] extends the DWM
+    /// frame over the whole client area (sheet of glass), so the material
+    /// sits behind every panel: each opaque egui panel occludes it, each
+    /// transparent one reveals it.
     ///
     /// When Mica is active ([`apply`] returns `true`), the caption colours
     /// are reset to `DWMWA_COLOR_DEFAULT` so DWM draws the material instead
-    /// of a solid color. The caller must then paint the title bar strip
+    /// of a solid color. The caller must then paint the configured areas
     /// transparent — but only if the presentation path carries per-pixel
     /// alpha (DirectComposition), which the BitBlt fallback does not.
     pub backdrop: bool,
@@ -92,7 +93,12 @@ fn set_attr<T: Pod>(hwnd: HWND, attr: DWMWINDOWATTRIBUTE, value: &T) -> bool {
 /// `look.backdrop` is off, the user disabled Windows' "Transparency effects",
 /// or DWM rejected `DWMWA_SYSTEBACKDROP_TYPE` (Windows 10, or Windows 11
 /// before 22621) — in all those cases the caption color applies as before and
-/// the caller must paint the title bar strip opaque.
+/// the caller must paint the Mica areas opaque.
+///
+/// While Mica is active the DWM frame is extended over the whole client area
+/// (sheet of glass, margins of -1) so the material shows through every
+/// transparent panel; with Mica off it shrinks back to the 1 px top edge.
+/// The extension is a no-op until the integrated title bar is installed.
 pub fn apply(hwnd: isize, look: TitleBar) -> bool {
     let hwnd = HWND(hwnd as *mut std::ffi::c_void);
 
@@ -128,6 +134,13 @@ pub fn apply(hwnd: isize, look: TitleBar) -> bool {
         set_attr(hwnd, DWMWA_TEXT_COLOR, &colorref(look.text));
         set_attr(hwnd, DWMWA_BORDER_COLOR, &colorref(look.border));
     }
+
+    // Sheet of glass while any Mica area is active: the frame covers the
+    // whole client area, so the material sits behind every panel and shows
+    // through exactly the ones the app paints transparent. No pixel heights
+    // means no DPI seams when an area is toggled. No-op until the integrated
+    // title bar is installed (the creation-time call happens before that).
+    crate::win::titlebar::set_mica_frame_extension(mica_active);
 
     mica_active
 }

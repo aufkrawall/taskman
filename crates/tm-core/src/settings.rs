@@ -395,6 +395,12 @@ pub struct Settings {
     /// solid caption colour. Requires Windows 11 22621+ and the user's
     /// "Transparency effects" setting; ignored elsewhere. Default on.
     pub mica_titlebar: bool,
+    /// Windows 11: extend the Mica material to the entire top bar area,
+    /// including the search strip. Default off.
+    pub mica_topbar: bool,
+    /// Windows 11: extend the Mica material to the left navigation sidebar.
+    /// Default off.
+    pub mica_sidebar: bool,
 }
 
 impl Default for Settings {
@@ -453,6 +459,8 @@ impl Default for Settings {
             autoruns_hide_microsoft: true,
             autoruns_hide_windows: true,
             mica_titlebar: true,
+            mica_topbar: false,
+            mica_sidebar: false,
         }
     }
 }
@@ -1094,6 +1102,8 @@ impl Settings {
         );
         s.autoruns_hide_windows = b("general", "autoruns_hide_windows", s.autoruns_hide_windows);
         s.mica_titlebar = b("general", "mica_titlebar", s.mica_titlebar);
+        s.mica_topbar = b("general", "mica_topbar", s.mica_topbar);
+        s.mica_sidebar = b("general", "mica_sidebar", s.mica_sidebar);
         if let Some(v) = get("general", "text_smoothing").and_then(|v| TextSmoothing::from_cfg(v)) {
             s.text_smoothing = v;
         }
@@ -1363,6 +1373,8 @@ impl Settings {
                 self.autoruns_hide_windows.to_string(),
             ),
             ("mica_titlebar", self.mica_titlebar.to_string()),
+            ("mica_topbar", self.mica_topbar.to_string()),
+            ("mica_sidebar", self.mica_sidebar.to_string()),
             ("text_smoothing", self.text_smoothing.as_cfg().to_string()),
             ("render_mode", self.render_mode.as_cfg().to_string()),
             (
@@ -2152,6 +2164,35 @@ whatever=yes
         assert!(s.mica_titlebar);
         let reloaded = Settings::from_ini_text(&s.to_ini_text());
         assert!(reloaded.mica_titlebar);
+    }
+
+    #[test]
+    fn mica_areas_default_off_and_round_trip() {
+        // The extended Mica areas are opt-in; only the title bar defaults on.
+        let defaults = Settings::default();
+        assert!(!defaults.mica_topbar);
+        assert!(!defaults.mica_sidebar);
+        // Absent keys keep the defaults.
+        let s = Settings::from_ini_text("[general]\nalways_on_top=1\n");
+        assert!(!s.mica_topbar);
+        assert!(!s.mica_sidebar);
+        // Each area parses independently and survives a save/load round trip.
+        let s = Settings::from_ini_text("[general]\nmica_topbar=on\nmica_sidebar=off\n");
+        assert!(s.mica_topbar);
+        assert!(!s.mica_sidebar);
+        let text = s.to_ini_text();
+        assert!(text.contains("mica_topbar=true"), "saved: {text}");
+        assert!(text.contains("mica_sidebar=false"), "saved: {text}");
+        let reloaded = Settings::from_ini_text(&text);
+        assert!(reloaded.mica_topbar);
+        assert!(!reloaded.mica_sidebar);
+        // The reverse combination round-trips too.
+        let s = Settings::from_ini_text("[general]\nmica_topbar=off\nmica_sidebar=on\n");
+        assert!(!s.mica_topbar);
+        assert!(s.mica_sidebar);
+        let reloaded = Settings::from_ini_text(&s.to_ini_text());
+        assert!(!reloaded.mica_topbar);
+        assert!(reloaded.mica_sidebar);
     }
 
     #[test]

@@ -748,13 +748,16 @@ fn run_gui(mock: bool, args: &[String]) {
                 // What `TaskManApp::sync_title_bar` would apply in the first
                 // `ui` — one frame too late to be there when the window is
                 // first composed.
+                let any_mica = app_settings.mica_titlebar
+                    || app_settings.mica_topbar
+                    || app_settings.mica_sidebar;
                 tm_platform::apply_title_bar(
                     hwnd,
                     background,
                     [palette.text.r(), palette.text.g(), palette.text.b()],
                     background,
                     matches!(cc.egui_ctx.theme(), eframe::egui::Theme::Dark),
-                    app_settings.mica_titlebar,
+                    any_mica,
                 );
             } else {
                 tracing::warn!(

@@ -105,13 +105,15 @@ pub fn display_refresh_hz() -> Option<f32> {
 /// when the appearance actually changes — every attribute recomposes the
 /// window frame.
 ///
-/// `mica` asks for the Windows 11 Mica material on the caption. The return
-/// value reports whether Mica actually took effect: `true` only when `mica`
-/// is requested, the OS supports it (Windows 11 22621+), the user's
-/// "Transparency effects" setting is on, and DWM accepted the backdrop
-/// attribute. When `true`, the caption colors were reset to DWM's default
-/// and the caller must paint the title bar strip transparent — but only if
-/// the presentation path also carries per-pixel alpha.
+/// `mica` asks for the Windows 11 Mica material behind the window; pass the
+/// OR of all configured Mica areas, gated on the presentation path carrying
+/// per-pixel alpha. The return value reports whether Mica actually took
+/// effect: `true` only when `mica` is requested, the OS supports it
+/// (Windows 11 22621+), the user's "Transparency effects" setting is on, and
+/// DWM accepted the backdrop attribute. When `true`, the caption colors were
+/// reset to DWM's default and the DWM frame was extended over the whole
+/// client area, so the caller must paint the configured Mica areas
+/// transparent for the material to show through them.
 #[cfg(target_os = "windows")]
 pub fn apply_title_bar(
     hwnd: isize,
@@ -156,18 +158,6 @@ pub fn supports_mica() -> bool {
 pub fn supports_mica() -> bool {
     false
 }
-
-/// Extend the DWM frame over the top `top_px` physical pixels of the client
-/// area, so the Mica material shows behind the title bar strip. With Mica off
-/// this is 1 px (rounded corners only). No-op on non-Windows hosts and when
-/// the integrated title bar is not installed.
-#[cfg(target_os = "windows")]
-pub fn set_mica_frame_height(top_px: i32) {
-    win::titlebar::set_mica_frame_height(top_px);
-}
-
-#[cfg(not(target_os = "windows"))]
-pub fn set_mica_frame_height(_top_px: i32) {}
 
 /// Which caption button the pointer is currently hovering over in the
 /// integrated Windows 11 title bar.

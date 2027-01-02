@@ -95,10 +95,11 @@ pub fn top_search_panel(app: &mut TaskManApp, ui_root: &mut egui::Ui, pal: &Pale
     let v_margin = if integrated { 0 } else { 6 };
 
     // When Mica is active the strip paints transparent so the DWM material
-    // shows through. `app.mica_active` is only true when DWM accepted the
+    // shows through — but only when the title bar is one of the configured
+    // Mica areas. `app.mica_active` is only true when DWM accepted the
     // backdrop AND the surface carries per-pixel alpha (DirectComposition) —
     // painting transparent without both would show solid black.
-    let strip_fill = if app.mica_active {
+    let strip_fill = if app.mica_active && app.shared.settings.mica_titlebar {
         egui::Color32::TRANSPARENT
     } else {
         pal.window_bg
@@ -282,7 +283,17 @@ pub fn top_search_panel(app: &mut TaskManApp, ui_root: &mut egui::Ui, pal: &Pale
                 return;
             }
 
-            ui.painter().rect_filled(box_rect, 16.0, pal.card_bg);
+            // The search box stays an opaque card unless the top bar is a
+            // configured Mica area. With the title bar strip transparent
+            // beneath it (the default), a transparent box lets the material
+            // show through the entire top bar; the stroke keeps the field's
+            // outline readable over the material.
+            let box_fill = if app.mica_active && app.shared.settings.mica_topbar {
+                egui::Color32::TRANSPARENT
+            } else {
+                pal.card_bg
+            };
+            ui.painter().rect_filled(box_rect, 16.0, box_fill);
             ui.painter().rect_stroke(
                 box_rect,
                 16.0,
@@ -753,13 +764,20 @@ pub fn sidebar(app: &mut TaskManApp, ui_root: &mut egui::Ui, pal: &Palette) {
     } else {
         SIDEBAR_W
     };
+    // The sidebar paints transparent only when it is a configured Mica area
+    // and Mica actually took effect; otherwise it keeps its solid background.
+    let sidebar_fill = if app.mica_active && app.shared.settings.mica_sidebar {
+        egui::Color32::TRANSPARENT
+    } else {
+        pal.sidebar_bg
+    };
     egui::Panel::left(egui::Id::unique("nav"))
         .resizable(false)
         .min_size(w)
         .max_size(w)
         .frame(
             egui::Frame::NONE
-                .fill(pal.sidebar_bg)
+                .fill(sidebar_fill)
                 .inner_margin(egui::Margin {
                     left: 8,
                     right: 8,
@@ -1711,8 +1729,9 @@ pub fn settings_dialog(app: &mut TaskManApp, ctx: &egui::Context, _pal: &theme::
                 anchor.request_focus();
             }
 
-            // Windows 11 only: the Mica material on the title bar. Hidden on
-            // older Windows and non-Windows hosts where it could never apply.
+            // Windows 11 only: the Mica material on the configurable areas.
+            // Hidden on older Windows and non-Windows hosts where it could
+            // never apply.
             #[cfg(target_os = "windows")]
             if tm_platform::supports_mica() {
                 ui.add_space(6.0);
@@ -1720,6 +1739,18 @@ pub fn settings_dialog(app: &mut TaskManApp, ctx: &egui::Context, _pal: &theme::
                 let resp = ui.checkbox(&mut mica, i18n::tr(K::MicaTitlebarLabel));
                 if resp.changed() {
                     app.shared.settings.mica_titlebar = mica;
+                    app.save_settings();
+                }
+                let mut topbar = app.shared.settings.mica_topbar;
+                let resp = ui.checkbox(&mut topbar, i18n::tr(K::MicaTopbarLabel));
+                if resp.changed() {
+                    app.shared.settings.mica_topbar = topbar;
+                    app.save_settings();
+                }
+                let mut sidebar_mica = app.shared.settings.mica_sidebar;
+                let resp = ui.checkbox(&mut sidebar_mica, i18n::tr(K::MicaSidebarLabel));
+                if resp.changed() {
+                    app.shared.settings.mica_sidebar = sidebar_mica;
                     app.save_settings();
                 }
                 ui.label(i18n::tr(K::MicaTitlebarHint));

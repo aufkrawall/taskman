@@ -182,30 +182,40 @@ pub fn is_active() -> bool {
     INSTALLED.load(Ordering::Relaxed)
 }
 
-/// Extend or shrink the DWM frame into the top of the client area.
+/// Extend or shrink the DWM frame over the client area.
 ///
-/// With Mica off this is the 1 px the install path sets, which keeps the
-/// rounded corners, drop shadow and subtle border. With Mica on it is the
-/// full title bar height in physical pixels: DWM draws the material in the
-/// frame area, so extending the frame over the title bar strip is what puts
-/// Mica behind it. The app must then paint that strip with per-pixel alpha
-/// (DirectComposition) for the material to show through.
+/// With any Mica area active this is Microsoft's documented sheet-of-glass
+/// pattern for `DWMSBT_MAINWINDOW`: margins of -1 on every edge extend the
+/// frame over the WHOLE client area, so the material sits behind every
+/// panel and shows through exactly where the app paints transparent — an
+/// opaque panel occludes it, a transparent one reveals it. No pixel height
+/// is involved, so toggling an area or moving the window between DPIs never
+/// leaves a seam. With all Mica areas off the frame shrinks back to the 1 px
+/// top edge, which keeps the rounded corners, drop shadow and subtle border.
 ///
-/// `top_px` is in physical pixels, not egui points — the caller converts
-/// with the window's current DPI scale. Call on DPI/zoom changes and when
-/// the Mica toggle flips.
-pub fn set_mica_frame_height(top_px: i32) {
+/// Call when the Mica state changes. No-op while the integrated title bar is
+/// not installed.
+pub fn set_mica_frame_extension(mica_active: bool) {
     let hwnd_raw = tm_core::sync::lock(&STATE).hwnd;
     if hwnd_raw == 0 {
         return;
     }
     let hwnd = HWND(hwnd_raw as *mut _);
     if let Some(extend) = dwm_extend_frame_fn() {
-        let margins = Margins {
-            cx_left_width: 0,
-            cx_right_width: 0,
-            cy_top_height: top_px.max(0),
-            cy_bottom_height: 0,
+        let margins = if mica_active {
+            Margins {
+                cx_left_width: -1,
+                cx_right_width: -1,
+                cy_top_height: -1,
+                cy_bottom_height: -1,
+            }
+        } else {
+            Margins {
+                cx_left_width: 0,
+                cx_right_width: 0,
+                cy_top_height: 1,
+                cy_bottom_height: 0,
+            }
         };
         // SAFETY: reads `margins`, which has the layout of `MARGINS`.
         let _ = unsafe { extend(hwnd, &margins) };
